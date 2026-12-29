@@ -26,7 +26,7 @@ A JavaScript class can create a field by assigning `this.name` in its constructo
 
 If no code can tell the difference, the compiler stores a `#private` member like an ordinary one, under a key that no program can name. Fields then have direct slots, and methods and accessors are direct calls. Otherwise the members of the class use identity brands, and each access checks the brand of the object. A private method is a direct call in both cases. These uses keep the brands of the instances:
 
-- a use that can show the keys of an object, such as `Object.keys`, `for...in`, `JSON.stringify` or `console.log` of the object, an object in a text, or a thrown object
+- a use that can show the keys of an object, such as `Object.keys`, `for...in` or `JSON.stringify` of the object, an object in a text, or a thrown object (`console.log(object)` prints `[object Object]` and is harmless)
 - an object that a generator, `.then`, `Promise.all` or `Promise.resolve` hands on (an `await` of an async call is harmless)
 - `#name in object` or an `accessor #name` field
 - a base class whose constructor uses an accessor that leads to a private member of the derived class, puts `this` into a list or record, tests it, or calls a function that is stored in a field
@@ -53,13 +53,13 @@ The constructor can compute its fields, for example with `this.data = new Float3
 
 A constructor can also test its arguments, throw, use locals and loops, read its own fields, and call private helpers. The object then gets all its slots first, and the constructor runs as a direct call on it. This costs one more call for each object, but every later access is as fast as before. The compiler follows the constructor and its helpers. If code could read a field before its first value, the field gets a slot that starts as undefined. Reads of such a field check the value.
 
-An exported class has the same layout in every module that imports it by name. If a module also imports it through a namespace (`import * as`), its objects have ordinary properties. The objects of a class keep their direct fields in variables, lists, records, Maps, Sets, results and fields of other objects. A derived class can pass computed arguments to `super(...)`. The compiler looks at all objects that can meet in one place. An object pattern, a step of an optional chain such as `a.next?.v` and a read before `!` use the direct fields as well. These uses give the objects in that place ordinary property access:
-
-- `Object.keys`, `for...in`, `JSON.stringify`, an object pattern with a rest element or a computed key that is not a constant
+- an object pattern with a rest element, or a computed key that is not a constant
 - a plain object behind the same interface
 - a method that is read without a call, or a field that is replaced by a value of another kind
 - a class with a decorator or with `#private` members that keep their brands, a class inside of a function, and a constructor that returns a value
 - a spread argument in `new Name(...)` or `super(...)` of a class whose constructor does more than set fields
+
+`JSON.stringify`, `Object.keys`, `Object.hasOwn`, `for...in` and `'x' in object` only read an object. They keep the direct fields, the order of the keys and every field of the class.
 
 The compiler checks all uses before removing a definition. An observable prototype, custom initialization, inheritance, decoration or an escaping instance can keep the class. A class that keeps its definition may still benefit from direct calls.
 

@@ -32,6 +32,8 @@ export const callbacksKey = (compiler, fn) => 'callbacks ' + functionKey(compile
 export const aimsKey = (compiler, fn) => 'aims ' + functionKey(compiler, fn);
 /** The choice to keep the records that only bytecode shows as new on the heap. */
 export const fieldsKey = (compiler, fn) => 'fields ' + functionKey(compiler, fn);
+/** The choice to keep the records that can meet this object literal without direct fields. They no longer need one window for all fields. */
+export const literalKey = node => 'literal ' + helperKey(node);
 
 /** The choice to ignore the classes that the container flow finds in this function, or in the code outside of all functions. */
 export const classesKey = declaration => 'classes ' + (declaration ? helperKey(declaration) : '');
@@ -228,7 +230,7 @@ export class Crowding {
 			trial = offers.filter(({ key, size }) => !size && !tried.has(key) && !kept.has(key)).map(({ key }) => [key]);
 			// The cheapest kind comes first: a copy, a load in the loop, a check
 			// at each use, a new record, a call. All others give up more.
-			for (const kind of [/^aims /, /^loads /, /^results /, /^fields /, /^(?:expansions|callbacks) /, /^classes /]) {
+			for (const kind of [/^aims /, /^loads /, /^results /, /^literal /, /^fields /, /^(?:expansions|callbacks) /, /^classes /]) {
 				const chosen = trial.filter(([key]) => kind.test(key));
 				if (chosen.length) { trial = chosen; break; }
 			}

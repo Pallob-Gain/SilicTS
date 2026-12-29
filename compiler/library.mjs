@@ -365,7 +365,8 @@ export class LibraryLanguage {
 				const result = fn.register(node);
 				fn.emit(OP.FIELD_GET, result, object, descriptor, node);
 				markField(this.compiler, fn, node);
-				// A field without a machine type can still show one here, as the T of Box<i32>.
+				// A field without a machine type can still show one here, as the T of Box<i32>
+				// or as a field that holds another kind of value in other records.
 				if (field.kind === 13) fn.checkScalarRead(node, result, this.compiler.checker.getTypeAtLocation(receiver));
 				return result;
 			},
@@ -484,7 +485,11 @@ export class LibraryLanguage {
 			if (layout && (whole || small)) {
 				const sealed = whole && this.compiler.machineFields.sealed.has(node) && !layout.recordLayout.some(([, kind]) => kind === 13);
 				const prototype = fn.loadConstant(sealed ? undefined : null, node);
-				return this.struct(fn, node, layout, prototype, this.literalInputs(fn, node));
+				const orders = proven && this.compiler.machineFields.orders, order = orders?.get(node);
+				// The construction without direct fields can do with fewer registers.
+				if (orders?.has(node) && layout.recordLayout.length > Math.min(8, node.properties.length)) (fn.wideLiterals ??= new Set()).add(node);
+				const inputs = this.literalInputs(fn, node), missing = order?.includes(-1) ? this.undefined(fn, node) : undefined;
+				return this.struct(fn, node, layout, prototype, order ? order.map(index => index < 0 ? missing : inputs[index]) : inputs);
 			}
 			const value = this.op(fn, layout ? 208 : VALUE.OBJECT, [fn.loadConstant(layout ?? null, node)], node);
 			// A wide generic literal can exhaust the frame with one separate

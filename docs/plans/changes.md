@@ -1973,6 +1973,36 @@ direct reads.
 `this.seen[n & 15] = n` in a loop has no slow operation left. A generated program of 80 KB
 needs the same time in the native compiler as before.
 
+### Records that the program lists, mixes or stores (2026-12-29)
+
+One use anywhere in a program made every access to the records of the same place general.
+Points 5, 7 and 9 of [the list](design/compiler-first.md) remove the common cases. The
+numbers below count instructions and package bytes of small programs. No board has
+measured them.
+
+- **Listed keys.** `JSON.stringify`, `Object.keys`, `Object.hasOwn`, `for...in` and
+  `'x' in o` only read their object, and `console.log` prints `[object Object]`. The flow of
+  the containers marks such a place as `visible` and leaves it closed. The records keep the
+  order of their keys and all fields of a class.
+- **Literals that differ.** `{ last: null }` beside `{ last: 5 }`, another order of the
+  properties and up to four missing optional fields share one layout
+  (`compiler/literal-records.mjs`). If the program lists the keys, each record keeps its own
+  ones. A loop with 5 reads, 1 write and 3 checks of such a field has no general operation
+  left (1,358 to 1,231 bytes).
+- **Map and Set.** Records keep their direct fields as values and as keys. A loop over a
+  `Map` with 7 reads and 1 write has none left (1,986 to 1,796 bytes).
+- **Tuples and cursors.** Each slot of a tuple is a member of its own. `new Map(pairs)`,
+  `map.entries()` in a loop and `[...map.values()]` hand on their records. A cursor in a
+  variable still opens them.
+- **Dictionaries.** A computed key joins all members of its object, because it can name each
+  of them. The table still finds a member by name. Its records are direct.
+- **Promises.** `then`, `catch`, `finally`, `Promise.resolve`, `all`, `race`, `any` and the
+  function of `new Promise` hand on a record like `await` does.
+
+These uses still open the records: a spread or `Object.assign` of a record, the result of
+`JSON.parse`, `Promise.allSettled`, a `Promise.all` of numbers and an object that a text
+join converts.
+
 ### Corrections of the combined version (2026-12-29)
 
 Fourteen lines of work were merged. A review with about 1,000 programs and the full test run

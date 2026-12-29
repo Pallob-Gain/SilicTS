@@ -22,6 +22,7 @@ import { numberCallback } from './number-map.mjs';
 import { containerFlow, patternSlots } from './container-flow.mjs';
 import { instanceFields } from './instance-fields.mjs';
 import { ConstructorRuns } from './constructor-runs.mjs';
+import { literalRecords } from './literal-records.mjs';
 import { returnedValues } from './array-callbacks.mjs';
 import { LocalRecords } from './crowded-records.mjs';
 
@@ -1031,33 +1032,14 @@ export function machineRecordSites(compiler, classes) {
 		if (compiler.collectionLanguage?.protocol.inlineSources.has(site)) continue;
 		immediate(site, recordFields(compiler, site, true, true));
 	}
-	// The slots of object patterns that read a direct field.
-	const slots = new Map();
-	// Records that several literals make and that lists, fields and helpers
-	// hold. Every place that can hold one is in its site, so each access
-	// names a data property of the one common shape.
-	for (const site of compiler.libraryLanguage.machineLists.flow?.sites ?? []) {
-		const literals = site.records, accesses = site.accesses ?? [];
-		if (!literals || site.open || site.instances || site.literals || site.results || site.typed ||
-			accesses.some(access => fields.has(access) || immediateReads.has(access)) ||
-			literals.some(node => layouts.has(node) || compiler.collectionLanguage?.protocol.inlineSources.has(node) ||
-				roots.get(node)?.some(decl => localRecords.has(decl)))) continue;
-		const shapes = literals.map(node => recordFields(compiler, node, true, true));
-		if (!shapes[0] || shapes.some(shape => shape?.length !== shapes[0].length ||
-			shape.some(([key, kind], i) => key !== shapes[0][i][0] || kind !== shapes[0][i][1]))) continue;
-		const own = new Map(shapes[0]), direct = accesses.filter(access => checkField(access, keyOf(access), own.get(keyOf(access)), true));
-		// A store of another kind changes the layout of the object.
-		if (accesses.some(access => ts.isAssignmentTarget(outer(access)) && !direct.includes(access))) continue;
-		const layout = reserveLayout(compiler, shapes[0]);
-		if (!layout) continue;
-		for (const node of literals) layouts.set(node, layout);
-		for (const access of direct) fields.set(access, { key: keyOf(access), kind: own.get(keyOf(access)) });
-		const taken = (site.patterns ?? []).flatMap(patternSlots);
-		if (!site.isMixed) for (const [slot, key] of taken) if (own.has(key)) slots.set(slot, { key, kind: own.get(key) });
-		if (!site.general && direct.length === accesses.length && taken.every(([slot]) => slots.has(slot)) && shapes[0].every(([, kind]) => kind !== 13))
-			for (const node of literals) sealed.add(node);
-	}
-	const { flow } = compiler.libraryLanguage.machineLists;
+	const { flow } = compiler.libraryLanguage.machineLists, orders = new Map();
+	// The slots of object patterns that read a direct field, and the fields of a record that can hold no object.
+	const slots = new Map(), loose = new Map();
+	if (flow) literalRecords(compiler, flow.sites, { fields, slots, loose, layouts, orders, sealed, checkField, keyOf, outer,
+		reserve: shape => reserveLayout(compiler, shape),
+		isTaken: (records, accesses) => accesses.some(access => fields.has(access) || immediateReads.has(access)) ||
+			records.some(node => layouts.has(node) || compiler.collectionLanguage?.protocol.inlineSources.has(node) ||
+				roots.get(node)?.some(decl => localRecords.has(decl))) });
 	if (flow) instanceFields(compiler, flow.sites, { classes, planFor, checkField, fields, slots, constructors, inputs, methodSites, erased, unrun, starts, running, discarded,
 		runs: new ConstructorRuns(compiler, { records: classes.records, classUses, families: classes.families, kindOf, scalar, validKey, keyOf }),
 		reserve: shape => reserveLayout(compiler, shape), keyOf, outer, unwrap: flow.unwrap, uses });
@@ -1080,8 +1062,8 @@ export function machineRecordSites(compiler, classes) {
 	const defaultedConstructor = site => planFor(site, false, true);
 	// A field that starts as undefined is no slot that always holds an object.
 	const shapes = new Map([...starts].map(([node, plan]) => [node, plan.fields.map(({ key, kind, isLate }) => [key, isLate ? undefined : kind])]));
-	const common = commonFields(compiler, flow?.sites ?? [], { fields, slots, constructors: new Map([...constructors, ...shapes]), layouts, keyOf });
-	return { fields, slots, presentPatterns: present, common, constructors, inputs, layouts, unrun, starts, running, discarded, methodSites, localRecords, fieldCalls, erased, copiedCaptures, projections,
+	const common = commonFields(compiler, flow?.sites ?? [], { fields, slots, constructors: new Map([...constructors, ...shapes]), layouts, loose, keyOf });
+	return { fields, slots, presentPatterns: present, common, constructors, inputs, layouts, orders, unrun, starts, running, discarded, methodSites, localRecords, fieldCalls, erased, copiedCaptures, projections,
 		defaultedConstructor,
 		...heap,
 		sealed, fieldMethods, scalarReceivers: receivers, caches: projected.caches, repeatedOwners: repeatedOwners(compiler, uses),

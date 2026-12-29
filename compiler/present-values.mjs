@@ -22,11 +22,11 @@ export function isInstance(compiler, type, decl) {
  * the others, but a load in front of the loop comes before the test. A value
  * that a read finds before it is there has no field either.
  */
-export function commonFields(compiler, sites, { fields, slots, constructors, layouts, keyOf }) {
+export function commonFields(compiler, sites, { fields, slots, constructors, layouts, loose, keyOf }) {
 	const common = new Map(), { checker } = compiler;
 	for (const { accesses = [], patterns = [], instances = [], records = [], open, late, isMixed, literals, results, typed } of sites) {
 		if (open || late || isMixed || literals || results || typed) continue;
-		const objects = [...instances, ...records].map(node => new Map(layouts.get(node)?.recordLayout ?? constructors.get(node)));
+		const objects = [...instances, ...records].map(node => new Map((layouts.get(node)?.recordLayout ?? constructors.get(node))?.filter(([key]) => !loose.get(node)?.has(key))));
 		// The class of each object is known.
 		const isNominal = !records.length && instances.every((node, i) => objects[i].size && ts.isIdentifier(node.expression) &&
 			ts.isClassDeclaration(compiler.resolveSymbol(node.expression)?.valueDeclaration ?? node));

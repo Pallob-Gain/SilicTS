@@ -82,7 +82,8 @@ test('a method calls another one on the same object directly', () => {
 	const replaced = 'class More extends Counter { override add(v: i32): i32 { return -v; } }';
 	const both = find(step, replaced + ' console.log(new More().step(2));')('Counter_step');
 	assert.deepEqual([count(both, OP.CALL), count(both, OP.INVOKE_METHOD)], [4, 0]);
-	assert(!direct(step, replaced + ' Promise.all([Promise.resolve<Counter>(new More())]).then(all => { console.log(all[0].step(2)); });'));
+	assert(direct(step, replaced + ' Promise.all([Promise.resolve<Counter>(new More())]).then(all => { console.log(all[0].step(2)); });'));
+	assert(!direct(step, replaced + ' const all = new Set<Counter>([new More()]).values(); for (const one of all) console.log(one.step(2));'));
 	// Reflection gives no program another function for a declared method.
 	assert(direct(step, 'console.log(Object.getPrototypeOf(new Counter()) === null);'));
 });

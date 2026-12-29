@@ -126,8 +126,8 @@ test('records from several literals keep one checked layout', () => {
 	const type = 'interface P { x: f32; y: f32; } ';
 	const sum = type + 'function sum(v: P[]): f32 { let n: f32 = 0; for (const p of v) n += p.x * p.y; return n; } ';
 	assert.equal(count(sum + 'console.log(sum([{ x: 1, y: 2 }, { x: 3, y: 4 }]));', OP.FIELD_GET), 2);
-	// Another shape, and a value from outside, keep the property reads.
-	assert.equal(count(sum + 'console.log(sum([{ x: 1, y: 2 }, { y: 4, x: 3 }]));', OP.FIELD_GET), 0);
+	// The order of the properties makes no difference. A value from outside keeps the property reads.
+	assert.equal(count(sum + 'console.log(sum([{ x: 1, y: 2 }, { y: 4, x: 3 }]));', OP.FIELD_GET), 2);
 	assert.equal(count(sum + 'console.log(sum([{ x: 1, y: 2 }]), sum(JSON.parse<P[]>("[]")));', OP.FIELD_GET), 0);
 });
 

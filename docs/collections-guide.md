@@ -92,17 +92,35 @@ its own proof.
 One other use keeps ordinary storage for the whole set. Such uses include
 `JSON.stringify` and `JSON.parse`, `join`, `slice`, array destructuring, storage
 in a `Map` or `Set`, a call whose target is not known, and native or worker
-calls. A literal that spreads a `Set` or another iterable also makes an ordinary
-array. Typed arrays, `PackedArray` and `Buffer` have their own representations.
+calls. Records keep their direct fields there, see below. A literal that spreads
+a `Set` or another iterable also makes an ordinary array. Typed arrays,
+`PackedArray` and `Buffer` have their own representations.
 
-Lists of records use the same analysis. If all object literals that can reach
-the set have the same scalar fields in the same order, the records keep one
-checked layout, and `list[i].x` in another function reads the field directly.
-`const { x } = list[i]`, `list[i]!.x` and `list[i].next?.x` do the same. An
-assertion such as `list[i]!` costs nothing if the read already stops for a
-missing element.
-A record with a string or object field keeps an ordinary object, whose fields
-are found by position.
+Lists of records use the same analysis. If only object literals can reach the
+set, `list[i].x` in another function reads the field directly. The literals can
+differ:
+
+- A field that holds a number in one record and `null`, a text or another type
+  of number in the next one gets a slot for any value. The other fields keep
+  their numbers.
+- The order of the properties makes no difference. Their values are still
+  computed in the order of the source.
+- A record gets up to four more slots for optional fields such as `y?: i32` that
+  another record has or that the program stores later. Each slot takes the memory
+  of one value.
+- In a union such as `{ kind: 'a'; x: i32 } | { kind: 'b'; y: f64 }` a number that
+  the program only reads behind its test takes no slot in the other records.
+
+The records keep their direct fields in a `Map`, a `Set`, a tuple or a dictionary such as
+`Record<string, P>`. `map.get(key)`, `dictionary[key]`,
+`for (const [key, record] of map)`, `new Map(pairs)` and `[...map.values()]` hand them on.
+A cursor such as `map.entries()` has to stand directly in the loop or the spread. In a
+variable it can go anywhere, so its records use general reads. A `Promise` hands on its record
+through `await`, `then`, `catch`, `finally`, `resolve`, `all`, `race` and `any`.
+
+If the program lists the keys of the records, for example with
+`JSON.stringify`, each record keeps exactly its own keys and order. Fields that
+all of them have are still direct.
 
 A function may return a filtered or same-kind mapped copy of its own argument
 and still keep the set compact, also if a caller passes the copy back to it.
