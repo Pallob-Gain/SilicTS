@@ -22,9 +22,14 @@ const emptyFlags = ts.TypeFlags.Undefined | ts.TypeFlags.Null | ts.TypeFlags.Voi
 const isEmpty = type => !!(type.flags & emptyFlags);
 /** The class of an instance type. */
 const classOf = type => (type.objectFlags | type.target?.objectFlags) & ts.ObjectFlags.Class ? type.symbol : undefined;
-const extendsClass = (checker, type, symbol) => type.symbol === symbol ||
-	(type.flags & ts.TypeFlags.Intersection ? type.types : type.flags & ts.TypeFlags.TypeParameter ? items(checker.getBaseConstraintOfType(type) ?? type).filter(item => item !== type) : checker.getBaseTypes(type.target ?? type))
-		.some(base => extendsClass(checker, base, symbol));
+/** The types that a type extends or consists of. A number has none. */
+function basesOf(checker, type) {
+	if (type.flags & ts.TypeFlags.Intersection) return type.types;
+	if (type.flags & ts.TypeFlags.TypeParameter) return items(checker.getBaseConstraintOfType(type) ?? type).filter(item => item !== type);
+	const owner = type.target ?? type;
+	return owner.isClassOrInterface() ? checker.getBaseTypes(owner) : [];
+}
+const extendsClass = (checker, type, symbol) => type.symbol === symbol || basesOf(checker, type).some(base => extendsClass(checker, base, symbol));
 /**
  * Whether a value of a type fits another one. TypeScript compares the fields of
  * two classes. Here a class takes only its own instances and those of the

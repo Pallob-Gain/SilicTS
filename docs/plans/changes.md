@@ -1591,6 +1591,8 @@ general form.
   size (`Effect::Resize`). The same holds for a copy of all fields, a joined list, the keys of
   a `for-in` loop and the plan of a text replacement. The collector decision of the 29
   examples that were compared did not change.
+- The compiler no longer fails with an internal error for a test of a value that can be a
+  number or a record of a class.
 
 ## Timing coverage and compiler follow-up (2026-12-21 UTC)
 
