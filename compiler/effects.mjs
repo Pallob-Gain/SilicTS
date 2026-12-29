@@ -149,21 +149,21 @@ export class Effects {
 	}
 	#ownerOf(member) { return ts.isParameter(member) ? member.parent.parent : member.parent; }
 	// A record, a value of the SDK or a field of another class can hold the function that a class shows as its method.
-	#runLookalikes(step, receiver, name, call) {
-		const { methods, fields, stored, literals } = this.members();
-		for (const shown of this.#shownClasses(receiver)) {
-			for (const item of [...methods.get(name) ?? [], ...fields.get(name) ?? [], ...fields.get('*') ?? []]) {
-				const owner = this.#ownerOf(item), value = item.initializer && bare(item.initializer);
-				// The methods of all classes with this name already count.
-				if (owner === shown || ts.isMethodDeclaration(item) && ts.isClassLike(owner) || !this.lookalikes.looksLike(owner, shown, has(item, K.StaticKeyword))) continue;
-				this.#run(step, value && isLiteralFunction(value) && !stored.has(name) && !stored.has('*') ? value : item);
-				// The function that a getter returns is not known.
-				step.open ||= ts.isAccessor(item);
-			}
-			for (const literal of literals) step.open ||= !literal.properties.some(item => item.name && this.#memberName(item.name) === name) && this.lookalikes.looksLike(literal, shown);
-			const builtins = this.lookalikes.builtins(shown, name);
-			if (builtins && call) for (const item of builtins) this.#builtin(step, call, item); else step.open ||= builtins?.length !== 0;
+	#runHidden(step, callee, name, call) {
+		const { methods, fields, stored, literals } = this.members(), shown = this.#shownClasses(presentType(this.checker, callee.expression)), returning = this.returning(callee.expression);
+		if (!shown.length && !returning.length) return;
+		const isHere = (node, isStatic) => shown.some(own => own !== node && this.lookalikes.looksLike(node, own, isStatic)) || returning.some(type => this.lookalikes.belongs(node, type, isStatic));
+		for (const item of [...methods.get(name) ?? [], ...fields.get(name) ?? [], ...fields.get('*') ?? []]) {
+			const owner = this.#ownerOf(item), value = item.initializer && bare(item.initializer);
+			// The methods of all classes with this name already count.
+			if (ts.isMethodDeclaration(item) && ts.isClassLike(owner) || !isHere(owner, has(item, K.StaticKeyword))) continue;
+			this.#run(step, value && isLiteralFunction(value) && !stored.has(name) && !stored.has('*') ? value : item);
+			// The function that a getter returns is not known.
+			step.open ||= ts.isAccessor(item);
 		}
+		for (const literal of literals) step.open ||= !literal.properties.some(item => item.name && this.#memberName(item.name) === name) && isHere(literal);
+		for (const builtins of [...shown.map(own => this.lookalikes.builtins(own, name)), returning.flatMap(type => this.checker.getPropertyOfType(type, name)?.declarations ?? []).filter(item => this.builtin(item))])
+			if (builtins) for (const item of builtins) this.#builtin(step, call, item); else step.open = true;
 	}
 	// The types of the values that have an accessor: the class itself for a static one. A subclass can have more members.
 	#carriers(accessor) {
@@ -213,8 +213,25 @@ export class Effects {
 	returning(node) {
 		node = bare(node);
 		if (!isAccess(node) && !(ts.isIdentifier(node) && this.sound.assignments.get(this.#symbol(node))?.length)) return [];
-		const shown = items(this.checker.getTypeAtLocation(node));
-		return this.sound.narrowing.declared(node).filter(type => !this.plain(type) && !shown.includes(type));
+		const shown = items(this.checker.getTypeAtLocation(node)), types = this.sound.narrowing.declared(node).filter(type => !this.plain(type) && !shown.includes(type));
+		return types.length && !this.#isFresh(node) ? types : [];
+	}
+	// Whether nothing has run since `v instanceof A` in `if (v instanceof A) v.go();`.
+	#isFresh(node) {
+		const { narrowing } = this.sound, reference = narrowing.reference(node);
+		const isQuiet = at => {
+			const { open, calls, stores } = this.step(at);
+			return !open && !calls.size && !narrowing.affects(stores, reference) && !ts.isAwaitExpression(at) && !ts.isYieldExpression(at) && !ts.forEachChild(at, child => !isQuiet(child));
+		};
+		const isTest = at => ts.isParenthesizedExpression(at) ? isTest(at.expression) : ts.isBinaryExpression(at) &&
+			(at.operatorToken.kind === K.AmpersandAmpersandToken ? isTest(at.left) || isTest(at.right) : at.operatorToken.kind === K.InstanceOfKeyword && narrowing.same(reference, narrowing.reference(at.left)));
+		for (let at = node; reference && at.parent && !isFunction(at.parent) && !ts.isIterationStatement(at.parent, false); at = at.parent) {
+			const { parent } = at;
+			if (ts.forEachChild(parent, child => child.pos < at.pos && !isQuiet(child))) return false;
+			if ((ts.isIfStatement(parent) && parent.thenStatement === at || ts.isConditionalExpression(parent) && parent.whenTrue === at) && isTest(parent.expression ?? parent.condition) ||
+				ts.isBinaryExpression(parent) && parent.right === at && parent.operatorToken.kind === K.AmpersandAmpersandToken && isTest(parent.left)) return true;
+		}
+		return false;
 	}
 	/** Every property of a value is read, as in `{ ...value }`. */
 	#readAll(step, type) {
@@ -323,7 +340,7 @@ export class Effects {
 			const receiver = presentType(this.checker, callee.expression), receivers = items(receiver), names = this.names(callee);
 			// The key can also name one of several methods, or a symbol.
 			const methods = names?.length > 1 ? this.#methods(callee) : undefined;
-			if (methods) { for (const method of methods) this.#run(step, method); for (const name of names) this.#runLookalikes(step, receiver, name, call); return; }
+			if (methods) { for (const method of methods) this.#run(step, method); for (const name of names) this.#runHidden(step, callee, name, call); return; }
 			const symbol = !names && this.checker.getTypeAtLocation(callee.argumentExpression).flags & ts.TypeFlags.UniqueESSymbol;
 			if (!this.plain(receiver) && (names?.length !== 1 && !symbol || receivers.length > 1 && (symbol || receivers.some(type => {
 				const found = this.checker.getPropertyOfType(type, names[0])?.declarations ?? [];
@@ -334,9 +351,7 @@ export class Effects {
 			// An override has the same name.
 			const named = this.members().methods.get(this.#memberName(declaration.name)) ?? [];
 			for (const method of named) if (ts.isClassLike(method.parent)) this.#run(step, method);
-			const name = this.#memberName(declaration.name);
-			this.#runLookalikes(step, presentType(this.checker, callee.expression), name, call);
-			for (const type of this.returning(callee.expression)) if (!this.checker.getPropertyOfType(type, name)?.declarations?.every(isMethod)) step.open = true;
+			this.#runHidden(step, callee, this.#memberName(declaration.name), call);
 			if (!named.some(method => method.body)) step.open = true;
 			return;
 		}

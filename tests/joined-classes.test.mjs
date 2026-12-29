@@ -259,6 +259,16 @@ console.log(g(new A()), new B().v, new B().n());`, 'r11 2 1'],
 let state: i32 | string = 5; ${A}
 function g(k: i32): string { const { u } = k > 0 ? { u: new A() } : { u: { m: (): i32 => 2 } }; state = 7; if (typeof state !== 'string') { const n = u.m(); return 'r' + (state + n); } return 'no'; }
 console.log(g(1), g(0));`, 'r8 r9'],
+	// No other object can be in v between the test and the calls.
+	['a value directly behind its test', `${S}
+let v: D | I = new D(); function set(): void { v = { m: (): i32 => { v = new A(); return 9; } }; }
+function f(): i32 { let sum: i32 = 0; if (v instanceof D) { sum += v.m(); sum += v.m(); } return sum; }
+function g(): i32 { return v instanceof D ? v.m() + v.m() * 10 : v instanceof A && v.m() > 0 && v.m() < 5 ? v.m() : 0; }
+console.log(f(), g()); set(); console.log(f(), g(), v.m(), f(), g());`, '4 22', '0 0 9 0 1'],
+	['another value of an interface', `${S}
+let v: D | I = new D(); function set(): void { v = ${other}; }
+function f(): i32 { let sum: i32 = 0; if (v instanceof D) { sum += v.m(); sum += v.more(); sum += v.m(); } set(); return sum * 100 + v.m(); }
+console.log(f(), f());`, '909 9'],
 ]));
 
 /** The calls of a named function that look for their method while the program runs. */

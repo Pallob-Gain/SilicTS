@@ -46,15 +46,20 @@ export class Lookalikes {
 		const found = this.#found;
 		return found.isOpen || this.#strangers(shown).some(type => found.belongs(found.typeOf(node, isStatic), type));
 	}
+	/** Whether an instance of a class or the record of a literal can be in a place of the type. With `isStatic` it is the class itself. */
+	belongs(node, type, isStatic = false) {
+		const found = this.#found, own = !found.isOpen && found.classOf(type)?.valueDeclaration;
+		return found.isOpen || found.belongs(found.typeOf(node, isStatic), type) || !!own && this.looksLike(node, own, isStatic);
+	}
 	/** Whether a value that is no instance of a class can be shown as one of `shown`, such as a record or a text. `accepts` selects the types of such values. */
 	hidesOthers(shown, accepts = () => true) {
 		const found = this.#found;
-		return found.isOpen || this.#strangers(shown).some(type => !found.classOf(type) && accepts(type));
+		return found.isOpen || this.#strangers(shown).some(type => !found.isInstance(type) && accepts(type));
 	}
 	/** The members with this name in values of the SDK that can be shown as an instance of `shown`, or undefined if they are not known. */
 	builtins(shown, name) {
 		const found = this.#found;
-		return found.isOpen ? undefined : this.#strangers(shown).filter(type => !found.classOf(type))
+		return found.isOpen ? undefined : this.#strangers(shown).filter(type => !found.isInstance(type))
 			.flatMap(type => found.checker.getPropertyOfType(found.checker.getApparentType(type), name)?.declarations ?? []).filter(node => node.getSourceFile().isDeclarationFile);
 	}
 	/** Whether the program can hand another receiver to a method. */
@@ -113,6 +118,8 @@ export class Joins {
 	#typeAt(node) { return this.checker.getTypeAtLocation(node); }
 	/** The class whose instances a type describes. */
 	classOf(type) { return (type.objectFlags | type.target?.objectFlags) & ts.ObjectFlags.Class ? type.symbol : undefined; }
+	/** Whether a type describes the instances of a class of the program. */
+	isInstance(type) { return !!this.classOf(type)?.declarations?.some(node => !node.getSourceFile().isDeclarationFile); }
 	#basesOf(type) { return type.isClassOrInterface() || type.target?.isClassOrInterface() ? this.checker.getBaseTypes(type.target ?? type) : []; }
 	/** Whether every value of a type is an instance of the class. An interface that extends the class describes other objects too. */
 	#isInstance(type, symbol) {
@@ -130,7 +137,6 @@ export class Joins {
 	// Any class within the limit of a type parameter can stand for it.
 	#hideAll(from, parameter, found) {
 		const limit = this.checker.getBaseConstraintOfType(parameter);
-		if (parameter.isThisType) return limit && this.#hide(from, limit, found);
 		for (const node of this.#classes) {
 			const own = this.typeOf(node);
 			if (!limit || limit === parameter || limit.flags & F.Unknown || own.typeParameters || this.checker.isTypeAssignableTo(own, limit)) this.#hide(from, own, found);
@@ -182,7 +188,11 @@ export class Joins {
 		if (from === to || this.isOpen || to.flags & (F.Any | F.Unknown) || from.flags & (EMPTY | F.Any)) return;
 		if (from.isUnion()) return from.types.forEach(part => this.#compare(part, to, literal, found, seen));
 		if (to.isUnion()) return this.#choose(from, to, literal, found, seen);
-		if (to.flags & F.TypeParameter) return this.#hideAll(from, to, found);
+		if (to.flags & F.TypeParameter && to.isThisType) {
+			const own = this.checker.getBaseConstraintOfType(to);
+			return own && own !== to && this.#compare(from, own, literal, found, seen);
+		}
+		if (to.flags & F.InstantiableNonPrimitive) return this.#hideAll(from, to, found);
 		const bound = from.flags & F.Instantiable ? this.checker.getBaseConstraintOfType(from) : undefined;
 		if (bound && bound !== from && !(bound.flags & F.Unknown)) return this.#compare(bound, to, literal, found, seen);
 		if (to.isIntersection()) return to.types.forEach(part => this.#compare(from, part, literal, found, seen));
