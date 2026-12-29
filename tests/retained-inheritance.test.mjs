@@ -129,8 +129,9 @@ test('unproved stores and effectful overrides retain the actual class definition
 		console.log(openList(),closedList());
 	`, ['effect','effect','10 8'], 'openList');
 	assert.ok(names.some(n => n.startsWith('B_read_')));
-	assert.ok(count(OP.INVOKE_METHOD) > 0);
-	assert.equal(count(OP.VALUE_OP, VALUE.CLASS_TAG), 0);
+	// The object of supply() keeps its class, and one read of it selects the call.
+	assert.equal(count(OP.INVOKE_METHOD), 0);
+	assert.equal(count(OP.VALUE_OP, VALUE.CLASS_TAG), 1);
 });
 
 test('retained array loops use the latest length and refresh the class ID after continue', async t => {
@@ -184,6 +185,6 @@ test('one escaping conditional producer keeps the ordinary prototype', async t =
 		}
 		select(false,new Scaled(4)); select(true,new Base(7));
 	`, ['40','1'], 'select');
-	assert.equal(count(OP.VALUE_OP, VALUE.CLASS_TAG),0);
-	assert.equal(count(OP.INVOKE_METHOD),1);
+	assert.equal(count(OP.VALUE_OP, VALUE.CLASS_TAG),1);
+	assert.equal(count(OP.INVOKE_METHOD),0);
 });

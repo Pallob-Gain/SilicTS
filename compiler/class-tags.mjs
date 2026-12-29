@@ -63,15 +63,18 @@ export function classTags(records, layout, choices, facts, inputs, parameterChoi
 		const key = keyFor(target), fixed = key(members);
 		const ready = initialized(node, target.record.node);
 		if (!ready) return;
-		if (fixed) return guards.set(node, { value: fixed.match });
-		guards.set(node, { rows, low: target.id, high: target.end, key });
+		if (fixed && !fixed.match) return guards.set(node, { value: false });
+		// An empty value is an instance of no class.
+		const mayBeEmpty = !facts.isObject(node.left);
+		if (fixed && !mayBeEmpty) return guards.set(node, { value: true });
+		guards.set(node, { rows, low: target.id, high: target.end, key, mayBeEmpty });
 	}
 	// Resolve relayed parameters only after every guard is known. Otherwise
 	// a guard in a later callee looks like a captured constructor reference.
 	function resolve(compiler) {
 		compiler.classGuards = guards;
 		for (const [node, plan] of guards) {
-			if (plan.key) plan.choice = select(node, plan.key);
+			if (plan.key && !plan.mayBeEmpty) plan.choice = select(node, plan.key);
 		}
 	}
 	function select(node, key) {
@@ -93,11 +96,19 @@ export function classTags(records, layout, choices, facts, inputs, parameterChoi
 		// Its object still carries the same immutable tag via the prototype.
 		return choice;
 	}
-	function virtual(members, key) {
+	// `slots` names what an access runs: a method, a getter or a setter. No
+	// access of the program runs an unused one, so this one never meets its row.
+	const used = (rows, key, slots) => rows.filter(({ members }) => !slots.some(slot => facts.isUnused(members.get(key)?.[slot])));
+	/** The member of all rows that an access can meet, if it is the same one. */
+	function shared(members, key, slots) {
+		const [first, ...others] = used(choices.get(members) ?? [], key, slots), slot = first?.members.get(key);
+		return others.every(row => row.members.get(key) === slot) ? slot : undefined;
+	}
+	function virtual(members, key, slots) {
 		const variants = choices.get(members);
 		if (!variants || variants.length < 2 || variants.length > MAX_RECEIVER_TABLES ||
 			variants.some(row => row.depth > 64)) return;
-		const rows = [...variants].sort((a, b) => a.id - b.id);
+		const rows = used(variants, key, slots).sort((a, b) => a.id - b.id);
 		const arms = rows.map(row => row.members.get(key));
 		if (arms.every(Boolean) && new Set(arms).size > 1)
 			return { rows, arms, key, thresholds: rows.map(row => row.id) };
@@ -127,6 +138,8 @@ export function classTags(records, layout, choices, facts, inputs, parameterChoi
 				compiler.classTagAliases.add(binding);
 				binding = source;
 			}
+			// A variable that can be empty has no class to read here.
+			if (!facts.isObject(value) || ts.isVariableDeclaration(binding) && !facts.isObject(binding.initializer)) continue;
 			// A dominating immutable local can retain its tag once. Never
 			// cache by source spelling across a store, closure or loop edge.
 			// One syntactic read can execute on every trip. Cache at the
@@ -136,7 +149,7 @@ export function classTags(records, layout, choices, facts, inputs, parameterChoi
 			reads.add(binding);
 		}
 	}
-	return { guard, guards, resolve, virtual, publish };
+	return { guard, guards, resolve, shared, virtual, publish };
 }
 
 // A two-way selector is already a boolean. For larger tables derive a

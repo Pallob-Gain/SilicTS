@@ -14,6 +14,7 @@ import { NarrowingCheck, declaredRead } from './narrowing.mjs';
 import { isProjectedCatchBinding } from './exception-types.mjs';
 import { presentType } from './optional-types.mjs';
 import { isCreatedField } from './script-numbers.mjs';
+import { ConstructorOverrides } from './constructor-overrides.mjs';
 
 export const lentIssue = name => `${name} is mutable and invariant: a function of another record reads this.${name} with another type. Write the function in this record, or give the field the same type in both records`;
 export const SOUND_CODES = Object.freeze({
@@ -1412,18 +1413,30 @@ class SoundValidator {
 			[ts.SyntaxKind.PublicKeyword, ts.SyntaxKind.PrivateKeyword, ts.SyntaxKind.ProtectedKeyword, ts.SyntaxKind.ReadonlyKeyword].includes(modifier.kind))) initialized.add(nameOf(parameter.name));
 		const incomplete = current => [...required].some(name => !current.has(name));
 		const created = new Set(fields.filter(isCreatedField).map(field => nameOf(field.name)));
+		const overrides = this.overrides ??= new ConstructorOverrides(this.checker, this.files, {
+			memberSymbol: access => this.memberSymbol(access), writes: symbol => this.assignments.get(symbol),
+			// A direct call of such a method has an error of its own.
+			report: (access, message) => {
+				if (!this.diagnostics.some(item => item.file === access.getSourceFile() && item.start === access.getStart())) this.error(access, SOUND_CODES.initialization, message);
+			},
+		});
+		const check = (code, current) => {
+			this.checkConstructorExpression(code, current, incomplete);
+			overrides.check(code, node, current);
+		};
 		const store = (expression, current) => {
+			overrides.checkAccess(expression.left, node, current);
 			// this.a = this.b = 0 writes b first.
 			const chained = unparen(expression.right);
 			if (isFieldStore(chained)) store(chained, current);
-			else if(!(ts.isArrowFunction(chained) && this.memberSymbol(expression.left)?.valueDeclaration && ts.isPropertyDeclaration(this.memberSymbol(expression.left).valueDeclaration))) this.checkConstructorExpression(expression.right, current, incomplete);
-			for(const member of this.memberSymbol(expression.left)?.declarations ?? []) if(ts.isSetAccessorDeclaration(member) && member.body) this.checkConstructorExpression(member.body,current,incomplete);
+			else if(!(ts.isArrowFunction(chained) && this.memberSymbol(expression.left)?.valueDeclaration && ts.isPropertyDeclaration(this.memberSymbol(expression.left).valueDeclaration))) check(expression.right, current);
+			for(const member of this.memberSymbol(expression.left)?.declarations ?? []) if(ts.isSetAccessorDeclaration(member) && member.body) check(member.body, current);
 			current.add(expression.left.name.text);
 		};
 		const sequence = (statements, current) => {
 			for (const statement of statements) {
 				if (ts.isIfStatement(statement)) {
-					this.checkConstructorExpression(statement.expression, current, incomplete);
+					check(statement.expression, current);
 					const left = sequence(ts.isBlock(statement.thenStatement) ? statement.thenStatement.statements : [statement.thenStatement], new Set(current));
 					const right = statement.elseStatement ? sequence(ts.isBlock(statement.elseStatement) ? statement.elseStatement.statements : [statement.elseStatement], new Set(current)) : current;
 					// Every instance has one layout, so both branches create the fields in one order.
@@ -1433,7 +1446,7 @@ class SoundValidator {
 				}
 				const expression = ts.isExpressionStatement(statement) ? statement.expression : undefined;
 				if (expression && isFieldStore(expression)) store(expression, current);
-				else this.checkConstructorExpression(statement, current, incomplete);
+				else check(statement, current);
 			}
 			return current;
 		};

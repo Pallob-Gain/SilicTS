@@ -76,9 +76,13 @@ test('a method calls another one on the same object directly', () => {
 	assert(count(own('Counter_add'), OP.FIELD_SET) > 0);
 	assert.deepEqual([count(own('run'), OP.CALL), count(own('run'), OP.INVOKE_METHOD)], [1, 0]);
 	const direct = (members, extra) => count(find(members, extra)('Counter_step'), OP.INVOKE_METHOD) === 0;
-	// A derived class which keeps the method agrees. One which replaces it does not.
+	// A derived class which keeps the method agrees.
 	assert(direct(step, 'class More extends Counter { more: i32 = 1; } console.log(new More().step(2));'));
-	assert(!direct(step, 'class More extends Counter { override add(v: i32): i32 { return -v; } } console.log(new More().step(2));'));
+	// One which replaces it gets calls of its own. An unknown receiver keeps the lookup.
+	const replaced = 'class More extends Counter { override add(v: i32): i32 { return -v; } }';
+	const both = find(step, replaced + ' console.log(new More().step(2));')('Counter_step');
+	assert.deepEqual([count(both, OP.CALL), count(both, OP.INVOKE_METHOD)], [4, 0]);
+	assert(!direct(step, replaced + ' Promise.all([Promise.resolve<Counter>(new More())]).then(all => { console.log(all[0].step(2)); });'));
 	// Reflection gives no program another function for a declared method.
 	assert(direct(step, 'console.log(Object.getPrototypeOf(new Counter()) === null);'));
 });

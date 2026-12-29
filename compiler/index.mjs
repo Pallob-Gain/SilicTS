@@ -107,12 +107,13 @@ export function compileSourceArtifact(source, options) {
 	// A record in registers and captures passed as leading arguments need more
 	// registers. When a function no longer fits its frame, compile again
 	// without some of them.
-	const crowding = new Crowding(), closedCalls = new Set();
+	let crowding = new Crowding(), closedCalls = new Set(), followClasses = true;
 	// A list can hold a thread with an i32 and one with an f64. Then both deliver an f64.
 	let mixedThreads;
-	for (let copyCleanups = true, dropHandlers = true, expandCalls = options?.expandCalls ?? true, fieldRegisters = options?.fieldRegisters ?? true;;) {
+	const first = { copyCleanups: true, dropHandlers: true, expandCalls: options?.expandCalls ?? true, fieldRegisters: options?.fieldRegisters ?? true };
+	for (let { copyCleanups, dropHandlers, expandCalls, fieldRegisters } = first;;) {
 		const { size } = closedCalls;
-		try { return compileProgram(source, { ...options, copyCleanups, dropHandlers, expandCalls, fieldRegisters, exactThreads: !mixedThreads }, crowding.refused, closedCalls); }
+		try { return compileProgram(source, { ...options, copyCleanups, dropHandlers, expandCalls, fieldRegisters, followClasses, exactThreads: !mixedThreads }, crowding.refused, closedCalls); }
 		catch (error) {
 			if (mixedThreads && error.isSource) throw mixedThreads;
 			if (error.exactThreads) { mixedThreads = error; continue; }
@@ -122,13 +123,21 @@ export function compileSourceArtifact(source, options) {
 			else if (error.fieldRegisters && fieldRegisters) fieldRegisters = false;
 			else if (error.droppedHandlers && dropHandlers) dropHandlers = false;
 			else if (error.expandedCalls && expandCalls) expandCalls = false;
-			else if (!crowding.retry(error)) throw crowding.error ?? error;
+			else if (!crowding.retry(error)) {
+				if (!error.followedClasses) throw crowding.error ?? error;
+				// A call for each class of a receiver needs more code than one
+				// general call. Start again without these classes.
+				followClasses = false;
+				({ copyCleanups, dropHandlers, expandCalls, fieldRegisters } = first);
+				crowding = new Crowding();
+				closedCalls = new Set();
+			}
 		}
 	}
 }
 
 function compileProgram(source, { fileName = 'app.tsx', files = {}, target, assets = 'embedded', publicDir, prune = true, packageVersion = MACHINE_PACKAGE_VERSION, numerics = 'machine', sdkDirectory: directory,
-	projectRoot, numericWarnings, warningsAsErrors, copyCleanups, dropHandlers = true, expandCalls = true, exactThreads = true, callbackHints = true, fieldRegisters = true } = {}, closedHelpers, closedCalls = new Set()) {
+	projectRoot, numericWarnings, warningsAsErrors, copyCleanups, dropHandlers = true, expandCalls = true, exactThreads = true, callbackHints = true, fieldRegisters = true, followClasses = true } = {}, closedHelpers, closedCalls = new Set()) {
 	if (packageVersion !== MACHINE_PACKAGE_VERSION)
 		throw new Error(`Package version must be ${MACHINE_PACKAGE_VERSION}. Rebuild from source with the current compiler.`);
 	assets = assetMode(assets);
@@ -232,6 +241,7 @@ function compileProgram(source, { fileName = 'app.tsx', files = {}, target, asse
 	compiler.closedHelpers = closedHelpers;
 	compiler.closedCalls = closedCalls;
 	compiler.copyCleanups = copyCleanups;
+	compiler.followClasses = followClasses;
 	compiler.dropHandlers = dropHandlers;
 	compiler.expandCalls = expandCalls;
 	compiler.callbackHints = callbackHints;
@@ -304,7 +314,7 @@ class Compiler {
 	/** A limit is reached. The copies of `finally` blocks or the expanded calls can be the reason. */
 	full(node, message) {
 		try { this.fail(node, message); }
-		catch (error) { throw Object.assign(error, { copiedCleanups: this.copiedCleanups, expandedCalls: this.expandedCalls }); }
+		catch (error) { throw Object.assign(error, { copiedCleanups: this.copiedCleanups, expandedCalls: this.expandedCalls, followedClasses: !!this.followedClasses?.size }); }
 	}
 	api(node) { return this.apiSymbols.get(this.checker.getSymbolAtLocation(node)); }
 	checkBindingCount(node) {

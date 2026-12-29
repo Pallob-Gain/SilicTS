@@ -22,8 +22,8 @@ export function isInstance(compiler, type, decl) {
  */
 export function commonFields(compiler, sites, { fields, constructors, layouts, keyOf }) {
 	const common = new Map(), { checker } = compiler;
-	for (const { accesses = [], instances = [], records = [], open, late, literals, results, typed } of sites) {
-		if (open || late || literals || results || typed) continue;
+	for (const { accesses = [], instances = [], records = [], open, late, isMixed, literals, results, typed } of sites) {
+		if (open || late || isMixed || literals || results || typed) continue;
 		const objects = [...instances, ...records].map(node => new Map(layouts.get(node)?.recordLayout ?? constructors.get(node)));
 		// The class of each object is known.
 		const isNominal = !records.length && instances.every((node, i) => objects[i].size && ts.isIdentifier(node.expression) &&

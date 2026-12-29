@@ -12,7 +12,7 @@ import { compareTyped } from './typed-executors.mjs';
 
 // The expected values come from Node.
 const values = { mapParameter: 25728, textParameter: 1031, recordParameter: 860, callback: 58, defaultParameter: 900, forwarded: 78,
-	classParameter: 910, derivedLocal: 480, method: 286, textResult: 7008, recordResult: 128, scalarResult: 2573, listResult: 590,
+	classParameter: 910, mixedReceivers: 382, mixedAccessors: 171, derivedLocal: 480, method: 286, textResult: 7008, recordResult: 128, scalarResult: 2573, listResult: 590,
 	objectResult: 110, jsonResult: 30, capturedHelper: 476, passedCallback: 2281, namedCallback: 680, localArrow: 210, listLoops: 247,
 	byteLoops: 218, recordList: 9, rowLoops: 21, listGrowth: 34, mapCounts: 2, constantTable: 828, controlLoop: 7171, listCallbacks: 48,
 	moduleList: 70, countedNumbers: 102, temporary: 360 };
@@ -41,7 +41,9 @@ const HANDLER = /^(catch|const|throw\w*|return\w*|enter\w*|release\w*|account)$/
 function sameHelpers(plain, guarded, names) {
 	for (const name of names) {
 		const before = plain.get(name), after = guarded.get(name), more = [];
-		for (const [helper, count] of after) if (!HANDLER.test(helper) && count > (before.get(helper) ?? 0) + (helper === 'move' ? after.get('catch') ?? 0 : 0)) more.push(`${helper} ${before.get(helper) ?? 0} > ${count}`);
+		// A handler can move the error before it passes it on.
+		const handlers = Math.max(after.get('catch') ?? 0, (after.get('throw') ?? 0) - (before.get('throw') ?? 0));
+		for (const [helper, count] of after) if (!HANDLER.test(helper) && count > (before.get(helper) ?? 0) + (helper === 'move' ? handlers : 0)) more.push(`${helper} ${before.get(helper) ?? 0} > ${count}`);
 		assert.deepEqual(more, [], name);
 	}
 }

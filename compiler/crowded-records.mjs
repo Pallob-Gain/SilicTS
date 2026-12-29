@@ -29,6 +29,14 @@ export const aimsKey = (compiler, fn) => 'aims ' + functionKey(compiler, fn);
 /** The choice to keep the records that only bytecode shows as new on the heap. */
 export const fieldsKey = (compiler, fn) => 'fields ' + functionKey(compiler, fn);
 
+/** The choice to ignore the classes that the container flow finds in this function, or in the code outside of all functions. */
+export const classesKey = declaration => 'classes ' + (declaration ? helperKey(declaration) : '');
+export function followedClasses(compiler, declaration) {
+	// The code of field initializers belongs to no function of the source.
+	const isFunction = !!declaration && ts.isFunctionLike(declaration) && !ts.isConstructorDeclaration(declaration);
+	return [classesKey(declaration), ...isFunction ? [] : [classesKey()]].filter(key => compiler.followedClasses?.has(key));
+}
+
 /** Whether a record stays on the heap because its function found no room for it. */
 export const refusedRecord = (compiler, root) => !!compiler.closedHelpers?.has(recordKey(root));
 
@@ -153,7 +161,7 @@ export class Crowding {
 			trial = offers.filter(({ key, size }) => !size && !tried.has(key) && !kept.has(key)).map(({ key }) => [key]);
 			// The cheapest kind comes first: a copy, a load in the loop, a check
 			// at each use, a new record, a call. All others give up more.
-			for (const kind of [/^aims /, /^loads /, /^results /, /^fields /, /^(?:expansions|callbacks) /]) {
+			for (const kind of [/^aims /, /^loads /, /^results /, /^fields /, /^(?:expansions|callbacks) /, /^classes /]) {
 				const chosen = trial.filter(([key]) => kind.test(key));
 				if (chosen.length) { trial = chosen; break; }
 			}

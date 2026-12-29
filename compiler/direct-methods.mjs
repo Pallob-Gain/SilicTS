@@ -6,6 +6,7 @@ import { namedClass } from './class-families.mjs';
 import { assignedReceiver, receiverChoice, MAX_RECEIVER_TABLES } from './class-choices.mjs';
 import { parameterChoices, reserveClassDispatch } from './receiver-tables.mjs';
 import { classTags } from './class-tags.mjs';
+import { classSets } from './class-sets.mjs';
 import { ownMethods } from './own-methods.mjs';
 
 const has = (node, kind) => node.modifiers?.some(m => m.kind === kind);
@@ -146,7 +147,7 @@ export function declaredClassMembers(node, base) {
 // an exact class, or a callable data field immutable. Derive the actual target
 // from construction, never from an asserted type or a method signature.
 export function directMethodSites(compiler, records, numericKeyProducer, retained) {
-	const sites = new Map(), layouts = new Map(), origins = new Map();
+	const sites = new Map(), layouts = new Map();
 	if (!records.size) return sites;
 	const inputs = closedInputs(compiler);
 	// Keep a bounded set of concrete layouts alongside the unconditional
@@ -214,13 +215,29 @@ export function directMethodSites(compiler, records, numericKeyProducer, retaine
 	// Keep construction evidence distinct from instance evidence: C.read
 	// is static, while (new C()).read may be inherited. Mark a site unknown
 	// before descent so a recursive call edge cannot prove itself.
-	const constructors = new Map(), delivered = new Map();
+	const newFacts = () => ({ origins: new Map(), constructors: new Map(), delivered: new Map(), assignments: new Map() });
+	const held = classSets(compiler, layout, declaration, common);
+	// A trace back to the constructions also proves that the value exists.
+	// The container flow finds the classes in any other place, but it leaves
+	// out null. `isTraced` keeps such facts out of a proof.
+	let facts = newFacts(), isTraced = false;
+	const strictFacts = newFacts();
+	function isObject(value) {
+		const previous = facts;
+		facts = strictFacts;
+		isTraced = true;
+		try { return !!origin(value); } finally {
+			facts = previous;
+			isTraced = false;
+		}
+	}
 	// What an await delivers. A Promise can wait in a stable local, and an
 	// async function passes on what its own returns deliver. A value that is
 	// no Promise stands for itself.
 	function awaited(value, depth) {
 		if (depth > 64) return;
 		while (wrapper(value)) value = value.expression;
+		const { delivered } = facts;
 		if (delivered.has(value)) return delivered.get(value);
 		delivered.set(value, undefined);
 		const trace = expr => awaited(expr, depth + 1);
@@ -241,9 +258,16 @@ export function directMethodSites(compiler, records, numericKeyProducer, retaine
 	}
 	function origin(value, constructor = false, depth = 0) {
 		if (depth > 64) return;
-		const cache = constructor ? constructors : origins;
+		const cache = constructor ? facts.constructors : facts.origins;
 		if (cache.has(value)) return cache.get(value);
 		cache.set(value, undefined);
+		const members = traced(value, constructor, depth) ??
+			(constructor || isTraced ? undefined : held(value));
+		cache.set(value, members);
+		return members;
+	}
+	function traced(value, constructor, depth) {
+		const { origins } = facts;
 		const trace = expr => origin(expr, constructor, depth + 1);
 		let members;
 		const elements = !constructor && retained?.get(value);
@@ -287,7 +311,6 @@ export function directMethodSites(compiler, records, numericKeyProducer, retaine
 		} else if (wrapper(value)) members = trace(value.expression);
 		else if (ts.isAwaitExpression(value)) members = constructor ? undefined : awaited(value.expression, depth + 1);
 		else if (ts.isConditionalExpression(value)) members = common(trace(value.whenTrue), trace(value.whenFalse));
-		cache.set(value, members);
 		return members;
 	}
 
@@ -380,14 +403,15 @@ export function directMethodSites(compiler, records, numericKeyProducer, retaine
 	// A type-erased view can hide a method behind a data field. Independently
 	// exclude keys written via such views until the heap has sealed layouts.
 	// Numeric indices on arrays cannot overwrite ordinary member names.
-	const written = new Set(), branches = new Map();
-	const choiceFacts = { origin, declaration, written: inputs.written, lexical, returned, assignedPlan };
-	const assignments = new Map();
+	const written = new Set(), branches = new Map(), chained = new Map();
+	const isUnused = member => !!member && !!compiler.unusedClassMembers?.has(member);
+	const choiceFacts = { origin, declaration, written: inputs.written, lexical, returned, assignedPlan, isObject, isUnused };
 	const parameterChoice = parameterChoices(compiler, inputs, choiceFacts, assignedPlan);
 	const tags = classTags(records, layout, choices, choiceFacts, inputs, parameterChoice);
 	function assignedPlan(access, value, depth = 0) {
 		const selector = declaration(value);
 		if (!selector || !inputs.stores.has(selector) || selector.end > access.pos) return;
+		const { assignments } = facts;
 		if (!assignments.has(selector)) {
 			// An assignment can depend on another local or its own earlier
 			// value. Reject cycles instead of proving a partial set of writes.
@@ -453,11 +477,16 @@ export function directMethodSites(compiler, records, numericKeyProducer, retaine
 		else if (numericKeyProducer(key)) numericKeys = true;
 		else arbitraryKeys = true;
 	}
-	function choose(node, name, members, assigned) {
+	// A read runs a getter or takes a method. Every other access runs a setter.
+	const slotsOf = access => {
+		while (wrapper(access.parent)) access = access.parent;
+		return ts.isAssignmentTarget(access) ? ['set'] : ['get', 'method'];
+	};
+	function choose(node, name, members, assigned, slots = slotsOf(node)) {
 		// Propagate a selector only through a closed local or a fully known
 		// private call graph. Open receivers use their immutable class ID.
 		return assigned?.choice ?? (members ? receiverChoice(node, node.expression, name, choiceFacts) : undefined)
-			?? parameterChoice(node, name) ?? tags.virtual(members, name);
+			?? parameterChoice(node, name) ?? tags.virtual(members, name, slots);
 	}
 	function collectGuards(node) {
 		node = compiledNode(compiler, node);
@@ -478,23 +507,25 @@ export function directMethodSites(compiler, records, numericKeyProducer, retaine
 			const key = ts.isPropertyAccessExpression(node) ? node.name : node.argumentExpression;
 			const name = ts.isPropertyAccessExpression(node) && ts.isIdentifier(key) ||
 				ts.isElementAccessExpression(node) && ts.isStringLiteralLike(key) ? key.text : undefined;
-			const base = node.expression.kind === ts.SyntaxKind.SuperKeyword;
-			const members = name && !ts.isOptionalChain(node) && (base ? superMethods(node.expression) : origin(node.expression));
-			const assigned = name && !base && !ts.isOptionalChain(node) && !members?.has(name) && assignedChoice(node, name);
-			const member = name && !ts.isOptionalChain(node) &&
-				(members?.get(name) ?? ownMember(node) ?? assigned?.common ?? (!base && guarded(node.expression, name, members)));
+			const base = node.expression.kind === ts.SyntaxKind.SuperKeyword, isChain = ts.isOptionalChain(node);
+			const members = name && (base ? superMethods(node.expression) : origin(node.expression));
+			const assigned = name && !base && !isChain && !members?.has(name) && assignedChoice(node, name);
+			const member = name && (members?.get(name) ?? tags.shared(members, name, slotsOf(node)) ??
+				(isChain ? undefined : ownMember(node) ?? assigned?.common ?? (!base && guarded(node.expression, name, members))));
 			// A proven setter call cannot install an own field. All writes
 			// through unknown views still invalidate the key for everyone.
 			const assigning = ts.isAssignmentTarget(target);
 			const call = node.parent;
-			const choice = !member && name && !base && !ts.isOptionalChain(node) && !ts.isDeleteExpression(target.parent) &&
-				choose(node, name, members, assigned);
+			// In x?.run(a) the chain tests x first. The class of the object
+			// decides, because no selector describes an absent one.
+			const choice = !member && name && !base && !ts.isDeleteExpression(target.parent) &&
+				(isChain ? tags.virtual(members, name, slotsOf(node)) : choose(node, name, members, assigned));
 			const store = assigning && ts.isBinaryExpression(target.parent) && target.parent.left === target &&
 				target.parent.operatorToken.kind === ts.SyntaxKind.EqualsToken;
 			const accessors = choice && choice.arms.every(s => store ? s.set : s.get && (!assigning || s.set));
-			if (accessors || choice && ts.isCallExpression(call) && call.expression === node &&
-				!ts.isOptionalChain(call) && !call.arguments.some(ts.isSpreadElement) &&
-				choice.arms.every(s => s.method?.parameters.length === call.arguments.length))
+			const isCalled = ts.isCallExpression(call) && call.expression === node && !call.questionDotToken;
+			if (accessors || choice && isCalled && !call.arguments.some(ts.isSpreadElement) &&
+				choice.arms.every(s => acceptsArguments(s.method, call.arguments.length)))
 				branches.set(node, choice);
 			if (ts.isDeleteExpression(target.parent) || assigning && !member?.set && !accessors) {
 				if (ts.isPropertyAccessExpression(node)) {
@@ -502,8 +533,10 @@ export function directMethodSites(compiler, records, numericKeyProducer, retaine
 						written.add(node.name.text);
 				} else writeKey(node.argumentExpression);
 			}
-			if (member?.method) {
-				if (ts.isCallExpression(call) && call.expression === node && !ts.isOptionalChain(call)) sites.set(node, member);
+			if (isChain) {
+				if (member && (member.method ? isCalled : member.get && !isCalled)) chained.set(node, member);
+			} else if (member?.method) {
+				if (isCalled) sites.set(node, member);
 			} else if (member && (!base || member.get && (!assigning || member.set))) {
 				// A missing half of a super descriptor must fall back to
 				// the base prototype rather than ordinary receiver lookup.
@@ -526,8 +559,8 @@ export function directMethodSites(compiler, records, numericKeyProducer, retaine
 	// numeric spelling, including the three non-finite spellings.
 	const mayWrite = name => written.has(name) ||
 		numericKeys && (name === 'NaN' || !Number.isNaN(Number(name)));
-	for (const [access, slot] of sites) {
-		if (mayWrite((slot.method ?? slot.get ?? slot.set).name.text)) sites.delete(access);
+	for (const known of [sites, chained]) for (const [access, slot] of known) {
+		if (mayWrite((slot.method ?? slot.get ?? slot.set).name.text)) known.delete(access);
 	}
 	const budgets = new Map();
 	for (const [access, choice] of branches) {
@@ -575,12 +608,13 @@ export function directMethodSites(compiler, records, numericKeyProducer, retaine
 	}
 	compiler.receiverWrappers = wrappers;
 	compiler.methodChoices = branches;
+	compiler.chainedMembers = chained;
 	// A private parameter normally carries a caller-selected ordinal.
 	// Keep an independent ID plan for tiny field operations in case the
 	// final argument window or dispatch budget cannot carry that ordinal.
 	for (const [access, choice] of branches) {
 		if (choice.sources)
-			choice.byId = tags.virtual(origin(access.expression), choice.key);
+			choice.byId = tags.virtual(origin(access.expression), choice.key, slotsOf(access));
 	}
 	tags.publish(compiler, branches);
 
@@ -626,6 +660,13 @@ export function directMethodSites(compiler, records, numericKeyProducer, retaine
 	}
 	compiler.methodForwarders = forwarders;
 	return sites;
+}
+
+// A direct call passes undefined for each argument that the caller leaves
+// out. It drops an argument that the implementation does not declare.
+function acceptsArguments(method, count) {
+	return !!method && method.parameters.every((p, i) => !p.dotDotDotToken && p.name.text !== 'this' &&
+		(i < count || !!p.questionToken || !!p.initializer));
 }
 
 // Each step must agree across the entire receiver set. At the first

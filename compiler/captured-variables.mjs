@@ -237,9 +237,11 @@ export class Captures {
 
 	// The methods and accessors that this access runs directly.
 	#enterMethods(node, enter) {
-		const { compiler } = this, { classes } = compiler, slot = classes.directSlot(node), wrapper = compiler.receiverWrappers?.get(node);
-		if (!slot && !wrapper) return;
-		for (const method of [slot?.method, slot?.arrow, slot?.get, slot?.set, wrapper]) {
+		const { compiler } = this, { classes } = compiler, slot = classes.directSlot(node), wrapper = compiler.receiverWrappers?.get(node), choice = compiler.methodChoices?.get(node);
+		if (!slot && !wrapper && !choice) return;
+		// A choice calls the member of each class that the receiver can have.
+		const part = ts.isAssignmentTarget(node) ? arm => [arm.get, arm.set] : arm => [arm.method ?? arm.get];
+		for (const method of new Set([slot?.method, slot?.arrow, slot?.get, slot?.set, wrapper, ...choice?.arms.flatMap(part) ?? []])) {
 			if (!method?.body || !compiledNode(compiler, method) || !compiledNode(compiler, method.parent) || compiler.closedHelpers?.has(helperKey(method)) || !classes.isCallable(method)) continue;
 			const key = callKey(node, method);
 			if (!compiler.closedCalls.has(key)) enter(method, { key, isMethod: true });

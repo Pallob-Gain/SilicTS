@@ -102,6 +102,26 @@ arguments once and reads the selected fields at the point of use. A write
 through another variable that refers to the same object is visible on the
 next read.
 
+The receiver can also be `this`, a parameter, a field, an element of a list,
+a value of a `Map` or `Set`, or a result. For these the compiler follows all
+objects of the program to every place that can hold them. The implementations
+can use variables of their module or function and can leave out optional
+parameters. A call such as `sensor?.read()` and a read or a write of an
+accessor work in the same way.
+
+```ts
+interface Shape { area(): i32; }
+class Square implements Shape { constructor(readonly side: i32) {} area(): i32 { return this.side * this.side; } }
+class Strip implements Shape { constructor(readonly length: i32) {} area(): i32 { return this.length * 2; } }
+
+function total(shapes: Shape[]): i32 {
+  let sum: i32 = 0;
+  for (const shape of shapes) sum += shape.area(); // one direct call for each class
+  return sum;
+}
+console.log(total([new Square(3), new Strip(4)])); // 17
+```
+
 Classes receive consecutive IDs in depth-first order. A leaf class needs one
 equality test. A base class includes its entire range of descendants. When
 all possible objects give the same answer and the constructor is initialized,
@@ -133,7 +153,9 @@ The compiler keeps ordinary lookup when the set of implementations is open,
 a decorator or constructor can replace an object, a data field masks a method,
 or a write can invalidate the proof. A mutable constructor on the right of
 `instanceof` keeps its runtime prototype test. An interface or cast alone
-cannot establish an object's class.
+cannot establish an object's class. An object literal beside the instances,
+a class behind another name such as `const Alias = Base`, a value that
+`Promise.all` delivers and a generator method keep the ordinary lookup as well.
 
 ### Updating an inherited field
 

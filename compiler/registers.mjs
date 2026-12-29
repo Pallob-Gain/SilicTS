@@ -34,7 +34,7 @@ import { cellView } from './cells.mjs';
 import { checkOperands, checkResults } from './checked-operands.mjs';
 import { provenTypes } from './absent-operands.mjs';
 import { dropUnreadStarts } from './unread-starts.mjs';
-import { aimsKey, callbacksKey, cleanupKey, expansionKey, fieldsKey, functionKey, loadsKey, passKey, recordsInRegisters, resultsKey } from './crowded-records.mjs';
+import { aimsKey, callbacksKey, cleanupKey, expansionKey, fieldsKey, followedClasses, functionKey, loadsKey, passKey, recordsInRegisters, resultsKey } from './crowded-records.mjs';
 import { scalarRoles } from './scalar-roles.mjs';
 
 export const MAX_REGISTERS = 256;
@@ -1158,7 +1158,7 @@ function crowdedFunction(compiler, fn, allocated) {
 	} catch (error) {
 		return { key: functionKey(compiler, fn), excess: fn.registers - MAX_REGISTERS, error,
 			helpers: [...fn.directHelpers ?? [], ...compiler.captures?.passes(functionKey(compiler, fn)) ? [passKey(compiler, fn)] : [], ...fn.copiedCleanups ? [cleanupKey(compiler, fn)] : [], ...fn.sharesExpansions ? [expansionKey(compiler, fn)] : [], ...fn.callbackCalls ? [callbacksKey(compiler, fn)] : [],
-				...fn.recordFields ? [fieldsKey(compiler, fn)] : [], ...fn.aimsResults ? [aimsKey(compiler, fn)] : [], ...fn.holdsLoads ? [loadsKey(compiler, fn)] : [], ...fn.checksResults ? [resultsKey(compiler, fn)] : [], ...compiler.functions.some(each => each.checksResults) ? [resultsKey(compiler)] : []], records: recordsInRegisters(compiler, fn) };
+				...fn.recordFields ? [fieldsKey(compiler, fn)] : [], ...fn.aimsResults ? [aimsKey(compiler, fn)] : [], ...fn.holdsLoads ? [loadsKey(compiler, fn)] : [], ...fn.checksResults ? [resultsKey(compiler, fn)] : [], ...compiler.functions.some(each => each.checksResults) ? [resultsKey(compiler)] : [], ...followedClasses(compiler, declaration)], records: recordsInRegisters(compiler, fn) };
 	}
 }
 
@@ -1329,7 +1329,7 @@ export function allocateRegisters(compiler, { enabled = process.env.SILICTS_REGI
 		}
 		if (fn.registers > MAX_REGISTERS) crowded.push(crowdedFunction(compiler, fn, !!result));
 	}
-	if (crowded.length) throw Object.defineProperty(crowded[0].error, 'crowded', { value: crowded });
+	if (crowded.length) throw Object.assign(Object.defineProperty(crowded[0].error, 'crowded', { value: crowded }), { followedClasses: !!compiler.followedClasses?.size });
 	if (typed && enabled) {
 		const readers = compiler.functions.map(fn => {
 			const n = info.arity.get(fn.id) ?? 0;

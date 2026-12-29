@@ -347,6 +347,44 @@ test('class syntax and deferred arrow fields preserve sound receiver initializat
 	rejects("function consume(f:()=>number){f();} class C { value=3; arrow=()=>this.value; constructor(){consume(this.arrow);} }",C.initialization);
 	rejects("class C { value=3; arrow=()=>this.read(); constructor(){this.arrow();} read(){return this.value;} } class D extends C { other=4; override read(){return this.other;} }",C.initialization);
 });
+test('a constructor cannot use an override that reads a field of the subclass',()=>{
+	const child="class D extends B { x=[5]; override get w():number{return this.x[0];} override set w(k:number){this.x.push(k);} } new D();";
+	const base=(body,extra='')=>"class B { v=0; constructor(){"+body+"} get w():number{return 1;} set w(k:number){} "+extra+"} ";
+	const expected=/may not use w, because the class D overrides it and reads [xw], which has no value yet/;
+	for (const [body,extra] of [["this.v=this.w;"],["this.w=3;"],["this.w+=3;"],["this.w++;"],["[this.w]=[3];"],["this.v=this['w'];"],["this['w']=3;"],
+		["this.init();","private init(){this.v=this.w;}"],["this.v=this.u;","get u():number{return this.w;}"],["this.v=this.f();","f:()=>number=()=>this.w;"]]) {
+		rejects(base(body,extra)+child,C.initialization,expected);
+		accepts(base(body,extra)+"class D extends B { x=[5]; get y():number{return this.x[0];} } new D();");
+	}
+	// The name of the base class can be another constant, and classes can lie between both.
+	rejects(base("this.v=this.w;")+"const A=B; "+child.replace('extends B','extends A'),C.initialization,expected);
+	rejects(base("this.v=this.w;")+"class M extends B { m=2; } "+child.replace('extends B','extends M'),C.initialization,expected);
+	rejects(base("this.v=this.w;")+"const D=class extends B { x=[5]; override get w():number{return this.x[0];} }; new D();",C.initialization);
+	rejects("abstract class B { v=0; abstract get w():number; constructor(){this.init();} private init(){this.v=this.w;} } class D extends B { w=5; } new D();",C.initialization,expected);
+	rejects("class A { get w():number{return this.z;} get z():number{return 1;} } class B extends A { v=0; constructor(){super();this.v=super.w;} } class D extends B { x=5; override get z():number{return this.x;} } new D();",C.initialization);
+	// These accessors belong to the class itself, to another branch or to a class that is complete.
+	accepts("class A { get w():number{return 1;} } class B extends A { v=0; constructor(){super();this.v=this.w;} } class E extends A { x=5; override get w():number{return this.x;} } new B();new E();");
+	accepts("class A { get w():number{return 1;} } class B extends A { v=0; x=7; constructor(){super();this.v=this.w;} override get w():number{return this.x;} } new B();");
+	accepts("class A { get w():number{return 1;} } class B extends A { v=0; constructor(){super();this.v=super.w;} override get w():number{return 9;} } class D extends B { x=5; override get w():number{return this.x;} } new D();");
+	accepts("class B { static get w():number{return 1;} v=0; constructor(){this.v=B.w;} } class D extends B { static override get w():number{return 2;} } new D();");
+	accepts(base("this.v=1;","f:()=>number=()=>this.w; ")+child);
+});
+test('a constructor can use an override that needs no field of the subclass',()=>{
+	const base="class B { v=0; u=2; constructor(){this.v=this.w;this.w=3;} get w():number{return 1;} set w(k:number){this.u=k;} } ";
+	const program=(get,more='',set='this.u=k*2;')=>base+"class D extends B { x=5; override get w():number{"+get+"} override set w(k:number){"+set+"} "+more+"} new D();";
+	for (const [get,more,set] of [["return 7;"],["return this.u+super.w;"],["return this.y+this.go(2);","get y():number{return this.u;} private go(k:number):number{return k*this.u;}"],["return [1,2].map(n=>n*this.u)[0];"],
+		["return this instanceof B?1:2;"],["return this.z===undefined?1:this.z;","z?:number;"],["return 1;","","this.x=k;"]]) accepts(program(get,more,set));
+	const early=/because the class D overrides it and reads x, which has no value yet/, alias=/because the class D overrides it and hands on this, whose fields have no value yet/;
+	for (const [get,more,set] of [["return this.u>5?this.x:1;"],["return this.go(2);","private go(k:number):number{return k*this.x;}"],["return this.y;","get y():number{return this.x;}"],["return [1,2].map(n=>n*this.x)[0];"],["return 1;","","this.x+=k;"],["return 1;","","this.x++;"],
+		["return this.f();","f:()=>number=()=>this.x;"]]) rejects(program(get,more,set),C.initialization,more?.startsWith('f:')?/overrides it and reads f, which has no value yet/:early);
+	rejects(program("const {x}=this; return x;"),C.initialization,alias);
+	rejects(program("return read(this);")+" function read(d:D):number{return d.x;}",C.initialization,alias);
+	// The class of the object can also override what the first override uses.
+	rejects(program("return this.y;","get y():number{return this.u;}")+" class E extends D { z=5; override get y():number{return this.z;} } new E();",C.initialization,/because the class D overrides it and reads z, which has no value yet/);
+	accepts(program("return this.y;","get y():number{return this.u;}")+" class E extends B { x=5; override get w():number{return 3;} override set w(k:number){} get y():number{return this.x;} } new E();");
+	// A field that both classes declare has the value of the base class.
+	accepts("class B { v=0; q=3; constructor(){this.v=this.w;} get w():number{return 1;} } class D extends B { override q=4; override get w():number{return this.q;} } new D();");
+});
 test('fixed tuple spreads check every fixed and rest parameter',()=>{
 	accepts("class C { sum(a:number=1,b:number=2,...rest:number[]){return a+b;} } const args:[number,number,number]=[3,4,5]; new C().sum(...args);");
 	rejects("function f(a:number,...rest:number[]){} const args:[number,u8]=[1,u8(2)]; f(...args);",C.assignment);
