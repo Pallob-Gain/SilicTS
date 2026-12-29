@@ -146,8 +146,9 @@ None of these blocks a stage. Each is a task of its own.
 - **Missing keys.** `record[key] ?? 7` stops the program if the record type does not
   allow a missing key. Declare the values as `i32 | undefined`, test with `in`, or use a
   Map. A hint of the compiler for this form would help.
-- **Compile time.** The expansion of calls makes a compilation 1.2 to 1.9 times as long as
-  before. A function near the limit of 256 registers compiles several times. A long chain of records or functions needs more rounds of the inference than
+- **Compile time.** The expansion of calls makes the compilation of the benchmark programs
+  about 5 percent longer, and that of generated programs with many classes 1.2 to 1.9 times
+  as long. A function near the limit of 256 registers compiles several times. A long chain of records or functions needs more rounds of the inference than
   other programs of the same size. The number of rounds has a limit (`ROUNDS`), which some
   chains reach after about 64 links. Give one record in the middle a written type.
 - **Copied functions.** A record that gets its function out of a list, Map, tuple or generic
