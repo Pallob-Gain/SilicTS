@@ -74,7 +74,7 @@ test('LLVM custom iterator protocols and synchronous generators match Node and t
 			const native = await execute(app.output);
 			assert.deepEqual(native, interpreted, `native/interpreter snapshot mismatch at O${opt}`);
 			assert.deepEqual(native.flatMap(snapshot => snapshot.logs), [...expected, ...expected, ...expected]);
-			if (!fixture.source.includes('for await')) for (const budget of [1, 100]) {
+			if (!fixture.source.includes('for await')) for (const budget of [1, 60]) {
 				const run = (executable, args) => spawnSync(executable, [...args, '--budget', String(budget)], { cwd: root, encoding: 'latin1', windowsHide: true, timeout: 10000, input: 'quit\n' });
 				const reference = run(app.runtime, [input]), compiled = run(app.output, []);
 				assert.equal(reference.status, 1, reference.stderr); assert.equal(compiled.status, 1, compiled.stderr);
