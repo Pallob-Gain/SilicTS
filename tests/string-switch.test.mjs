@@ -171,7 +171,7 @@ test('private choices share an ordinal across reordered, missing and fallthrough
 	assert.equal(binary.includes('ord_'), false);
 });
 
-test('direct const-enum labels select one string table while ordinary enum labels stay dynamic', () => {
+test('enum labels select one string table', () => {
 	const program = `enum Code { A='red', B='green', C='blue', D='white' }
 		function color(key:string){
 			switch(key){case Code.A:return 1;case Code['B']:return 2;case Code.C:return 3;case Code.D:return 4;}
@@ -179,7 +179,9 @@ test('direct const-enum labels select one string table while ordinary enum label
 		}
 		console.log(color('green'),color('blue'),color('missing'));`;
 	check('const ' + program, true, ['2 3 -1']);
-	check(program, false, ['2 3 -1']);
+	check(program, true, ['2 3 -1']);
+	// The object of the enum does not change its members.
+	check(program + " console.log(Object.keys(Code).join());", true, ['2 3 -1','A,B,C,D']);
 });
 
 test('escaping and mutable conditional strings keep their observable values', () => {

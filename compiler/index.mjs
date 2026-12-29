@@ -1,6 +1,7 @@
 import { scriptProgram, sourceErrors } from './script-numbers.mjs';
 import { defaultExports } from './default-exports.mjs';
 import { installListedArguments } from './listed-arguments.mjs';
+import { constantKeys } from './constant-keys.mjs';
 import { installExceptionTypeProjection, projectedCatchBinding, isProjectedCatchStatement } from './exception-types.mjs';
 import { GeneratorLanguage } from './generators.mjs';
 // uVM prototype compiler. A project license has not yet been selected.
@@ -30,7 +31,7 @@ import { inlineGuardedReference } from './guarded-references.mjs';
 import { inlineLiteralLength } from './literal-length.mjs';
 import { bindTemporary, inlineTemporary } from './temporary-records.mjs';
 import { PrimitiveLanguage, isPrimitiveConstant } from './primitives.mjs';
-import { constantText, moduleLiterals, moduleReference, readsModuleLiteral, inertModuleValues } from './module-literals.mjs';
+import { constantText, moduleConstants, moduleTables, moduleReference, readsModuleLiteral, inertModuleValues } from './module-literals.mjs';
 import { SourceGraph, canonicalSdkModule } from './modules.mjs';
 import { AsyncLanguage } from './async.mjs';
 import { BufferLanguage } from './buffers.mjs';
@@ -41,7 +42,10 @@ import { findMissingReads } from './missing-reads.mjs';
 import { ClassLanguage } from './classes.mjs';
 import { CollectionLanguage } from './collections.mjs';
 import { ControlFlowLanguage } from './control-flow.mjs';
+import { holds, isFloat } from './numeric-rules.mjs';
 import { EnumLanguage } from './enums.mjs';
+import { StaticConstants } from './static-constants.mjs';
+import { TypedConstants } from './typed-constants.mjs';
 import { SourceMapCollector } from './source-map.mjs';
 import { ComponentTemplates, StateGroup } from './components.mjs';
 import { nativeWidget, attachCanvasReferences } from './widgets.mjs';
@@ -106,6 +110,17 @@ function throwSourceDiagnostics(diagnostics, exactThreads) {
 }
 
 export function compileSourceArtifact(source, options) {
+	// record[Mode.Heat] is compiled like record.heat. If that has an error, the
+	// program and its message stay as they are written.
+	const keys = { hasNames: false };
+	try { return compileAttempts(source, options, keys); }
+	catch (error) {
+		if (!keys.hasNames) throw error;
+		return compileAttempts(source, options);
+	}
+}
+
+function compileAttempts(source, options, constantNames) {
 	// A record in registers and captures passed as leading arguments need more
 	// registers. When a function no longer fits its frame, compile again
 	// without some of them.
@@ -115,7 +130,7 @@ export function compileSourceArtifact(source, options) {
 	const first = { copyCleanups: true, dropHandlers: true, expandCalls: options?.expandCalls ?? true, fieldRegisters: options?.fieldRegisters ?? true };
 	for (let { copyCleanups, dropHandlers, expandCalls, fieldRegisters } = first;;) {
 		const { size } = closedCalls;
-		try { return compileProgram(source, { ...options, copyCleanups, dropHandlers, expandCalls, fieldRegisters, followClasses, exactThreads: !mixedThreads }, crowding.refused, closedCalls); }
+		try { return compileProgram(source, { ...options, constantNames, copyCleanups, dropHandlers, expandCalls, fieldRegisters, followClasses, exactThreads: !mixedThreads }, crowding.refused, closedCalls); }
 		catch (error) {
 			if (mixedThreads && error.isSource) throw mixedThreads;
 			if (error.exactThreads) { mixedThreads = error; continue; }
@@ -139,7 +154,7 @@ export function compileSourceArtifact(source, options) {
 }
 
 function compileProgram(source, { fileName = 'app.tsx', files = {}, target, assets = 'embedded', publicDir, prune = true, packageVersion = MACHINE_PACKAGE_VERSION, numerics = 'machine', sdkDirectory: directory,
-	projectRoot, numericWarnings, warningsAsErrors, copyCleanups, dropHandlers = true, expandCalls = true, exactThreads = true, callbackHints = true, fieldRegisters = true, followClasses = true, keepCopies = false } = {}, closedHelpers, closedCalls = new Set()) {
+	projectRoot, numericWarnings, warningsAsErrors, copyCleanups, dropHandlers = true, expandCalls = true, exactThreads = true, callbackHints = true, fieldRegisters = true, followClasses = true, keepCopies = false, constantNames } = {}, closedHelpers, closedCalls = new Set()) {
 	if (packageVersion !== MACHINE_PACKAGE_VERSION)
 		throw new Error(`Package version must be ${MACHINE_PACKAGE_VERSION}. Rebuild from source with the current compiler.`);
 	assets = assetMode(assets);
@@ -198,7 +213,12 @@ function compileProgram(source, { fileName = 'app.tsx', files = {}, target, asse
 	const sdkFiles = ts.sys.readDirectory(sdkDirectory, ['.d.ts']).filter(file =>
 		path.dirname(path.resolve(file)) === sdkDirectory ||
 		['lib/silicts.d.ts', 'hardware/definitions.d.ts'].includes(path.relative(sdkDirectory, file).replaceAll('\\', '/')));
-	const exported = defaultExports(ts.createProgram([fileName, ...sdkFiles], options, host), options, host);
+	let exported = defaultExports(ts.createProgram([fileName, ...sdkFiles], options, host), options, host);
+	const named = constantNames && constantKeys(exported.program, options, exported.host);
+	if (named) {
+		constantNames.hasNames = true;
+		exported = named;
+	}
 	const program = scriptProgram(exported.program, options, exported.host);
 	const diagnostics = filterBigIntDiagnostics(program, sourceErrors(program, exported.program, ts.getPreEmitDiagnostics(program)));
 	// Include machine diagnostics alongside TypeScript semantic errors.
@@ -449,6 +469,8 @@ class Compiler {
 		if (node.kind === ts.SyntaxKind.NullKeyword) return null;
 		if (ts.isPrefixUnaryExpression(node) && [ts.SyntaxKind.MinusToken, ts.SyntaxKind.PlusToken].includes(node.operator) && ts.isNumericLiteral(node.operand))
 			return Number(node.operand.text) * (node.operator === ts.SyntaxKind.MinusToken ? -1 : 1);
+		const constant = ts.isIdentifier(node) || ts.isPropertyAccessExpression(node) ? this.statics?.text(node) ?? this.machine?.typed?.truth(node) : undefined;
+		if (constant !== undefined) return constant;
 		this.fail(node, 'Expected a static scalar literal');
 	}
 	stateDeclaration(statement) {
@@ -808,14 +830,19 @@ class BootstrapCompiler extends Compiler {
 		this.collectionLanguage = new CollectionLanguage(this);
 		this.classes = new ClassLanguage(this);
 		this.generatorLanguage = new GeneratorLanguage(this);
+		const constants = moduleConstants(this), { values } = constants;
+		this.moduleLiterals = values;
 		this.classes.prepare?.();
 		{
 			for (const symbol of this.asyncLanguage.copiedCaptures ?? []) this.asyncLanguage.captured.delete(symbol);
-			const { values, objects, reads } = moduleLiterals(this);
-			this.moduleLiterals = values;
+			for (const symbol of this.asyncLanguage.captured) {
+				const declaration = symbol.declarations?.find(ts.isEnumDeclaration);
+				if (declaration && !this.enumLanguage.hasObject(declaration)) this.asyncLanguage.captured.delete(symbol);
+			}
+			const { objects, reads } = moduleTables(this, constants), { copiedCaptures } = this.asyncLanguage;
 			this.moduleObjects = objects;
-			this.modulePropertyReads = reads;
-			for (const symbol of values.keys()) this.asyncLanguage.captured.delete(symbol);
+			this.modulePropertyReads = new Map([...reads, ...this.statics.reads]);
+			for (const symbol of values.keys()) for (const captures of [this.asyncLanguage.captured, copiedCaptures]) captures?.delete(symbol);
 			for (const symbol of objects) this.asyncLanguage.captured.delete(symbol);
 		}
 		this.captures = new Captures(this);
@@ -831,7 +858,12 @@ class BootstrapCompiler extends Compiler {
 		this.graph.finalize();
 		// Whole-program type flow: reachability, class sets and dead class/member
 		// pruning (disabled by --no-prune; the analysis results stay available).
-		this.typeFlow = analyzeTypeFlow({ checker: this.checker, graph: this.graph, inertValues: inertModuleValues(this),
+		this.enumLanguage = new EnumLanguage(this);
+		this.machine.typed = new TypedConstants(this);
+		this.statics = new StaticConstants(this);
+		this.statics.solve();
+		this.typeFlow = analyzeTypeFlow({ checker: this.checker, graph: this.graph, inertValues: inertModuleValues(this), constantReads: this.statics.reads,
+			isConstant: node => this.statics.isConstant(node), truth: node => this.machine.typed.truth(node),
 			projectedMethod: expression => this.sdk.nativeMethods.get(this.checker.getSymbolAtLocation(expression.name)) }, { prune: this.prune !== false });
 		this.unusedClassMembers = this.typeFlow.unusedMembers;
 		const unusedClasses = this.unusedClasses = this.typeFlow.unusedClasses;
@@ -1229,14 +1261,17 @@ class BootstrapCompiler extends Compiler {
 	// Layout arithmetic may depend on board queries which the numeric pass
 	// cannot fold until resources have been resolved. Reuse the style
 	// evaluator only when every evaluated step is also exact in the VM.
-	staticWordExpression(node) {
-		const { kinds, conversions } = this.machine.report;
+	staticWord(node) {
+		const { kinds, conversions } = this.machine.report, { pointer } = this.machine;
 		const reject = () => { throw new Error('Not an exact static word'); };
 		const read = expression => {
 			const operand = unwrapValue(expression, true);
 			let value;
 			if (isStaticScalarExpression(operand)) {
 				value = evaluateStaticScalar(operand, read, reject);
+			} else if (this.machine.constant(operand)) {
+				value = Number(this.machine.constant(operand).value);
+				if (value !== this.staticValue(operand, true)) return reject();
 			} else if (ts.isNumericLiteral(operand) || this.configurationMethod(operand)) {
 				value = this.staticValue(operand, true);
 			} else if (ts.isIdentifier(operand)) {
@@ -1247,11 +1282,11 @@ class BootstrapCompiler extends Compiler {
 			if (typeof value === 'boolean') return value;
 			if (!kinds.get(operand) || !Number.isInteger(value) || value < -2147483648 || value > 2147483647) return reject();
 			for (const type of [kinds.get(operand), conversions.get(operand)?.to, conversions.get(expression)?.to]) {
-				if (type !== undefined && type !== 'i32' && !(type === 'u16' && value >= 0 && value <= 65535)) return reject();
+				if (type !== undefined && (isFloat(type) || !holds(type, { value }, pointer))) return reject();
 			}
 			return value;
 		};
-		try { return Number.isInteger(read(node)); } catch { return false; }
+		try { return read(node); } catch { return undefined; }
 	}
 	staticBinding(declaration, init) {
 		const kinds = this.machine?.report.kinds;
@@ -1259,7 +1294,7 @@ class BootstrapCompiler extends Compiler {
 		// Retain startup evaluation for narrowing (which can throw) and
 		// for ordinary calls, even if they happen to have the same name.
 		if (kinds && this.configurationMethod(init) && kinds.get(init) === kinds.get(declaration.name)) return true;
-		if (kinds?.get(declaration.name) === 'i32' && isStaticScalarExpression(init) && this.staticWordExpression(init)) return true;
+		if (kinds?.get(declaration.name) === 'i32' && isStaticScalarExpression(init) && Number.isInteger(this.staticWord(init))) return true;
 		return !kinds?.has(declaration.name) &&
 			(!this.primitiveLanguage.kind(declaration.name) || this.exactNativeConstant(declaration)) &&
 			!this.primitiveLanguage.kind(init);
@@ -1383,9 +1418,9 @@ class BootstrapCompiler extends Compiler {
 		node = unwrapValue(node, true);
 		// Let startup evaluate assertions that might panic, even for unused constants.
 		if (ts.isNonNullExpression(node)) return false;
-		if(this.enumLanguage?.constantValue(node,true))return true;
+		if(this.enumLanguage?.constantValue(node))return true;
 		if (isStaticScalarExpression(node)) {
-			if (readsModuleLiteral(this, node)) return false;
+			if (readsModuleLiteral(this, node) && this.staticWord(node) === undefined) return false;
 			// Folding is optional for ordinary program expressions. Non-finite
 			// numbers must retain runtime arithmetic, since package constants
 			// cannot encode them. Probing must not open resources or cache values.
@@ -1420,7 +1455,7 @@ class BootstrapCompiler extends Compiler {
 			if (value === null || value === undefined) this.fail(node, 'A non-null assertion in static configuration cannot unwrap null or undefined');
 			return value;
 		}
-		const enumConstant=this.enumLanguage?.constantValue(node,true);if(enumConstant)return enumConstant.value;
+		const enumConstant=this.enumLanguage?.constantValue(node);if(enumConstant)return enumConstant.value;
 		const prop = this.components?.prop(node);
 		if (prop?.kind === 'scalar') return prop.value;
 		if (isStaticScalarExpression(node))
@@ -1447,6 +1482,9 @@ class BootstrapCompiler extends Compiler {
 				this.fail(node, 'A state group is not a value: read an element (group[i].value), a field (group.name.value) or group.length, or map it in JSX');
 			const declaration = this.graph.constants.get(symbol);
 			if (!declaration) this.fail(node, 'Configuration requires a const literal or a declared resource handle');
+			// const SIZE: u8 = 300 holds 44.
+			const known = declaration.type && this.machine?.typed?.declaration(declaration)?.value;
+			if (typeof known === 'bigint' && Number.isSafeInteger(Number(known))) return Number(known);
 			const runtime = this.libraryLanguage?.object(this.checker.getTypeAtLocation(node)) &&
 				(this.startupLocals.has(symbol) || (probe && !this.staticConfiguration(declaration)));
 			if (runtime && !this.isReadOnly(declaration))
@@ -2124,6 +2162,8 @@ class FunctionCompiler {
 	}
 	condition(node) {
 		if (this.compiler.isStaticHandle?.(node)) return this.loadConstant(true, node);
+		const known = this.compiler.machine?.typed?.truth(node);
+		if (known !== undefined) return this.loadConstant(known, node);
 		const boolean = input => { const type = this.compiler.checker.getTypeAtLocation(input); return (type.isUnion() ? type.types : [type]).every(item => item.flags & ts.TypeFlags.BooleanLike); };
 		if (this.compiler.libraryLanguage) {
 			const choice = ts.skipParentheses(node), kind = ts.isBinaryExpression(choice) && choice.operatorToken.kind;
@@ -2356,6 +2396,12 @@ class FunctionCompiler {
 			return result;
 		}
 		if (ts.isConditionalExpression(node)) {
+			const only = this.compiler.machine?.typed?.choice(node);
+			if (only) {
+				const result = this.register(node);
+				this.emit(OP.MOVE, result, this.expression(only));
+				return result;
+			}
 			const condition = this.condition(node.condition), result = this.register(node);
 			const branch = this.emit(OP.JUMP_FALSE, condition);
 			this.emit(OP.MOVE, result, this.expression(node.whenTrue));
@@ -2460,7 +2506,7 @@ class FunctionCompiler {
 			this.compiler.libraryLanguage.bindPattern(this,declaration.name,value,constant,declaration);return;
 		}
 		if (!ts.isIdentifier(declaration.name) || !declaration.initializer) this.fail(declaration, 'Local variables need a scalar initializer and simple name');
-		if (constant && this.compiler.moduleObjects?.has(this.compiler.resolveSymbol(declaration.name))) return;
+		if (constant && [this.compiler.moduleObjects, this.compiler.moduleLiterals].some(known => known?.has(this.compiler.resolveSymbol(declaration.name)))) return;
 		if (constant && this.compiler.asyncLanguage?.bindLocalArrow(this, declaration)) return;
 		if (constant && this.compiler.controlFlowLanguage?.bindStringChoice(this, declaration)) return;
 		if (this.compiler.libraryLanguage?.typeTests.isOnlyAsked(declaration)) return;

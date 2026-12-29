@@ -371,7 +371,7 @@ export class Captures {
 		const isKept = () => {
 			if (record) return !record.plain || record.table;
 			if (!declaration || ts.isClassLike(declaration)) return true;
-			if (ts.isEnumDeclaration(declaration)) return !declaration.modifiers?.some(item => item.kind === ts.SyntaxKind.ConstKeyword);
+			if (ts.isEnumDeclaration(declaration)) return compiler.enumLanguage.hasObject(declaration);
 			if (!asyncLanguage.captured.has(symbol) && !asyncLanguage.copiedCaptures?.has(symbol) || compiler.unusedModuleValues?.has(declaration)) return false;
 			return !(ts.isVariableDeclaration(declaration) && declaration.parent.flags & ts.NodeFlags.Const &&
 				ts.isSourceFile(declaration.parent.parent.parent) && asyncLanguage.staticSetup(declaration.initializer));

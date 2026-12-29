@@ -2238,6 +2238,63 @@ methods of a class with brands keep the general call if they read a private fiel
   record type is stored as an `f64`, so `x.length + 1` stopped the program. Such a read
   now converts it (`acceptLength` in `compiler/numeric-expressions.mjs`).
 
+### Constants of the source (2026-12-29)
+
+**Enum members.** Only the members of a `const enum` were constants. A text member was a
+read of a property at run time, and each enum was an object in a cell that every callback
+captured. Now each member with a constant value is a constant, also through an import, a
+re-export or `import * as lib`. The object remains only for another use: a computed key,
+`Object.keys`, `for...in`, the enum as a value, a script or a member that is computed at
+run time (`compiler/enums.mjs`). A `switch` over a text enum selects its label with one
+table, and a template of members is one text. A read before the declaration has run gives
+the value. For text members it stopped the program before, for numbers it did not. A
+comparison of a constant expression of enum members, such as `C.A / C.B > 0.4`, uses the
+integer division of the language. For a `const enum` it used the division of JavaScript.
+
+**Constants with a written type.** `const STEP: i32 = 50` was a variable that each function
+received as an argument or captured in a cell. A class before such a constant did not
+compile. Now it is a constant of its type at each place that already knew an untyped one:
+arithmetic, conversions, comparisons, `switch` labels, shift counts, defaults, tables,
+`state(START)` and the initializer of an enum member (`compiler/typed-constants.mjs`). The
+constants of a function need no variable and no capture either. A parameter default that
+names a constant gets the direct form of a literal. A layout constant such as
+`display.getWidth() - EDGE` accepts a name in place of the number, and a `u8` of 300 is 44
+there as well. A callback that reads such a constant before its declaration has run gets
+the value, as it does without the written type.
+
+**Fields that start with a constant.** One field such as `step: i32 = STEP` or
+`mode: Mode = Mode.Heat` made the whole class ordinary: each `new` ran the constructor, and
+each method looked its fields up by name. A construction plan (`compiler/class-layouts.mjs`)
+now accepts every constant (`isConstantRead`), also in a buffer size, a new list, `this.n = STEP`
+and an argument of a planned construction. The program is the same as with the literal. A text
+that is declared behind the first statement with an effect stays a variable and keeps the
+constructor.
+
+**Constant keys.** `POWER[Mode.Heat]`, `{ [Mode.Heat]: 80 }`, `const { [NAME]: n } = row` and
+`class C { [NAME] = 3; }` made an ordinary object with a dictionary access at each use. Now
+the compiler replaces such a key with its text before the first check
+(`compiler/constant-keys.mjs`), so the program is the same as with `POWER.heat`. This also
+accepts keys that the source check refused, for example a new number in a pushed row and
+`super[Mode.Run]()`. A key keeps its form if its constant can still be without a value there.
+A numeric enum gives the field `'0'`. An index such as `LIST[AT]` or `LIST[Pin.Clock]` of a
+constant table is folded like `LIST[2]`.
+
+**Static constants.** `Config.LIMIT` of `static readonly LIMIT: i32 = 100` read a property
+of the class each time and checked its type. Now it is the constant itself, like an untyped
+module constant (`compiler/static-constants.mjs`): in calculations, labels, defaults, field
+initializers, other modules and derived classes. A class that only holds constants is no
+longer part of the program. A read keeps the class if the program uses the class as a value,
+if the code can run before the member has its value (`compiler/run-order.mjs`), or if the
+initializer calls something. A worker can read static constants and enum members. Before, the
+first was an error and the second stopped the program. A layout, a display configuration and
+`state(Config.TITLE)` accept them as well.
+
+**Constant conditions.** `if (DEBUG)`, `if (LEVEL > 2)`, `if (BOARD === 'es3c' && Build.REV >= 3)`
+and `TLS ? a : b` with constants compile only the part that runs, also inside of functions.
+Before, only a boolean constant in the same block did this. A small pump class with two static
+limits needs 12 operations instead of 20 in its method, and a function with three such
+conditions 3 instead of 32.
+
 ## Timing coverage and compiler follow-up (2026-12-21 UTC)
 
 - See the [historical review](ng-measurement-review.md) and

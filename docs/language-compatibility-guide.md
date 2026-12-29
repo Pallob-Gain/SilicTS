@@ -115,11 +115,18 @@ const enum Flags { Ready = 1, Busy = Ready << 1 }
 console.log(State[4], Protocol.Name, Flags.Busy);
 ```
 
-Const enum references inline their checked compile-time values and emit no enum
-object. They can be used in static configuration. Ambient runtime enums need an
+A read such as `State.Active` or `Protocol['Name']` is a constant. The program has
+an object for an enum only if it uses the enum in another way: with a key that is not a
+constant, as a value, in `Object.keys` or `for...in`, in a script, or with an initializer that runs. A
+read before the declaration has run gives the value, like the read of any other
+constant. Constant members can be used in static configuration, also those of a
+`const enum`, which never has an object. Ambient runtime enums need an
 executable implementation. Runtime namespace declarations and enum/namespace
 merging are not supported. Ordinary objects remain mutable at runtime; enum
 types do not create a general object-freezing mechanism.
+
+A constant in square brackets, such as `LABELS[Mode.Heat]`, `{ [Mode.Heat]: 'warm' }` or
+`row[NAME]` with `const NAME = 'name'`, names a field and costs the same as `LABELS.heat`.
 
 The [compatibility tests](../tests/language-compatibility.test.mjs) compare the
 supported behavior against Node and execute the same packages through LLVM at

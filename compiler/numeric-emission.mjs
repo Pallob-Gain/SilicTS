@@ -173,12 +173,31 @@ export class NumericEmission {
 		return load(fn, node, this.kind(type), isFloat(type) ? value : BigInt(value));
 	}
 
+	/** The constant value of an enum member in the type of its enum. */
+	enumMember(fn, node, member) {
+		const { kind, value } = this.typed.member(member);
+		return load(fn, node, this.kind(kind), value);
+	}
+
+	/** The number that this expression always has, also through constants with a written type. */
+	constant(node) { return this.report.constant(node) ?? this.typed?.constant(node); }
+
+	/** The number that an operand of this type always has, in the type that its user needs. */
+	known(node, from, to = from) {
+		const constant = this.report.constant(node);
+		if (constant) return convert(convertConstant(constant, from, this.pointer), to, this.pointer);
+		const known = this.typed?.converted(node);
+		if (!known || this.kind(known.kind) !== this.kind(from)) return;
+		const result = convert(known, to, this.pointer);
+		return this.isLoadable(result) ? result : undefined;
+	}
+
 	// A scalar state has no startup expression. Apply the same checked
 	// conversion as an ordinary source literal when encoding its initial slot.
 	stateLiteral(node) {
 		const to = this.report.conversions.get(node)?.to ?? this.report.kinds.get(node);
-		const constant = to && this.report.constant(node);
-		if (constant) return literal(this.kind(to), convertConstant(constant, to, this.pointer).value);
+		const known = to && this.known(node, to);
+		if (known) return literal(this.kind(to), known.value);
 	}
 
 	/**
@@ -229,11 +248,10 @@ export class NumericEmission {
 				continue;
 			}
 			const init = ts.skipParentheses(p.initializer);
+			const known = numeric && this.known(p.initializer, scalar);
 			let value;
-			if (numeric && ts.isNumericLiteral(init)) {
-				const constant = this.report.constant(init);
-				if (constant) value = literal(this.kind(scalar), convertConstant(constant, scalar, this.pointer).value);
-			} else if (rep === REP.BOOL && (init.kind === ts.SyntaxKind.TrueKeyword || init.kind === ts.SyntaxKind.FalseKeyword)) {
+			if (known) value = literal(this.kind(scalar), known.value);
+			else if (rep === REP.BOOL && (init.kind === ts.SyntaxKind.TrueKeyword || init.kind === ts.SyntaxKind.FalseKeyword)) {
 				value = init.kind === ts.SyntaxKind.TrueKeyword;
 			}
 			if (value === undefined || typeof value === 'number' && !Number.isFinite(value)) { prefix = false; continue; }
@@ -270,9 +288,8 @@ export class NumericEmission {
 				for (const [i, p] of decl.parameters.entries()) {
 					if (!p.initializer || !p.type || !this.report.bindings.has(p) ||
 						!checker.isTypeAssignableTo(checker.getTypeFromTypeNode(p.type), checker.getNumberType())) continue;
-					const value = ts.skipParentheses(p.initializer);
-					if (!ts.isNumericLiteral(value) && !(ts.isPrefixUnaryExpression(value) &&
-						value.operator === ts.SyntaxKind.MinusToken && ts.isNumericLiteral(value.operand))) continue;
+					const known = this.known(p.initializer, this.report.bindings.get(p));
+					if (!known || !this.isLoadable(known)) continue;
 					if (calls.every(call => i >= call.arguments.length ||
 						checker.isTypeAssignableTo(checker.getTypeAtLocation(call.arguments[i]), checker.getNumberType())))
 						this.literalDefaults.add(p);
@@ -301,7 +318,7 @@ export class NumericEmission {
 		});
 		const literal = node => {
 			const kind = this.report.kinds.get(node), edge = this.report.conversions.get(node);
-			return !edge?.mode && (edge?.to ?? kind) === 'f64' && !!this.report.constant(node);
+			return !edge?.mode && (edge?.to ?? kind) === 'f64' && !!this.constant(node);
 		};
 		const source = node => {
 			const kind = this.report.kinds.get(node), edge = this.report.conversions.get(node);
@@ -373,6 +390,11 @@ export class NumericEmission {
 		const wide = machineType(from, this.pointer).endsWith('64') ? 'u64' : 'u32';
 		return emit(fn, node, this.kind(wide), M.MIXED_LT, this.coerce(fn, node, index, from, wide), length);
 	}
+
+	// The program has to make a binary64 NaN or infinity from its text, so a
+	// constant keeps the variable that already holds it.
+	literalOf({ kind, value }) { return literal(this.kind(kind), value); }
+	isLoadable({ kind, value }) { return this.kind(kind) !== 0 || Number.isFinite(value); }
 
 	coerce(fn, node, value, from, to, mode) {
 		const kind = this.kind(to);
@@ -487,11 +509,11 @@ export class NumericEmission {
 		const left = type(source), right = type(label);
 		const numeric = node => numericShape(fn, node) === 'numeric' && !mixedTextRead(fn, node);
 		if (!left || !right || source.flags & ts.NodeFlags.JavaScriptFile || !numeric(source) || !numeric(label)) return;
-		const kind = this.kind(left), constant = this.report.constant(label);
-		if (constant) {
+		const kind = this.kind(left), known = this.known(label, right);
+		if (known) {
 			// Give the literal the representation of the switch value when
 			// that keeps its exact value. Otherwise compare both kinds.
-			const original = convertConstant(constant, right, this.pointer).value;
+			const original = known.value;
 			const own = convert({ kind: right, value: original }, left, this.pointer).value;
 			if (compare('===', own, original))
 				return emit(fn, label, kind, M.EQ, value, load(fn, label, kind, own));
@@ -506,16 +528,15 @@ export class NumericEmission {
 		const swapped = isFloat(left);
 		if (swapped === isFloat(right)) return;
 		const arg = swapped ? node.right : node.left, real = swapped ? node.left : node.right;
-		const literal = this.report.constant(real);
+		const known = this.known(real, swapped ? left : right);
 		if (numericShape(fn, arg) !== 'numeric') return;
-		if (!literal) {
+		if (!known) {
 			// A floating induction variable compared with an integer literal
 			// needs no mixed comparator when the literal round-trips exactly.
 			// First respect the original integer width, including wrapping.
-			const integer = this.report.constant(arg);
-			if (!integer || numericShape(fn, real) !== 'numeric') return;
+			const original = this.known(arg, swapped ? right : left);
+			if (!original || numericShape(fn, real) !== 'numeric') return;
 			const width = swapped ? left : right;
-			const original = convertConstant(integer, swapped ? right : left, this.pointer);
 			const bound = convert(original, width, this.pointer).value;
 			if (!Number.isInteger(bound) || BigInt(bound) !== original.value) return;
 			const value = fn.expression(real), kind = this.kind(width);
@@ -523,7 +544,7 @@ export class NumericEmission {
 			const valueFirst = swapped !== (op === '>' || op === '>=');
 			return emit(fn, node, kind, comparison.get(op), valueFirst ? value : limit, valueFirst ? limit : value);
 		}
-		const value = convertConstant(literal, swapped ? left : right, this.pointer).value;
+		const { value } = known;
 		const type = machineType(swapped ? right : left, this.pointer);
 		const { lo, hi } = integerLayout(Number(type.slice(1)), type[0] === 'i');
 		const reg = fn.expression(arg);
@@ -560,7 +581,7 @@ export class NumericEmission {
 		if (op === '<<') {
 			// A 32-bit shift masks off bit 5 of the count. Never discard it
 			// unless the original 64-bit shift would see the same count.
-			const count = this.report.constant(node.right)?.value;
+			const count = this.constant(node.right)?.value;
 			if (typeof count !== 'bigint' || (count & 63n) >= 32n) return;
 		}
 		if (op === '+' && (mixedTextRead(fn, node.left) || mixedTextRead(fn, node.right))) return;
@@ -571,13 +592,10 @@ export class NumericEmission {
 	}
 
 	operand(fn, arg, from, to) {
-		const literal = this.report.constant(arg);
-		if (literal) {
-			// Respect the operand's own rounding first, including when the
-			// final operation uses another width. Emit just the target bits.
-			const original = convertConstant(literal, from, this.pointer);
-			return load(fn, arg, this.kind(to), convert(original, to, this.pointer).value);
-		}
+		// Respect the operand's own rounding first, including when the
+		// final operation uses another width. Emit just the target bits.
+		const known = this.known(arg, from, to);
+		if (known) return load(fn, arg, this.kind(to), known.value);
 		return this.coerce(fn, arg, fn.expression(arg), from, to);
 	}
 
@@ -702,7 +720,8 @@ export class NumericEmission {
 			const lane = separate ? signed : type, kind = this.kind(lane);
 			// A constant already has the contextual type in the checker.
 			// Read its original value before any unsigned wrap can occur.
-			const next = constant ? load(fn, arg, kind, convertConstant(constant, lane, this.pointer).value)
+			const known = constant ? convertConstant(constant, lane, this.pointer) : this.known(arg, from, lane);
+			const next = known ? load(fn, arg, kind, known.value)
 				: this.coerce(fn, arg, fn.expression(arg), from, lane);
 			const previous = separate ? signedBest : best;
 			const selected = previous === undefined ? next : emit(fn, node, kind, op, previous, next);
@@ -757,6 +776,11 @@ export class NumericEmission {
 				? convertConstant(literal, kind === 'f64' ? 'f64' : 'f32', this.pointer).value : literal.value;
 			const takeLeft = op === '??' || (op === '||' ? !!original : !original);
 			return fn.expression(takeLeft ? left : right);
+		}
+		const known = this.typed?.number(left);
+		if (known && this.isLoadable(known)) {
+			if (op !== '??' && !known.value === (op === '||')) return fn.expression(right);
+			return load(fn, left, this.kind(kind), convert(known, kind, this.pointer).value);
 		}
 		// A closed numeric list has no holes. A constant of the same width
 		// can be supplied to the checked pop without evaluating an effect
@@ -868,11 +892,8 @@ export class NumericEmission {
 				if (!isFloat(left)) return this.integerMath(fn, node, operation);
 				const selector = floatMath.get(op);
 				if (selector !== undefined) {
-					const arg = node.arguments[0], literal = this.report.constant(arg);
-					if (literal) {
-						const input = convertConstant(literal, left, this.pointer);
-						return load(fn, node, this.kind(result), typedOperation(op, input, undefined, this.pointer).value);
-					}
+					const arg = node.arguments[0], input = this.known(arg, left);
+					if (input) return load(fn, node, this.kind(result), typedOperation(op, input, undefined, this.pointer).value);
 					return emit(fn, node, this.kind(result), selector, fn.expression(arg));
 				}
 			}
@@ -899,7 +920,11 @@ export class NumericEmission {
 			}
 		}
 		if (ts.isConditionalExpression(node)) {
-			const result = fn.register(node);
+			const result = fn.register(node), only = this.typed?.choice(node);
+			if (only) {
+				fn.emit(OP.MOVE, result, fn.expression(only));
+				return result;
+			}
 			const branch = fn.emit(OP.JUMP_FALSE, fn.condition(node.condition));
 			fn.emit(OP.MOVE, result, fn.expression(node.whenTrue));
 			const done = fn.emit(OP.JUMP);
@@ -933,6 +958,12 @@ export class NumericEmission {
 		const kind = this.report.kinds.get(node);
 		const boundary = this.report.conversions.get(node);
 
+		const known = kind && !this.report.constant(node) ? this.typed?.converted(node) : undefined;
+		if (known && this.isLoadable(known)) {
+			const result = load(fn, node, this.kind(known.kind), known.value);
+			fn.moduleLiteralLoad = fn.instructions.at(-1);
+			return result;
+		}
 		const reduced = this.lowWord(fn, node, boundary);
 		if (reduced !== undefined) return reduced;
 		const value = this.value(fn, node, kind);

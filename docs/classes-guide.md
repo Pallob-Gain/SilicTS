@@ -39,7 +39,7 @@ When a class needs a runtime definition and has no decorators, the compiler emit
 
 A file-local class that only copies proven scalar arguments into fields can use a fixed layout. If every use is accounted for, the compiler can omit the class definition, prototype and constructor closure. A private field may qualify when its getter or zero-argument method simply returns the field and any setter simply stores its argument. The [private scalar example](object-layout-guide.md#private-scalar-slots-and-accessors) shows how these reads and writes become field operations.
 
-A field initializer can also create an empty container: `[]`, `new Map()`, `new Set()` or a typed array with a literal length up to 65535. The field then has a fixed slot beside the scalar fields. Each construction creates its own container, after the arguments of the call and in the order of the fields.
+A field initializer can also create an empty container: `[]`, `new Map()`, `new Set()` or a typed array with a constant length up to 65535. The field then has a fixed slot beside the scalar fields. Each construction creates its own container, after the arguments of the call and in the order of the fields.
 
 ```ts
 class Ring {
@@ -49,11 +49,11 @@ class Ring {
 }
 ```
 
-The constructor can compute a field from its parameters, for example `this.data = new Float32Array(size)` or `this.last = size - 1`. Each statement must assign one field of `this` once, and its value can use only parameters, literals, numeric operators, numeric conversions, `Math`, a new container and a new object of another class. The values are computed where the object is created, after the arguments. An error still has the source position in the constructor. A constructor that reads other variables, calls a function or uses `this` in another way gives the object ordinary properties.
+The constructor can compute a field from its parameters, for example `this.data = new Float32Array(size)` or `this.last = size - 1`. Each statement must assign one field of `this` once, and its value can use only parameters, constants, numeric operators, numeric conversions, `Math`, a new container and a new object of another class. The values are computed where the object is created, after the arguments. An error still has the source position in the constructor. A constructor that reads other variables, calls a function or uses `this` in another way gives the object ordinary properties.
 
 An exported class has the same layout in every module that imports it by name. If a module also imports it through a namespace (`import * as`), its objects have ordinary properties. The objects of a class keep their direct fields in variables, lists, records, Maps, Sets, results and fields of other objects. A derived class can pass computed arguments to `super(...)`. The compiler looks at all objects that can meet in one place. An object pattern, a step of an optional chain such as `a.next?.v` and a read before `!` use the direct fields as well. These uses give the objects in that place ordinary property access:
 
-- `Object.keys`, `for...in`, `JSON.stringify`, an object pattern with a rest element or a computed key
+- `Object.keys`, `for...in`, `JSON.stringify`, an object pattern with a rest element or a computed key that is not a constant
 - a plain object behind the same interface
 - a method that is read without a call, or a field that is replaced by a value of another kind
 - a class with a decorator, a constructor that does more than set fields or `#private` members that keep their brands
@@ -281,6 +281,15 @@ Nonliteral property keys stay conservative even when TypeScript assigns a litera
 Construction analysis follows object values explicitly returned by constructors, including replacements returned by a base constructor. Its effect summaries include base construction, field initializers and computed delete-key expressions.
 
 The exported `classesAt()` result includes all observed abstract kinds and an `observed` flag, but reports `proofComplete: false`. This reachability summary is not a proof that a source type is sound: it cannot justify smart downcasts, removing runtime checks or selecting an unboxed layout. Primitive/undefined, plain-object and Promise alternatives must not disappear from a later proof.
+
+A read such as `Config.LIMIT` of `static readonly LIMIT: i32 = 100` is a constant and costs
+the same as the number itself. This holds for a class declaration whose member starts with a
+number, text or boolean, or with a calculation of other constants. A class that only holds
+such members is not part of the program. The class keeps its members if the program uses it
+as a value, for example in a list, as an argument or in `Object.keys`, or if it has a
+decorator. In a static method, `this.LIMIT` can belong to a derived class, so write
+`Config.LIMIT` there. An `if` or `? :` that only depends on constants, such as
+`if (Config.DEBUG)`, compiles only the part that runs.
 
 The compiler follows uses from startup code, including calls through a base
 type, inherited field initializers, `super`, callbacks and observable getters.

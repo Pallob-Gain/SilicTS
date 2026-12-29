@@ -20,13 +20,14 @@ export function moduleReference(compiler, node) {
 // Static resource arithmetic uses JS numbers. Ordinary expressions involving
 // a native literal must retain width, rounding and wrapping at each step.
 export function readsModuleLiteral(compiler, node) {
-	if (!compiler.moduleLiterals?.size && !compiler.modulePropertyReads?.size) return false;
 	const seen = new Set();
 	function read(child, depth) {
 		if (depth > 64 || compiler.modulePropertyReads?.get(child)?.primitive) return true;
+		const member = compiler.enumLanguage?.constantValue(child);
+		if (member) return typeof member.value !== 'string';
 		const symbol = moduleReference(compiler, child);
 		if (symbol) {
-			if (compiler.moduleLiterals.has(symbol)) return typeof compiler.moduleLiterals.get(symbol) !== 'string';
+			if (compiler.moduleLiterals?.has(symbol)) return typeof compiler.moduleLiterals.get(symbol) !== 'string';
 			// A boolean or number alias may itself come from a comparison
 			// evaluated at startup. Follow the same references as staticValue.
 			const decl = compiler.graph.constants.get(symbol);
@@ -86,7 +87,7 @@ function numeric(node) {
 		(node.operator === K.PlusToken || node.operator === K.MinusToken) && ts.isNumericLiteral(unparen(node.operand));
 }
 
-function foldableRead(access) {
+export function foldableRead(access) {
 	// LibraryLanguage.chain starts at the base receiver even when the first
 	// optional step comes later (obj.x?.y or obj['x'].method?.()). It never
 	// evaluates that prefix as a standalone read. Arguments and computed
@@ -150,16 +151,9 @@ function closedReads(compiler, candidates, initialized, literals) {
 						else {
 							// An initialized scalar binding has no getter and cannot change
 							// between startup and a later use. Never guess a computed key.
-							const ref = moduleReference(compiler, unparen(index));
-							if (initialized.has(ref)) {
-								const literal = literals.get(ref);
-								if (typeof literal === 'string') key = literal;
-								else if (literal?.primitive <= 8) {
-									const width = 8 << ((literal.primitive - 1) >> 1);
-									const bits = BigInt(literal.bits);
-									key = String(literal.primitive & 1 ? bits : BigInt.asIntN(width, bits));
-								}
-							}
+							const ref = moduleReference(compiler, unparen(index)), number = Number(compiler.machine.constant(index)?.value);
+							if (Number.isSafeInteger(number)) key = String(number);
+							else if (initialized.has(ref) && typeof literals.get(ref) === 'string') key = literals.get(ref);
 						}
 					}
 				}
@@ -192,13 +186,21 @@ function closedReads(compiler, candidates, initialized, literals) {
 // Never re-evaluate a cast, configuration query, mutable property or call.
 function machineLiterals(compiler) {
 	const values = new Map(), { machine } = compiler;
-	for (const [symbol, decl] of compiler.graph.constants) {
-		if (!ts.isVariableDeclaration(decl) || !ts.isIdentifier(decl.name) ||
-			!decl.initializer || !machine.report.kinds.has(decl.name) || !machine.report.constant(decl)) continue;
+	const add = (symbol, decl) => {
+		if (!ts.isIdentifier(decl.name) ||
+			!decl.initializer || !machine.report.kinds.has(decl.name) || !machine.report.constant(decl) && !machine.typed.declaration(decl)) return;
 		const value = machine.stateLiteral(decl.initializer);
 		if (value !== undefined && (typeof value !== 'number' || Number.isFinite(value))) values.set(symbol, value);
-	}
-	return { values, objects: new Set(), reads: new Map() };
+	};
+	for (const [symbol, decl] of compiler.graph.constants) if (ts.isVariableDeclaration(decl)) add(symbol, decl);
+	// A constant of a function needs no variable either, and no closure captures it.
+	const visit = node => {
+		if (ts.isVariableStatement(node) && !ts.isSourceFile(node.parent) && node.declarationList.flags & ts.NodeFlags.Const)
+			for (const decl of node.declarationList.declarations) add(compiler.resolveSymbol(decl.name), decl);
+		ts.forEachChild(node, visit);
+	};
+	for (const source of compiler.graph.files) visit(source);
+	return values;
 }
 
 // Module data that never escapes does not need mutable startup storage.
@@ -239,11 +241,13 @@ function staticData(compiler, node, depth = 0) {
 	}
 	if (value.kind === K.TrueKeyword || value.kind === K.FalseKeyword) return value.kind === K.TrueKeyword;
 	if (value.kind === K.NullKeyword) return null;
-	if (ts.isCallExpression(value)) return checkedLiteral(compiler.machine, value);
-	if (numeric(value)) {
+	if (compiler.machine.constant(value)) {
 		const literal = compiler.machine.stateLiteral(node);
 		return typeof literal === 'number' && !Number.isFinite(literal) ? undefined : literal;
 	}
+	if (ts.isCallExpression(value)) return checkedLiteral(compiler.machine, value);
+	const text = compiler.enumLanguage?.constantValue(value)?.value;
+	if (typeof text === 'string') return text;
 	const fields = new Map();
 	if (ts.isArrayLiteralExpression(value)) {
 		if (value.elements.length > 256) return;
@@ -296,13 +300,24 @@ export function constantText(compiler, node, values = compiler.moduleLiterals, d
 		}
 		return result;
 	} else {
-		const literal = values.get(moduleReference(compiler, node));
+		const literal = compiler.enumLanguage?.constantValue(node)?.value ?? values.get(moduleReference(compiler, node));
 		if (typeof literal === 'string') return literal;
 	}
 }
 
-export function moduleLiterals(compiler) {
-	const { values } = machineLiterals(compiler);
+/** Whether every function can load the value of an expression without a variable. */
+export function isConstantRead(compiler, node) {
+	const { machine } = compiler, kind = machine.report.kinds.get(node);
+	if (kind) {
+		const known = machine.report.constant(node) ? machine.known(node, kind) : machine.typed.converted(node);
+		return !!known && machine.isLoadable(known);
+	}
+	return !!compiler.enumLanguage.constantValue(node) || ['string', 'boolean'].includes(typeof compiler.moduleLiterals?.get(moduleReference(compiler, unparen(node))));
+}
+
+/** The scalar constants of the program, and the tables that can hold other ones. */
+export function moduleConstants(compiler) {
+	const values = machineLiterals(compiler);
 	const candidates = new Map(), initialized = new Set();
 	const collect = decl => {
 		if (!ts.isIdentifier(decl.name) || !decl.initializer) return false;
@@ -333,11 +348,16 @@ export function moduleLiterals(compiler) {
 	for (const file of compiler.graph.files) {
 		for (const statement of file.statements) {
 			if (ts.isImportDeclaration(statement) || ts.isExportDeclaration(statement) || ts.isEmptyStatement(statement) ||
-				ts.isInterfaceDeclaration(statement) || ts.isTypeAliasDeclaration(statement) || ts.isFunctionDeclaration(statement)) continue;
+				ts.isInterfaceDeclaration(statement) || ts.isTypeAliasDeclaration(statement) || ts.isFunctionDeclaration(statement) ||
+				ts.isEnumDeclaration(statement) && !compiler.enumLanguage.hasObject(statement)) continue;
 			if (!ts.isVariableStatement(statement) || !(statement.declarationList.flags & ts.NodeFlags.Const) ||
 				!statement.declarationList.declarations.every(collect)) break;
 		}
 	}
+	return { values, candidates, initialized };
+}
+
+export function moduleTables(compiler, { values, candidates, initialized }) {
 	const { objects, reads } = closedReads(compiler, candidates, initialized, values);
 	// Later module objects can still be removed when every consumer is
 	// proved to run after initialization. Elide the whole immutable chain
@@ -348,5 +368,5 @@ export function moduleLiterals(compiler) {
 		for (const decl of pending) objects.add(compiler.resolveSymbol(decl.name));
 		for (const [site, field] of sites) reads.set(site, data.get(field.key));
 	}
-	return { values, objects, reads };
+	return { objects, reads };
 }

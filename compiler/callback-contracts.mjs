@@ -61,7 +61,7 @@ export class CallbackContracts {
 			visit(fn.body);
 		};
 		const visit = node => {
-			if (ts.isTypeNode(node)) return;
+			if (ts.isTypeNode(node) || compiler.statics?.reads?.has(node)) return;
 			// Static function namespaces lower to direct calls, without reading or
 			// transferring their object. Follow the same resolution gate as userCall
 			// and nativeCall; ordinary/dynamic members still need capture validation.

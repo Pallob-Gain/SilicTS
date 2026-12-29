@@ -21,12 +21,7 @@ function caseText(compiler, node, depth = 0) {
 		if (shortKey(right)) return left + right;
 		return;
 	}
-	if (!(ts.isPropertyAccessExpression(node) ||
-		ts.isElementAccessExpression(node) && ts.isStringLiteralLike(node.argumentExpression)) ||
-		node.questionDotToken || !ts.isIdentifier(node.expression)) return;
-	const member = compiler.enumLanguage?.member(node);
-	if (!member || !compiler.resolveSymbol(node.expression)?.declarations?.includes(member.parent)) return;
-	return compiler.enumLanguage.constantValue(node, true)?.value;
+	return compiler.enumLanguage?.constantValue(node)?.value;
 }
 
 const unlabelled = node => ts.isLabeledStatement(node) ? unlabelled(node.statement) : node;
@@ -89,8 +84,9 @@ function switchUses(compiler, decl, compare) {
 			else if (compare && ts.isBinaryExpression(use) && [ts.SyntaxKind.EqualsEqualsEqualsToken,
 				ts.SyntaxKind.ExclamationEqualsEqualsToken].includes(use.operatorToken.kind)) {
 				const other = use.left === node ? use.right : use.left;
-				if (!ts.isStringLiteralLike(other) || !shortKey(other.text)) return true;
-				compare.set(use, other.text);
+				const text = caseText(compiler, other);
+				if (!shortKey(text)) return true;
+				compare.set(use, text);
 			} else return true;
 		}
 		return ts.forEachChild(node, visit);

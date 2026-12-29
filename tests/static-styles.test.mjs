@@ -115,6 +115,19 @@ test('layout reads do not fold a rounded division or overflowing integer interme
 	}
 });
 
+test('a layout reads a constant by its name like the number itself', () => {
+	const layout = `export function App(){return <View style={{width:inner,height:SIZE,gap:half,padding:compact?Space.Small:Space.Large}}><Text>{inner} {half} {SIZE}</Text></View>;}`;
+	const named = compile(`console.log('start'); enum Space { Small = 8, Large = 20 } const EDGE:i32=40, PART=3; const SIZE:u8=300;
+		const measured=display.getWidth(), inner:i32=measured-EDGE*2-Space.Small; const half:i32=7/2; const compact=inner<PART*100; ${layout}`);
+	assert.deepEqual(execute(named).widgets.map(({ style, text }) => text || style),
+		[{ width: 232, height: 44, gap: 3, padding: 8 }, '232 3 44']);
+	const form = (gap, color, title) => compile(`${gap === '12' ? '' : "class Theme { static readonly GAP: u8 = 12; static readonly COLOR: string = '#ff0000'; static readonly TITLE: string = 'Pump'; }"}
+		const title=state(${title}); const count=state<i32>(${gap}); function Row(props:{size:i32;label:string}){return <View style={{width:props.size}}><Text>{props.label}</Text></View>;}
+		export function App(){return <View style={{padding:${gap},backgroundColor:${color}}}><Text>{title.value}</Text><Row size={${gap}*2} label={${title}}/><Text>{count.value+${gap}}</Text></View>;}`);
+	const read = binary => execute(binary).widgets.map(({ style, text }) => text || style);
+	assert.deepEqual(read(form('Theme.GAP', 'Theme.COLOR', 'Theme.TITLE')), read(form('12', "'#ff0000'", "'Pump'")));
+});
+
 test('display-derived constants initialize cells captured before their declaration', () => {
 	const binary = compile(`const read=()=>width;
 		const width=display.getWidth()-40;

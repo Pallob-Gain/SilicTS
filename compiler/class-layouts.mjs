@@ -3,6 +3,7 @@ import ts from 'typescript';
 import { fitsRecordBody, machineReadKind } from './records.mjs';
 import { constructorFieldKey, privateDataField } from './private-slots.mjs';
 import { runsConstructor } from './crowded-records.mjs';
+import { isConstantRead } from './module-literals.mjs';
 
 const K = ts.SyntaxKind;
 const has = (node, kind) => node.modifiers?.some(modifier => modifier.kind === kind);
@@ -26,8 +27,10 @@ const BUFFERS = ['Int8Array', 'Uint8Array', 'Uint8ClampedArray', 'Int16Array', '
 // A fresh container. Creating one runs no application code and reads
 // nothing, so it can follow the evaluation of the arguments. Every
 // construction still creates its own.
-function freshOwner(compiler, node, length = size => ts.isNumericLiteral(size) && Number.isInteger(Number(size.text)) &&
-	Number(size.text) <= 65535, item = literal) {
+function freshOwner(compiler, node, length = size => {
+	const value = Number(compiler.machine.constant(size)?.value);
+	return Number.isInteger(value) && value >= 0 && value <= 65535;
+}, item = part => literal(part) || isConstantRead(compiler, part)) {
 	if (ts.isArrayLiteralExpression(node)) return node.elements.every(item);
 	if (!ts.isNewExpression(node) || !ts.isIdentifier(node.expression)) return false;
 	const args = node.arguments ?? [], global = name => compiler.builtins.isGlobal(node.expression, name);
@@ -89,6 +92,7 @@ export function constructorPlans(compiler, classes, classUses, kindOf, scalar, v
 	const { checker } = compiler;
 	// TypeScript widens an inferred #field to number. The numeric pass records
 	// its concrete width on the declaration, not on the private identifier.
+	const constant = node => literal(node) || isConstantRead(compiler, node);
 	const inferredInt = name => ts.isPrivateIdentifier(name) &&
 		compiler.machine?.report.bindings.get(name.parent) === 'i32';
 	// Two written function or record types are two type objects. A managed
@@ -132,8 +136,8 @@ export function constructorPlans(compiler, classes, classUses, kindOf, scalar, v
 				// An uninitialized optional declaration is still an own
 				// enumerable field. Do not turn a missing key into a scalar.
 				if (kind !== 13) return false;
-			} else if (literal(expression)) {
-				if (ts.isStringLiteralLike(expression) || expression.kind === K.NullKeyword ? kind !== 13 : scalar(expression) !== kind) return false;
+			} else if (constant(expression)) {
+				if ((scalar(expression) || 13) !== kind) return false;
 				field.initializer = expression;
 			} else if (freshOwner(compiler, expression)) {
 				if (kind !== 13) return false;
@@ -196,7 +200,7 @@ export function constructorPlans(compiler, classes, classUses, kindOf, scalar, v
 					scalar(member.initializer) === 11) &&
 				assignsMember;
 			if (member.initializer && !replaced) {
-				if (!literal(member.initializer) && !freshOwner(compiler, member.initializer) || !add(member.name, member.initializer)) return;
+				if (!constant(member.initializer) && !freshOwner(compiler, member.initializer) || !add(member.name, member.initializer)) return;
 				continue;
 			}
 			// Leave the next statement for the next field when this optional root is absent.
@@ -250,7 +254,7 @@ export function constructorPlans(compiler, classes, classUses, kindOf, scalar, v
 			// A numeric conversion or a function of Math.
 			if (ts.isCallExpression(expr)) return !ts.isOptionalChain(expr) && (report.casts.has(expr) || report.operations.has(expr)) &&
 				expr.arguments.every(pure);
-			return parameter(expr) ? !!machineReadKind(compiler, expr) : literal(expr) && !ts.isStringLiteralLike(expr) && expr.kind !== K.NullKeyword;
+			return parameter(expr) ? !!machineReadKind(compiler, expr) : constant(expr) && !!scalar(expr);
 		}
 		const fields = base ? base.fields.map(field => ({ ...field })) : [], order = base ? base.order.slice() : [];
 		const keys = new Map(fields.map(({ key }, index) => [key, index])), body = ctor?.body.statements ?? [];
@@ -274,7 +278,7 @@ export function constructorPlans(compiler, classes, classUses, kindOf, scalar, v
 		};
 		function accepts({ kind, type }, expr) {
 			if (kind !== 13) return pure(expr) && scalar(expr) === kind;
-			return ts.isStringLiteralLike(expr) || expr.kind === K.NullKeyword || freshOwner(compiler, expr, pure, item => literal(item) || pure(item)) ||
+			return constant(expr) && !scalar(expr) || freshOwner(compiler, expr, pure, item => constant(item) || pure(item)) ||
 				parameter(expr) && copies(checker.getTypeAtLocation(expr), type) || constructs(expr);
 		}
 		// Another instance is created at the same point as by the constructor.
@@ -284,7 +288,7 @@ export function constructorPlans(compiler, classes, classUses, kindOf, scalar, v
 			if (!ts.isNewExpression(expr) || !ts.isIdentifier(expr.expression)) return false;
 			const decl = compiler.resolveSymbol(expr.expression)?.valueDeclaration;
 			if (!decl || !ts.isClassDeclaration(decl) || !ts.isSourceFile(decl.parent) || !classes.records.get(decl)?.plain ||
-				!(expr.arguments ?? []).every(arg => literal(arg) || pure(arg) || parameter(arg)) ||
+				!(expr.arguments ?? []).every(arg => constant(arg) || pure(arg) || parameter(arg)) ||
 				(classUses.get(decl) ?? []).some(use => ts.isAssignmentTarget(use))) return false;
 			// A class that creates itself again would never end here.
 			if (pending.has(decl)) return false;
@@ -301,7 +305,7 @@ export function constructorPlans(compiler, classes, classUses, kindOf, scalar, v
 			if (member.modifiers?.some(ts.isDecorator) || ts.isConstructorDeclaration(member) && member !== ctor) return;
 			if (!ts.isPropertyDeclaration(member) || has(member, K.StaticKeyword)) continue;
 			if (has(member, K.AccessorKeyword) || has(member, K.DeclareKeyword) || has(member, K.AbstractKeyword) ||
-				member.initializer && !literal(member.initializer) && !freshOwner(compiler, member.initializer) && !constructs(member.initializer) ||
+				member.initializer && !constant(member.initializer) && !freshOwner(compiler, member.initializer) && !constructs(member.initializer) ||
 				!add(member.name, member.initializer)) return;
 			if (member.initializer) order.push(fields.length - 1);
 		}
@@ -317,11 +321,11 @@ export function constructorPlans(compiler, classes, classUses, kindOf, scalar, v
 				const declaration = checker.getSymbolAtLocation(store.left.name)?.valueDeclaration;
 				if (!declaration || !ts.isPropertyDeclaration(declaration) || declaration.parent !== node ||
 					has(declaration, K.AccessorKeyword) || !compiler.unusedClassMembers.has(declaration) ||
-					!parameter(store.right) && !literal(store.right)) return;
+					!parameter(store.right) && !constant(store.right)) return;
 				continue;
 			}
 			// The first value of a field that the body replaces has no reader.
-			if (field.assigned || field.expression && !literal(field.expression) || !accepts(field, store.right)) return;
+			if (field.assigned || field.expression && !constant(field.expression) || !accepts(field, store.right)) return;
 			if (field.expression) order.splice(order.indexOf(index), 1);
 			field.assigned = true;
 			field.expression = store.right;
