@@ -1603,12 +1603,24 @@ in one case, printed a wrong number.
 - Startup of a program with many classes keeps the variables that its classes only pass on.
   If they do not fit, these classes call each other through the object. In a chain of classes
   with four counters each, 56 compile and 62 need too many registers, as before direct calls.
+- `lib.read(n)` after `import * as lib` can use the object of the function. This form also calls
+  a `let` with a function, the result of another call and a function with a spread argument.
+  All these calls were refused.
+- `this.n` of a parameter property (`constructor(private n: i32)`) is a field and no captured
+  variable. Methods that read one are called directly.
+- The code of a component, and of a callback that an array method runs in place, has no slots
+  of its own. A page with many buttons keeps the direct calls of its handlers.
+- The startup of a large program gives up direct calls only if that saves enough registers. The
+  cells of the function objects count too. In a row of 13 classes with 10 variables each, 6 of 12
+  calls now use the object of their method instead of all 12.
+- The entry of a thread cannot use a mutable variable of a module as `lib.count` or through
+  `lib.add(1)`. The imported names `count` and `add` were refused before.
 
-`tests/captured-calls.test.mjs` compares 77 programs in the interpreter and native code. The
-expected values come from Node. In about 800 random programs with classes, objects, blocks,
-defaults and calls back into the function around them, the interpreter printed the same as Node,
-except where an `i32` wraps. The compiler refuses about 45 of them as before, and about 20
-reach the limit of 32 calls.
+`tests/captured-calls.test.mjs` compares 87 programs in the interpreter and native code. The
+expected values come from Node. In about 1,100 random programs with classes, objects, blocks,
+modules, defaults and calls back into the function around them, the interpreter printed the
+same as Node, except where an `i32` wraps. The compiler refuses about 50 of them as before,
+and about 20 reach the limit of 32 calls.
 
 ## Timing coverage and compiler follow-up (2026-12-21 UTC)
 

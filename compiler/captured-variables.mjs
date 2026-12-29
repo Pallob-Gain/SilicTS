@@ -4,7 +4,7 @@ import { compiledNode } from './reachability.mjs';
 import { innerConstructions } from './class-layouts.mjs';
 import { helperKey } from './module-owners.mjs';
 import { MAX_REGISTERS } from './registers.mjs';
-import { CALL_SLOTS, callKey, compileAgain, isSingle, selectorKey, usesOuterThis } from './direct-calls.mjs';
+import { CALL_SLOTS, callKey, compileAgain, hasMarkup, isSingle, selectorKey, usesOuterThis } from './direct-calls.mjs';
 
 const isStatic = node => ts.isClassStaticBlockDeclaration(node) || !!node.modifiers?.some(item => item.kind === ts.SyntaxKind.StaticKeyword);
 const isType = node => ts.isTypeNode(node) || ts.isInterfaceDeclaration(node) || ts.isTypeAliasDeclaration(node) ||
@@ -50,13 +50,9 @@ export class Captures {
 		const { compiler } = this;
 		this.#listed = this.#list(compiler.graph.files.map(file => this.#unit(file)));
 		this.#propagate(this.#listed);
+		this.#closeCrowded();
 		this.#closePassing();
-		for (;;) {
-			// The callees come first. A call that they give up also helps their callers.
-			const crowded = this.#listed.filter(unit => this.#excess(unit) > 0);
-			if (!crowded.length || !crowded.map(unit => this.#fit(unit)).some(Boolean)) break;
-			this.#propagate(this.#listed);
-		}
+		this.#closeCrowded();
 		let isObject = false;
 		for (const { edges } of this.#listed) for (const edge of edges) if (edge.isClosed && edge.isOnlyCalled) {
 			compiler.closedCalls.add(edge.key);
@@ -155,6 +151,7 @@ export class Captures {
 			if (unit.edges.some(other => other.to === edge.to && other.key === edge.key)) return;
 			unit.edges.push(edge); unit.items.push({ edge });
 			edge.to.callers.push(edge);
+			if (edge.isOnlyCalled) (edge.object.calls ??= []).push(edge);
 		};
 		// The code of a planned construction runs here, not in its class.
 		let isPlanned = false;
@@ -229,8 +226,9 @@ export class Captures {
 		const { compiler } = this, { graph, asyncLanguage } = compiler, declared = graph.functionDeclaration(item);
 		const value = asyncLanguage.valueSymbol(item), symbol = value ?? compiler.resolveSymbol(item), declaration = symbol?.valueDeclaration;
 		if (value) read(this.#variable(value, declared.parent));
-		else if (declaration && isVariable(declaration)) read(this.#variableOf(symbol, declaration, at));
-		const { directCalls } = asyncLanguage, constant = directCalls.called(item, symbol);
+		// The field of a parameter property has the same declaration as the parameter.
+		else if (declaration && isVariable(declaration) && !(symbol.flags & ts.SymbolFlags.Property)) read(this.#variableOf(symbol, declaration, at));
+		const { directCalls } = asyncLanguage, constant = declaration?.name !== item && directCalls.called(item, symbol);
 		if (constant) {
 			const isOnlyCalled = directCalls.arrows.get(symbol) === constant;
 			enter(constant, { key: callKey(item, constant), isOnlyCalled, object: this.#variableOf(symbol, declaration, at) });
@@ -351,6 +349,8 @@ export class Captures {
 	// Whether the program keeps this variable in a register or cell. The value
 	// of a constant or a static handle is part of the code.
 	#hasLocal(variable) {
+		// A closed call uses the object of the constant.
+		if (variable.calls?.some(edge => edge.isClosed)) return true;
 		if (variable.hasLocal !== undefined) return variable.hasLocal;
 		const { compiler } = this, { asyncLanguage } = compiler, { symbol, record, declaration } = variable;
 		const isKept = () => {
@@ -364,10 +364,18 @@ export class Captures {
 		return variable.hasLocal = isKept();
 	}
 
+	// The code of a component, or of a callback that an array method runs in
+	// place, belongs to the function around it. Nothing calls it with arguments.
+	#isPart(unit) {
+		const { node } = unit;
+		return unit.isPart ??= ts.isFunctionLike(node) && (!!this.compiler.asyncLanguage.inlineCall(node) ||
+			node.getSourceFile().languageVariant === ts.LanguageVariant.JSX && hasMarkup(node));
+	}
+
 	// How many slots a call of this unit would need above the limit.
 	#excess(unit) {
 		const { node, isInstance, need } = unit;
-		if (ts.isSourceFile(node)) return 0;
+		if (ts.isSourceFile(node) || this.#isPart(unit)) return 0;
 		const count = this.#count(unit), { classes } = this.compiler;
 		const token = owner => {
 			const record = classes.record(owner);
@@ -380,6 +388,15 @@ export class Captures {
 		const isMember = ts.isMethodDeclaration(node) || ts.isAccessor(node), owner = ts.findAncestor(node.parent, ts.isClassLike);
 		const hasReceiver = isMember || parameters < node.parameters.length || usesOuterThis(node);
 		return Number(hasReceiver) + (owner && !(isMember && node.parent !== owner) ? token(owner) : 0) - free;
+	}
+
+	// The callees come first. A call that they give up also helps their callers.
+	#closeCrowded() {
+		for (;;) {
+			const crowded = this.#listed.filter(unit => this.#excess(unit) > 0);
+			if (!crowded.length || !crowded.map(unit => this.#fit(unit)).some(Boolean)) return;
+			this.#propagate(this.#listed);
+		}
 	}
 
 	// Closes calls until this unit has room, first the ones with the most
@@ -411,19 +428,13 @@ export class Captures {
 	// A function without registers for all variables of its classes and callees
 	// does not pass the ones that they only need for a call of another function.
 	#closePassing() {
-		const names = [...this.compiler.closedHelpers ?? []].filter(key => key.startsWith('passes ')).map(key => key.slice(7));
-		// Every variable of the module has its cell from the start, and one
-		// class or function gets its variables side by side.
-		const variables = new Set();
-		let widest = 0;
-		for (const child of this.#children('startup')) {
-			widest = Math.max(widest, this.#count(child));
-			for (const variable of child.need) if (this.#hasLocal(variable)) variables.add(variable);
-		}
-		if (variables.size + widest > MAX_REGISTERS - 16) names.push('startup');
-		for (const name of new Set(names)) {
-			const children = this.#children(name), reached = new Map();
-			for (const child of children) for (const { edges } of this.#list([child])) for (const edge of edges) {
+		const names = new Set([...this.compiler.closedHelpers ?? []].filter(key => key.startsWith('passes ')).map(key => key.slice(7)));
+		// A startup that is clearly too large needs no failed compilation first.
+		const isEarly = !names.has('startup') && this.#size('startup') > MAX_REGISTERS;
+		if (isEarly) names.add('startup');
+		for (const name of names) {
+			const size = this.#size(name), reached = new Map();
+			for (const child of this.#children(name)) for (const { edges } of this.#list([child])) for (const edge of edges) {
 				if (!edge.key || edge.isClosed) continue;
 				if (!reached.has(edge)) reached.set(edge, new Set());
 				reached.get(edge).add(child);
@@ -436,14 +447,38 @@ export class Captures {
 					edge.isClosed = false;
 			}
 			this.#propagate(this.#listed);
+			// The objects of the called functions can need more than the calls.
+			// An early choice is only a guess, so it has to make enough room.
+			if (this.#size(name) <= (isEarly && name === 'startup' ? MAX_REGISTERS - 16 : size)) continue;
+			for (const edge of reached.keys()) edge.isClosed = false;
+			this.#propagate(this.#listed);
 		}
+	}
+
+	// The registers that this function needs at least. All variables that its
+	// classes and callees take have a cell, and one of them gets its variables
+	// side by side.
+	#size(name) {
+		const variables = new Set();
+		let widest = 0;
+		for (const child of this.#children(name)) {
+			widest = Math.max(widest, this.#count(child));
+			for (const variable of child.need) if (this.#hasLocal(variable)) variables.add(variable);
+		}
+		return variables.size + widest;
 	}
 
 	// What the function with this name creates or calls.
 	#children(name) {
-		const owners = name === 'startup' ? this.#listed.filter(({ node }) => ts.isSourceFile(node))
-			: this.#listed.filter(({ node }) => ts.isFunctionLike(node) && helperKey(node) === name);
-		return new Set(owners.flatMap(({ edges }) => edges.filter(edge => !edge.key).map(({ to }) => to)));
+		const owners = new Set(name === 'startup' ? this.#listed.filter(({ node }) => ts.isSourceFile(node))
+			: this.#listed.filter(({ node }) => ts.isFunctionLike(node) && helperKey(node) === name));
+		const children = new Set();
+		for (const { edges } of owners) for (const { key, to } of edges) if (!key) (this.#isPart(to) ? owners : children).add(to);
+		// A constant function without direct calls gets its object from here.
+		const nodes = new Set([...owners].map(({ node }) => node));
+		for (const { edges } of this.#listed) for (const { isClosed, isOnlyCalled, object, to } of edges)
+			if (isClosed && isOnlyCalled && nodes.has(ts.findAncestor(object.declaration, node => ts.isFunctionLike(node) || ts.isSourceFile(node)))) children.add(to);
+		return children;
 	}
 
 	// The order of the source keeps the slots of a function stable.

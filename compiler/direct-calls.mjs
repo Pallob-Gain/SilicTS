@@ -35,7 +35,8 @@ export function usesOuterThis(node) {
 	return !!ts.forEachChild(node, child => (!ts.isFunctionLike(child) || ts.isArrowFunction(child)) && !ts.isClassLike(child) && usesOuterThis(child));
 }
 
-const hasMarkup = node => ts.isJsxElement(node) || ts.isJsxSelfClosingElement(node) || ts.isJsxFragment(node) || !!ts.forEachChild(node, hasMarkup);
+/** Whether this code draws widgets. Such a function is a component, which the compiler expands. */
+export const hasMarkup = node => ts.isJsxElement(node) || ts.isJsxSelfClosingElement(node) || ts.isJsxFragment(node) || !!ts.forEachChild(node, hasMarkup);
 
 /**
  * Finds the calls of known functions. Such a call passes the captured variables
@@ -87,7 +88,7 @@ export class DirectCalls {
 			if (!candidate || candidate.declaration.name === id || isImported(parent) || ts.isTypeQueryNode(parent)) continue;
 			if (this.#isTable(parent)) continue;
 			const callee = member ?? id, call = callee.parent;
-			if ((!member || declared || this.#isModule(member.expression)) && ts.isCallExpression(call) && call.expression === callee &&
+			if ((!member || declared || this.isModule(member.expression)) && ts.isCallExpression(call) && call.expression === callee &&
 				this.#fits(call, candidate.fn) && this.#isReady(id, candidate) && !compiler.closedCalls?.has(callKey(call, candidate.fn))) candidate.calls.push(call);
 			else candidate.isShared = true;
 		}
@@ -110,7 +111,7 @@ export class DirectCalls {
 	arrow(node) {
 		if (!this.arrows.size && !this.shared.size) return;
 		if (ts.isPropertyAccessExpression(node)) {
-			if (node.questionDotToken || !this.#isModule(node.expression)) return;
+			if (node.questionDotToken || !this.isModule(node.expression)) return;
 			node = node.name;
 		}
 		if (!ts.isIdentifier(node)) return;
@@ -147,7 +148,8 @@ export class DirectCalls {
 			this.#isPlain(fn) && !usesOuterThis(fn) && !this.compiler.numericAdapters?.nodes.has(fn) && !this.#isDrawn(node);
 	}
 
-	#isModule(node) {
+	/** Whether this name stands for a whole module, as in import * as lib. */
+	isModule(node) {
 		return ts.isIdentifier(node) && !!this.compiler.resolveSymbol(node)?.declarations?.some(ts.isSourceFile);
 	}
 

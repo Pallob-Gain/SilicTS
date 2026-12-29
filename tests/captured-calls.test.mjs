@@ -5,9 +5,11 @@ import { spawnSync } from 'node:child_process';
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { compileSourceArtifact } from '../compiler/index.mjs';
+import { OP } from '../compiler/opcodes.mjs';
 import { buildAot, findClang } from '../tools/aot.mjs';
 import { decodeOutput } from '../tools/protocol.mjs';
 import { compareAll } from './compare-programs.mjs';
+import { instructionOffset } from './package-sections.mjs';
 
 // All expected values come from Node.
 
@@ -572,8 +574,156 @@ test('programs with many calls without room keep their values', t => compareAll(
 	['functions', pairs(4), '32'],
 ]));
 
-// The numbers of the text widgets after each click, in the interpreter and in native code.
-test('a click runs the defaults of the functions that it calls', async t => {
+// The calls that need the object of the function. The definition of a class is one of them.
+function objectCalls(source, options) {
+	const { binary, sourceMap } = compileSourceArtifact(source, options);
+	return sourceMap.functions.reduce((sum, { id }) => {
+		const first = instructionOffset(binary, id);
+		return sum + list(binary.readUInt32LE(first - 4), pc => binary[first + pc * 8]).filter(op => op === OP.INVOKE || op === OP.INVOKE_METHOD).length;
+	}, 0);
+}
+
+const adds = (names, value = 'k') => names.map(name => `${name} += ${value};`).join(' ');
+const wide = list(20, i => 'v' + i), other = list(15, i => 'w' + i);
+const counters = [wide, other].map(names => `let ${names.map(name => name + ' = 0').join(', ')};`).join('\n');
+
+// A function of another module can lose its direct calls as well.
+test('a call through the name of a module can use the object of the function', t => compareAll(t, [
+	['a function that is also a value', { main: `
+import * as api from './dev.js';
+import { M, l } from './dev.js';
+class K { z: i32 = 1; go(m: M, k: i32): i32 { return api.p(k) + m.big(k) + this.z; } }
+const m = new M();
+console.log(new K().go(m, 1), new K().go(m, 2), l[0](1));`, dev: `
+${counters}
+export const p = (k: i32): i32 => { ${adds(wide)} return v0; };
+export const l = [p];
+export class M { n: i32 = 0; big(k: i32): i32 { ${adds(other)} return w0 + this.n; } }` }, '3 7 4'],
+	['functions that are only called', { main: `
+import * as api from './dev.js';
+const a = (k: i32): i32 => api.p(k) + 1;
+const b = (k: i32): i32 => api.q(k) + 1;
+const both = (k: i32): i32 => a(k) + b(k);
+class K { z: i32 = 1; go(k: i32): i32 { return this.a(k) + this.b(k); } a(k: i32): i32 { return api.p(k) + this.z; } b(k: i32): i32 { return api.q(k) + this.z; } }
+const c = new K();
+console.log(both(1), both(2), c.go(1), c.go(2));`, dev: `
+${counters}
+export const p = (k: i32): i32 => { ${adds(wide)} return v0; };
+export const q = (k: i32): i32 => { ${adds(other)} return w0; };` }, '4 8 10 14'],
+	['other function values', { main: `
+import * as api from './dev.js';
+const rest: i32[] = [1, 2, 3];
+const read = (): i32 => api.now(1) + api.made(2);
+console.log(read(), api.now(1), api.sum(...rest), api.late(4), api.late(4, 5));
+api.swap();
+console.log(read(), api.now(2));`, dev: `
+let v = 0;
+const make = (n: i32): ((k: i32) => i32) => (k: i32): i32 => { n += k; return n; };
+export const made = make(10);
+export let now = (k: i32): i32 => { v += k; return v; };
+export const swap = (): void => { now = (k: i32): i32 => v * 100 + k; };
+export const sum = (...x: i32[]): i32 => { v++; let s = 0; for (const n of x) s += n; return s + v; };
+export const late = (k: i32, n?: i32): i32 => { v += k + (n ?? 0); return v; };` }, '13 2 9 7 16', '1615 1602'],
+]));
+
+// this.n has the declaration of the parameter, but it is a field.
+const properties = [
+	['a method', `
+let count = 0;
+class M { constructor(private n: i32) {} add(k: i32): i32 { count++; return this.n += k; } }
+const m = new M(1);
+const feed = (k: i32): i32 => m.add(k) + m.add(1);
+let s = 0;
+for (let i = 0; i < 100; i++) s = (s + feed(i)) & 1023;
+console.log(s, count);`, '460 200'],
+	['a pattern', `
+let count = 0;
+class M { constructor(readonly n: i32, protected q: i32) {} add(k: i32): i32 { const { n: x, q } = this; count++; this.q += k; return x + q; } }
+const m = new M(1, 2);
+const feed = (k: i32): i32 => m.add(k) + m.add(1);
+let s = 0;
+for (let i = 0; i < 100; i++) s = (s + feed(i)) & 1023;
+console.log(s, count);`, '930 200'],
+	['a getter', `
+let reads = 0;
+class M { constructor(public n: i32) {} get next(): i32 { reads++; return this.n + 1; } }
+const m = new M(1);
+const feed = (k: i32): i32 => { m.n = k; return m.next; };
+let s = 0;
+for (let i = 0; i < 100; i++) s = (s + feed(i)) & 1023;
+console.log(s, reads);`, '954 100'],
+	['an object that calls another one', `
+let writes = 0;
+class Store { constructor(public total: i32, readonly step: i32) {} put(k: i32): void { writes += this.step; this.total = (this.total + k) & 1023; } }
+class Page { constructor(private store: Store) {} fill(n: i32): i32 { for (let i = 0; i < n; i++) this.store.put(i); return this.store.total; } }
+console.log(new Page(new Store(5, 1)).fill(200), writes);`, '449 200'],
+	['functions of an object', `
+class P { constructor(public id: i32) {} }
+const ops = { get: (p: P): i32 => p.id + 1, set: (p: P, k: i32): void => { p.id = k; } };
+const run = (p: P, n: i32): i32 => { let s = 0; for (let i = 0; i < n; i++) { ops.set(p, i); s += ops.get(p); } return s; };
+console.log(run(new P(3), 100));`, '5050'],
+	['an async method', `
+let done = 0;
+class Reader { constructor(private at: i32) {} async read(k: i32): Promise<i32> { done++; return this.at += k; } }
+async function copy(f: Reader, n: i32): Promise<i32> { let s = 0; for (let i = 0; i < n; i++) s += await f.read(i & 3); return s & 1023; }
+console.log(await copy(new Reader(1), 100), done);`, '382 100'],
+	['a parameter with the same name', `
+let count = 0;
+class M { f: () => i32; constructor(private n: i32) { this.f = () => { count++; return n++; }; } add(k: i32): i32 { count++; return this.n += k; } }
+const m = new M(5);
+const feed = (k: i32): i32 => m.add(k) + m.f();
+console.log(feed(1), feed(2), count);`, '11 14 4'],
+];
+test('a method that reads a parameter property is called directly', async t => {
+	for (const [name, source] of properties.slice(0, -1))
+		assert.equal(objectCalls(source, { fileName: 'app.ts' }), source.match(/^class /gm).length, name);
+	await compareAll(t, properties);
+});
+
+// Each function has counters of its own. The code around all calls runs in place.
+const helpers = count => list(count, i => `let n${i} = ${i}, a${i} = 0, b${i} = 1;
+const add${i} = (k: i32): i32 => { n${i} += k; a${i} += n${i} & 3; b${i}++; return n${i} + a${i} + b${i}; };`).join('\n');
+const page = (count, call, source = '') => `import { View, Text, Button, render, state } from '@silicts/ui';
+import { createDisplay } from '@silicts/display';
+${source}
+const display = createDisplay({ driver: 'virtual', width: 320, height: 240 });
+const s = state(0);
+function Row(props: { step: i32 }) {
+	return <View>${list(count >> 1, i => `<Button onClick={() => { s.value = ${call(i)}(props.step); }}>b</Button>`).join('\n')}</View>;
+}
+function App() {
+	return <View><Text>{s.value}</Text><Row step={2} />
+${list(count - (count >> 1), i => `<Button onClick={() => { s.value = ${call(i + (count >> 1))}(2); }}>b</Button>`).join('\n')}</View>;
+}
+render(App, { display });`;
+
+test('a component and a callback that runs in place have room for all calls', async t => {
+	const each = `${helpers(14)}
+const values: i32[] = []; for (let i = 0; i < 9; i++) values.push(i);
+let sum = 0;
+values.forEach(k => { sum = (${list(14, i => `add${i}(k)`).join(' + ')} + sum) & 1023; });
+console.log(sum);`;
+	assert.equal(objectCalls(each, { fileName: 'app.ts' }), 0);
+	assert.equal(objectCalls(page(14, i => 'add' + i, helpers(14)), { fileName: 'app.tsx' }), 0);
+	assert.equal(objectCalls(page(50, i => 'add' + i, helpers(50)), { fileName: 'app.tsx' }), 0);
+	await compareAll(t, [['a callback', each, '102']]);
+});
+
+test('a call gives up its direct form only for a function that has no room', () => {
+	// Two or three classes in a row fit 32 slots. The startup has room for all variables.
+	const classes = chain(13, 10);
+	assert.ok(objectCalls(classes, { fileName: 'app.ts' }) <= 13 + 6);
+	// One cell of a function object for each call needs more registers than the variables of the handlers.
+	assert.equal(objectCalls(page(80, i => 'add' + i, helpers(80)), { fileName: 'app.tsx' }), 0);
+	// Nothing would become smaller here. Each class has a definition and a construction.
+	const methods = list(60, i => `let n${i} = ${i}, a${i} = 0, b${i} = 1;
+class C${i} { add(k: i32): i32 { n${i} += k; a${i} += n${i} & 3; b${i}++; return n${i} + a${i} + b${i}; } }
+const c${i} = new C${i}();`).join('\n');
+	assert.equal(objectCalls(page(60, i => `c${i}.add`, methods), { fileName: 'app.tsx' }), 2 * 60);
+});
+
+// Runs an app in the interpreter and in native code. Returns the numbers of its texts after the clicks.
+async function click(t, source, files, order) {
 	let clang;
 	try { clang = findClang(); } catch (error) {
 		if (process.env.UVM_REQUIRE_LLVM === '1') throw error;
@@ -583,7 +733,21 @@ test('a click runs the defaults of the functions that it calls', async t => {
 	const dir = await mkdtemp(resolve('out', 'captured-calls-'));
 	t.after(() => rm(dir, { recursive: true, force: true }));
 	const input = join(dir, 'app.uvm'), output = join(dir, process.platform === 'win32' ? 'app.exe' : 'app.native');
-	await writeFile(input, compileSourceArtifact(`import { View, Text, Button, render, state } from '@silicts/ui';
+	await writeFile(input, compileSourceArtifact(source, { fileName: 'app.tsx', files }).binary);
+	const app = await buildAot({ input, output, clang }, { quiet: true, build: process.env.UVM_TEST_AOT_NO_BUILD !== '1' });
+	const run = (command, args, buttons) => {
+		const { stdout, stderr } = spawnSync(command, args, { encoding: 'latin1', windowsHide: true, timeout: 20000, input: buttons.map(id => `click ${id}\n`).join('') + 'quit\n' });
+		const frames = decodeOutput(stdout);
+		assert.equal(frames.find(frame => frame.failure), undefined, stderr);
+		return frames.filter(frame => frame.widgets).map(frame => frame.widgets);
+	};
+	const { runtime } = app, buttons = run(runtime, [input], [])[0].filter(({ kind }) => kind === 'Button').map(({ id }) => id);
+	return [[runtime, [input]], [output, []]].map(([command, args]) => run(command, args, order(buttons))
+		.map(widgets => widgets.map(({ text }) => text).filter(text => /^\d+$/.test(text)).join(' ')));
+}
+
+test('a click runs the defaults of the functions that it calls', async t => {
+	const results = await click(t, `import { View, Text, Button, render, state } from '@silicts/ui';
 import { createDisplay } from '@silicts/display';
 const display = createDisplay({ driver: 'virtual', width: 320, height: 240 });
 let total = 1, count = 0;
@@ -605,18 +769,13 @@ function App() {
 		<Text>{fourth.value}</Text><Button onClick={() => { fourth.value = declared(); }}>d</Button>
 	</View>;
 }
-render(App, { display });`, { fileName: 'app.tsx' }).binary);
-	const app = await buildAot({ input, output, clang }, { quiet: true, build: process.env.UVM_TEST_AOT_NO_BUILD !== '1' });
-	const run = (command, args, buttons) => {
-		const { stdout, stderr } = spawnSync(command, args, { encoding: 'latin1', windowsHide: true, timeout: 20000, input: buttons.map(id => `click ${id}\n`).join('') + 'quit\n' });
-		const frames = decodeOutput(stdout);
-		assert.equal(frames.find(frame => frame.failure), undefined, stderr);
-		return frames.at(-1).widgets;
-	};
-	const { runtime } = app, buttons = run(runtime, [input], []).filter(({ kind }) => kind === 'Button').map(({ id }) => id);
-	assert.equal(buttons.length, 4);
-	for (const [command, args] of [[runtime, [input]], [output, []]]) {
-		const texts = run(command, args, [...buttons, buttons[2]]).map(({ text }) => text).filter(text => /^\d+$/.test(text));
-		assert.deepEqual(texts, ['2', '13', '20', '7']);
-	}
+render(App, { display });`, {}, buttons => [...buttons, buttons[2]]);
+	for (const texts of results ?? []) assert.equal(texts.at(-1), '2 13 20 7');
+});
+
+test('a click calls functions of another module', async t => {
+	const source = page(11, i => 'store.add' + i, "import * as store from './store';");
+	const files = { 'store.ts': helpers(11).replaceAll('const add', 'export const add') };
+	const results = await click(t, source, files, buttons => buttons);
+	for (const texts of results ?? []) assert.equal(texts.slice(-11).join(' '), '6 8 6 8 10 12 10 12 14 16 14');
 });

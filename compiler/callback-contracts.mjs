@@ -51,6 +51,13 @@ export class CallbackContracts {
 		const scalarFlags = ts.TypeFlags.BooleanLike | ts.TypeFlags.StringLike | ts.TypeFlags.Null | ts.TypeFlags.Undefined;
 		// The code of a function includes the defaults of its parameters.
 		const enter = fn => { fn.parameters.forEach(visit); visit(fn.body); };
+		// The name after a dot is a field, but lib.count is a variable of that module.
+		const isVariable = node => {
+			const { parent } = node;
+			if (!ts.isPropertyAccessExpression(parent) || parent.name !== node) return true;
+			const declaration = compiler.asyncLanguage.directCalls.isModule(parent.expression) && compiler.resolveSymbol(node)?.valueDeclaration;
+			return !!declaration && ts.isVariableDeclaration(declaration);
+		};
 		const visit = node => {
 			if (ts.isTypeNode(node)) return;
 			// Static function namespaces lower to direct calls, without reading or
@@ -72,7 +79,7 @@ export class CallbackContracts {
 				}
 				if (!localReceiver) compiler.fail(node, 'An isolated thread cannot capture this; capture an explicit shared handle instead');
 			}
-			if (ts.isIdentifier(node) && !(ts.isPropertyAccessExpression(node.parent) && node.parent.name === node)) {
+			if (ts.isIdentifier(node) && isVariable(node)) {
 				const symbol = compiler.resolveSymbol(node), declaration = symbol?.valueDeclaration;
 				if (declaration && ![...visited].some(scope => contains(scope, declaration)) && !declaration.getSourceFile().isDeclarationFile) {
 					if (ts.isFunctionDeclaration(declaration)) {

@@ -381,6 +381,10 @@ export class AsyncLanguage {
 				const delay = args[1] ? fn.expression(args[1]) : fn.loadConstant(0, node), result = fn.register(node);
 				fn.emit(OP.SET_TIMER, result, callback, delay | (name === 'setInterval' ? 1 << 16 : 0)); return result;
 			}
+		}
+		// The function of a variable, also of another module, as in lib.read(1).
+		const isMember = ts.isPropertyAccessExpression(expression) && this.directCalls.isModule(expression.expression) && !this.compiler.graph.functionDeclaration(expression);
+		if (ts.isIdentifier(expression) || isMember) {
 			const local = fn.local(expression);
 			if (local?.directArrow) return callLocalArrow(fn, node, local.directArrow);
 			if (local && this.isCallable(this.compiler.checker.getTypeAtLocation(expression))) {

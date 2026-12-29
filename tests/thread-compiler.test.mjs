@@ -41,6 +41,18 @@ test('thread entry rejects ordinary mutable captures including indirect helpers'
 	]) assert.throws(() => compile(`import {Thread} from '@silicts/thread';${body}`), /ordinary mutable variables and objects are not shared/);
 });
 
+test('a variable of a module has the same rule by its name and as a member of the module', () => {
+	const files = { 'lib.ts': `import {Shared} from '@silicts/thread';
+		let count=0;export const add=(n:i32):i32=>{count+=n;return count;};export const twice=(n:i32):i32=>n*2;export const list=[add];
+		export let step=(n:i32):i32=>n+1;export const swap=():void=>{step=(n:i32):i32=>n+2;};
+		export let value:i32=3;export const up=():void=>{value++;};export const limit=4;export const state={v:1};export const total=new Shared<i32>(0);` };
+	const spawn = body => compileSource(`import {Thread} from '@silicts/thread';import * as lib from './lib';import {add,step,value,state} from './lib';
+		lib.up();lib.swap();lib.list[0](1);console.log(await Thread.spawn(()=>${body}).join());`, { fileName: 'main.ts', files });
+	for (const body of ['add(1)', 'lib.add(1)', 'step(1)', 'lib.step(1)', 'value', 'lib.value', 'state.v', 'lib.state.v'])
+		assert.throws(() => spawn(body), /ordinary mutable variables and objects are not shared/, body);
+	for (const body of ['lib.twice(2)', 'lib.limit', 'lib.total.read()']) assert.doesNotThrow(() => spawn(body), body);
+});
+
 test('thread helpers can use ordinary locals and immutable scalar snapshots', () => {
 	assert.doesNotThrow(() => compile(`import {Thread} from '@silicts/thread';const limit=3;
 		function compute(){let sum=0;for(let i=0;i<limit;i++)sum+=i;return sum;}
