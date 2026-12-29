@@ -53,12 +53,13 @@ decision and all absolute limits remain unchanged.
 ### Measured status on dev_claude (2026-12-23)
 
 The [final session](changes.md#final-es3c28p-session-2026-12-23) compares the
-finished tree with `a4177d444` on the ES3C28P. All stages are implemented. Over
+finished tree with `a4177d444` on the ES3C28P. The fixed image is still parsed at start,
+although NG10 asks for generated statics. A check of all promised parts is in progress. Over
 64 cases the tree takes 0.420 of the control's time and 0.092 of `4908aadab`. It
 takes 1.68 times the C reference, 1.01 with the workload weights. No case is
 slower. 44 of the 60 fixed limits are met, 32 before, and 45 since the
 [session of 2026-12-29](changes.md#corrections-of-the-combined-version-2026-12-29).
-Gate rule 12 applies to the others.
+Under gate rule 12 only `Array.map` of the other 15 stays open.
 
 | Stage | Implemented | Fixed limits met |
 | --- | --- | ---: |
@@ -2352,15 +2353,15 @@ Adopted on 2026-12-14: the user's rule, with the acceptance points of the extern
 9. **Priority:** execution speed, then RAM, then flash. Record responsiveness and audio underruns first; minimum free internal RAM, peak PSRAM and per-thread stack headroom second; flash, including external assets, third. Report unmeasured items explicitly.
 10. **Default-cache timing** is reported but not gated. Layout alone moves closure, method, class-field, for-of, json and class-allocation by up to about ±60% on the 16 KB cache. Even on I32 builds, about ±5-10% layout noise remains on json, for-of, method and class-allocation, so re-run once if a case moves within that band.
 11. **Counter build** (optional, profiling only), for a code change whose timing is ambiguous.
-12. **Absolute limits (user decision, 2026-12-22).** The goal remains the speed of C or C++. A missed absolute cycle limit does not block a stage if the case is faster than the control or near its limit. Report every missed limit with its cause. Rules 2 and 4 on regressions are unchanged.
    - It uses [design/board-evidence/hotspot.c](design/board-evidence/hotspot.c) and `worktree-instrumentation.diff`.
    - It records instructions/op, allocations/op, I-stall % and calls/op.
    - Judge its counts like the timing: overall, with any large increase in a frequently executed operation explained.
-12. **RAM**, after every stage:
+12. **Acceptance against C++ (user decisions, 2026-12-22 and 2026-12-29).** A case is good enough if it takes at most twice the time of the C++ port with `int` counters, or less than 0.25 µs per operation. This replaces the absolute cycle limits, which stay as a report. As a recommendation beside that rule, a case that repeats its cost for each element of a loop stays on the list with low priority. Rules 2 and 4 on regressions are unchanged: nothing may get slower than before.
+13. **RAM**, after every stage:
    - internal heap at boot (from the `heap_init` lines);
    - Music free internal RAM after Wi-Fi and the minimum during playback, from a `--test-mode` Music build (`click 16` plays); offline runs record the playback minimum of muted Music;
    - the owner stack's lowest free value at full depth.
-13. **PSRAM regime** (not yet measured). Run the bench once with the network overlay and once with the threading overlay, because frames and strings above 256 B land in PSRAM in network builds.
+14. **PSRAM regime** (not yet measured). Run the bench once with the network overlay and once with the threading overlay, because frames and strings above 256 B land in PSRAM in network builds.
 
 ### The phase-1 baseline (board, measured)
 
