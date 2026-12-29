@@ -40,8 +40,14 @@ fn loops(f: &Function, edges: &[Vec<usize>]) -> Vec<Loop> {
                 })
         })
         .map(|(head, back)| {
+            // An error edge without a handler has no definitions to ask for.
             let written = (head..=back)
-                .flat_map(|pc| [0, 1].map(|edge| definitions(f, pc, edge)))
+                .flat_map(|pc| {
+                    let edges = successors(f, pc).into_iter().enumerate();
+                    edges
+                        .filter(|(_, next)| next.is_some())
+                        .map(move |(edge, _)| definitions(f, pc, edge))
+                })
                 .fold(EMPTY, union);
             Loop { head, back, written }
         })
@@ -269,5 +275,7 @@ mod tests {
         assert_eq!(looped(op(0, 6, 0, 0)), [(2, 1 << 1)]);
         // Each pass fills the register again.
         assert_eq!(looped(op(3, 1, 0, 0)), [(6, 1 << 1)]);
+        // An operation that can throw, without a handler.
+        assert_eq!(looped(op(33, 6, 0, 0)), [(2, 1 << 1)]);
     }
 }
