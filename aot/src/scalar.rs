@@ -4625,11 +4625,6 @@ pub(super) fn emit(
     for pc in insertion_runs.keys() {
         writeln!(out, "  %filled_{pc} = alloca i1\n  store i1 false, ptr %filled_{pc}").unwrap();
     }
-    let polls = if single {
-        polls::Polls::plan(function, analysis, mixed_reads, &byte_loops, &dense_lookups)
-    } else {
-        polls::Polls::default()
-    };
     let stack_pairs = stack_pair::Pairs::plan(function, analysis, &sites, single && !mixed_reads);
     stack_pairs.entry(out);
     let cursor_steps = cursor::plan(function, analysis, &sites, single && !mixed_reads);
@@ -4639,7 +4634,9 @@ pub(super) fn emit(
         || public_windows.any() || constructors.has_runs();
     let views = if single && !mixed_reads {
         views::Views::plan(program, function, analysis, views::Context {
-            taken: &|pc| field_loops.at(pc).is_some() || constructors.forwards(pc),
+            // The accesses that follow rely on the view that each site opens.
+            taken: &|pc| field_loops.at(pc).is_some() || constructors.forwards(pc) || byte_loops.opens_field(pc)
+                || staged.load(pc).is_some(),
             restored: &restored,
             fused,
             layout: native_layout.filter(|_| dispatch == crate::Dispatch::FastOnly),
@@ -4656,11 +4653,16 @@ pub(super) fn emit(
     {
         Some(layout) => borrows::Borrows::plan(&borrows::Context {
             program, function, analysis, staged: &staged, windows: &byte_loops, views: &views, layout,
-            texts: direct_strings,
+            texts: direct_strings, ids: &native_id,
         }),
         None => borrows::Borrows::default(),
     };
     borrows.entry(out);
+    let polls = if single {
+        polls::Polls::plan(function, analysis, mixed_reads, &byte_loops, &dense_lookups, &borrows)
+    } else {
+        polls::Polls::default()
+    };
     // UNBOX of a borrowed value, and whether the result also goes to the frame.
     let checked_loans: BTreeMap<usize, bool> = function.blocks.iter().filter_map(|block| {
         let Operation::Value { opcode: 70, a, b, .. } = block.operation else { return None };
@@ -5599,6 +5601,7 @@ pub(super) fn emit(
                     flush(out, &analysis.kinds, &value.into_iter().collect::<Vec<_>>(), pc);
                 }
                 if opcode == 55 && b == 218 && native_id(a) {
+                    borrows.class(out, pc, (a, c & 0xffff), &next);
                     // Zero is reserved for a trap. The comparison consumes the
                     // returned integer directly, including the full u32 range.
                     writeln!(out, "  %class_key_{pc} = call i32 @uvm_aot_class_id(ptr %ctx, i32 {})
@@ -7553,7 +7556,7 @@ mod tests {
         let mut analysis = Analysis::plain(&f);
         analysis.resumes.push(14);
         let hints = |f: &Function| {
-            let polls = polls::Polls::plan(f, &analysis, false, &seq::Loops::default(), &lookup::Dense::default());
+            let polls = polls::Polls::plan(f, &analysis, false, &seq::Loops::default(), &lookup::Dense::default(), &borrows::Borrows::default());
             (0..f.blocks.len()).filter(|&pc| polls.hint(pc) != 0).collect::<Vec<_>>()
         };
         // 6 has both fresh and allocating predecessors. 10 and 12 must

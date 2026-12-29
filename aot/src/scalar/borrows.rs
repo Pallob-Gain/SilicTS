@@ -104,6 +104,8 @@ pub(super) struct Context<'a> {
     pub layout: Layout10,
     /// The native text operations are linked.
     pub texts: bool,
+    /// Registers that hold a class ID for native comparisons only.
+    pub ids: &'a dyn Fn(usize) -> bool,
 }
 
 /// The loans in the tracked registers before one instruction.
@@ -164,6 +166,7 @@ impl Plan<'_> {
             // The copy gets a reference of its own from the list.
             V { opcode: 3, a, b, c: 0 } if a != b && !analysis.kinds[a].native() && !staged.follows(pc) => Some(b),
             V { opcode: 70, a, b, .. } if a != b => Some(b),
+            V { opcode: 55, a, b: 218, c } if c >> 16 == 1 && (self.context.ids)(a) => Some(c & 0xffff),
             operation if analysis.native_strings => match strings::read(function, operation)? {
                 strings::Read::Kind { input, .. } | strings::Read::Truthy { input, .. } => Some(input),
                 _ => None,
@@ -308,6 +311,7 @@ pub(super) fn objects(function: &Function) -> BTreeSet<usize> {
         Operation::Value { opcode: 73 | 81 | 83, b, .. } => Some(b),
         Operation::Value { opcode: 74 | 82, a, .. } => Some(a),
         Operation::Value { opcode: 84, b, c, .. } if c != 0 => Some(b),
+        Operation::Value { opcode: 55, b: 218, c, .. } => Some(c & 0xffff),
         _ => None,
     }).collect()
 }
@@ -575,6 +579,30 @@ copy_loan_{pc}:
   call void @uvm_aot_hold(ptr %ctx, i32 {to}, ptr %copy_from_{pc})
   br label %{next}
 copy_frame_{pc}:").unwrap();
+    }
+
+    /// The class of a borrowed record at `pc`, for `to`. Another value
+    /// continues in the checked form, which reports the trap.
+    pub(super) fn class(&self, out: &mut String, pc: usize, (to, from): (usize, usize), next: &str) {
+        if !self.lends(pc, from) { return; }
+        self.class_or(out, pc, (to, from), &format!("class_frame_{pc}"), next);
+        writeln!(out, "class_frame_{pc}:").unwrap();
+        self.settle(out, pc);
+    }
+
+    /// Like `class`, but any other value continues at `miss`.
+    pub(super) fn class_or(&self, out: &mut String, pc: usize, (to, from): (usize, usize), miss: &str, next: &str) {
+        writeln!(out, "  %class_from_{pc} = load ptr, ptr %borrowed_{from}
+  %class_owned_{pc} = icmp eq ptr %class_from_{pc}, null
+  br i1 %class_owned_{pc}, label %{miss}, label %class_loan_{pc}
+class_loan_{pc}:
+  %class_lent_{pc} = call i32 @uvm_aot_slot_class(ptr %class_from_{pc})
+  %class_known_{pc} = icmp ne i32 %class_lent_{pc}, 0
+  br i1 %class_known_{pc}, label %class_take_{pc}, label %{miss}, !prof !3
+class_take_{pc}:
+  store i32 %class_lent_{pc}, ptr %r{to}
+  store i1 false, ptr %dirty_{to}
+  br label %{next}").unwrap();
     }
 
     /// The read of a borrowed element at `pc`, without a call in the ordinary

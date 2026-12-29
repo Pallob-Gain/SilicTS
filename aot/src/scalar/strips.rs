@@ -186,6 +186,8 @@ enum Work {
     View,
     /// A test of the tag of a borrowed element.
     Test,
+    /// The class of a borrowed element.
+    Class,
     /// The number in a borrowed element.
     Unbox,
     /// A store of null or undefined in a slot that never owns anything.
@@ -645,6 +647,7 @@ impl Strip {
         if ctx.views.text(start) { return None; }
         if ctx.views.receiver(start).is_some() { return Some(Work::View); }
         if ctx.checked_loans.contains_key(&start) { return Some(Work::Unbox); }
+        if matches!(ctx.operation(start), V { opcode: 55, b: 218, .. }) && ctx.borrows.tests(start) { return Some(Work::Class); }
         if self.empty(ctx, start).is_some() { return Some(Work::Empty); }
         if self.test(ctx, start).is_some() { return Some(Work::Test); }
         if let Some(flag) = ctx.windows.cached(start) {
@@ -1103,6 +1106,12 @@ impl Strip {
                     unboxed::emit(&mut body, ctx.function, ctx.analysis, start, b, a, *ctx.checked_loans.get(&start)?,
                         ctx.layout?, &next, ctx.borrows);
                     writeln!(body, "  br label %{miss}\n{next}:").unwrap();
+                    exits.push((miss, member.trip[0].as_ref(), self.cost - member.left, start));
+                }
+                Work::Class => {
+                    let Operation::Value { a, c, .. } = ctx.operation(start) else { return None };
+                    ctx.borrows.class_or(&mut body, start, (a, c & 0xffff), &miss, &next);
+                    writeln!(body, "{next}:").unwrap();
                     exits.push((miss, member.trip[0].as_ref(), self.cost - member.left, start));
                 }
                 Work::Empty => {

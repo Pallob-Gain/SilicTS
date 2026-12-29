@@ -2018,6 +2018,9 @@ stored it in the register.
   the list. A `FIELD_GET` of a text does the same, because the references of a record now
   follow its scalar words at a fixed distance (`RECORD_VIEW_ROOTS`).
 - `m[x][y]`, where each step reads another row, opens the window on the row in the outer list.
+- The class test in front of `shape.area()` reads the element in place as well.
+- Searches and other text operations, `join`, `slice` and `concat` no longer close a window on
+  a list. They only read their operands.
 - The first read of a list still uses `uvm_aot_seq_get_open`. So do a frozen list, a hole, a
   Buffer, a generator and a function with more than 256 registers.
 - A loop that replaces a record and makes a call was refused ("verified exception edge"). The

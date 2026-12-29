@@ -16,10 +16,10 @@ async function model(source) {
 	return logs;
 }
 
-/** The native text of each named function. Calls stay calls. */
-async function run(t, source, inspect) {
-	const { sourceMap } = compileSourceArtifact(source, { fileName: 'fixture.ts', expandCalls: false });
-	await compareTyped(t, { source, expandCalls: false }, await model(source), ir => {
+/** The native text of each named function. Calls stay calls, except where a test needs copied methods. */
+async function run(t, source, inspect, expandCalls = false) {
+	const { sourceMap } = compileSourceArtifact(source, { fileName: 'fixture.ts', expandCalls });
+	await compareTyped(t, { source, expandCalls }, await model(source), ir => {
 		const texts = nativeFunctions(ir);
 		inspect(name => texts.get(sourceMap.functions.find(f => f.name === name).id) ?? assert.fail(name));
 	});
@@ -162,3 +162,25 @@ console.log(views(m), views(m), lost(bytes(3)), short(make(3, 2)));
 `, text => {
 	for (const name of ['turned', 'column', 'add', 'views']) assert.match(text(name), /call void @uvm_aot_slot_open\(ptr %ctx, ptr %borrow_place_/, name);
 }));
+
+test('methods and fields of a borrowed object', { timeout: 600000 }, t => run(t, `
+abstract class Shape { constructor(readonly id: i32) {} abstract area(): i32; get twice(): i32 { return this.area() * 2; } }
+class Square extends Shape { constructor(id: i32, readonly side: i32) { super(id); } area(): i32 { return this.side * this.side; } }
+class Rect extends Shape { constructor(id: i32, readonly w: i32, readonly h: i32) { super(id); } area(): i32 { return this.w * this.h; } }
+class Dot extends Shape { area(): i32 { return 1; } }
+class Meter { readonly seen = new Int32Array(8); count = 0; name = 'meter'; constructor(readonly step: i32) {} add(n: i32): void { this.seen[n & 7] += n; this.count += this.step; } }
+const shapes: Shape[] = [], meters: Meter[] = [new Meter(1), new Meter(2), new Meter(3)], some: (Shape | null)[] = [];
+for (let i = 0; i < 16; i++) { shapes.push(i % 3 === 0 ? new Square(i, i + 1) : i % 3 === 1 ? new Rect(i, i, 2) : new Dot(i)); some.push(i % 4 ? shapes[i] : null); }
+function areas(l: Shape[], count: i32): i32 { let s = 0; for (let i = 0; i < count; i++) s += l[i & 15].area(); return s; }
+function ids(l: Shape[]): i32 { let s = 0; for (const p of l) s += p.area() * p.id + p.twice; return s; }
+function present(l: (Shape | null)[]): i32 { let s = 0; for (const p of l) s += p ? p.area() : 1000; return s; }
+function squares(l: Shape[]): i32 { let s = 0; for (const p of l) if (p instanceof Square) s += p.side; else if (p instanceof Rect) s += p.w * 100; return s; }
+function seen(l: Meter[], n: i32): i32 { let s = 0; for (let i = 0; i < n; i++) for (const m of l) { m.add(i); s += m.seen[i * 3 & 7] + m.count + m.name.length; } return s; }
+function replace(l: Shape[]): string { let s = ''; for (let i = 0; i < l.length; i++) { const p = l[i]; s += p.area() + ','; l[i] = new Dot(p.id); s += p.area() + l[i].area() + ';'; } return s; }
+console.log(areas(shapes, 40), ids(shapes), present(some), squares(shapes), seen(meters, 20), replace(shapes), areas(shapes, 40));
+`, text => {
+	for (const name of ['areas', 'ids', 'present', 'squares']) {
+		assert.equal(borrows(text(name)), 1, name);
+		assert.match(text(name), /@uvm_aot_slot_class\(/, name);
+	}
+}, true));

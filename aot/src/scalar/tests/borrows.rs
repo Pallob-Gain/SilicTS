@@ -106,6 +106,49 @@ fn an_operation_that_can_change_a_list_ends_the_loan() {
 }
 
 #[test]
+fn a_search_or_a_class_test_keeps_the_loan() {
+    // Both only read their operands: lastIndexOf in another list and the class of a value.
+    for selector in [225, 218] {
+        let c = if selector == 218 { 1 << 16 | 4 } else { 2 << 16 | 4 };
+        let text = body(&changed(list(), 13, op(55, 16, selector, c)));
+        assert!(text.contains("borrow_slot_10:") && !group(&text, 13).contains(CLOSED), "{selector}");
+    }
+    // A reversed list has other elements.
+    let text = body(&changed(list(), 13, op(55, 16, 15, 1 << 16 | 4)));
+    assert!(group(&text, 13).contains(CLOSED), "{}", group(&text, 13));
+}
+
+/// for (...) if (classOf(list[i]) === 7) total += i;
+fn classes() -> Program {
+    let mut p = list();
+    let f = &mut p.functions[0];
+    f.blocks[11].operation = op(55, 17, 218, 1 << 16 | ELEMENT);
+    f.blocks[12].operation = op(0, 13, 2, 0);
+    f.blocks[13].operation = op(9, 12, 17, 13);
+    f.blocks[14].operation = Operation::Branch { register: 12, when_false: 16 };
+    f.blocks[15].operation = i32_op(1, 5, 5, 6);
+    f.blocks[16].operation = i32_op(1, 6, 6, 5);
+    f.verified_tags[17] = Some(1);
+    f.verified_tags[13] = Some(1);
+    p.constants.push(Constant::Number(7.0));
+    p
+}
+
+#[test]
+fn a_class_test_reads_the_element_in_its_list() {
+    let text = body(&classes());
+    let test = group(&text, 11);
+    let (own, hold, checked) = (test.find("@uvm_aot_slot_class("), test.find("@uvm_aot_hold("), test.find("@uvm_aot_class_id("));
+    assert!(own.is_some() && own < hold && hold < checked, "{test}");
+    // The strip has the first form only.
+    let strip = text.split("\nstrip_start_4:").nth(1).unwrap().split("\nstrip_done_4:").next().unwrap();
+    assert!(strip.contains("@uvm_aot_slot_class(") && !strip.contains("@uvm_aot_class_id("), "{strip}");
+    // A result in the frame needs the ordinary operation.
+    let text = body(&changed(classes(), 15, op(3, 16, 17, 0)));
+    assert!(!text.contains("@uvm_aot_slot_class("), "{text}");
+}
+
+#[test]
 fn a_change_of_the_register_of_the_list_ends_the_loan() {
     let later = || changed(list(), INSIDE, op(68, 12, ELEMENT, 1 << 5));
     for change in [op(3, LIST, 1, 0), op(3, 16, LIST, MOVE_OWNED)] {

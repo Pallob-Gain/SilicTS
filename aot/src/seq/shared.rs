@@ -847,12 +847,14 @@ impl<'a> Owners<'a> {
 /// Neither resizes nor replaces any list, directly or through a call. A Map,
 /// a Set, a cell and a record store references to lists, never their elements,
 /// and releasing a value runs no application code. Neither does an operator,
-/// a conversion to text or a property read, whatever the types of its operands.
+/// a conversion to text, a search or a property read, whatever the types of
+/// its operands. A text operation reads texts, and a copy is a new list.
 pub(in crate::scalar) fn keeps_lists(p: &Program, operation: Operation) -> bool {
     use Operation::Value as V;
     call(p, operation).lists || matches!(operation,
         V { opcode: 0..=13 | 17 | 37..=39 | 48 | 49 | 60 | 67..=70 | 72..=74 | 81 | 83 | 85 | 86, .. } | V { opcode: 84, c: 0, .. }
-        | V { opcode: 55, b: 1 | 3 | 5 | 32..=44 | 160..=173 | 175..=177 | 214..=217, .. }
+        | V { opcode: 55, b: 1 | 3..=5 | 10 | 12..=14 | 16 | 32..=44 | 64..=79 | 160..=173 | 175..=177 | 214..=218
+            | 225 | 236 | 237, .. }
         | V { opcode: 54, b: 3 | 4 | 27 | 37 | 47..=55 | 57..=77, .. }
         | Operation::Branch { .. } | Operation::Jump { .. } | Operation::Poll
         | Operation::ProvenUnwrap | Operation::KnownTagTest { .. } | Operation::Return { .. })
@@ -1069,6 +1071,11 @@ impl Windows {
     pub(super) fn records(&self) -> BTreeMap<usize, usize> {
         self.elements.iter().filter(|(_, element)| element.opened.is_none())
             .map(|(&pc, element)| (pc, element.destination)).collect()
+    }
+
+    /// The field read at `pc` opens a window on the view that it stores.
+    pub(super) fn opens_field(&self, pc: usize) -> bool {
+        self.elements.get(&pc).is_some_and(|element| element.opened.is_some() && matches!(element.place, Place::Field(_)))
     }
 
     /// The element reads whose value native code can borrow from the list.

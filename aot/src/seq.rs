@@ -1854,6 +1854,9 @@ impl Loops {
     pub(super) fn read_element(&self, out: &mut String, pc: usize, layout: Option<usize>, after: &str) -> bool {
         self.shared.read_element(out, pc, layout, after)
     }
+    pub(super) fn opens_field(&self, pc: usize) -> bool {
+        self.shared.opens_field(pc)
+    }
     pub(super) fn loans(&self) -> BTreeMap<usize, Loan> {
         self.shared.loans()
     }

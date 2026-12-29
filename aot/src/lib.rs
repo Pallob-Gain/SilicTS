@@ -66,7 +66,7 @@ pub fn helper_effects(name: &str) -> Option<(PositionEffect, StorageEffect)> {
             "machine_length_scalar", "seq_get_open", "field_get_open", "value_window", "hold", "slot_open", "seq_push_bits", "lane_list_window", "list_table", "machine_view_window",
             "primitive_scalar", "unbox_scalar", "alloc_scalar", "place_scalar", "place_record", "try_emplace_scalar", "try_emplace_run", "scalar_field_slot", "try_scalar_field", "record_view", "slot_view",
             "return_scalar_counted", "field_get_scalar", "dense_window", "json_parse_typed_scalar", "json_literal", "json_record",
-            "property_set", "map_set_i32", "set_add_i32", "private_i32_run", "cursor_numbers", "cursor_row", "table_rows", "cursor_window", "class_id", "dataview_get", "view_read", "sequence_read",
+            "property_set", "map_set_i32", "set_add_i32", "private_i32_run", "cursor_numbers", "cursor_row", "table_rows", "cursor_window", "class_id", "slot_class", "dataview_get", "view_read", "sequence_read",
         ].into_iter().map(str::to_owned).collect::<BTreeSet<_>>();
         names.extend((0..=u8::MAX).filter_map(operation_name).map(str::to_owned));
         for selector in 0..=255 {
@@ -1338,7 +1338,7 @@ fn emit_llvm_reporting(
         let attr = if name == "panic" { " cold" } else { "" };
         writeln!(out, "declare i32 @uvm_aot_{name}(ptr, i32, i32, i32){attr}").unwrap();
         if name == "class_tag" {
-            out.push_str("declare i32 @uvm_aot_class_id(ptr, i32)\n");
+            out.push_str("declare i32 @uvm_aot_class_id(ptr, i32)\ndeclare i32 @uvm_aot_slot_class(ptr)\n");
         }
         if matches!(name, "map_get" | "map_has" | "set_has") {
             writeln!(out, "declare i32 @uvm_aot_{name}_number(ptr, i32, i32, double, i32, ptr)").unwrap();
@@ -2397,6 +2397,7 @@ fn emit_registration_impl(
         }
         if name == "class_tag" {
             out.push_str("const _: unsafe extern \"C\" fn(*mut Context, u32) -> u32 = uvm_runtime::aot::uvm_aot_class_id;\n");
+            out.push_str("const _: unsafe extern \"C\" fn(*const u8) -> u32 = uvm_runtime::aot::uvm_aot_slot_class;\n");
         }
         if matches!(name, "map_get" | "map_has" | "set_has") {
             writeln!(out, "const _: unsafe extern \"C\" fn(*mut Context, u32, u32, f64, u32, *mut u64) -> i32 = uvm_runtime::aot::uvm_aot_{name}_number;").unwrap();

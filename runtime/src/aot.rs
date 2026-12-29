@@ -1646,6 +1646,17 @@ pub unsafe extern "C" fn uvm_aot_slot_open(ctx: *mut Context, element: *const u8
     out.write(machine(ctx).slot_open(&*element.cast::<Option<super::Value>>(), want));
 }
 
+/// The class ID of an element of a value window, or zero for a value without
+/// one. `uvm_aot_class_id` then reports the trap.
+///
+/// # Safety
+/// `element` must be a slot of a window that no operation has closed.
+#[cfg(not(all(target_os = "espidf", feature = "fixed-no-class-id")))]
+#[no_mangle]
+pub unsafe extern "C" fn uvm_aot_slot_class(element: *const u8) -> u32 {
+    (*element.cast::<Option<super::Value>>()).as_ref().and_then(|value| super::values::class_id(value).ok()).unwrap_or(0)
+}
+
 /// Give a register its own reference to an element of a value window. The old
 /// value of the register is dropped. This cannot fail, because text has no
 /// place in a borrowed element.
