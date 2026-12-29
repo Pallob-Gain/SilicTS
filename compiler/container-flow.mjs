@@ -53,7 +53,8 @@ const literalName = name => ts.isIdentifier(name) || ts.isPrivateIdentifier(name
  * `stored`: a Map or a Set can hold the value.
  * `late`: a read can find undefined although no type says so.
  * `isMixed`: a function, a class or a collection of its own is among the
- * values. No other list of producers names one.
+ * values. No other list of producers names one. `hasOthers` leaves out the
+ * functions, which a test of the type tells from an object.
  */
 class Site {
 	find() {
@@ -114,6 +115,7 @@ function join(first, second) {
 		a.stored ||= b.stored;
 		a.late ||= b.late;
 		a.isMixed ||= b.isMixed;
+		a.hasOthers ||= b.hasOthers;
 		for (const name of lists) if (b[name]) a[name] = a[name] ? a[name].concat(b[name]) : b[name];
 		for (const [key, child] of b.children ?? []) {
 			const own = (a.children ??= new Map()).get(key);
@@ -166,9 +168,10 @@ export function containerFlow(compiler) {
 		roots.add(site);
 		return site;
 	}
-	function mixed() {
+	function mixed(isFunction = false) {
 		const site = fresh();
 		site.isMixed = true;
+		site.hasOthers = !isFunction;
 		return site;
 	}
 	function opened() {
@@ -181,7 +184,7 @@ export function containerFlow(compiler) {
 
 	function functionSite(decl) {
 		let site = functions.get(decl);
-		if (!site) functions.set(decl, site = mixed());
+		if (!site) functions.set(decl, site = mixed(true));
 		return site;
 	}
 	const implementation = symbol => symbol.declarations.find(d => ts.isFunctionLike(d) && d.body);

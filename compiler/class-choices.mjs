@@ -153,6 +153,8 @@ export function dispatchChoice(fn, node, tag, targets, receiver, args, threshold
 	// Captured variables come first, so then each branch has its own window.
 	const needsThis = targets.some(t => t.receivesThis), isShared = !targets.some(target => prefixOf(target).length);
 	const base = isShared ? fn.argumentWindow(needsThis ? [receiver, ...values] : values, node) : 0;
+	// Each window would keep its last arguments. Release them like those of an expanded body.
+	if (!isShared && targets.some(target => target !== targets[0])) fn.expanded = true;
 	return dispatchBranches(fn, node, tag, targets, thresholds, (target, result) => {
 	if (fn.loops.length && target.constantResult !== undefined && !args.length) {
 		// Replacing a call with one CONST never grows the branch.

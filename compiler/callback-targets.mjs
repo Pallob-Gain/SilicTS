@@ -233,6 +233,8 @@ function addTarget(compiler, fn, instruction, target, arity, readers, { next, pl
 	if (captures || own > method || passed < count - captures - own) {
 		base = fn.registers;
 		fn.registers += count;
+		// Each of these windows would keep its last arguments. Release them like those of an expanded body.
+		fn.expanded = true;
 		for (let i = 0; i < captures; i++) emit(OP.CLOSURE_CAPTURE, base + i, callee, (i << 16 | target.id) >>> 0);
 		for (let i = 0; i < count - captures; i++) {
 			const index = i - own;

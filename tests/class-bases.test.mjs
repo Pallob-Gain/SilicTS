@@ -6,8 +6,10 @@ import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import test from 'node:test';
 import { compileSource } from '../compiler/index.mjs';
+import { OP } from '../compiler/opcodes.mjs';
 import { decodeOutput } from '../tools/protocol.mjs';
 import { compareAll } from './compare-programs.mjs';
+import { functionCode } from './helpers/function-code.mjs';
 import { compareTyped } from './typed-executors.mjs';
 
 const runtime = resolve(process.env.CARGO_TARGET_DIR ?? 'target', 'debug', process.platform === 'win32' ? 'uvm-runtime.exe' : 'uvm-runtime');
@@ -240,15 +242,18 @@ test('the calls stay direct behind a constant and beside other classes', { timeo
 }, ['25 35 10 49 44 16'], ir => assert.equal(generalCalls(ir), 2)));
 
 // Nothing joins the two lists of the first program, so an element of bars is a Bar there.
-for (const [title, joins, general] of [['keeps direct calls', '', 0], ['can hold any shape behind a joined type', 'const rows = [bars, all]; rows[0].push(new Square());', 1]])
-	test(`a list of a class beside a list of its base ${title}`, { timeout: 600000 }, t => compareTyped(t, {
-		source: `let steps: i32 = 0;
+// With the joined type of the second program, it can be a Square too, and the call tests both classes.
+for (const [title, joins, classes] of [['keeps direct calls', '', 1], ['can hold any shape behind a joined type', 'const rows = [bars, all]; rows[0].push(new Square());', 2]])
+	test(`a list of a class beside a list of its base ${title}`, { timeout: 600000 }, t => {
+		const source = `let steps: i32 = 0;
 			class Shape { w: i32 = 2; area(k: i32): i32 { steps++; return k; } }
 			class Square extends Shape { override area(k: i32): i32 { steps += 2; return this.w * this.w + k; } }
 			class Bar extends Shape { h: i32 = 5; override area(k: i32): i32 { steps += 3; return this.w * this.h + k; } }
 			function last<T extends Shape>(list: T[]): T { return list[list.length - 1]; }
 			function total(bars: Bar[], n: i32): i32 { let s: i32 = 0; for (let i = 0; i < n; i++) for (const b of bars) s += b.area(i); return s; }
 			const all: Shape[] = [new Square(), new Bar()], bars: Bar[] = [new Bar(), new Bar()];
-			console.log(total(bars, 3), last(all).w, last(bars).h, steps); ${joins} console.log(total(bars, 1), steps);`,
-		expandCalls: false,
-	}, general ? ['66 2 5 18', '24 26'] : ['66 2 5 18', '20 24'], ir => assert.equal(generalCalls(ir), general)));
+			console.log(total(bars, 3), last(all).w, last(bars).h, steps); ${joins} console.log(total(bars, 1), steps);`;
+		const total = functionCode(source, { expandCalls: false }).find(({ name }) => name.startsWith('total'));
+		assert.equal(total.code.filter(([op]) => op === OP.CALL).length, classes);
+		return compareTyped(t, { source, expandCalls: false }, ['66 2 5 18', classes > 1 ? '24 26' : '20 24'], ir => assert.equal(generalCalls(ir), 0));
+	});

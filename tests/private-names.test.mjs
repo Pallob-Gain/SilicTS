@@ -162,13 +162,13 @@ test('a private member of another object stops the program at its access', async
 		['a static method of a derived class', `class A { static #sq(x: i32): i32 { return x * x; } static run(x: i32): i32 { return this.#sq(x); } }
 class B extends A {}
 console.log(A.run(3)); console.log(B.run(3));`, ['9'], [1, 86]],
-		['an accessor that runs before the fields', `class A { #kind: string = 'a'; constructor() { console.log(this.#kind, this.#read()); } #read(): i32 { return this.v; } get v(): i32 { return 1; } }
+		['an accessor that runs before the fields', `class A { #kind: string = 'a'; constructor() { console.log(this.#kind, this.#read()); } #read(): i32 { return [this][0]!.v; } get v(): i32 { return 1; } }
 class B extends A { #n: i32 = 5; override get v(): i32 { return this.#n; } }
 console.log(new A().v); console.log(new B().v);`, ['a 1', '1'], [2, 65]],
 		['a private method of an object in a list', `class A { t: i32; constructor() { this.t = 0; this.t = [this][0]!.go(); } go(): i32 { return 1; } }
 class B extends A { #s: i32 = 7; #q(): i32 { this.#s = 3; return 4; } override go(): i32 { return this.#q(); } get s(): i32 { return this.#s; } }
 console.log(new A().t); const b = new B(); console.log(b.t, b.s);`, ['1'], [2, 99]],
-		['a private field behind two overridden members', `class A { t: i32 = 0; constructor() { this.t = this.p; } get p(): i32 { return 2; } }
+		['a private field behind two overridden members', `class A { t: i32 = 0; constructor() { this.t = [this][0]!.p; } get p(): i32 { return 2; } }
 class M extends A { override get p(): i32 { return this.q(); } q(): i32 { return 1; } }
 class B extends M { #s: i32 = 9; override q(): i32 { return this.#s; } }
 console.log(new M().t); console.log(new B().t);`, ['1'], [3, 61]],
@@ -185,17 +185,20 @@ console.log(new M().t); console.log(new B().t);`, ['1'], [3, 61]],
 test('a private member keeps its brand if a base constructor can use it before it exists', () => {
 	const program = (base, derived = 'override get p(): i32 { return this.#s; }') => `class A { t: i32 = 0; get p(): i32 { return 2; } go(): i32 { return 1; } ${base} }
 		class B extends A { #s: i32 = 9; own(): i32 { return this.#s; } ${derived} } const b = new B(); console.log(b.t, b.p, b.own());`;
-	const early = [
+	// The compiler refuses a constructor that surely reaches the field.
+	const refused = [
 		'constructor() { this.t = this.p; }',
 		"constructor() { this.t = this['p']; }",
+		'f: () => i32; constructor() { this.f = () => this.p; this.t = this.f(); }',
+		'constructor() { this.t = this.first; } get first(): i32 { return this.p; }',
+	];
+	const early = [
 		'constructor() { this.t = [this][0]!.p; }',
 		'constructor() { const r = { me: this }; this.t = r.me.p; }',
 		'constructor() { this.t = new Map([[1, this]]).get(1)!.p; }',
 		'constructor(k: boolean = true) { this.t = (k ? this : new A(false)).p; }',
 		'constructor() { const x: A = [this][0]!; if (x instanceof B) this.t = x.own(); }',
 		'constructor() { this.#start(); } #start(): void { const l = [this]; this.t = l[0]!.p; }',
-		'f: () => i32; constructor() { this.f = () => this.p; this.t = this.f(); }',
-		'constructor() { this.t = this.first; } get first(): i32 { return this.p; }',
 	];
 	const late = [
 		'constructor() { this.t = 5; this.t += this.t; }',
@@ -204,6 +207,7 @@ test('a private member keeps its brand if a base constructor can use it before i
 		'f: () => i32; constructor() { this.f = () => this.p; }',
 		'run(): i32 { const l = [this]; return l[0]!.p; }',
 	];
+	for (const base of refused) assert.throws(() => count(program(base)), /A constructor may not use p, because the class B overrides it and reads #s, which has no value yet/, base);
 	for (const base of early) assert.ok(count(program(base)).brands > 0, base);
 	for (const base of late) assert.equal(count(program(base)).brands, 0, base);
 	// This accessor of the derived class uses no private member.

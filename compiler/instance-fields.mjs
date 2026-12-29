@@ -52,8 +52,12 @@ export function instanceFields(compiler, sites, state) {
 		return decl && ts.isClassLike(decl) ? decl : undefined;
 	}
 
+	/** Whether TypeScript never shows a function as an instance of the class. A function has these members only. */
+	const excludesFunctions = decl => checker.getPropertiesOfType(checker.getTypeAtLocation(decl)).some(({ name }) =>
+		!['apply', 'bind', 'call', 'length', 'name', 'prototype', 'toString'].includes(name));
+
 	function prove(site) {
-		if (!site.instances || site.open || site.isMixed || site.records || site.literals || site.results || site.typed) return;
+		if (!site.instances || site.open || site.hasOthers || site.records || site.literals || site.results || site.typed) return;
 		const plans = new Map(), shapes = new Map();
 		for (const node of site.instances) {
 			if (plans.has(node)) continue;
@@ -86,6 +90,7 @@ export function instanceFields(compiler, sites, state) {
 			// Without a proof the type still tells which classes the source
 			// expects here. A direct field checks its layout in any case.
 			const expected = limit ?? (access.flags & ts.NodeFlags.JavaScriptFile ? undefined : classOf(access.expression));
+			if (site.isMixed && !(expected && excludesFunctions(expected))) return;
 			const kinds = new Set(), slots = new Set();
 			let narrowed = false;
 			for (const [own, shape] of receivers) {

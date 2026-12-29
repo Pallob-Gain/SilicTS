@@ -389,7 +389,8 @@ test('undecorated class construction runs no decorator bookkeeping', () => {
 	`);
 	const loop = count => executed(`const all=[0];for(let i=0;i<${count};i++)all.push(i);console.log(all.length);`);
 	const perConstruction = (point(10) - point(0) - (loop(10) - loop(0))) / 10;
-	assert.ok(perConstruction > 0 && perConstruction <= 100, `new Point executed ${perConstruction} instructions`);
+	// A list of integers needs one more instruction for each of them than a list of records.
+	assert.ok(perConstruction >= 0 && perConstruction <= 100, `new Point executed ${perConstruction} instructions`);
 });
 // Box<T> leads to Box<U>, Box<Box<T>> and Box<T[]>, so the types have no end.
 test('a generic class can return itself with another type argument', () => compare(`

@@ -130,7 +130,7 @@ for (const [name, source] of kept) test(`${name} keeps the general call`, () => 
 test('programs that keep a general call', { timeout: 600000 }, t => compareGroup(t, kept));
 
 test('a function without room for these calls keeps the general ones', { timeout: 600000 }, async t => {
-	const names = Array.from({ length: 243 }, (_, i) => 'v' + i), row = 'for (let i: i32 = 0; i < 3; i++) { const y = this.l[i];';
+	const names = Array.from({ length: 244 }, (_, i) => 'v' + i), row = 'for (let i: i32 = 0; i < 3; i++) { const y = this.l[i];';
 	const source = `${pair} class C extends B { override m(k: i32): i32 { return this.b - k; } } class H { l: S[] = [new A(), new B(), new C()]; few(k: i32): i32 { let t: i32 = 0; ${row} t += y.m(k); } return t; }
 		many(k: i32): i32 { ${names.map((v, i) => `let ${v}: i32 = k * ${i} + ${i};`).join(' ')} ${row} ${names.map((v, i) => `${v} += i ^ ${i};`).join(' ')} v0 = y.m(v1) & 0xffff; } return (${names.join(' + ')}) & 0xffff; } } const h = new H(); console.log(h.few(3), h.many(2));`;
 	assert.deepEqual([count(source, OP.INVOKE_METHOD, undefined, 'H_few'), count(source, OP.INVOKE_METHOD, undefined, 'H_many')], [0, 1]);
@@ -138,7 +138,10 @@ test('a function without room for these calls keeps the general ones', { timeout
 });
 
 test('a program without room for these calls keeps the general ones', () => {
-	const program = size => `${pair} class H { l: S[] = [new A(), new B()]; } let t: i32 = 0; for (const x of new H().l) { t += x.m(1); t += x.m(2) * 3; t += x.m(4) * 5; }
+	// Each of these classes makes the direct calls longer, but not the general ones.
+	const more = Array.from({ length: 6 }, (_, i) => 'C' + i);
+	const program = size => `${pair} ${more.map((name, i) => `class ${name} extends B { override m(k: i32): i32 { return this.b * ${i} + k; } }`).join(' ')}
+		class H { l: S[] = [new A(), new B(), ${more.map(name => `new ${name}()`).join(', ')}]; } let t: i32 = 0; for (const x of new H().l) { t += x.m(1); t += x.m(2) * 3; t += x.m(4) * 5; }
 		const texts = [${Array.from({ length: Math.ceil(size / 50000) }, (_, i) => `'${i}${'x'.repeat(Math.min(50000, size - i * 50000))}'`).join(', ')}]; for (const s of texts) t += s.length; console.log(t);`;
 	const length = size => compileSourceArtifact(program(size), { fileName: 'class-sets.ts', expandCalls: false }).binary.length;
 	assert.equal(count(program(60000), OP.INVOKE_METHOD), 0);

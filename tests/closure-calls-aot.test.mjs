@@ -445,7 +445,7 @@ console.log(acts.get('k')?.('w') ?? 'gone', acts.get('m')?.('w') ?? 'gone');`));
 
 // The kept texts leave less and less room: for the result, for the work of
 // the callee, for its arguments and for those of the caller.
-for (const [kept, lines] of [[39, 6], [40, 4], [43, 4], [46, 1], [47, 0], [48, 0], [53, 0], [56, 0]]) {
+for (const [kept, lines] of [[42, 6], [43, 4], [44, 1], [45, 1], [46, 1], [47, 1], [48, 0], [49, 0], [53, 0], [56, 0]]) {
 	test(`text at the storage limit fails at the same instruction with ${kept} kept texts`, async t => {
 		const source = `
 type Use = (a: string, b: string, c: string, d: string) => string;

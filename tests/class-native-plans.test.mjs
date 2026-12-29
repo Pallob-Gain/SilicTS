@@ -782,8 +782,10 @@ test('stable aliases share local field registers and inherited calls use their c
 	for (const fn of ['local', 'plain']) {
 		assert.ok(!body(fn).some(i => [OP.CELL, OP.STRUCT_NEW, OP.FIELD_GET, OP.FIELD_SET].includes(i.op)), fn);
 	}
-	for (const fn of ['replaced', 'captured', 'sameReference'])
+	for (const fn of ['captured', 'sameReference'])
 		assert.ok(body(fn).some(i => i.op === OP.STRUCT_NEW), fn);
+	// Both records of this variable stay in registers.
+	assert.ok(!body('replaced').some(i => i.op === OP.STRUCT_NEW));
 	assert.ok(!body('tick').some(i => i.op === OP.CELL_GET));
 	// The common inherited method also qualifies for a numeric projection.
 	assert.deepEqual(targets('shared'), []);
@@ -947,7 +949,7 @@ test('projected methods keep replacements, getter selection, signed zero and exa
 		function optional() { const p = new Name('ab'); return p.read()?.length; }
 		console.log(optional());
 	`;
-	assert.ok(!inspect(chain).body('optional').some(i => i.op === OP.STRUCT_NEW || i.op === OP.CALL));
+	assert.ok(!inspect(chain, true).body('optional').some(i => i.op === OP.STRUCT_NEW || i.op === OP.CALL));
 	await compareTyped(t, chain, ['2'], () => {});
 	for (const name of ['change', 'signedZero', 'wrap', 'select', 'branches'])
 		assert.ok(!body(name).some(i => [OP.CALL, OP.STRUCT_NEW, OP.INVOKE_METHOD, OP.FIELD_GET].includes(i.op)), name);
@@ -1108,8 +1110,9 @@ test('one selector survives nested calls, aliases, mutable stores and a larger d
 	assert.deepEqual(targets('relayStep').sort(), ['AddOp_extra','ScaleOp_extra','finalStep']);
 	assert.deepEqual(targets('shadowStep').filter(name => name.endsWith('_run')).sort(),
 		['AddOp_run','ScaleOp_run','ScaleOp_run']);
-	assert.ok(body('changedStep').some(i => i.op === OP.INVOKE_METHOD));
-	for (const name of ['enterStep','relayStep','finalStep'])
+	// The types name two classes here, so the call tests both.
+	assert.deepEqual(targets('changedStep').filter(name => name.endsWith('_run')).sort(), ['AddOp_run','ScaleOp_run']);
+	for (const name of ['enterStep','relayStep','finalStep','changedStep'])
 		assert.ok(!body(name).some(i => i.op === OP.INVOKE_METHOD));
 	for (const name of ['enterStep','relayStep']) {
 		const calls = body(name).filter(i => i.op === OP.CALL && i.argc === 3);
@@ -1122,12 +1125,15 @@ test('forwarding cannot invent a selector for captured or escaped parameters', (
 		.replace('return relayStep(item,x)+1', 'return relayStep(item,x)+bias');
 	const escaped = chain + '\nconst indirect=relayStep; console.log(indirect(new ScaleOp(),2));';
 	// A capture prevents an extra selector parameter, but every actual
-	// class is still known. An escaped function has a genuinely open set.
+	// class is still known. A function that is also a value gets no selector,
+	// but every place that can call it is in the program.
 	const closed = inspect(captured);
 	assert.ok(closed.body('relayStep').some(i => i.op === OP.CALL && i.argc === 2));
 	assert.ok(closed.body('finalStep').some(i => i.op === OP.VALUE_OP && i.b === VALUE.CLASS_TAG));
 	assert.deepEqual(closed.targets('finalStep').sort(), ['AddOp_run','OffsetOp_run','ScaleOp_run']);
-	assert.ok(inspect(escaped).body('finalStep').some(i => i.op === OP.INVOKE_METHOD));
+	const open = inspect(escaped);
+	assert.ok(open.body('relayStep').some(i => i.op === OP.CALL && i.argc === 2));
+	assert.deepEqual(open.targets('finalStep').sort(), ['AddOp_run','OffsetOp_run','ScaleOp_run']);
 });
 
 test('mixed layout and closed selector execution agree across interpreter and native resets', { timeout: 300000 }, async t => {
@@ -1399,7 +1405,8 @@ test('a captured inner method takes the captured variable where one class is pos
 	// The call skips the wrapper and passes the captured variable and the number.
 	assert.deepEqual(targets('one'), ['Input_apply']);
 	assert.equal(body('one').find(i => i.op === OP.CALL).argc, 2);
-	assert.deepEqual(targets('both'), ['Input_read']);
+	// The other class overrides the method that the wrapper calls.
+	assert.deepEqual(targets('both').sort(), ['Input_apply', 'Twice_apply']);
 	for (const name of ['one', 'both']) assert.ok(!body(name).some(i => i.op === OP.INVOKE_METHOD));
 	assert.deepEqual(targets('use').filter(n => n.endsWith('_select')).sort(), ['Last_select', 'Selector_select']);
 	await compareTyped(t, source, ['6 5 6', '9', 'false true 2 3'], () => {});

@@ -2,6 +2,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { compileSourceArtifact } from '../compiler/index.mjs';
+import { VALUE } from '../compiler/library.mjs';
 import { OP } from '../compiler/opcodes.mjs';
 import { validateSourceMap } from '../tools/aot-debug.mjs';
 import { compareAll } from './compare-programs.mjs';
@@ -324,14 +325,17 @@ function f(): i32 { let sum: i32 = 0; if (v instanceof D) { sum += v.m(); sum +=
 console.log(f(), f());`, '909 9'],
 ]));
 
-/** The calls of a named function that look for their method while the program runs. */
+/** The searches for a method and the tests of a class in a named function, while the program runs. */
 function searches(source, name) {
 	const { binary, sourceMap } = compileSourceArtifact(source, { fileName: 'app.ts', expandCalls: false });
 	const map = validateSourceMap(sourceMap, binary), { functions } = packageSections(binary), id = map.functions.findIndex(fn => fn.name === name || fn.name.startsWith(name + '_'));
 	let at = functions + 2, found = 0;
 	for (let fn = 0; fn <= id; fn++) {
 		const count = binary.readUInt32LE(at + 4);
-		if (fn === id) for (let pc = 0; pc < count; pc++) found += [OP.INVOKE_METHOD, OP.INVOKE].includes(binary[at + 8 + pc * 8]);
+		if (fn === id) for (let pc = 0; pc < count; pc++) {
+			const op = binary[at + 8 + pc * 8];
+			found += op === OP.INVOKE_METHOD || op === OP.INVOKE || op === OP.VALUE_OP && binary.readUInt16LE(at + 10 + pc * 8) === VALUE.CLASS_TAG;
+		}
 		at += 8 + count * 8;
 	}
 	assert(id >= 0, name);
