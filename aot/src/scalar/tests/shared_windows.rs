@@ -217,12 +217,12 @@ fn an_element_read_opens_the_window_of_the_row_it_stores() {
     let miss = text.split("byte_checked_13:").nth(1).unwrap().split("pc_14:").next().unwrap();
     assert!(miss.contains("%dirty_10") || miss.contains("i64 %index_int_13"), "{miss}");
 
-    // A growing list or another row closes the window, but the next read of an
-    // element opens it again before any access.
+    // A growing list or another row makes the window invalid. The next read of an
+    // element closes and opens it before any access, so nothing else has to.
     for change in [op(84, 14, 0, 1 << 16 | 6), op(3, 16, 17, 0)] {
         let text = body(&changed(rows(), 17, change));
         let group = text.split("\npc_17:").nth(1).unwrap().split("pc_18:").next().unwrap();
-        assert!(group.contains("store i32 0, ptr %byte_len_10"), "{group}");
+        assert!(!group.contains("store i32 0, ptr %byte_len_10"), "{group}");
         assert!(text.contains(&format!("i32 %element_at_8, i32 {lanes}, ptr %element)")), "{text}");
         assert!(text.contains("byte_inside_10") && text.contains("byte_inside_13"), "{text}");
     }
@@ -268,11 +268,12 @@ fn a_field_read_opens_the_window_of_the_view_it_stores() {
     // A read between the copy and the access still needs it.
     let observed = body(&changed(fields(5), 12, op(39, 0, 10, 0)));
     assert!(!observed.split("byte_checked_10:").nth(1).unwrap().split("pc_11:").next().unwrap().contains("@uvm_aot_move"), "{observed}");
-    // Another value in the register has no window.
+    // Another value in the register has no window, so the store behind it is no
+    // access. The read at the start of the next pass closes the window in time.
     for pc in [12, 18] {
         let text = body(&changed(fields(5), pc, op(38, 16, 0, 0)));
         let group = text.split(&format!("\npc_{pc}:")).nth(1).unwrap().split("call i32").next().unwrap();
-        assert!(group.contains("store i32 0, ptr %byte_len_10"), "{group}");
+        assert!(!group.contains("store i32 0, ptr %byte_len_10"), "{group}");
         assert_eq!(text.contains("byte_inside_16"), pc == 18, "{text}");
     }
     // An element kind that the store does not have keeps the window of the read apart.

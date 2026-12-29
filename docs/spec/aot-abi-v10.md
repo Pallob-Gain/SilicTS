@@ -1406,6 +1406,51 @@ it stands at depth 1, or at depth 2 during the turn of its caller. The host
 therefore bounds its depth by its direct callers, like that of an ordinary
 function. A body that a closure or a generator can enter has no bound.
 
+### Direct native calls
+
+A `CALL` between two functions of a fixed program does not go through the
+managed entry of the callee. The emitter gives each function that such a call
+reaches a private body, `uvm_aot_fn_N_body`. Async functions, generators and
+functions with a rest list have none, and a scalar kernel keeps its own form.
+
+The body has these arguments: the context, the position record of the thread
+and one native argument for each parameter with a verified scalar kind. If it
+returns a scalar, or managed results from several registers, one more pointer
+names storage of the caller for the canonical bits or the register number.
+A parameter that a managed operation reads is also stored in the frame.
+`Analysis::arrivals` lists the others, which exist only in a native local.
+
+The caller makes the call in four steps:
+
+1. `uvm_aot_open_call` checks the depth, the frame and the text quota, makes
+   the frame record and stores plain copies of the lent arguments. It fails
+   before any change, exactly where the general call fails.
+2. The caller copies scalar arguments without a native form itself.
+   `uvm_aot_own_arguments` gives the others an owner of their own.
+3. The body runs. Its result word holds the status in the low byte and its
+   deferred charges above it. Status 0 means that the result, if any, is in the
+   storage of the caller. `RETURN_SLOT` (0x40) means that it is still in a
+   register of the callee. Every other status has no charges and continues in
+   the general code after a call.
+4. `uvm_aot_close_call`, or `uvm_aot_close_value` for a managed result, ends
+   the frame. It releases only registers that can own something. The constant
+   lists `@uvm_owned_N` and `@uvm_locals_N` name them; the second one leaves out
+   the parameters, for a caller that kept all owners.
+
+The new frame is not cleared. Registers of a frame can hold numbers of an
+earlier call, so a managed operation reads a register only after a write that
+the verifier has proven. References are cleared, because a release reads them.
+
+The exported function `uvm_aot_fn_N` remains for hosts, workers and every general
+call. [Function values](#calls-of-function-values) can enter the body as well. It reads the arguments from the frame, calls the body and
+hands the result to the runtime. A function that only direct calls reach has no
+such entry in fixed firmware.
+
+A new way to end a body must go through `deliver`, `settle` or `leave` in
+[calls.rs](../../aot/src/scalar/calls.rs), and `countdown.rs` must know its text.
+A native form that reads its arguments from the frame of the caller must publish
+them in `Analysis::late`.
+
 ### Known functions of a callback
 
 `FUNCTION_TEST` and `CLOSURE_CAPTURE` ([package rules](package-v40.md#known-functions-of-a-callback))

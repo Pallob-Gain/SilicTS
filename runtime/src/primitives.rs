@@ -715,7 +715,7 @@ mod tests {
         // text with one digit less is therefore one of two equally close texts.
         let mut halfway = 0;
         for places in 2..=25u32 {
-            for odd in (0..4000u64).map(|i| (i * 0x9e37_79b9_7f4a_7c15 >> (12 + i % 52)) | 1) {
+            for odd in (0..4000u64).map(|i| (i.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> (12 + i % 52)) | 1) {
                 let value = odd as f64 / f64::from(1 << places);
                 let text = format_f64(value);
                 assert_eq!(text.parse::<f64>().unwrap(), value);
