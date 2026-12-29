@@ -3,6 +3,7 @@ import ts from 'typescript';
 import { fitsRecordBody, machineReadKind } from './records.mjs';
 import { constructorFieldKey, privateDataField } from './private-slots.mjs';
 import { runsConstructor } from './crowded-records.mjs';
+import { memberKey } from './private-names.mjs';
 
 const K = ts.SyntaxKind;
 const has = (node, kind) => node.modifiers?.some(modifier => modifier.kind === kind);
@@ -303,6 +304,8 @@ export function constructorPlans(compiler, classes, classUses, kindOf, scalar, v
 		const isBound = child => {
 			if (ts.isTypeNode(child)) return false;
 			if (child.kind === K.ThisKeyword || child.kind === K.SuperKeyword || ts.isMetaProperty(child) || ts.isFunctionLike(child) || ts.isClassLike(child)) return true;
+			// Only code of the class can use a private member that keeps its brand.
+			if (ts.isPrivateIdentifier(child) && !memberKey(child)) return true;
 			if (ts.isIdentifier(child) && (child.text === 'arguments' || ts.isAssignmentTarget(child) && isParameter(child))) return true;
 			return ts.isNewExpression(child) && !constructs(child) || !!ts.forEachChild(child, isBound);
 		};

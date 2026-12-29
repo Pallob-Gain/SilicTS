@@ -75,6 +75,12 @@ test('many constructions do not copy a large constructor', () => {
 
 const seen = `const seen: string[] = []; function note(name: string, v: i32): i32 { seen.push(name); return v; } function text(name: string): string { seen.push(name); return name; }`;
 const programs = {
+	// Such a member keeps its brand, because a static block or field reads it too early.
+	'private static members in the values': `
+		class C { static a: i32 = C.#m(3); static #k: i32 = 2; static #m(v: i32): i32 { return v; } static b: i32 = C.#m(4) + C.#k; n: i32 = C.#m(C.#k); }
+		class D extends C { #own: i32 = 5; static #next(v: D): i32 { return v.#own; } q: i32; constructor(from: D | null) { super(); this.q = from ? D.#next(from) : 1; } }
+		const first = new D(null);
+		for (const o of [first, new D(first)]) { o.n += o.q; console.log(C.a, C.b, o.n, o.q); }`,
 	'effects run in the order of the constructor': `${seen}
 		class A { a: i32 = note('a', 1); b: i32; constructor(public p: i32, q: i32 = note('q', 7)) { this.b = note('b', p + q); } }
 		const list: A[] = [];
