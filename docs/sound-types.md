@@ -369,7 +369,8 @@ rule also holds for `list['length']`, a constant or enumeration key, patterns,
 loop targets, `Object.assign(list, { length: 0 })` and JavaScript modules.
 A key of a type such as `0 | 'length'` can name the length too, so
 `list[key] = 9` needs a test first, for example `key !== 'length'`. With
-`list[key] = 0` or `list[key]--` no test is needed. An `i8`, `u8`, `i16` or
+`list[key] = 0` or `list[key]--` no test is needed, also not for the `0` of an
+`f64[]`. An `i8`, `u8`, `i16` or
 `u16` cannot hold every length, so a list of these numbers accepts only
 `list[key] = 0` without a test. Records, classes and dictionaries can use the
 name `length` freely.
@@ -382,7 +383,8 @@ type holds all numbers, as for an `i64` and a `u64`, test the key first.
 `{ [key]: value = 0.5 }` widens it to an `f64`. An assertion can name
 another one for a list without numbers, as in `texts[key] as string | f64`. A
 typed array needs a test of the key first. A test of the element such as
-`list[key] !== null` ends at a store or call that can change the list.
+`list[key] !== null` ends at a store or call that can change the list. Nothing
+can change a text, so a test of `text[key]` stays valid.
 With [UVM40](spec/package-v40.md), a direct `list[i]` outside the array traps.
 Use `list.at(i)` for an optional result. A write at exactly `list.length`
 appends one element. A write beyond it traps. Fixed-size views cannot append.

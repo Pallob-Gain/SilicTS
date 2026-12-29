@@ -97,6 +97,12 @@ const shrink = [
 		const key = (n: i32): i32 | 'length' => { calls++; return n === 0 ? 'length' : 0; }; lists[next()][key(0)]--; lists[next()][key(1)] -= 1; console.log(calls, lists[1].join());`, '4 2'],
 	['a store in a try block', `function put(list: i32[], key: i32 | 'length'): string { try { list[key] = 0; if (key === 1) throw new Error('one'); return list.join(); } catch (e) { return e.message; } finally { list[key]--; } }
 		const list = [4, 5, 6]; console.log(put(list, 0), put(list, 1), list.join());`, '0,5,6 one -1,-1,6'],
+	['stores into lists of other numbers', `function a(list: f64[], ${key}) { list[key] = 0; return list; } function b(list: f64[], ${key}) { list[key] = list[key] - 1; return list; } function c(list: f64[], ${key}) { [list[key]] = [0]; return list; } function d(list: f64[], ${key}) { ({ v: list[key] } = { v: 0 }); return list; }
+		function e(list: (f64 | null)[], ${key}) { list[key] = 0; return list; } function f(list: (0 | 0.5)[], ${key}) { list[key] = 0; return list; } function g(list: (string | f64)[], ${key}) { list[key] = 0; return list; } function h(list: f64[], ${key}) { const v = list[key] = 0; return [v, ...list]; }
+		class Row { list: f64[] = [1.5, 2]; clear(${key}) { this.list[key] = 0; return this.list; } } function i(list: f64[], ${key}) { list[key] = list[key]; return list; }
+		console.log(a([1.5, 2], 0).join(), a([1.5, 2], 'length').length, b([1.5, 2], 0).join(), b([1.5, 2], 'length').join(), c([1.5, 2], 0).join(), c([1.5, 2], 'length').length, d([1.5, 2], 0).join(), d([1.5, 2], 'length').length);
+		console.log(e([null, 2], 0).join(), e([null, 2], 'length').length, f([0.5, 0.5], 0).join(), f([0.5, 0.5], 'length').length, g(['a', 2], 0).join(), g(['a', 2], 'length').length, h([1.5, 2], 0).join(), h([1.5, 2], 'length').join(), new Row().clear(0).join(), new Row().clear('length').length, i([1.5, 2], 0).join(), i([1.5, 2], 'length').join());`,
+	'0,2 0 0.5,2 1.5 0,2 0 0,2 0', '0,2 0 0,0.5 0 0,2 0 0,0,2 0 0,2 0 1.5,2 1.5,2'],
 	['lists of other numbers', `function less(list: f64[], key: 0 | 'length'): f64 { return --list[key]; } function wide(list: i64[], key: 0 | 'length'): i64 { return list[key] -= 1; }
 		function clear(list: u8[], key: 0 | 'length') { list[key] = 0; } const a: f64[] = [7.5, 2], b: i64[] = [7, 2], c: u8[] = [7, 2];
 		console.log(less(a, 0), less(a, 'length'), a.join()); console.log(wide(b, 0), wide(b, 'length'), b.join()); clear(c, 0); console.log(c.join()); clear(c, 'length'); console.log(c.length);`, '6.5 1 6.5', '6 1 6', '0,2', '0'],
@@ -207,6 +213,14 @@ test("an assertion or an old test cannot hide that list[key] can be the length",
 	refuse("function next(list: (i32 | null)[], key: 0 | 'length'): i32 { if (list[key] !== null) { list[0] = null; return list[key] + 1; } return -1; } next([4], 0);", OUTDATED);
 	refuse("const list = ['a']; const add = () => { list.push('b'); }; function size(key: 0 | 'length'): i32 { if (typeof list[key] === 'number') { add(); return list[key] + 1; } return -1; } size(0);", OUTDATED);
 });
+
+const texts = [
+	['a test of a text', `const log: string[] = []; let calls: i32 = 0; const note = () => { calls++; log.push('x'); }; function a(text: string, ${key}) { if (typeof text[key] === 'number') { log.push('n'); log[0] = 'm'; note(); return text[key] + 1; } note(); return text[key] + '!'; }
+		function b(text: string, ${key}) { if (typeof text[key] === 'string') { log.push('s'); return text[key].toUpperCase(); } return '-'; } function c(text: 'abc' | 'de' | null, ${key}): i32 { if (text !== null && typeof text[key] === 'number') { note(); return text[key] + 1; } return 0; }
+		console.log(a('abc', 0), a('abc', 'length'), b('abc', 0), b('abc', 'length'), c('de', 'length'), c('abc', 0), c(null, 0), log.length, calls);`, 'a! 4 A - 3 0 0 5 3'],
+];
+
+test('a store into a list keeps a test of text[key]', { timeout: 300000 }, t => compareAll(t, texts));
 
 test('a typed array needs a test of such a key', () => refuse("function show(bytes: Uint8Array, key: 0 | 'length') { console.log(bytes[key]); } show(new Uint8Array(2), 0);",
 	/This key can be 'length', and a typed array has no common read for its elements and its length\. Test the key first/));

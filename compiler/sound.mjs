@@ -12,7 +12,7 @@ import { checkNumericBindings } from './numeric-inference.mjs';
 import { fixedMember, mayWriteMethod } from './sound-methods.mjs';
 import { NarrowingCheck, declaredRead } from './narrowing.mjs';
 import { isProjectedCatchBinding } from './exception-types.mjs';
-import { isList, keyTypes } from './length-keys.mjs';
+import { isList, keyTypes, readsLength } from './length-keys.mjs';
 import { presentType } from './optional-types.mjs';
 import { isCreatedField } from './script-numbers.mjs';
 
@@ -855,8 +855,16 @@ class SoundValidator {
 		for (const { node, parameter, items } of uses) if (this.delivered.has(parameter) && items.some(item => this.types.isPromise(item)))
 			this.error(node, SOUND_CODES.assignment, `${parameter.symbol.name} is a Promise here, but the called code awaits a Promise<${parameter.symbol.name}>, and no Promise delivers another Promise. Await the value first`);
 	}
+	// A store through 0 | 'length' takes the type of the elements. TypeScript shows only the i32 of the length for an f64[].
+	mixedElement(node) {
+		node = unparen(node);
+		const type = item => this.checker.getTypeAtLocation(item);
+		return ts.isElementAccessExpression(node) && readsLength(this.checker, type(node.expression), type(node.argumentExpression)) ? this.types.element(this.types.expression(node.expression)) : undefined;
+	}
 	writableType(node) {
 		node=unparen(node);
+		const element = this.mixedElement(node);
+		if (element) return element;
 		node=this.assertedWrites.get(node) ?? node;
 		if(ts.isIdentifier(node)){const symbol=this.types.symbol(node),declaration=symbol?.valueDeclaration;if(declaration){if(declaration.type)return this.types.type(this.checker.getTypeFromTypeNode(declaration.type));const value=this.types.expression(node);if(this.types.containsNative(value))return value;return this.types.type(this.checker.getTypeOfSymbolAtLocation(symbol,declaration));}}
 		if(ts.isPropertyAccessExpression(node)||ts.isElementAccessExpression(node)){const symbol=this.memberSymbol(node),name=symbol?.name;const field=name && this.types.property(this.types.expression(node.expression),name,node);if(field)return field.write ?? field.value;}
@@ -913,7 +921,7 @@ class SoundValidator {
 				this.checkWriteTarget(node.left, this.types.expression(node.right), 'Destructuring assignment', undefined, node.right);
 			} else if (!target) {
 				const effective = this.types.expression(node.left);
-				this.compare(node.right, this.types.containsNative(effective) ? effective : this.typeAt(node.left), node, 'Assignment');
+				this.compare(node.right, this.mixedElement(node.left) ?? (this.types.containsNative(effective) ? effective : this.typeAt(node.left)), node, 'Assignment');
 			}
 		} else {
 			const left = this.types.expression(node.left), right = this.types.expression(node.right);

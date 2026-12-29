@@ -76,8 +76,8 @@ export function declaredRead(checker, node) {
 	if (fields.length && fields.every(Boolean)) return { parts: fields.flatMap(field => items(typeOf(field))) };
 	// The index of an SDK list has a machine type of its own.
 	const signatures = checker.getIndexInfosOfType(owner), text = info => !!(info.keyType.flags & ts.TypeFlags.String), listed = signatures.find(info => !text(info));
-	// The 0 of 0 | 'length' selects an element.
-	if (key && listed && readsLength(checker, owner, key)) return { parts: [...items(listed.type), ...fields.filter(Boolean).flatMap(field => items(typeOf(field)))] };
+	// The 0 of 0 | 'length' selects an element. Nothing can store into a text.
+	if (key && listed && !items(owner).every(part => part.flags & ts.TypeFlags.StringLike) && readsLength(checker, owner, key)) return { parts: [...items(listed.type), ...fields.filter(Boolean).flatMap(field => items(typeOf(field)))] };
 	const signature = key && checker.isTypeAssignableTo(key, number) && listed || signatures.find(text);
 	return { symbol, declaration, type: signature?.type ?? (declaration && checker.getTypeOfSymbolAtLocation(symbol, declaration)) };
 }
