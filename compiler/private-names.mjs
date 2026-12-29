@@ -236,7 +236,7 @@ export function privateKeys(compiler, flow) {
 		// Until the last private field exists, no initializer can run code that reads one.
 		if (data.slice(0, last + 1).every(member => !ts.isClassStaticBlockDeclaration(member) && (!member.initializer || isInert(compiler, member.initializer))))
 			choose(info, members.filter(isStatic), receiver => isClass(receiver, info));
-		const isHidden = [...family].every(({ made }) => made.every(node => { const site = flow.value(node); return !!site && !site.open && !site.records; }));
+		const isHidden = [...family].every(({ made }) => made.every(node => { const site = flow.value(node); return !!site && !site.open && !site.visible && !site.records; }));
 		if (!isHidden || [info, ...bases].some(({ node }) => { const { body } = constructorOf(node) ?? {}; return body && returnsObject(body); })) continue;
 		if (isUsedEarly(info, family, bases)) continue;
 		choose(info, members.filter(member => !isStatic(member)), receiver => isInstance(receiver, info, family));

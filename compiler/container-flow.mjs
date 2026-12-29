@@ -38,6 +38,8 @@ const isStatic = node => !!node.modifiers?.some(m => m.kind === K.StaticKeyword)
 const decorated = node => !!node.modifiers?.some(ts.isDecorator);
 const literalName = name => ts.isIdentifier(name) || ts.isPrivateIdentifier(name) ||
 	ts.isStringLiteralLike(name) || ts.isNumericLiteral(name) ? name.text : undefined;
+/** Whether a child of a site is a value inside of a record or list, not the parameter or result of a function. */
+const isHeld = key => key.startsWith('.') || key === '[]';
 
 /**
  * One Site stands for every value that some set of expressions can hold.
@@ -52,6 +54,8 @@ const literalName = name => ts.isIdentifier(name) || ts.isPrivateIdentifier(name
  * `general`: some use needs an ordinary Array or a property table.
  * `stored`: a Map or a Set can hold the value.
  * `late`: a read can find undefined although no type says so.
+ * `visible`: something lists the keys of the value or tests for one, so their
+ * order and a missing key count. Nothing can change the value that way.
  * `isMixed`: a function, a class or a collection of its own is among the
  * values. No other list of producers names one. `hasOthers` leaves out the
  * functions, which a test of the type tells from an object.
@@ -75,6 +79,7 @@ class Site {
 		if (!child) {
 			site.children.set(key, child = new Site());
 			child.open = site.open;
+			if (site.listed && isHeld(key)) child.setVisible(true);
 		}
 		return child;
 	}
@@ -86,6 +91,17 @@ class Site {
 	member(name) { return this.child(`.${name}`); }
 	setGeneral() { this.find().general = true; }
 	setLate() { this.find().late = true; }
+	/** `isDeep`: also for every value inside of this one. */
+	setVisible(isDeep = false) {
+		const pending = [this];
+		for (const item of pending) {
+			const site = item.find();
+			site.visible = site.general = true;
+			if (!isDeep || site.listed) continue;
+			site.listed = true;
+			for (const [key, child] of site.children ?? []) if (isHeld(key)) pending.push(child);
+		}
+	}
 	/** The keys or the values of a Map. A Set only has keys. */
 	collected(name) {
 		const child = this.child(`<${name}`);
@@ -109,11 +125,12 @@ function join(first, second) {
 		let a = left.find(), b = right.find();
 		if (a === b) continue;
 		if ((a.children?.size ?? 0) < (b.children?.size ?? 0)) [a, b] = [b, a];
-		const open = a.open || b.open;
+		const open = a.open || b.open, listed = a.listed || b.listed;
 		b.link = a;
 		a.general ||= b.general;
 		a.stored ||= b.stored;
 		a.late ||= b.late;
+		a.visible ||= b.visible;
 		a.isMixed ||= b.isMixed;
 		a.hasOthers ||= b.hasOthers;
 		for (const name of lists) if (b[name]) a[name] = a[name] ? a[name].concat(b[name]) : b[name];
@@ -126,6 +143,10 @@ function join(first, second) {
 		if (open) {
 			a.spread = false;
 			a.setOpen();
+		}
+		if (listed) {
+			a.listed = false;
+			a.setVisible(true);
 		}
 	}
 }
@@ -547,10 +568,26 @@ export function containerFlow(compiler) {
 			if (carried && isStatic(item) && ts.isPropertyDeclaration(item) && item.initializer) open(item.initializer);
 		}
 	}
+	/** A built-in call that only reads its arguments: with their values, only their keys, or nothing of them. */
+	function reader(call) {
+		const access = ts.isCallExpression(call) && unwrap(call.expression);
+		if (!access || !ts.isPropertyAccessExpression(access) || call.arguments.some(ts.isSpreadElement)) return;
+		const is = name => compiler.builtins.isGlobal(unwrap(access.expression), name), name = access.name.text;
+		if (is('JSON') && name === 'stringify') return 'values';
+		if (is('Object') && (name === 'keys' || name === 'hasOwn')) return 'keys';
+		// A log line shows [object Object] for each object.
+		if (is('console') && (name === 'log' || name === 'error')) return 'none';
+	}
 	function visitCall(node) {
 		const args = node.arguments ?? [];
 		const method = ts.isCallExpression(node) && arrayMethod(node);
 		if (method) return visitMethod(node, method);
+		const part = reader(node);
+		if (part) {
+			value(node);
+			if (part !== 'none') for (const arg of args) value(arg)?.setVisible(part === 'values');
+			return;
+		}
 		const stored = collectionMethod(node);
 		if (stored) return visitCollection(node, stored);
 		let target;
@@ -668,7 +705,8 @@ export function containerFlow(compiler) {
 			if (!ts.isIdentifier(unwrap(right))) open(right);
 		} else if (!logical.has(op) && op !== K.CommaToken && !equality.has(op)) {
 			if (!ts.isPrivateIdentifier(left)) open(left);
-			open(right);
+			if (op === K.InKeyword && !ts.isPrivateIdentifier(left)) value(right)?.setVisible();
+			else open(right);
 			const target = unwrap(left);
 			if (ts.isAssignmentTarget(left) && ts.isElementAccessExpression(target)) value(target.expression)?.add('updates', node);
 		}
@@ -686,7 +724,7 @@ export function containerFlow(compiler) {
 		if (ts.isForOfStatement(node) && visitItems(node)) return;
 		const source = value(node.expression), array = arrayType(typeOf(node.expression));
 		let item;
-		if (ts.isForInStatement(node)) source?.setOpen();
+		if (ts.isForInStatement(node)) source?.setVisible();
 		else if (array && !node.awaitModifier) {
 			item = source.element;
 			source.add('loops', node);
