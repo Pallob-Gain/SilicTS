@@ -1825,6 +1825,22 @@ expected values come from Node. In about 1,100 random programs with classes, obj
 modules, defaults and calls back into the function around them, the interpreter printed the
 same as Node, except where an `i32` wraps. The compiler refuses about 50 of them as before,
 and about 20 reach the limit of 32 calls.
+**Classes with the same members.** TypeScript compares classes by shape and drops one
+where it joins types. `[{ u: new A() }, { u: new B() }]` is a list of `{ u: A }` for it.
+The direct calls of a method trusted this type and ran the method of `A` for both
+records. The older rule for a constant with a class type had the same fault, as in
+`const b = make(0).u` with two `return` statements in `make`.
+`compiler/joined-classes.mjs` now compares each part of such a join with the joined type.
+A class that hides another one keeps the general call and the checked field access. All
+other classes keep their direct calls. The rule covers lists, `?:`, `??`, `||`, `return`,
+`yield`, defaults, spreads, the methods of a union and the ways behind an `instanceof`
+that meet again. The walk needs 14 ms for a program like Smart Hub, which compiles in 5 s,
+and only a program with a call through a class type runs it.
+
+**Tests of a class.** `job.result instanceof Fail` for a field of the type `Fail | Ok` was an
+internal error if `Ok` is a named record or mapped type with all members of the class. For a
+class without members, a scalar, function or enumeration beside it had the same effect.
+These programs are valid now (`extendsClass` in `compiler/narrowing.mjs`).
 
 ## Timing coverage and compiler follow-up (2026-12-21 UTC)
 

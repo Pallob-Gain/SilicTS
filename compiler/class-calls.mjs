@@ -43,10 +43,10 @@ export function classCalls(compiler, records, related, narrowing, taken) {
 		const open = types.map(classOf), seen = new Set(), shown = [...open], flow = typeFlow.classesAt(receiver);
 		if (!flow) return;
 		const hidden = shown.filter(type => type && !(shown.length === 1 && related.isProven(receiver, type)));
-		if ([...flow.kinds].some(kind => kind !== 'instance') && hidden.some(type => related.hidesOthers(type))) return;
-		const isMixed = hidden.some(type => related.isMixed(type));
-		if (isMixed && [...flow.kinds].some(kind => kind !== 'instance' && kind !== 'primitive')) return;
-		for (const node of flow.instances) if (isMixed || hidden.some(type => related.looksLike(node, type))) open.push(node);
+		// Undefined and null are primitive values as well, but no type hides them.
+		const isPrimitive = type => !!(type.flags & ts.TypeFlags.Primitive);
+		if ([...flow.kinds].some(kind => kind !== 'instance' && hidden.some(shown => related.hidesOthers(shown, type => isPrimitive(type) === (kind === 'primitive'))))) return;
+		for (const node of flow.instances) if (hidden.some(type => related.looksLike(node, type))) open.push(node);
 		let found;
 		while (open.length) {
 			const node = open.pop();

@@ -90,7 +90,7 @@ export function instanceFields(compiler, sites, state) {
 			let narrowed = false;
 			for (const [own, shape] of receivers) {
 				const kind = shape.own.get(key), slot = own.info.members.get(key);
-				if (limit && !own.chain.has(limit) && (classes.families.isProven(access.expression, limit) || !classes.families.looksLike(own.decl, limit) && !classes.families.isMixed(limit)) || !kind && !slot && expected && !own.chain.has(expected)) {
+				if (limit && !own.chain.has(limit) && (classes.families.isProven(access.expression, limit) || !classes.families.looksLike(own.decl, limit)) || !kind && !slot && expected && !own.chain.has(expected)) {
 					narrowed = true;
 					if (!limit) slots.add(undefined);
 					continue;
