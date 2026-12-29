@@ -644,6 +644,7 @@ impl Program {
         }
         let open = std::sync::Arc::new(crate::bindings::open_layouts(&program));
         for function in &mut program.functions { function.bindings.open_layouts = open.clone(); }
+        crate::scalar::keeps::plan(&mut program);
         crate::integer::specialize_machine(&mut program);
         // A scalar kernel has no effect that could throw. A failed check
         // ends the program and passes every handler.

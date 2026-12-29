@@ -35,6 +35,7 @@ mod string_writes;
 mod unboxed;
 mod checked;
 mod refs;
+pub(crate) mod keeps;
 mod aliases;
 mod views;
 
@@ -1454,6 +1455,14 @@ fn infer_values(
             read_candidates[values.written(pc, 0)]
         }
     };
+    // An element store of a compact list takes the result of a call from its
+    // local. A list with another representation still reads the frame.
+    let mut listed = vec![false; function.registers];
+    if function.bindings.primitive_lists {
+        for block in &function.blocks {
+            if let Operation::Value { opcode: 82, c, .. } = block.operation { listed[c] = true; }
+        }
+    }
     // Arity already includes captured arguments, receiver and rest slots.
     for (register, kind) in kinds.iter_mut().enumerate().take(function.arity) {
         let candidate = parameter(register);
@@ -1655,11 +1664,15 @@ fn infer_values(
                         // A non-kernel callee can still produce a verified
                         // scalar. Only reload it when a consumer needs that
                         // exact kind. Property bridges have their own exits.
+                        let wanted = match verified_kind(function, destination) {
+                            Some(kind @ (Kind::Number | Kind::Primitive(_))) if listed[destination] => kind,
+                            _ => read(block.pc),
+                        };
                         if proof == Proof::Function && result == Kind::Dynamic
-                            && properties.get(target).is_some_and(Option::is_none) && read(block.pc).native()
-                            && verified_kind(function, destination) == Some(read(block.pc))
+                            && properties.get(target).is_some_and(Option::is_none) && wanted.native()
+                            && verified_kind(function, destination) == Some(wanted)
                         {
-                            read(block.pc)
+                            wanted
                         } else {
                             result
                         }

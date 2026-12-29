@@ -14,7 +14,7 @@
 //! whose layout is also built with a prototype therefore uses an open view,
 //! which ends at every operation that is not known to leave all objects in
 //! their present form.
-use super::{field_kind, refs::Staged, spills, verified_kind, Analysis, Constant, Function, Kind, NativeUses, Operation, Program};
+use super::{field_kind, keeps, refs::Staged, spills, verified_kind, Analysis, Constant, Function, Kind, NativeUses, Operation, Program};
 use crate::values::{reads, successors, writes};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt::Write;
@@ -116,13 +116,12 @@ impl State {
 
 /// Operations which neither run application code nor add, remove or redefine
 /// a property of an object that already exists.
-pub(super) fn keeps_bodies(a: &Analysis, operation: Operation, pc: usize) -> bool {
+pub(super) fn keeps_bodies(p: &Program, operation: Operation) -> bool {
     match operation {
-        Operation::Value { opcode: 55, b: selector, .. } =>
-            matches!(selector, 1 | 3 | 5..=7 | 32..=44 | 160..=172) || a.pure[pc],
+        Operation::Value { opcode: 55, b: selector, .. } => matches!(selector, 1 | 3 | 5..=7 | 32..=44 | 160..=172),
         Operation::Value { opcode, .. } => matches!(opcode,
-            0..=13 | 17 | 30..=32 | 37..=39 | 54 | 60 | 67..=70 | 72..=74 | 81..=84) || a.pure[pc],
-        Operation::Call { .. } => a.pure[pc],
+            0..=13 | 17 | 30..=32 | 37..=39 | 54 | 60 | 67..=70 | 72..=74 | 81..=84),
+        Operation::Call { .. } => keeps::call(p, operation).bodies,
         _ => true,
     }
 }
@@ -130,7 +129,7 @@ pub(super) fn keeps_bodies(a: &Analysis, operation: Operation, pc: usize) -> boo
 /// Registers whose slot can stop owning its record at this instruction.
 /// Field accesses and plain copies only borrow the slot. A staged load clears
 /// the pointer itself, if it does replace the record.
-fn kills(f: &Function, a: &Analysis, staged: &Staged, open: &BTreeSet<usize>, pc: usize, mut visit: impl FnMut(usize)) {
+fn kills(p: &Program, f: &Function, a: &Analysis, staged: &Staged, open: &BTreeSet<usize>, pc: usize, mut visit: impl FnMut(usize)) {
     for row in f.releases_at(pc) {
         let mut bits = row.dead;
         while bits != 0 {
@@ -146,7 +145,7 @@ fn kills(f: &Function, a: &Analysis, staged: &Staged, open: &BTreeSet<usize>, pc
         for r in writes(operation).into_iter().flatten() { visit(r); }
     }
     if let Some(catch) = f.blocks[pc].catch { visit(catch.register); }
-    if !open.is_empty() && !keeps_bodies(a, operation, pc) { open.iter().copied().for_each(visit); }
+    if !open.is_empty() && !a.pure[pc] && !keeps_bodies(p, operation) { open.iter().copied().for_each(visit); }
 }
 
 /// Receivers whose record can be an ordinary object. The choice only decides
@@ -225,7 +224,7 @@ impl Views {
         // An element read serves all accesses it reaches, or none.
         let mut opens = context.opens.clone();
         let (incoming, webs) = loop {
-            let incoming = flow(f, a, context.staged, &open, &sites, &opens)?;
+            let incoming = flow(p, f, a, context.staged, &open, &sites, &opens)?;
             let webs = webs(f, context.staged, &sites, &opens, &incoming)?;
             let before = opens.len();
             for members in webs.values() {
@@ -263,7 +262,7 @@ impl Views {
         conditional.dedup();
         for &(start, end) in &a.groups {
             let mut killed = Slots::default();
-            for pc in start..end { kills(f, a, context.staged, &open, pc, |r| if r < f.registers { add(&mut killed, r) }); }
+            for pc in start..end { kills(p, f, a, context.staged, &open, pc, |r| if r < f.registers { add(&mut killed, r) }); }
             let state = incoming[start].unwrap_or_default();
             let row: Vec<_> = conditional.iter().copied()
                 .filter(|&r| has(&killed, r) || state.held(r) == Held::No).collect();
@@ -371,14 +370,14 @@ view_fast_{pc}:
 type Site = (usize, usize, usize, bool);
 
 fn flow(
-    f: &Function, a: &Analysis, staged: &Staged, open: &BTreeSet<usize>, sites: &BTreeMap<usize, Site>,
+    p: &Program, f: &Function, a: &Analysis, staged: &Staged, open: &BTreeSet<usize>, sites: &BTreeMap<usize, Site>,
     opens: &BTreeMap<usize, usize>,
 ) -> Option<Vec<Option<State>>> {
     let n = f.blocks.len();
     // A skipped load has the view of its last run, unless that ended since.
     let ended: BTreeSet<_> = opens.iter().filter(|&(&pc, &r)| staged.load(pc).is_some() && (0..n).any(|at| {
         let mut killed = false;
-        if staged.survives(pc, at) { kills(f, a, staged, open, at, |other| killed |= other == r); }
+        if staged.survives(pc, at) { kills(p, f, a, staged, open, at, |other| killed |= other == r); }
         killed
     })).map(|(&pc, _)| pc).collect();
     let mut incoming: Vec<Option<State>> = vec![None; n];
@@ -394,7 +393,7 @@ fn flow(
         queued[pc] = false;
         budget = budget.checked_sub(1)?;
         let mut state = incoming[pc].unwrap();
-        kills(f, a, staged, open, pc, |r| if r < f.registers { state.kill(r) });
+        kills(p, f, a, staged, open, pc, |r| if r < f.registers { state.kill(r) });
         // A resumed invocation starts with empty native locals.
         if matches!(f.blocks[pc].operation, Operation::Value { opcode: 42 | 62..=64, .. }) {
             state = State::default();

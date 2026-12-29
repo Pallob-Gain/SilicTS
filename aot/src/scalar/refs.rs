@@ -195,7 +195,7 @@ impl Place {
     /// Whether this instruction can store another value in the place. Every
     /// operation that is not known to leave it alone counts.
     fn cleared(self, p: &Program, f: &Function, analysis: &Analysis, pc: usize) -> Option<Clear> {
-        use super::{seq::keeps_lists, views::keeps_bodies};
+        use super::{keeps, seq::keeps_lists, views::keeps_bodies};
         use Operation::Value as V;
         let op = f.blocks[pc].operation;
         if analysis.pure[pc] { return None; }
@@ -204,13 +204,15 @@ impl Place {
             (_, V { opcode: 42 | 62..=64, .. }) => false,
             // A variable whose values are all scalars is another one.
             (Self::Variable, V { opcode: 39, a, .. }) =>
-                matches!(f.bindings.cell_tags.get(a), Some(Some(1 | 2 | 6..=14))),
-            (Self::Variable, _) => keeps_lists(op) || keeps_bodies(analysis, op, pc),
+                keeps::scalar_variable(&f.bindings.cell_tags, a),
+            (Self::Variable, Operation::Call { .. }) => keeps::call(p, op).variables,
+            (Self::Variable, _) => keeps_lists(p, op) || keeps_bodies(p, op),
             (Self::Field(own), V { opcode: 74, c, .. }) => key(c & 0xffff) != key(own),
-            (Self::Field(_), _) => keeps_bodies(analysis, op, pc),
+            (Self::Field(own), Operation::Call { .. }) => keeps::call(p, op).field(p, own),
+            (Self::Field(_), _) => keeps_bodies(p, op),
             // A compact list has no reference that a scalar could replace.
             (Self::Element, V { opcode: 82, c, .. }) if analysis.kinds[c].native() => return Some(Clear::OnMiss),
-            (Self::Element, _) => keeps_lists(op),
+            (Self::Element, _) => keeps_lists(p, op),
         };
         (!other).then_some(Clear::Always)
     }

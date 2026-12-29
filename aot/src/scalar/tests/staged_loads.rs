@@ -115,6 +115,30 @@ fn each_operation_that_can_change_the_place_reloads_it() {
 }
 
 #[test]
+fn a_direct_call_reloads_only_what_its_function_can_change() {
+    let call = Operation::Call { target: 1, destination: 20, arguments: 1 << 16 };
+    for (operation, expected) in [
+        (op(39, 3, 1, 0), [ENDS, KEPT, KEPT]),
+        (op(74, 1, 2, VIEW), [KEPT, ENDS, KEPT]),
+        (op(74, 1, 2, OTHER), [KEPT; 3]),
+        (op(84, 4, 0, 1 << 16 | 2), [KEPT, KEPT, ENDS]),
+        (op(55, 4, 2, 3 << 16 | 1), [ENDS; 3]),
+        // The caller itself, which changes nothing.
+        (Operation::Call { target: 0, destination: 4, arguments: 5 << 16 }, [KEPT; 3]),
+    ] {
+        for (load, expected) in [VARIABLE, FIELD, ELEMENT].into_iter().zip(expected) {
+            let mut p = program(load, call);
+            let mut callee = p.functions[0].clone();
+            callee.blocks = guard_program(vec![operation, Operation::Return { register: 4 }], 22, 1).functions.remove(0).blocks;
+            callee.arity = 1;
+            p.functions.push(callee);
+            crate::scalar::keeps::plan(&mut p);
+            assert_eq!(held(&p), expected, "{operation:?} {load:?}");
+        }
+    }
+}
+
+#[test]
 fn a_new_receiver_or_result_reloads() {
     for load in [VARIABLE, FIELD, ELEMENT] {
         // The register of the result.

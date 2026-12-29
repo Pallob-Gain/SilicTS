@@ -598,11 +598,12 @@ invalidate it:
   owning register, and an `AWAIT`. Other jobs run during a wait, and the resumed
   invocation starts with empty native locals.
 - For lists and their lengths also: every operation that is not known to keep
-  all lists in place, which includes each call, push, pop and property access
-  that can run code. The checked path of an indexed list write closes them too,
-  because it can append through an alias. Map, Set, cursor, cell and record
-  operations keep the windows open: they store or drop references to lists, and
-  the owning register holds its own. Operators, conversions to text and property
+  all lists in place, which includes each push, pop and property access that can
+  run code, and each call without a [proof](#effects-of-direct-calls). The
+  checked path of an indexed list write closes them too, because it can append
+  through an alias. Map, Set, cursor, cell and record operations keep the
+  windows open: they store or drop references to lists, and the owning register
+  holds its own. Operators, conversions to text and property
   reads keep them open too, because they run no application code.
 - A push or length write to another list keeps them open too. The planner proves
   this only for a list that the function made itself, with `VALUE_OP` 212 or 219.
@@ -624,7 +625,8 @@ declined window stays closed until the next operation that would close it. A hit
 leaves its operands in native locals only. If another checked operation reads
 one of them from the frame, that operation writes it back itself. An index or a
 stored or pushed value may come from a checked element read, as in
-`v[j + 1] = v[j]`, or from a scalar field, as in `v[p.at]`. An index of 8 or 16
+`v[j + 1] = v[j]`, from a scalar field, as in `v[p.at]`, or from a direct call,
+as in `list[j] = f(j)`. An index of 8 or 16
 bits is extended by its own type. A negative one is then above every length, so
 the checked operation reports it.
 
@@ -692,7 +694,8 @@ The flag is cleared by
 - for an element, each store or length change of a list. A store of a number
   counts only if it misses its compact list, because such a list holds no
   reference;
-- an `AWAIT` and every operation that `keeps_lists` or `keeps_bodies` does not list.
+- an `AWAIT`, a call without a [proof](#effects-of-direct-calls) and every
+  operation that `keeps_lists` or `keeps_bodies` does not list.
 
 A load that really runs closes the windows of its register first. A failed load
 ends the frame together with the flag, so it reports its trap at the first use.
@@ -700,6 +703,22 @@ ends the frame together with the flag, so it reports its trap at the first use.
 at most 12 such loads. `compiler/held-loads.mjs` gives the first 8 of them
 registers of their own, since two loads in one register would replace each
 other.
+
+### Effects of direct calls
+
+`aot/src/scalar/keeps.rs` finds out for each function of a verified package what
+a direct `CALL` of it leaves alone, together with everything that it calls:
+
+- all lists, if each operation is one that `keeps_lists` lists;
+- the form of all objects, if each one is listed by `keeps_bodies`;
+- the captured variables with references, if no `CELL_SET` can store one;
+- the fields of other keys than those of its `FIELD_SET` operations.
+
+Such a call closes no window, view or skipped load that depends only on these.
+Recursive functions start with everything and lose it with the first operation
+that is not listed. An async function, a generator, a call whose function is not
+known and a native library have no proof. The same holds for a program that was
+not read from a verified package.
 
 ### Pushes of native values
 
@@ -807,9 +826,10 @@ operation that is not known to leave all objects in their present form. The
 known operations are native scalar work, `POLL`, copies, state and captured
 variable access, field and element access, typed-array operations, record
 construction and the property reads, array and Map operations that
-`keeps_bodies` in `aot/src/scalar/views.rs` lists. Each call, property write
-and native library ends it. A new operation stays outside this list until its
-effect on objects is known. The emitter uses the bit only for a receiver whose
+`keeps_bodies` in `aot/src/scalar/views.rs` lists. Each property write, native
+library and call without a [proof](#effects-of-direct-calls) ends it. A new
+operation stays outside this list until its effect on objects is known. The
+emitter uses the bit only for a receiver whose
 layout the program also builds with a prototype. Without the bit the call
 admits sealed records only, so a missing bit costs speed and never safety.
 

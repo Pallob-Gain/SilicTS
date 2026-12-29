@@ -142,6 +142,10 @@ fn list_windows_close_at_anything_that_may_move_a_list() {
     ] {
         assert_eq!(windows(&changed(lists(), 17, change)), [10, 13], "{name}");
     }
+    // A call of a function that leaves every list alone, here the caller itself.
+    let mut p = changed(lists(), 17, Operation::Call { target: 0, destination: 16, arguments: 3 << 16 });
+    p.functions[0].bindings.keeps.lists = true;
+    assert_eq!(windows(&p), [10, 13]);
     for selector in [174, 178, 179] {
         assert!(windows(&changed(lists(), 17, op(55, 16, selector, 1 << 16))).is_empty(), "{selector}");
     }
@@ -283,6 +287,31 @@ fn a_narrow_index_is_extended_by_its_own_type() {
         let checked = text.split("byte_checked_13:").nth(1).unwrap();
         assert!(checked.find("flush_13_11:").unwrap() < checked.find("@uvm_aot_buffer").unwrap(), "{checked}");
     }
+}
+
+#[test]
+fn a_list_takes_the_result_of_a_call_from_its_local() {
+    // for (let i = 0; i < n; i++) a[i] = f(i)
+    let mut p = typed(vec![
+        op(0, 5, 0, 0), op(0, 6, 0, 0),
+        Operation::Poll, op(3, 7, 6, 0), op(3, 8, 2, 0), i32_op(13, 9, 7, 8),
+        Operation::Branch { register: 9, when_false: 13 },
+        op(3, 10, 6, 0), Operation::Call { target: 1, destination: 11, arguments: 1 << 16 | 10 },
+        op(82, 0, 6, 11), op(0, 12, 1, 0), i32_op(1, 6, 6, 12), Operation::Jump { target: 2 },
+        Operation::Return { register: 5 },
+    ], 14, &[0, 1, 13]);
+    let mut callee = p.functions[0].clone();
+    callee.arity = 1;
+    callee.verified_tags[0] = Some(11);
+    callee.blocks.truncate(2);
+    // A clock read, so the call is no inline kernel.
+    callee.blocks[0].operation = op(49, 1, 0, 0);
+    callee.blocks[1].operation = Operation::Return { register: 0 };
+    p.functions.push(callee);
+    let access = |p: &Program| body(p).contains("byte_load_9:");
+    assert!(!access(&p));
+    p.functions[1].bindings.keeps.lists = true;
+    assert!(access(&p), "{}", body(&p));
 }
 
 #[test]

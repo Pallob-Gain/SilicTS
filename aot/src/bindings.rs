@@ -47,6 +47,8 @@ pub(crate) struct Bindings {
     pub state_access: Option<uvm_runtime::StateAccess>,
     /// The constant tag of the captured variable in each register.
     pub cell_tags: Vec<Option<u8>>,
+    /// What a direct call of this function leaves alone.
+    pub keeps: crate::scalar::keeps::Keeps,
     exact: Arc<BTreeMap<usize, Entry>>,
 }
 
@@ -59,7 +61,7 @@ impl Bindings {
         // creates a PrimitiveList, matching firmware feature selection.
         let makes = |wanted: &[usize]| program.functions.iter().flat_map(|f| &f.blocks).any(|block|
             matches!(block.operation, Operation::Value { opcode: 55, b, .. } if wanted.contains(&b)));
-        Self { machine_numbers: package.aot_machine_numbers(), primitive_lists: makes(&[219]),
+        Self { machine_numbers: package.aot_machine_numbers(), keeps: Default::default(), primitive_lists: makes(&[219]),
             compact_lists: makes(&[212, 213, 219]),
             clock: package.aot_clock_import(), exact: Arc::new(exact), direct_only: false, depth_bound: None,
             discarded_calls: Vec::new(), records: Vec::new(), record_layouts: Vec::new(), open_layouts: Arc::default(), tables: Vec::new(), stringify: Vec::new(), json_literals: Vec::new(), json_moves: Vec::new(),

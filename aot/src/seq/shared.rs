@@ -18,7 +18,7 @@
 //! test, a native result, and the unchanged operation for any other value.
 use super::{eligible, target, Mode, Read, Transform, VIEW_ELEMENTS};
 use crate::ir::{Function, Operation, Program};
-use crate::scalar::{checked::Checked, machine_read_kind, field_kind, refs::Staged, rep_kind, Analysis, Kind};
+use crate::scalar::{checked::Checked, machine_read_kind, field_kind, keeps::call, refs::Staged, rep_kind, Analysis, Kind};
 use crate::values::{reads, writes};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
@@ -369,7 +369,9 @@ impl<'a> Plan<'a> {
                 function.frame_reads(pc, |r| managed[r].push(pc));
             }
             for r in writes(block.operation).into_iter().flatten() {
-                let pure = analysis.pure[pc] && analysis.omitted[pc].is_none();
+                // So does the result of a direct call.
+                let pure = analysis.pure[pc] && analysis.omitted[pc].is_none()
+                    || matches!(block.operation, Operation::Call { .. }) && !analysis.property_reads[pc];
                 loaded[r] &= pure || !taken[pc] && (analysis.buffer_reads[pc]
                     || matches!(block.operation, Operation::Value { opcode, b, c, .. }
                         if opcode == 60 || opcode == 73 && field_kind(c) == analysis.kinds[r]
@@ -750,7 +752,7 @@ impl<'a> Plan<'a> {
             if matches!(block.operation, Operation::Value { opcode: 42, .. })
                 || block.changes(owner) && self.staged.load(pc).is_none() || self.moved(pc, owner) || self.released(pc, owner)
                 || class.list() && !self.analysis.pure[pc] && !stores.contains(&pc)
-                    && !keeps_lists(block.operation) && !self.resizes_another(block.operation, owner)
+                    && !keeps_lists(self.program, block.operation) && !self.resizes_another(block.operation, owner)
             {
                 result.insert(pc);
             }
@@ -763,9 +765,9 @@ impl<'a> Plan<'a> {
 /// a Set, a cell and a record store references to lists, never their elements,
 /// and releasing a value runs no application code. Neither does an operator,
 /// a conversion to text or a property read, whatever the types of its operands.
-pub(in crate::scalar) fn keeps_lists(operation: Operation) -> bool {
+pub(in crate::scalar) fn keeps_lists(p: &Program, operation: Operation) -> bool {
     use Operation::Value as V;
-    matches!(operation,
+    call(p, operation).lists || matches!(operation,
         V { opcode: 0..=13 | 17 | 37..=39 | 48 | 49 | 60 | 67..=70 | 72..=74 | 81 | 83, .. } | V { opcode: 84, c: 0, .. }
         | V { opcode: 55, b: 1 | 3 | 5 | 32..=44 | 160..=173 | 175..=177 | 214..=217, .. }
         | V { opcode: 54, b: 3 | 4 | 27 | 37 | 47..=55 | 57..=77, .. }

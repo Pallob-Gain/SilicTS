@@ -676,6 +676,56 @@ test('a negative narrow index stops at its own access', { timeout: 600000 }, t =
 	for (let i: i32 = 0; i < at.length; i++) { const n: i16 = at[i]; console.log(i); sum += cells[n] + i; }
 	console.log(sum);`, ir => assert.match(ir, /sext i16/), 'panic: index -200 outside sequence of length 200', ['0', '1', '2']));
 
+test('a call that leaves every list alone keeps the windows of its caller', { timeout: 600000 }, t => run(t, `
+	let calls: i32 = 0;
+	function fib(n: i32): i32 { calls++; return n < 2 ? n : fib(n - 1) + fib(n - 2); }
+	function even(n: i32): boolean { return n === 0 ? true : odd(n - 1); }
+	function odd(n: i32): boolean { return n === 0 ? false : even(n - 1); }
+	function grow(list: i32[], n: i32): i32 { if (n > 0) grow(list, n - 1); if (list.length < 30) list.push(n); return list.length; }
+	function tell(n: i32, say: (n: i32) => void): i32 { say(n); return n; }
+	class Gauge {
+		total: i32 = 0;
+		seen: i32[] = [0, 0, 0, 0];
+		other: i32[] = [9, 9, 9, 9];
+		bump(n: i32): i32 { if (n > 0) this.bump(n - 1); this.total += n; return this.total; }
+		turn(): void { const mine = this.seen; this.seen = this.other; this.other = mine; }
+	}
+	function quiet(k: i32): i32 {
+		const list: i32[] = [0, 0, 0, 0];
+		let sum: i32 = 0;
+		for (let i: i32 = 0; i < k; i++) { list[i & 3] = fib(i & 7); sum += list[(i + 1) & 3]; if (even(i & 7)) sum++; }
+		return sum;
+	}
+	function aliased(k: i32): i32 {
+		const list: i32[] = [1, 2, 3, 4], other = list;
+		let sum: i32 = 0;
+		for (let i: i32 = 0; i < k; i++) { list[i & 3] = i; sum += grow(other, i & 3); sum += list[list.length - 1]; }
+		return sum;
+	}
+	function called(k: i32): i32 {
+		let list: i32[] = [1, 2, 3, 4], sum: i32 = 0;
+		const add = (n: i32): void => { if (n % 3 === 0) list.push(n); else if (n % 7 === 0) list = [n, n, n, n]; };
+		for (let i: i32 = 0; i < k; i++) { list[i & 3] = i; sum += tell(i, add); sum += list[list.length - 1] + list[(i + 1) & 3]; }
+		return sum;
+	}
+	function gauge(g: Gauge, k: i32): i32 {
+		let sum: i32 = 0;
+		for (let i: i32 = 0; i < k; i++) {
+			g.seen[i & 3] = i;
+			sum += g.bump(i & 3) + g.seen[(i + 1) & 3] + g.total;
+			if (i % 5 === 4) g.turn();
+		}
+		return sum;
+	}
+	console.log(quiet(50), calls, aliased(40), called(40));
+	const g = new Gauge();
+	console.log(gauge(g, 60), g.total, g.seen.join(), g.other.join());`, ir => {
+	// Only the function whose calls change no list reads and writes it in place.
+	const bodies = ir.split(/^define /m).filter(body => /@uvm_aot_open_call\(/.test(body) && /@uvm_aot_seq_set\(/.test(body));
+	const kept = bodies.filter(body => /^byte_load_\d+:/m.test(body));
+	assert.ok(kept.length >= 2 && kept.length < bodies.length, `${kept.length} of ${bodies.length}`);
+}));
+
 test('checked conversions in range stay native and any other value traps in place', { timeout: 600000 }, async t => {
 	const source = last => `
 		function narrow(input: Int32Array, out: Uint8Array): i32 {
