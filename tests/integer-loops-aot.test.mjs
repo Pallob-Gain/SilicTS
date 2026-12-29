@@ -11,6 +11,7 @@ import { readLoopReport, stripLlvmDebug, validateIntegerLoopIr } from '../tools/
 import { buildAot, findClang } from '../tools/aot.mjs';
 import { decodeOutput } from '../tools/protocol.mjs';
 import { trapCases, trapFixture, valueFixture } from './integer-loop-fixtures.mjs';
+import { compareTyped } from './typed-executors.mjs';
 
 const executable = process.platform === 'win32' ? '.exe' : '';
 
@@ -202,6 +203,55 @@ async function checkExpanded(t, plain, expected) {
 	assert.deepEqual(observed(frames(app.output, [], 'reset\nquit\n')), interpreter);
 	checkIr(app);
 }
+
+// The entry of a direct call returns a status that also holds the charge, and
+// one more bit if the result is no scalar. The copy of a loop has the same
+// return with other names. compareTyped also builds the form without a count.
+test('every kind of result can leave an integer version', { timeout: 900000 }, async t => {
+	const results = `
+		function scalar(n: f64): f64 { for (let i: f64 = 0; i < n; i++) if (i === 3) return i + 0.5; return -1; }
+		function text(n: f64): string { for (let i: f64 = 0; i < n; i++) if (i === 3) return 'at ' + (i + 0.5); return 'none'; }
+		function list(n: f64): f64[] {
+			let sum: f64 = 0;
+			for (let i: f64 = 0; i < n; i++) { if (i === 3) return [i * 0.5, sum]; sum += i; }
+			return [];
+		}
+		function record(n: f64): { at: f64, sum: f64 } {
+			let sum: f64 = 0;
+			for (let i: f64 = 0; i < n; i++) { if (i === 3) return { at: i * 0.5, sum }; sum += i; }
+			return { at: -1, sum };
+		}
+		function nothing(n: f64, seen: f64[]): void {
+			let sum: f64 = 0;
+			for (let i: f64 = 0; i < n; i++) { if (i === 3) { seen.push(sum * 0.5); return; } sum += i; }
+			seen.push(-1);
+		}
+		function missing(n: f64): string | undefined { for (let i: f64 = 0; i < n; i++) if (i === 3) return undefined; return 'none'; }
+		function caught(n: f64): string {
+			let sum: f64 = 0;
+			for (let i: f64 = 0; i < n; i++) {
+				try { if (i === 3) throw new Error('three'); sum += i; }
+				catch (error) { return 'at ' + (sum - 1); }
+			}
+			return 'none';
+		}
+		const seen: f64[] = [];
+		for (const n of [2, 9] as f64[]) {
+			const found = record(n);
+			nothing(n, seen);
+			console.log(scalar(n), text(n), list(n).join(), found.at, found.sum, seen.join(), missing(n) === undefined, caught(n));
+		}`;
+	const logs = ['-1 none  -1 1 -1 false none', '3.5 at 3.5 1.5,3 1.5 3 -1,1.5 true at 2'];
+	for (const expandCalls of [false, true]) {
+		await compareTyped(t, { source: results, expandCalls, checkExpanded: false }, logs, ir => {
+			if (expandCalls) return;
+			const returns = name => ir.match(new RegExp(`^  ret i32 %${name}_\\d+\\.i$`, 'gm'))?.length;
+			assert.equal(returns('slot_settled'), 4, 'text, list, record and caught');
+			assert.equal(returns('settled'), 2, 'scalar and nothing');
+			assert.equal(returns('return'), 1, 'missing');
+		});
+	}
+});
 
 test('traps, panics and watchdog cancellation inside integer nests keep their PCs, charges and handler bypass', { timeout: 900000 }, async t => {
 	const app = await build(t, 'traps', trapFixture, { extension: '.tsx', compile: { target: 'desktop' } });
