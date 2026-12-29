@@ -1958,7 +1958,7 @@ impl Machine<'_> {
                     return Err("await requires an async frame".into());
                 };
                 if self.native.asynchronous.tasks_full() {
-                    return Err("suspended async task limit exceeded (256)".into());
+                    return Err("suspended async task limit exceeded (65535)".into());
                 }
                 let input = register(&self.registers, b)?;
                 // Transfer private ready payloads straight to the resume slot.

@@ -1,9 +1,10 @@
 // SilicTS bounded owner-local pull-driven generator frames. No project license selected.
-use super::{async_state::SavedRegisters, release, Result, Value, MAX_STRING_STORAGE_BYTES};
+use super::{async_state::SavedRegisters, release, weak_list::WeakList, Result, Value, MAX_STRING_STORAGE_BYTES};
 use std::cell::RefCell;
 use std::rc::{Rc, Weak};
 
-pub(super) const MAX_GENERATORS: usize = 256;
+/// The storage limit ends a program with fewer live generators.
+pub(super) const MAX_GENERATORS: usize = u16::MAX as usize;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Phase { Executing, Start, Yield, Completed }
 #[derive(Debug)]
@@ -38,17 +39,20 @@ impl Generator {
 	}
 }
 #[derive(Default)]
-pub(super) struct Registry {pub frames:Vec<Weak<RefCell<Generator>>>,pub allocations:u64}
+pub(super) struct Registry {pub frames:WeakList<RefCell<Generator>>,pub allocations:u64}
 impl Registry {
 	pub fn storage_bytes(&self)->usize{self.frames.iter().filter_map(Weak::upgrade).map(|frame|frame.borrow().storage_bytes()).sum()}
 	pub fn allocate(&mut self,function:usize,registers:usize,other:usize)->Result<Rc<RefCell<Generator>>>{
-		self.frames.retain(|frame|frame.strong_count()!=0);
-		if self.frames.len()>=MAX_GENERATORS{return Err("live generator limit exceeded (256)".into());}
+		if !self.frames.reserve(){return Err("out of memory for another generator".into());}
+		if self.frames.len()>=MAX_GENERATORS{
+			self.frames.clean();
+			if self.frames.len()>=MAX_GENERATORS{return Err("live generator limit exceeded (65535)".into());}
+		}
 		let frame=Generator{function,phase:Phase::Executing,registers:SavedRegisters::default(),register_capacity:registers,pc:0,destination:0,kind_destination:0,yielded:None,yielded_raw:false};
 		if other.saturating_add(self.storage_bytes()).saturating_add(frame.storage_bytes())>MAX_STRING_STORAGE_BYTES{return Err("generator storage exceeds 4 MiB".into());}
 		let frame=Rc::new(RefCell::new(frame));self.frames.push(Rc::downgrade(&frame));self.allocations=self.allocations.saturating_add(1);Ok(frame)
 	}
-	pub fn clear(&mut self){for frame in self.frames.drain(..).filter_map(|frame|frame.upgrade()){frame.borrow_mut().clear();}}
+	pub fn clear(&mut self){for frame in self.frames.take().into_iter().filter_map(|frame|frame.upgrade()){frame.borrow_mut().clear();}}
 }
 impl Drop for Registry{fn drop(&mut self){self.clear();}}
 

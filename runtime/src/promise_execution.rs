@@ -52,7 +52,7 @@ impl Machine<'_> {
             if input_count > async_state::MAX_ASYNC
                 || self.native.asynchronous.reactions.len() + input_count > async_state::MAX_ASYNC
             {
-                return Err("Promise combinator exceeds pending reaction limit (256)".into());
+                return Err("Promise combinator exceeds pending reaction limit (65535)".into());
             }
             let active = *self.live_strings + self.invocation.register_strings + self.suspended_strings;
             let other = active + self.native.non_value_storage_bytes();

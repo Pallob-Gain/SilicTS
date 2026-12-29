@@ -890,8 +890,10 @@ impl NativeState {
             self.values.arrays.retain(|v| v.strong_count() > 0);
             self.values.tables.retain(|v| v.strong_count() > 0);
             self.values.iterators.retain(|v| v.strong_count() > 0);
-            self.asynchronous.cells.retain(|v| v.strong_count() > 0);
-            self.asynchronous.closures.retain(|v| v.strong_count() > 0);
+            self.asynchronous.cells.clean();
+            self.asynchronous.closures.clean();
+            #[cfg(any(not(target_os = "espidf"), feature = "generators"))]
+            self.generators.frames.clean();
         }
         self.gc.peak_scratch = self.gc.peak_scratch.max(stats.scratch_bytes);
         self.gc.last = stats;

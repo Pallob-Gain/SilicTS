@@ -54,17 +54,17 @@ const SLOT: Kept = Kept { objects: 0, texts: 0, bytes: 3 * crate::values::VALUE_
 const MAX_NODES: usize = 1 << 14;
 const MAX_VARS: usize = 1 << 20;
 /// What the cycles made once can keep besides the objects of single sites: a
-/// sixteenth of the smallest object limit and of the byte limit.
-const OBJECTS: usize = super::async_state::MAX_ASYNC / 16;
+/// few objects and a sixteenth of the byte limit.
+const OBJECTS: usize = 16;
 const TEXTS: usize = super::MAX_STRING_STORAGE_BYTES / super::MAX_STRING_BYTES / 16;
 /// The bytes of their fields and entries, with the short literals in them.
 const SLOT_BYTES: usize = super::MAX_STRING_STORAGE_BYTES / 16;
 /// A mount creates one object of each single site. All of them share a quarter
 /// of the object limit.
 const SINGLES: usize = crate::values::MAX_CONTAINERS / 4;
-/// Callbacks, captured variables and promises have a smaller limit each. The
-/// same share applies to it.
-const ASYNC_SINGLES: usize = super::async_state::MAX_ASYNC / 4;
+/// Callbacks, captured variables and promises have a smaller budget each. It
+/// limits the memory that stays, not the number of live ones.
+const ASYNC_SINGLES: usize = 64;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Kind {

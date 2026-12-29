@@ -9,7 +9,12 @@ use std::rc::{Rc, Weak};
 use std::time::Instant;
 #[cfg(not(all(target_os = "espidf", feature = "fixed-no-timer-jobs")))]
 use std::time::Duration;
-pub(super) const MAX_ASYNC: usize = 256;
+use super::weak_list::{give_back, WeakList, SHARE};
+
+/// The most live nodes of one kind: Promises, reactions, callbacks, captured
+/// variables, suspended tasks or timers. No list reserves a place in advance
+/// and none costs more time when it is long, so memory ends a program first.
+pub(super) const MAX_ASYNC: usize = u16::MAX as usize;
 
 // Without iterator methods the original two-variant Callable fits in four
 // words using Vec's pointer niche. Keep that footprint by dropping the
@@ -1005,6 +1010,8 @@ pub(super) struct QueueClock {
     // An upper bound. Clearing a dead promise can leave a stale positive.
     adopting: std::cell::Cell<u32>,
     checkpoint: std::cell::Cell<Checkpoint>,
+    // A Promise may have a rejection that nobody has observed.
+    rejected: std::cell::Cell<bool>,
 }
 
 impl QueueClock {
@@ -1102,8 +1109,12 @@ pub(super) struct Scheduler {
     #[cfg(not(all(target_os = "espidf", feature = "fixed-no-reactions")))]
     pub reactions: VecDeque<Reaction>,
     pub promises: Vec<Rc<RefCell<Promise>>>,
-    pub cells: Vec<Weak<Variable>>,
-    pub closures: Vec<Weak<Callable>>,
+    // Registrations since the last sweep of `promises`, times SHARE.
+    swept_for: usize,
+    // The last sweep passed every Promise and released none.
+    clean: bool,
+    pub cells: WeakList<Variable>,
+    pub closures: WeakList<Callable>,
     #[cfg(not(all(target_os = "espidf", feature = "fixed-no-timer-jobs")))]
     next_timer: u64,
     clock: Rc<QueueClock>,
@@ -1135,6 +1146,7 @@ impl Scheduler {
         let count = self.promises.len();
         loop {
             let before = self.promises.len();
+            self.swept_for = before;
             self.prune_promises();
             if self.promises.len() == before {
                 return before != count;
@@ -1144,42 +1156,60 @@ impl Scheduler {
 
     // Recycle one fulfilled allocation during registration only. A sole
     // registry owner and no weak observers make the old identity invisible.
+    // Up to SHARE Promises are swept every time. A longer registry is swept
+    // once its registrations have paid for a complete pass.
     fn reclaim_promises(&mut self, reuse: bool) -> Option<Rc<RefCell<Promise>>> {
         self.forget_discard_proof();
+        let count = self.promises.len();
         let mut spare = None;
-        self.promises.retain(|p| {
-            if Rc::strong_count(p) != 1 {
-                return true;
+        self.swept_for += SHARE;
+        if self.swept_for < count {
+            self.clean = false;
+            // An ordinary call is the newest Promise and has just ended.
+            while self.promises.last().is_some_and(|p| !Self::keep_promise(p, reuse, &mut spare)) {
+                self.promises.pop();
             }
-            let promise = p.borrow();
-            match &promise.state {
-                PromiseState::Adopt { .. } => true,
-                PromiseState::Rejected { handled, .. } => !handled,
-                PromiseState::Number { .. }
-                | PromiseState::Bool { .. }
-                | PromiseState::Primitive { .. }
-                | PromiseState::Empty { .. }
-                | PromiseState::String { .. }
-                | PromiseState::Buffer { .. }
-                | PromiseState::Array { .. }
-                | PromiseState::Object { .. }
-                    if reuse && spare.is_none() && Rc::weak_count(p) == 0 =>
-                {
-                    // Release managed roots here, as ordinary removal would.
-                    // They may be the last owners of later registry entries.
-                    if matches!(promise.state, PromiseState::String { .. } | PromiseState::Buffer { .. }
-                        | PromiseState::Array { .. } | PromiseState::Object { .. })
-                    {
-                        drop(promise);
-                        p.borrow_mut().clear();
-                    }
-                    spare = Some(p.clone());
-                    false
-                }
-                _ => false,
-            }
-        });
+            return spare;
+        }
+        self.swept_for = 0;
+        self.promises.retain(|p| Self::keep_promise(p, reuse, &mut spare));
+        self.clean = self.promises.len() == count;
+        give_back(&mut self.promises);
         spare
+    }
+
+    #[inline]
+    fn keep_promise(p: &Rc<RefCell<Promise>>, reuse: bool, spare: &mut Option<Rc<RefCell<Promise>>>) -> bool {
+        if Rc::strong_count(p) != 1 {
+            return true;
+        }
+        let promise = p.borrow();
+        match &promise.state {
+            PromiseState::Adopt { .. } => true,
+            PromiseState::Rejected { handled, .. } => !handled,
+            PromiseState::Number { .. }
+            | PromiseState::Bool { .. }
+            | PromiseState::Primitive { .. }
+            | PromiseState::Empty { .. }
+            | PromiseState::String { .. }
+            | PromiseState::Buffer { .. }
+            | PromiseState::Array { .. }
+            | PromiseState::Object { .. }
+                if reuse && spare.is_none() && Rc::weak_count(p) == 0 =>
+            {
+                // Release managed roots here, as ordinary removal would.
+                // They may be the last owners of later registry entries.
+                if matches!(promise.state, PromiseState::String { .. } | PromiseState::Buffer { .. }
+                    | PromiseState::Array { .. } | PromiseState::Object { .. })
+                {
+                    drop(promise);
+                    p.borrow_mut().clear();
+                }
+                *spare = Some(p.clone());
+                false
+            }
+            _ => false,
+        }
     }
 
     pub fn storage_bytes(&self) -> usize {
@@ -1602,15 +1632,19 @@ impl Scheduler {
         self.promises.len() + self.plain_calls + self.tasks.len() < MAX_ASYNC - 16
     }
 
-    #[inline]
-    fn require_promise_slot(&self) -> Result<()> {
-        // Only inspect queued tasks close to the limit. Deriving the count
-        // from the queue also handles cancellation, teardown and direct clears.
-        if !self.promise_slot_guaranteed()
+    // Only inspect queued tasks close to the limit. Deriving the count
+    // from the queue also handles cancellation, teardown and direct clears.
+    fn promise_slots_taken(&self) -> bool {
+        !self.promise_slot_guaranteed()
             && self.promises.len() + self.plain_calls + self.unqueued_private()
                 + self.tasks.iter().filter(|t| t.waiting.is_none()).count() >= MAX_ASYNC
-        {
-            Err("live promise limit exceeded (256)".into())
+    }
+
+    // A long registry can still hold settled Promises without an owner.
+    #[inline]
+    fn require_promise_slot(&mut self) -> Result<()> {
+        if self.promise_slots_taken() && (!self.release_settled_promises() || self.promise_slots_taken()) {
+            Err("live promise limit exceeded (65535)".into())
         } else {
             Ok(())
         }
@@ -1619,6 +1653,9 @@ impl Scheduler {
     fn register_promise(&mut self, state: PromiseState) -> Result<Rc<RefCell<Promise>>> {
         let spare = self.reclaim_promises(true);
         self.require_promise_slot()?;
+        if self.promises.try_reserve(1).is_err() {
+            return Err("out of memory for another Promise".into());
+        }
         // Preserve the pending-then-settle order and the logical allocation
         // counter used for quota invalidation and GC, even when reusing storage.
         let order = if matches!(state, PromiseState::Pending { .. }) {
@@ -1626,6 +1663,7 @@ impl Scheduler {
         } else {
             self.next_order()
         };
+        if matches!(state, PromiseState::Rejected { .. }) { self.clock.rejected.set(true); }
         let initial = RefCell::new(Promise { state, order });
         let p = if let Some(mut spare) = spare {
             *Rc::get_mut(&mut spare).expect("exclusive pruned promise") = initial;
@@ -1770,7 +1808,7 @@ impl Scheduler {
     /// Commit only after repeat_ready() or the equivalent exact slot check.
     #[inline(always)]
     pub(super) fn consume_stable_repeat(&mut self) {
-        debug_assert!(self.stable_checkpoint() && self.require_promise_slot().is_ok());
+        debug_assert!(self.stable_checkpoint() && !self.promise_slots_taken());
         self.consume_stable_pair::<true>();
     }
 
@@ -1819,10 +1857,9 @@ impl Scheduler {
     }
 
     pub(super) fn consume_scalar_transition(&mut self) -> Result<bool> {
-        let before = self.promises.len();
         let consumed = self.consume_ready_await(None)?;
         // consume_ready_await only certified Idle for a non-sentinel order.
-        if consumed && self.promises.len() == before && self.idle_checkpoint() {
+        if consumed && self.clean && self.idle_checkpoint() {
             self.clock.checkpoint.set(Checkpoint::Stable);
         }
         Ok(consumed)
@@ -1880,12 +1917,15 @@ impl Scheduler {
         (registered, if promise.ready() { registered } else { 0 })
     }
     pub fn callable(&mut self, c: Callable) -> Result<Value> {
-        self.closures.retain(|v| v.strong_count() > 0);
-        if self.closures.len() >= MAX_ASYNC && self.release_settled_promises() {
-            self.closures.retain(|v| v.strong_count() > 0);
+        if !self.closures.reserve() {
+            return Err("out of memory for another callback".into());
         }
         if self.closures.len() >= MAX_ASYNC {
-            return Err("live callback limit exceeded (256)".into());
+            self.release_settled_promises();
+            self.closures.clean();
+            if self.closures.len() >= MAX_ASYNC {
+                return Err("live callback limit exceeded (65535)".into());
+            }
         }
         let bound = self.cached_storage_bound().map(|bytes| bytes.saturating_add(c.captured_bytes()));
         let c = Rc::new(c);
@@ -1895,12 +1935,15 @@ impl Scheduler {
         Ok(Value::Callable(c))
     }
     pub fn cell(&mut self, value: Value) -> Result<Value> {
-        self.cells.retain(|v| v.strong_count() > 0);
-        if self.cells.len() >= MAX_ASYNC && self.release_settled_promises() {
-            self.cells.retain(|v| v.strong_count() > 0);
+        if !self.cells.reserve() {
+            return Err("out of memory for another captured variable".into());
         }
         if self.cells.len() >= MAX_ASYNC {
-            return Err("live captured variable limit exceeded (256)".into());
+            self.release_settled_promises();
+            self.cells.clean();
+            if self.cells.len() >= MAX_ASYNC {
+                return Err("live captured variable limit exceeded (65535)".into());
+            }
         }
         let bound = self.cached_storage_bound().map(|bytes| bytes.saturating_add(value.string_bytes()));
         let c = CellRef::new(value);
@@ -1945,7 +1988,7 @@ impl Scheduler {
             return Err(if frame { "animation frame callback must be a function" } else { "timer callback must be a function" }.into());
         }
         if self.timers.len() >= MAX_ASYNC {
-            return Err("active timer limit exceeded (256)".into());
+            return Err("active timer limit exceeded (65535)".into());
         }
         let ms = if !delay.is_finite() || delay < 1. || delay > 2147483647. {
             1
@@ -2081,7 +2124,7 @@ impl Scheduler {
         action: ReactionAction,
     ) -> Result<()> {
         if self.reactions.len() >= MAX_ASYNC {
-            return Err("pending Promise reaction limit exceeded (256)".into());
+            return Err("pending Promise reaction limit exceeded (65535)".into());
         }
         let (registered_order, ready_order) = self.register_wait(&waiting);
         self.reactions.push_back(Reaction {
@@ -2121,6 +2164,7 @@ impl Scheduler {
             // has been observed belongs to this particular adopting promise.
             let mut state = next.borrow().state.clone();
             state.set_handled(handled);
+            if matches!(state, PromiseState::Rejected { .. }) { self.clock.rejected.set(true); }
             let mut p = promise.borrow_mut();
             p.state = state;
             p.order = order;
@@ -2129,8 +2173,11 @@ impl Scheduler {
             if count != u32::MAX { self.clock.adopting.set(count - 1); }
         }
     }
+    // A checkpoint may be the last one for a long time, so it sweeps more.
     pub fn rejected(&mut self) -> Option<Value> {
+        self.swept_for += 7 * SHARE;
         self.prune_promises();
+        if !self.clock.rejected.get() { return None; }
         for p in &self.promises {
             let promise = p.borrow();
             if let PromiseState::Rejected {
@@ -2144,6 +2191,7 @@ impl Scheduler {
                 return Some(reason);
             }
         }
+        self.clock.rejected.set(false);
         None
     }
 }
@@ -2177,6 +2225,7 @@ fn settle_with(
         return;
     };
     let state = state(clock, *handled);
+    if matches!(state, PromiseState::Rejected { handled: false, .. }) { clock.rejected.set(true); }
     let order = clock.get().saturating_add(1);
     clock.set(order);
     drop(pending);
@@ -3950,11 +3999,9 @@ mod tests {
         assert!(Rc::ptr_eq(&live[0], &same));
         assert_eq!(s.allocations, MAX_ASYNC as u64);
         assert_eq!(s.clock.get(), MAX_ASYNC as u64);
-        let old = live.remove(17);
-        let address = Rc::as_ptr(&old);
-        drop(old);
+        // One Promise without an owner makes room before the next one fails.
+        drop(live.remove(17));
         let pending = s.promise().unwrap();
-        assert_eq!(Rc::as_ptr(&pending), address);
         assert!(matches!(
             pending.borrow().state,
             PromiseState::Pending { clock: Some(_), .. }
@@ -3963,6 +4010,27 @@ mod tests {
         assert_eq!(s.allocations, MAX_ASYNC as u64 + 1);
         settle(&pending, Value::Number(9.0), false);
         assert_eq!(pending.borrow().order, MAX_ASYNC as u64 + 1);
+    }
+
+    #[test]
+    fn a_long_registry_keeps_few_settled_promises_and_releases_them_when_idle() {
+        let mut s = Scheduler::default();
+        let live: Vec<_> = (0..500).map(|_| s.promise().unwrap()).collect();
+        let text = Rc::new(crate::ErrorValue { name: "Error", message: "payload".into(), errors: None });
+        let owners = || Rc::strong_count(&text) - 1;
+        for i in 0..2000 {
+            let first = s.settled_promise(Value::Error(text.clone()), false).unwrap();
+            let last = s.settled_promise(Value::Error(text.clone()), false).unwrap();
+            drop(last);
+            assert!(owners() <= 500 / (SHARE - 1) + 2, "{} at {i}", owners());
+            drop(first);
+        }
+        // The next call reuses the newest one at once.
+        let newest = Rc::as_ptr(&s.settled_promise(Value::Null, false).unwrap());
+        assert_eq!(Rc::as_ptr(&s.promise().unwrap()), newest);
+        // An idle owner has nothing to register, so its checkpoints sweep.
+        for _ in 0..500 / (8 * SHARE) + 1 { assert!(s.rejected().is_none()); }
+        assert_eq!((s.promises.len(), owners()), (live.len(), 0));
     }
 
     #[test]
@@ -4230,7 +4298,9 @@ mod tests {
         let keep = (0..MAX_ASYNC - 1).map(|_| s.promise().unwrap()).collect::<Vec<_>>();
         assert!(s.consume_ready_await(None).unwrap());
         assert!(!s.repeat_ready());
-        assert!(s.consume_repeated_discard().unwrap());
+        // Only a pass over the whole registry proves that nothing is left.
+        let waits = (0..).find(|_| s.consume_repeated_discard().unwrap() && s.repeat_ready()).unwrap();
+        assert!(waits <= MAX_ASYNC / SHARE);
         let before = (s.allocations, s.clock.get());
         assert!(s.repeat_ready());
         assert_eq!((s.allocations, s.clock.get()), before);

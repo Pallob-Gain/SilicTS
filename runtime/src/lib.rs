@@ -38,6 +38,7 @@ mod typed;
 mod ui_events;
 mod values;
 mod variable;
+mod weak_list;
 pub mod video;
 mod widget_records;
 mod widgets;
