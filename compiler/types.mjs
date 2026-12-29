@@ -5,6 +5,7 @@ import { MACHINE_PACKAGE_VERSION, RECORD_REP, machineResult, checkMachineInputs,
 
 export { REP } from './opcodes.mjs';
 const UNSEEN = RECORD_REP - 1; // outside the wire scalar and record ranges
+const ROUND_LIMIT = 32;
 
 export function constantRep(value) {
 	if (value === null) return REP.NULL;
@@ -271,7 +272,14 @@ export function indirectEntries(program, privateAsync = false) {
 export const discardableResult = rep => rep === REP.NUMBER || rep === REP.BOOL ||
 	rep === REP.NULL || rep === REP.UNDEFINED || rep >= REP.U8 && rep <= REP.F32;
 
-export function programTypes(program, { lowerOrdering } = {}) {
+/**
+ * The proof of the verifier has four rounds. With `checked`, the proof only
+ * answers a question of the compiler and has as many rounds as it needs. It
+ * names the type of each parameter that the function itself checks first. A
+ * caller that nobody knows cannot change that, nor the type of the result.
+ * `stored` holds the kinds of stores that would get a check.
+ */
+export function programTypes(program, { lowerOrdering, checked, stored } = {}) {
 	const { functions, constants, packageVersion } = program;
 	if (packageVersion === MACHINE_PACKAGE_VERSION) checkMachineInputs(program);
 	const arity = functions.map(() => 0);
@@ -287,7 +295,7 @@ export function programTypes(program, { lowerOrdering } = {}) {
 	const solve = () => {
 		promised = functions.map((fn, id) => waits[id] ? promisedResults(fn, arity[id], handlers[id], delivered) : undefined);
 		return { promised, ...solveCells(functions, cells, UNSEEN, (id, view) =>
-			registerRepresentations(functions[id], constants, arity[id], handlers[id], parameters[id], results, packageVersion, states, view, promised[id])) };
+			registerRepresentations(functions[id], constants, arity[id], handlers[id], parameters[id], results, packageVersion, states, view, promised[id]), stored) };
 	};
 	// The first round from which each register keeps its final type. Registers
 	// with different rounds must not share a slot: the merged slot could delay
@@ -295,7 +303,7 @@ export function programTypes(program, { lowerOrdering } = {}) {
 	const settled = functions.map(fn => new Uint8Array(fn.registers)), rounds = [];
 	// A bounded proof depth keeps host verification linear even on cyclic
 	// graphs. Round N reads only round N-1. A cycle cannot prove itself.
-	for (let round = 0; round < 4; ++round) {
+	for (let round = 0; round < (checked ? ROUND_LIMIT : 4); ++round) {
 		const current = solve();
 		const inputs = arity.map(n => new Uint16Array(n).fill(UNSEEN));
 		const outputs = new Uint16Array(functions.length).fill(UNSEEN), settles = new Uint16Array(functions.length);
@@ -312,7 +320,7 @@ export function programTypes(program, { lowerOrdering } = {}) {
 			}
 		}
 		for (const [id, input] of inputs.entries()) {
-			if (excluded.has(id) || outputs[id] === UNSEEN) outputs[id] = REP.DYN;
+			if (excluded.has(id) && !checked || outputs[id] === UNSEEN) outputs[id] = REP.DYN;
 			// The caller of an async function receives its Promise, and an
 			// await of it the value. A nullish value stays opaque there.
 			if (functions[id].async) {
@@ -321,11 +329,15 @@ export function programTypes(program, { lowerOrdering } = {}) {
 			}
 			if (input[0] === UNSEEN) input.fill(REP.DYN);
 			else if (excluded.has(id)) input.fill(REP.DYN, functions[id].captureCount ?? 0);
+			if (checked?.[id]) for (let i = 0; i < input.length; i++) if (input[i] === REP.DYN) input[i] = checked[id][i];
 		}
+		const isSettled = checked && results.every((rep, id) => rep === outputs[id] && delivered[id] === settles[id]) &&
+			parameters.every((input, id) => input.every((rep, i) => rep === inputs[id][i]));
 		parameters = inputs;
 		results = outputs;
 		delivered = settles;
 		rounds.push(current);
+		if (isSettled) break;
 	}
 	const { registers, kinds } = solve(), settledCells = new Uint8Array(kinds.length);
 	// The value behind each Promise with the first round that knows it.

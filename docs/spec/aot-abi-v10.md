@@ -559,6 +559,13 @@ value, it goes from one slot to the other. In every other case, and for a value 
 reports the trap at the same position. A body with a mixed read that can
 continue in its strict copy always uses the helper.
 
+The compiler also places an `UNBOX` where a variable gets the result of a direct
+call or an `AWAIT` and all other values of the variable have one known kind. An
+example is `r = clamp(r)`: the result has no type before the variable has one.
+The check stays only if the result then has this kind in every case, so it never
+stops a program (`checkResults` in `compiler/checked-operands.mjs`). That proof
+uses the checks of parameters at the start of a function, so they stay as well.
+
 The runtime must republish slots whenever the arena changes. All current
 [helper contracts](../../aot/src/lib.rs) allow position reads and changes
 to retained storage. Any future exception needs a separate proof for each

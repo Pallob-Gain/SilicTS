@@ -24,16 +24,17 @@ import { CALL_DISCARD, OP, writes, writesA } from './opcodes.mjs';
 import { KNOWN, WINDOWS, awaitedOnce, catchable, reads, rename, window } from './operands.mjs';
 import { discardableResult, indirectEntries, markBoundaries, markBoxes, promisedResults, registerRepresentations, programTypes, stateRepresentations, REP } from './types.mjs';
 import { MACHINE_OP, MACHINE_PACKAGE_VERSION, RECORD_REP, checkMachineOperands, unaryMachineOp } from './numeric-bytecode.mjs';
-import { holdLoopFields } from './loop-fields.mjs';
+import { fieldWriters, holdLoopFields } from './loop-fields.mjs';
 import { insertPolls } from './polls.mjs';
 import { fuseStringJoins, joinNumbers, keepsTypes, sharedTypes } from './string-joins.mjs';
 import { foldRecordCopies, forwardOperands } from './scalar-copies.mjs';
 import { argumentSources, checkCopies, shareArgumentWindows } from './collection-keys.mjs';
 import { cellView } from './cells.mjs';
-import { checkOperands } from './checked-operands.mjs';
+import { checkOperands, checkResults } from './checked-operands.mjs';
 import { provenTypes } from './absent-operands.mjs';
 import { dropUnreadStarts } from './unread-starts.mjs';
-import { cleanupKey, expansionKey, functionKey, recordsInRegisters } from './crowded-records.mjs';
+import { cleanupKey, expansionKey, functionKey, loadsKey, recordsInRegisters, resultsKey } from './crowded-records.mjs';
+import { scalarRoles } from './scalar-roles.mjs';
 
 export const MAX_REGISTERS = 256;
 export const MAX_VIRTUAL_REGISTERS = 65535;
@@ -46,8 +47,10 @@ const TRACED_FIELD = 13;
 // The sharing classes of `managedArguments` and `storeSinks`, of results without
 // a reader and of values in the copy of a `finally` block for an error. Each
 // needs a number of its own: `shareArgumentWindows` takes 64 to 191, and the
-// other classes of `allocateFunction` are below 32.
+// other classes of `allocateFunction` are below 48.
 const ARGUMENTS = 255, SINK = 254, AWAITED = 253, UNREAD = 63, ERRORS = 62;
+// The first of the 16 classes for `scalarRoles`.
+const ROLES = 32;
 // Results the AOT always types as dynamic (`_ => Kind::Dynamic` in infer) and
 // ranges as unknown. CONST, MOVE, arithmetic, PRIMITIVE, CALL and indexed
 // buffer reads depend on their operands or callee and are handled separately.
@@ -509,6 +512,11 @@ export function allocateFunction(fn, compiler, info = information(compiler), pro
 			for (const register of [a, b]) if (shared[register]) shared[register] = AWAITED;
 	const any = new Uint8Array(registers).fill(1);
 	for (const handler of handlers) for (const classes of [shared, joined, any]) classes[handler.catchRegister] = 0;
+	// Before that, scalars of one kind share only if native code treats them
+	// alike. Its facts about the slot then hold for each of them.
+	const alike = joined.slice();
+	if (reps) for (const [register, role] of scalarRoles(code, reps, arity, compiler.constants, info.kernel, required).entries())
+		if (isScalar(reps[register]) && joined[register] === 1) alike[register] = ROLES + role;
 	// A window that would be private shares with others of its kind only. No
 	// other value moves into its slots, where it could lose a native type.
 	const managed = reps ? managedArguments(code, registers, reps, compiler.constants, info, required, arity) : new Uint8Array(registers);
@@ -532,6 +540,13 @@ export function allocateFunction(fn, compiler, info = information(compiler), pro
 		start = end + 1;
 	}
 	const units = [];
+	// The members of a window can have different roles. Each finds its own one
+	// in the slots of another window.
+	const rolesOf = (start, end) => {
+		const kinds = Array.from(alike.subarray(start, end + 1), (kind, i) => used[start + i] ? kind : 1);
+		return kinds.includes(0) ? 0 : kinds.every(kind => kind === kinds[0]) ? kinds[0] : kinds;
+	};
+	const slotKind = (kind, i) => kind[i] ?? kind;
 	const kindOf = (classes, start, end) => {
 		let kind = -1;
 		for (let register = start; register <= end; register++)
@@ -550,7 +565,7 @@ export function allocateFunction(fn, compiler, info = information(compiler), pro
 		}
 		const own = passed ? ARGUMENTS : 0;
 		if (live) units.push({ start, size: end - start + 1, low: low === Infinity ? 0 : low, high: Math.max(high, 0),
-			kind: kindOf(shared, start, end) || own, joined: kindOf(joined, start, end) || own, any: kindOf(any, start, end) });
+			kind: kindOf(shared, start, end) || own, alike: rolesOf(start, end) || own, joined: kindOf(joined, start, end) || own, any: kindOf(any, start, end) });
 		start = end + 1;
 	}
 	units.sort((left, right) => left.low - right.low || left.start - right.start);
@@ -572,7 +587,7 @@ export function allocateFunction(fn, compiler, info = information(compiler), pro
 					let fits = true;
 					for (let i = 0; i < unit.size && candidate + i < busy.length; i++) {
 						const owner = owners[candidate + i], register = unit.start + i;
-						if (classes[candidate + i] !== kind || !(busy[candidate + i] < unit.low) ||
+						if (classes[candidate + i] !== slotKind(kind, i) || !(busy[candidate + i] < unit.low) ||
 							!sameValue(owner, register) || !sameTime(owner, register)) { fits = false; break; }
 					}
 					if (fits) { base = candidate; break; }
@@ -580,7 +595,7 @@ export function allocateFunction(fn, compiler, info = information(compiler), pro
 			}
 			for (let i = 0; i < unit.size; i++) {
 				busy[base + i] = kind ? unit.high : Infinity;
-				classes[base + i] = kind;
+				classes[base + i] = slotKind(kind, i);
 				owners[base + i] = unit.start + i;
 				map[unit.start + i] = base + i;
 			}
@@ -614,12 +629,12 @@ export function allocateFunction(fn, compiler, info = information(compiler), pro
 				fits = true;
 				for (let i = 0; fits && i < unit.size && base + i < slots.length; i++) {
 					const slot = slots[base + i], register = unit.start + i;
-					fits = slot.kind === kind && sameValue(slot.owner, register) && sameTime(slot.owner, register) && free(slot, unit);
+					fits = slot.kind === slotKind(kind, i) && sameValue(slot.owner, register) && sameTime(slot.owner, register) && free(slot, unit);
 				}
 				if (fits) break;
 			}
 			for (let i = 0; i < unit.size; i++) {
-				const register = unit.start + i, { placed } = slots[base + i] ??= { kind, owner: register, placed: [] };
+				const register = unit.start + i, { placed } = slots[base + i] ??= { kind: slotKind(kind, i), owner: register, placed: [] };
 				placed.splice(started(placed, unit.high), 0, unit);
 				map[register] = base + i;
 			}
@@ -635,16 +650,21 @@ export function allocateFunction(fn, compiler, info = information(compiler), pro
 	if (best.count > MAX_REGISTERS && reps) {
 		// Give up as few separate slots as the limit allows: straight-line
 		// code first, then the last loops, so the other loops keep their facts.
-		const depths = accessDepths(code, registers), ranked = units.filter(unit => unit.kind !== unit.joined);
+		// Each of the two parts shares slots of one role before all others.
+		const depths = accessDepths(code, registers), ranked = units.filter(unit => unit.kind !== unit.joined || unit.kind !== unit.alike);
 		for (const unit of ranked) {
 			unit.depth = 0;
 			for (let i = 0; i < unit.size; i++) unit.depth = Math.max(unit.depth, depths[unit.start + i]);
 		}
 		ranked.sort((left, right) => left.depth - right.depth || right.low - left.low || right.start - left.start);
-		ranked.forEach((unit, rank) => { unit.rank = rank; });
+		const straight = ranked.findLastIndex(unit => !unit.depth) + 1;
+		ranked.forEach((unit, rank) => {
+			unit.alikeAt = unit.depth ? straight + rank : rank;
+			unit.joinedAt = unit.alikeAt + (unit.depth ? ranked.length - straight : straight);
+		});
 		const squeeze = place => {
-			const join = limit => place(unit => unit.rank < limit ? unit.joined : unit.kind);
-			let low = 0, high = ranked.length, found = join(high);
+			const join = limit => place(unit => unit.joinedAt < limit ? unit.joined : unit.alikeAt < limit ? unit.alike : unit.kind);
+			let low = 0, high = 2 * ranked.length, found = join(high);
 			// Next every value of one type and proof round shares.
 			if (found.count > MAX_REGISTERS) return place(unit => unit.any);
 			while (high - low > 1) {
@@ -1061,7 +1081,7 @@ function protectKernelBudgets(functions, kernel) {
 		count(root, 1);
 		if (cost > KERNEL_INSTRUCTIONS) continue;
 		for (const [fn, checks] of extra) {
-			if (cost + checks > KERNEL_INSTRUCTIONS) fn.entryChecks = [];
+			if (cost + checks > KERNEL_INSTRUCTIONS && !fn.keepsInputs) fn.entryChecks = [];
 			else cost += checks;
 		}
 	}
@@ -1089,6 +1109,17 @@ function checkedBindings(compiler, info, parameters) {
 		}
 	}
 	return found;
+}
+
+/** The types of the parameters that each function checks at its start, unless the proof already knows them. */
+function checkedInputs(compiler, info) {
+	return compiler.functions.map(fn => {
+		if (!fn.scalarInputs?.length || fn.generator || info.kernel[fn.id]) return;
+		const required = requiredRegisters(fn.instructions, fn.registers, info.kernel), inputs = new Uint16Array(info.arity.get(fn.id) ?? 0);
+		// A check stops the program. A parameter that no number operation reads has none.
+		for (const { register, rep } of fn.scalarInputs) if (required[register]) inputs[register] = rep;
+		return inputs;
+	});
 }
 
 /**
@@ -1125,7 +1156,8 @@ function crowdedFunction(compiler, fn, allocated) {
 		compiler.fail(declaration ?? fn.sourceNode ?? compiler.sourceFile, `Function ${typeof name === 'string' && name ? `'${name}' ` : ''}needs ${fn.registers} registers${allocated ? ' after register allocation' : ''}; the limit is ${MAX_REGISTERS}. Split it into smaller functions.`);
 	} catch (error) {
 		return { key: functionKey(compiler, fn), excess: fn.registers - MAX_REGISTERS, error,
-			helpers: [...fn.directHelpers ?? [], ...fn.copiedCleanups ? [cleanupKey(compiler, fn)] : [], ...fn.sharesExpansions ? [expansionKey(compiler, fn)] : []], records: recordsInRegisters(compiler, fn) };
+			helpers: [...fn.directHelpers ?? [], ...fn.copiedCleanups ? [cleanupKey(compiler, fn)] : [], ...fn.sharesExpansions ? [expansionKey(compiler, fn)] : [], ...fn.holdsLoads ? [loadsKey(compiler, fn)] : [],
+				...fn.checksResults ? [resultsKey(compiler, fn)] : [], ...compiler.functions.some(each => each.checksResults) ? [resultsKey(compiler)] : []], records: recordsInRegisters(compiler, fn) };
 	}
 }
 
@@ -1211,9 +1243,15 @@ export function allocateRegisters(compiler, { enabled = process.env.SILICTS_REGI
 			proof = programTypes(compiler, { lowerOrdering });
 		};
 		if (lowerPrivateCompletions(compiler, proof, info)) reproof();
+		const inputs = checkedInputs(compiler, info);
+		if (checkResults(compiler, proof, info, inputs, boundaries)) {
+			for (const fn of compiler.functions) fn.keepsInputs = inputs[fn.id];
+			reproof();
+		}
 		if (checkAll(proof)) reproof();
 		let held = false;
-		for (const fn of compiler.functions) held = holdLoopFields(compiler, fn, proof.registers[fn.id], info, boundaries[fn.id]) || held;
+		const leaves = fieldWriters(compiler.functions);
+		for (const fn of compiler.functions) held = holdLoopFields(compiler, fn, proof.registers[fn.id], info, boundaries[fn.id], leaves) || held;
 		if (held) reproof();
 		let joins = false;
 		const converted = joinNumbers(compiler, proof, info, reads, () => programTypes(compiler, { lowerOrdering }));
@@ -1265,7 +1303,7 @@ export function allocateRegisters(compiler, { enabled = process.env.SILICTS_REGI
 					checked.add(source);
 				}
 				fn.entryChecks = fn.scalarInputs?.filter(({ register }) =>
-					required[register] && !checked.has(register) && info.parameters[fn.id][register] === REP.DYN);
+					(required[register] || fn.keepsInputs?.[register]) && !checked.has(register) && info.parameters[fn.id][register] === REP.DYN);
 				for (const { pc, op, value, rep } of fn.scalarReads ?? []) {
 					if (fn.instructions[pc] !== op || !required[value] && !keys?.[value] || info.machineReps[fn.id][value] !== REP.DYN) continue;
 					if (fn.instructions[pc + 1]?.[0] !== OP.UNBOX || fn.instructions[pc + 1][2] !== value)

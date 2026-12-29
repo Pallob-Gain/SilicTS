@@ -11,6 +11,7 @@ import { privateDataField } from './private-slots.mjs';
 import { scalarReceivers } from './scalar-dispatch.mjs';
 import { projectClasses } from './scalar-classes.mjs';
 import { constructorPlans } from './class-layouts.mjs';
+import { commonFields } from './present-values.mjs';
 import { carriedClasses, nextFieldKind } from './carried-classes.mjs';
 import { retainedArguments } from './machine-retained.mjs';
 import { retainedClasses } from './retained-classes.mjs';
@@ -1043,7 +1044,8 @@ export function machineRecordSites(compiler, classes) {
 	// Missing optional roots are explicit undefined values. Keep this
 	// fallback separate from projections whose inputs must all be AST nodes.
 	const defaultedConstructor = site => planFor(site, false, true);
-	return { fields, constructors, inputs, layouts, methodSites, localRecords, fieldCalls, erased, copiedCaptures, projections,
+	const common = commonFields(compiler, flow?.sites ?? [], { fields, constructors, layouts, keyOf });
+	return { fields, common, constructors, inputs, layouts, methodSites, localRecords, fieldCalls, erased, copiedCaptures, projections,
 		defaultedConstructor,
 		...heap,
 		sealed, fieldMethods, scalarReceivers: receivers, caches: projected.caches, repeatedOwners: repeatedOwners(compiler, uses),

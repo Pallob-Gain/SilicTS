@@ -2,7 +2,8 @@
 import { OP, REP, writes } from './opcodes.mjs';
 import { reads } from './operands.mjs';
 import { fixedStorage, MACHINE_OP as M, scalarRep, unaryMachineOp } from './numeric-bytecode.mjs';
-import { constantRep } from './types.mjs';
+import { constantRep, programTypes } from './types.mjs';
+import { resultsKey } from './crowded-records.mjs';
 
 const REGISTER_LIMIT = 4096, PATH_LIMIT = 16;
 const numberMask = Array.from({ length: 10 }, (_, kind) => 1 << scalarRep(kind)).reduce((a, b) => a | b);
@@ -168,6 +169,118 @@ function converted(code, reps, arity) {
 			kinds.set(register, want);
 	}
 	return kinds;
+}
+
+const REVISION_LIMIT = 8;
+const RESULTS = new Set([OP.CALL, OP.AWAIT]);
+const isScalar = rep => rep === REP.BOOL || rep === REP.NUMBER || rep >= REP.U8 && rep <= REP.F32;
+
+/** The registers of a function without a type that hold only values of one kind and results of calls. */
+class OpenResults {
+	constructor(fn, reps, arity, handlers, isClosed) {
+		Object.assign(this, { reps, arity, isClosed, code: fn.instructions, caught: new Set(handlers.map(handler => handler.catchRegister)) });
+		this.writers = Array.from({ length: fn.registers }, () => []);
+		for (const [pc, instruction] of this.code.entries()) for (const register of writes(instruction)) this.writers[register].push(pc);
+	}
+
+	isOpen(register) {
+		return this.reps[register] === REP.DYN && register >= this.arity && !this.caught.has(register) && this.writers[register].length > 0;
+	}
+
+	isResult(register, kind, seen = new Set()) {
+		if (this.reps[register] === kind || seen.has(register)) return true;
+		if (this.isClosed || !this.isOpen(register)) return false;
+		seen.add(register);
+		return this.writers[register].every(pc => RESULTS.has(this.code[pc][0]) ||
+			this.code[pc][0] === OP.MOVE && this.isResult(this.code[pc][2], kind, seen));
+	}
+}
+
+/** The kind of a variable that gets `values`, if all of them without a type are such results. */
+function resultKind(values) {
+	const kinds = new Set(values.map(({ flow, register }) => flow.reps[register]).filter(rep => rep !== REP.DYN)), [kind] = kinds;
+	if (kinds.size === 1 && isScalar(kind) && values.every(({ flow, register }) => flow.isResult(register, kind))) return kind;
+}
+
+/** The copies and stores that put such a result into a variable with a known kind. */
+function resultStores(compiler, { registers, cells }, info) {
+	const found = [], variables = new Map();
+	for (const fn of compiler.functions) {
+		const { instructions: code, id } = fn, of = cells?.of[id];
+		if (!code.some(([op]) => RESULTS.has(op)) && !of?.some((cell, register) => register >= 0 && cell >= 0 && cells.kinds[cell] === REP.DYN)) continue;
+		const flow = new OpenResults(fn, registers[id], info.arity.get(id) ?? 0, info.handlers.get(id) ?? [], !!compiler.closedHelpers?.has(resultsKey(compiler, fn)));
+		const collect = (values, stores) => {
+			const kind = resultKind(values);
+			if (kind !== undefined) for (const [i, { register }] of values.entries())
+				if (values[i].flow.reps[register] === REP.DYN) found.push({ ...stores[i], register, kind });
+		};
+		for (const [register, at] of flow.writers.entries()) {
+			if (at.length < 2 || !flow.isOpen(register) || !at.every(pc => code[pc][0] === OP.MOVE && !code[pc][3])) continue;
+			collect(at.map(pc => ({ flow, register: code[pc][2] })), at.map(pc => ({ id, copy: code[pc] })));
+		}
+		// Functions share a captured variable.
+		for (const instruction of code) {
+			const [op, target, register] = instruction, cell = of?.[target] ?? -1;
+			if (cell < 0 || cells.kinds[cell] !== REP.DYN || op !== OP.CELL_SET && !(op === OP.CELL && register !== 65535)) continue;
+			if (!variables.has(cell)) variables.set(cell, { values: [], stores: [], collect });
+			variables.get(cell).values.push({ flow, register });
+			variables.get(cell).stores.push({ id, store: instruction });
+		}
+	}
+	for (const { values, stores, collect } of variables.values()) collect(values, stores);
+	return found;
+}
+
+/**
+ * Check the result of a call once where a variable gets it. The call can take
+ * its argument from the same variable, as in `r = clamp(r)`. No type is known
+ * then, because each one waits for the other, and every use of the variable
+ * needs a check. No new check can fail: with all of them, the result has this
+ * type, so a first wrong value has no place to come from. A check without
+ * such a proof would stop a correct program and goes away again. `checked`
+ * names the parameters that a function checks before anything else.
+ */
+export function checkResults(compiler, proof, info, checked, boundaries) {
+	// The new types take registers from each other in a function near the limit.
+	if (compiler.closedHelpers?.has(resultsKey(compiler))) return false;
+	// The proof treats these stores as if their checks were there already.
+	const checks = new Set(), stored = new Map();
+	const types = () => {
+		try { return programTypes(compiler, { checked, stored }); } catch (error) {
+			// A wrong guess can also give an operand a type that it cannot have.
+			if (!error.registers) throw error;
+		}
+	};
+	const place = ({ copy, store, kind }) => { if (store) stored.set(store, kind); else { copy[0] = OP.UNBOX; copy[3] = kind; } };
+	const remove = ({ copy, store }) => { if (store) stored.delete(store); else { copy[0] = OP.MOVE; copy[3] = 0; } };
+	// The type of one variable can show the kind of another one.
+	for (let round = 0; proof && round < REVISION_LIMIT; round++) {
+		const found = resultStores(compiler, proof, info);
+		if (!found.length) break;
+		for (const check of found) { place(check); checks.add(check); }
+		proof = types();
+	}
+	for (let revision = 0; checks.size; revision++) {
+		const wrong = [...checks].filter(({ id, register, kind }) => proof?.registers[id][register] !== kind);
+		if (!wrong.length) break;
+		for (const check of revision < REVISION_LIMIT ? wrong : checks) { remove(check); checks.delete(check); }
+		proof = types();
+	}
+	for (const fn of stored.size ? compiler.functions : []) {
+		const next = [], start = new Uint32Array(fn.instructions.length + 1);
+		for (const [pc, instruction] of fn.instructions.entries()) {
+			start[pc] = next.length;
+			if (stored.has(instruction)) {
+				next.push([OP.UNBOX, fn.registers, instruction[2], stored.get(instruction)]);
+				instruction[2] = fn.registers++;
+			}
+			next.push(instruction);
+		}
+		start[fn.instructions.length] = next.length;
+		if (next.length > fn.instructions.length) replaceCode(compiler, fn, next, start, info.handlers.get(fn.id) ?? [], boundaries[fn.id]);
+	}
+	for (const { id } of checks) compiler.functions[id].checksResults = true;
+	return checks.size > 0;
 }
 
 /** Give a function code with new instructions before some old ones. `start` holds the position of the first of them. */

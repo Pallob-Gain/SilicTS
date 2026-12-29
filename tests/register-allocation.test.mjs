@@ -10,6 +10,8 @@ import { CALL_DISCARD, OP, REP, writes } from '../compiler/opcodes.mjs';
 import { MACHINE_OP } from '../compiler/numeric-bytecode.mjs';
 import { packageSections } from './package-sections.mjs';
 import { execute, runtime, root } from './thread-fixtures.mjs';
+import { compareTyped } from './typed-executors.mjs';
+import { scalarRoles } from '../compiler/scalar-roles.mjs';
 
 const output = join(root, 'out');
 const emitter = join(process.env.CARGO_TARGET_DIR ? resolve(root, process.env.CARGO_TARGET_DIR) : join(root, 'target'), 'debug',
@@ -418,6 +420,89 @@ console.log('done');`);
 	// The returned offsets are values like any other.
 	assert.equal(sinks('advance').count, 2);
 	assert.deepEqual((await execute(runtime, [file])).logs, ['n0n3n6n9n12254.255.6.9.12', 'n340.254.255.7.0.0', 'q1q2q3 9.8.0', 'done']);
+});
+
+/** What Node prints for a program without machine type calls. */
+function printed(source) {
+	const logs = [], { outputText } = ts.transpileModule(source, { compilerOptions: { target: ts.ScriptTarget.ESNext } });
+	new Function('console', outputText)({ log: (...values) => logs.push(values.join(' ')) });
+	return logs;
+}
+
+test('a crowded function keeps the inline array access of its loops', { timeout: 600000 }, async t => {
+	// Each part has its own variables, so the function needs far more than 256
+	// registers. The result of a call must not share one with an array index or
+	// with an element, and the divisor 64 must not share one with a variable.
+	const source = `
+		let calls: i32 = 0;
+		function twice(n: i32): i32 { calls++; return n * 2; }
+		function work(t: Int32Array, u: Int32Array): i32 {
+			let sum: i32 = 0;
+			for (let k: i32 = 0; k < 64; k++) { t[k] = t[63 - k] + 1; sum = sum + t[k] & 0xffff; }
+			${Array.from({ length: 10 }, (_, i) => `{
+				let low: i32 = ${i}, high: i32 = ${i + 7};
+				for (let i: i32 = 0; i < ${3 + i % 5}; i++) { low = low * 3 + twice(i) & 1023; high = high ^ low; }
+				if (low > high) { const other = low; low = high; high = other; }
+				sum = sum + twice(low) + high & 0xffffff;
+			}`).join('')}
+			for (let k: i32 = 0; k < 200; k++) u[k % 64] = u[(k * 7 + 3) % 64] + k;
+			return sum;
+		}
+		const t = new Int32Array(64), u = new Int32Array(64);
+		console.log(work(t, u), t[5], u[9], calls);
+		console.log(work(t, u), t[5], u[9], calls);
+	`;
+	const { counts } = compile(source), work = counts.find(({ name }) => name === 'work');
+	assert.ok(work.virtual > 400 && work.allocated <= 256, JSON.stringify(work));
+	await compareTyped(t, source, printed(source), ir => {
+		const pcs = pattern => new Set([...ir.matchAll(pattern)].map(match => match[1]));
+		const windows = pcs(/^byte_load_(\d+):/gm), reads = pcs(/_(\d+)(?:_\w+)* = call [^\n]*@uvm_aot_buffer_get_scalar\(/g);
+		assert.equal(windows.size, 5);
+		assert.equal(reads.size, 3);
+		for (const pc of reads) assert.ok(windows.has(pc), `the read at ${pc} has no window`);
+		assert.doesNotMatch(ir, /call [^\n]*@uvm_aot_primitive_scalar\(/);
+	});
+});
+
+test('values of all roles share when the registers of a function would not suffice', { timeout: 600000 }, async t => {
+	const part = (name, text) => `{
+		${Array.from({ length: 110 }, (_, i) => text(i)).join(' ')}
+		sum = sum + ${Array.from({ length: 110 }, (_, i) => name + i).join(' + ')} & 0xffff;
+	}`;
+	const source = `
+		let calls: i32 = 0;
+		function next(n: i32): i32 { calls += n; return calls; }
+		function work(t: Int32Array, o: { v: i32 }): i32 {
+			let sum: i32 = 0;
+			${part('a', i => `const a${i} = t[${i} + sum & 63];`)}
+			${part('b', i => `const b${i} = next(${i});`)}
+			${part('c', i => `const c${i} = sum ^ ${i}; o.v = c${i};`)}
+			for (let k: i32 = 0; k < 64; k++) { t[k % 32] = t[63 - k] + 1; sum = sum + t[k] & 0xffff; }
+			return sum;
+		}
+		const t = new Int32Array(64);
+		for (let i: i32 = 0; i < 64; i++) t[i] = i * 3;
+		const o: { v: i32 } = { v: 0 };
+		console.log(work(t, o), t[5], o.v, calls);
+	`;
+	const { counts } = compile(source), work = counts.find(({ name }) => name === 'work');
+	assert.ok(work.virtual > 3000 && work.allocated <= 256, JSON.stringify(work));
+	await compareTyped(t, source, printed(source), () => {});
+});
+
+test('numbers have a role by the way native code gets and uses them', () => {
+	const { I32, BOOL, DYN } = REP, constants = [{ primitive: 6, bits: 64n }, { primitive: 6, bits: 0n }];
+	const roles = (code, reps, { arity = 0, kernel = [], required = [] } = {}) =>
+		[...scalarRoles(code, reps, arity, constants, kernel, Object.assign(reps.map(() => 0), required))];
+	const MANAGED = 4, primitive = (operation, a, b, right) => [OP.PRIMITIVE, a, b, (right << 16 | operation << 8 | 6) >>> 0];
+	// A divisor that is never zero is a class of its own.
+	assert.deepEqual(roles([[OP.CONST, 0, 0, 0], [OP.CONST, 1, 0, 0], primitive(MACHINE_OP.MOD, 2, 1, 0), [OP.RETURN, 2, 0, 0]], [I32, I32, I32]), [8, 0, MANAGED]);
+	assert.deepEqual(roles([[OP.CONST, 0, 1, 0], [OP.CONST, 1, 0, 0], primitive(MACHINE_OP.MOD, 2, 1, 0), [OP.RETURN, 2, 0, 0]], [I32, I32, I32]), [0, 0, 1 | MANAGED]);
+	// The result of a call stays in the frame, and so does its copy, unless an operation needs it as a number.
+	const call = [[OP.CALL, 0, 1, 0], [OP.MOVE, 1, 0, 0], [OP.RETURN, 1, 0, 0]];
+	assert.deepEqual(roles(call, [I32, I32], { kernel: [false, false] }), [3 | MANAGED, 3 | MANAGED]);
+	assert.deepEqual(roles(call, [I32, I32], { kernel: [false, false], required: [1, 1] }), [3, MANAGED]);
+	assert.deepEqual(roles([[OP.TAG_TEST, 1, 0, 6], [OP.JUMP_FALSE, 1, 0, 2]], [DYN, BOOL]), [MANAGED, 2]);
 });
 
 test('register allocation preserves native code shape and may eliminate moves', { skip: existsSync(emitter) ? false : `${emitter} is not built` }, () => {
