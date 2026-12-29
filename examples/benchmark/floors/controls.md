@@ -17,7 +17,7 @@ Each program runs 27 rounds and prints one `CHECK` per case. The board kit compu
 ## Differences
 
 - **Safety.** The references have no automatic bounds checks, quotas or cancellation checkpoints.
-- **Ordinary code.** `functions.cpp` uses standard containers and passes them by reference. No function is inlined into its caller. `at()` checks the index in `char-index` and `list-index`. ESP-IDF builds without exceptions, so `try-catch` has only the condition there. Barriers keep loops that GCC would replace with a formula.
+- **Ordinary code.** `functions.cpp` uses standard containers and passes them by reference. No function is inlined into its caller. `at()` checks the index in `char-index` and `list-index`. ESP-IDF builds without exceptions, so `try-catch` has only the condition there. Barriers keep loops that GCC would replace with a formula, and calls whose result it would use again: `ring-mean`, `sine` and `floor-abs` do their work in every pass.
 - **Names in records.** C counts the owners of each name, like SilicTS. C++ copies the name into the record. The names fit its inline storage, so the copy allocates nothing.
 - **Nested records.** Both allocate the record and its position separately. Replacing a ring entry frees the old pair inside the timer.
 - **Dispatch.** C stores a function pointer in each shape. C++ uses virtual methods, which load a table first. Neither compiler can see the receivers.

@@ -275,17 +275,26 @@ APART static int ring_push(int count) {
 }
 APART static int ring_mean() {
 	float sum = 0;
-	for (int i = 0; i < 4; i++) sum += ring.mean();
+	for (int i = 0; i < 4; i++) {
+		sum += ring.mean();
+		KEEP_MEMORY();
+	}
 	return int(sum);
 }
 APART static int sine(int count) {
 	float sum = 0;
-	for (int i = 0; i < count; i++) sum += sinf(float(i) * 0.1f) + 1;
+	for (int i = 0; i < count; i++) {
+		KEEP(i);
+		sum += sinf(float(i) * 0.1f) + 1;
+	}
 	return int(sum);
 }
 APART static int floor_abs(int count) {
 	float sum = 0;
-	for (int i = 0; i < count; i++) sum += floorf(float(i) * 0.3f) + fabsf(float(i - 20));
+	for (int i = 0; i < count; i++) {
+		KEEP(i);
+		sum += floorf(float(i) * 0.3f) + fabsf(float(i - 20));
+	}
 	return int(sum);
 }
 APART static int try_catch(int count) {
