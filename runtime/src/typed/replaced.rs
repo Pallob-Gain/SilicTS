@@ -1,6 +1,7 @@
 // SilicTS releases of replaced records, build host only. Project license not selected.
-use super::liveness::{difference, union, Proof, EMPTY};
-use crate::{set_bit, Function, Registers, Value};
+use super::error_paths::entry;
+use super::liveness::{definitions, difference, union, Proof, EMPTY};
+use crate::{set_bit, successors, Function, Registers, Value};
 use std::collections::HashMap;
 
 /// What a new record replaces.
@@ -10,6 +11,75 @@ enum Place {
     Variable(usize),
     /// A field of this name, in any object.
     Field(usize),
+}
+
+/// A loop whose only entry is the instruction before its head.
+struct Loop {
+    head: usize,
+    back: usize,
+    written: Registers,
+}
+
+/// The loops from the innermost to the outermost one.
+fn loops(f: &Function, edges: &[Vec<usize>]) -> Vec<Loop> {
+    let pairs = || edges.iter().enumerate().flat_map(|(pc, next)| next.iter().map(move |&next| (pc, next)));
+    let mut ends = HashMap::new();
+    for (pc, next) in pairs().filter(|(pc, next)| next <= pc) {
+        let back = ends.entry(next).or_insert(pc);
+        *back = pc.max(*back);
+    }
+    let mut found: Vec<_> = ends
+        .into_iter()
+        .filter(|&(head, back)| {
+            let inside = head..=back;
+            head > 0
+                && f.code[head - 1].opcode != 42
+                && successors(f, head - 1) == [Some(head), None]
+                && pairs().all(|(pc, next)| {
+                    !inside.contains(&next) || inside.contains(&pc) || (pc, next) == (head - 1, head)
+                })
+        })
+        .map(|(head, back)| {
+            let written = (head..=back)
+                .flat_map(|pc| [0, 1].map(|edge| definitions(f, pc, edge)))
+                .fold(EMPTY, union);
+            Loop { head, back, written }
+        })
+        .collect();
+    found.sort_by_key(|l| l.back - l.head);
+    found
+}
+
+/// The place for these releases before a new record at `pc`. A loop that never
+/// fills one of the registers again needs the release only once, before it
+/// starts. In the loop it would run in every pass, and the native code could
+/// not store several new records at once.
+fn places(
+    f: &Function,
+    proof: &Proof,
+    edges: &[Vec<usize>],
+    loops: &[Loop],
+    pc: usize,
+    dead: Registers,
+) -> Vec<(usize, Registers)> {
+    let mut left = dead;
+    let mut found = Vec::new();
+    let mut at = pc;
+    for l in loops.iter().filter(|l| (l.head..=l.back).contains(&pc)) {
+        let before = l.head - 1;
+        let kept = union(l.written, union(proof.before[before], definitions(f, before, 0)));
+        let (before, free) = entry(f, proof, edges, before, difference(left, kept)).unwrap_or((at, EMPTY));
+        let stay = difference(left, free);
+        if stay != EMPTY {
+            found.push((at, stay));
+        }
+        left = free;
+        at = before;
+    }
+    if left != EMPTY {
+        found.push((at, left));
+    }
+    found
 }
 
 impl Function {
@@ -23,7 +93,7 @@ impl Function {
         if f.register_reps.is_none() {
             return;
         }
-        let mut places = Vec::new();
+        let mut sites = Vec::new();
         let mut known = HashMap::new();
         for (pc, op) in f.code.iter().enumerate().filter(|(_, op)| op.opcode == 72) {
             let is_scalar =
@@ -36,14 +106,14 @@ impl Function {
                 Some(store) if store.opcode == 74 && store.a == op.a => Place::Field(store.c),
                 _ => Place::Register(op.a),
             };
-            places.push((
+            sites.push((
                 pc,
                 op.a,
                 *known.entry(place).or_insert_with(|| self.holders(place)),
             ));
         }
-        places.retain(|(.., holders)| *holders != EMPTY);
-        if places.is_empty() {
+        sites.retain(|(.., holders)| *holders != EMPTY);
+        if sites.is_empty() {
             return;
         }
         let proof = Proof::compute(f);
@@ -53,14 +123,21 @@ impl Function {
             masks[row.pc as usize][row.first as usize / 64] |= u64::from(row.dead) << shift;
         }
         let mut is_changed = false;
-        for (pc, dst, holders) in places {
+        let edges: Vec<Vec<usize>> = (0..f.code.len())
+            .map(|pc| if proof.reachable[pc] { successors(f, pc).into_iter().flatten().collect() } else { Vec::new() })
+            .collect();
+        let loops = loops(f, &edges);
+        for (pc, dst, holders) in sites {
             // The construction itself replaces its destination.
             let mut kept = proof.before[pc];
             set_bit(&mut kept, dst);
             let dead = std::array::from_fn(|i| holders[i] & proof.references[i] & !kept[i]);
-            if proof.reachable[pc] && difference(dead, masks[pc]) != EMPTY {
-                masks[pc] = union(masks[pc], dead);
-                is_changed = true;
+            if !proof.reachable[pc] || dead == EMPTY {
+                continue;
+            }
+            for (at, dead) in places(f, &proof, &edges, &loops, pc, dead) {
+                is_changed |= difference(dead, masks[at]) != EMPTY;
+                masks[at] = union(masks[at], dead);
             }
         }
         if is_changed {
@@ -170,5 +247,27 @@ mod tests {
             op(16, 0, 0, 0),
         ]);
         assert_eq!(local, [(2, 1 << 1)]);
+    }
+
+    #[test]
+    fn a_copy_from_before_a_loop_goes_once_before_it() {
+        // A loop with a new record in each pass, entered from instruction 2.
+        let looped = |inside: Instruction| {
+            rows(vec![
+                op(3, 1, 0, 0),
+                op(73, 6, 1, X),
+                op(0, 6, 0, 0),
+                op(65, 0, 0, 0),
+                op(15, 6, 0, 9),
+                inside,
+                op(72, 0, 0, INPUTS),
+                op(0, 6, 0, 0),
+                op(14, 0, 0, 3),
+                op(16, 0, 0, 0),
+            ])
+        };
+        assert_eq!(looped(op(0, 6, 0, 0)), [(2, 1 << 1)]);
+        // Each pass fills the register again.
+        assert_eq!(looped(op(3, 1, 0, 0)), [(6, 1 << 1)]);
     }
 }

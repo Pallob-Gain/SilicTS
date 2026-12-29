@@ -267,7 +267,7 @@ function bodies(file, counts) {
 	return Array.from({ length: count }, (_, id) => {
 		const length = binary.readUInt32LE(offset + 4);
 		offset += 8;
-		const ops = [], instructions = [], primitive = [], joins = new Set();
+		const ops = [], instructions = [], primitive = [], joins = new Set(), texts = new Set();
 		const copies = {}, strict = {}, checked = new Map();
 		const rep = slot => binary.readUInt16LE(types + 2 + slot * 2);
 		let discarded = 0, loaded = 0, opaque = 0;
@@ -297,12 +297,13 @@ function bodies(file, counts) {
 				if (((left === text) !== (right === text)) && rep(left === text ? right : left) === REP.STRING &&
 					(source === REP.STRING || source === REP.NUMBER || (source >= REP.U8 && source <= REP.F32))) joins.add(pc);
 			}
+			if (op === OP.CONST && sections.texts.has(binary.readUInt16LE(offset + 2))) texts.add(pc);
 			if (op === OP.PRIMITIVE) primitive.push(c & 0xffff);
 			if (op === OP.CALL && (c & CALL_DISCARD)) discarded++;
 		}
 		types += 2 + binary.readUInt16LE(types) * 2;
 		const inside = inLoops(instructions), looped = ops.filter((op, pc) => op === OP.FIELD_GET && inside[pc]).length;
-		return { name: counts[id].name, ops, instructions, primitive, discarded, joins, copies, strict, loaded, opaque, looped };
+		return { name: counts[id].name, ops, instructions, primitive, discarded, joins, texts, copies, strict, loaded, opaque, looped };
 	});
 }
 
@@ -553,13 +554,15 @@ test('register allocation preserves native code shape and may eliminate moves', 
 				// A parameter local that its check has typed needs no BOX when a scalar
 				// of the same kind is assigned to it, and neither does a constant that
 				// goes straight to its variable.
+				// A text that a register already holds needs no second load.
 				// Straight code polls after each 256 instructions, so a removed copy
 				// moves such a poll.
 				const kept = code => {
 					const inside = inLoops(code.instructions);
-					return code.ops.filter((op, pc) => op !== OP.MOVE && op !== OP.BOX && (op !== OP.POLL || inside[pc]) && !(code === v && v.joins.has(pc)));
+					return code.ops.filter((op, pc) => op !== OP.MOVE && op !== OP.BOX && !code.texts.has(pc) && (op !== OP.POLL || inside[pc]) && !(code === v && v.joins.has(pc)));
 				};
 				assert.deepEqual(kept(a), kept(v), label);
+				assert.ok(a.texts.size <= v.texts.size, label);
 				assert.ok(a.ops.filter(op => op === OP.BOX).length <= v.ops.filter(op => op === OP.BOX).length, label);
 				// Each fused TEXT removes exactly one text helper. The original
 				// ADD, its native arithmetic peers and all other helpers stay.

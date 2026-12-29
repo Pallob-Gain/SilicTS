@@ -101,6 +101,20 @@ pub(super) fn unit_indices(function: &Function, analysis: &Analysis) -> BTreeMap
     indices
 }
 
+/// The capacity hint of an insertion. Native code has the limit of the loop
+/// in a local, also where the frame has no value for the runtime to read. No
+/// table needs more than 16 bits for its first step.
+pub(super) fn capacity(out: &mut String, program: &Program, function: &Function, analysis: &Analysis, pc: usize) -> String {
+    let Some(hint) = crate::table_capacity::hint(program, function, pc) else { return "0".into() };
+    let Some(reg) = hint.limit.filter(|&reg| matches!(analysis.kinds[reg], Kind::Primitive(5 | 6))) else {
+        return hint.general.to_string();
+    };
+    writeln!(out, "  %limit_{pc} = load i32, ptr %r{reg}
+  %small_{pc} = icmp ult i32 %limit_{pc}, {max}
+  %hint_{pc} = select i1 %small_{pc}, i32 %limit_{pc}, i32 {max}", max = u16::MAX).unwrap();
+    format!("%hint_{pc}")
+}
+
 /// A verified argument copy that only the immediately following mutation
 /// can observe. Keep the original receiver, charge, poll and failure PC.
 /// The second argument of Map.set must meet the same proof as its key.
@@ -114,7 +128,7 @@ impl Insert {
         r == self.key || (self.map && r == self.key + 1)
     }
 
-    pub(super) fn emit(&self, out: &mut String, pc: usize, slot: usize, source: usize, hint: usize,
+    pub(super) fn emit(&self, out: &mut String, pc: usize, slot: usize, source: usize, hint: &str,
         run: Option<&super::insert_run::Run>,
     ) {
         let key = self.key;

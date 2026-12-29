@@ -5702,8 +5702,13 @@ class_ready_{pc}:
                         }
                         if opcode == 39 && direct_strings { string_writes::assign(out, function, pc, a, b, target, &next); }
                     }
-                    if let Some(site) = insert {
-                        site.emit(out, pc, staged.insertion_slot(pc, slot), b, c, insertion_runs.get(&pc));
+                    if typed && matches!(block.operation, Operation::Value { opcode: 55, b: 162 | 168, .. }) {
+                        let hint = lookup::capacity(out, program, function, analysis, pc);
+                        if let Some(site) = insert {
+                            site.emit(out, pc, staged.insertion_slot(pc, slot), b, &hint, insertion_runs.get(&pc));
+                        } else {
+                            writeln!(out, "  %value_{pc} = call i32 @uvm_aot_{name}(ptr %ctx, i32 {slot}, i32 {b}, i32 {hint})").unwrap();
+                        }
                     } else if invokes_bodies && matches!(opcode, 40 | 57) {
                         calls::closures::call(out, pc, name, opcode == 57, function.pauses(), (slot, b, c));
                     } else {

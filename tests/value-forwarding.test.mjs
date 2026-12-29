@@ -172,6 +172,60 @@ test('the result of a try block passes no other copies than outside of it', () =
 	assert.equal(copies(results('try {', '} catch (error) { throw error; }')), plain);
 });
 
+test('a loop loads a text only if no register holds it already', () => {
+	const loads = declaration => {
+		const { binary, sourceMap } = compileSourceArtifact(`
+			const holder = { word: 'gamma' };
+			function same(count: i32): i32 {
+				${declaration} word = holder.word;
+				let sum = 0;
+				for (let i = 0; i < count; i++) { if (word === 'gamma') sum += i; ${declaration === 'let' ? "if (i === 9) word = 'beta';" : ''} }
+				return sum;
+			}
+			console.log(same(5));
+		`, { fileName: 'texts.ts', expandCalls: false });
+		const first = instructionOffset(binary, sourceMap.functions.find(fn => fn.name === 'same').id);
+		const code = Array.from({ length: binary.readUInt32LE(first - 4) }, (_, pc) => first + 8 * pc);
+		const poll = code.findIndex(at => binary[at] === OP.POLL), compared = code.findIndex(at => binary[at] === OP.EQ);
+		return code.slice(poll, compared).filter(at => binary[at] === OP.CONST).length;
+	};
+	assert.equal(loads('const'), 0);
+	assert.equal(loads('let'), 1);
+});
+
+test('a comparison reads a text that a variable holds from the start', { timeout: 420000 }, t => compareTyped(t, `
+	const holder = { word: 'gamma' };
+	const other = { word: 'beta' };
+	function same(count: i32): i32 {
+		const word = holder.word;
+		let sum = 0;
+		for (let i = 0; i < count; i++) if (word === 'gamma') sum += i;
+		return sum;
+	}
+	function changed(count: i32): i32 {
+		let word = 'gamma';
+		let sum = 0;
+		for (let i = 0; i < count; i++) { if (word === 'gamma') sum += i; if (i === 2) word = other.word; }
+		return sum;
+	}
+	function later(on: boolean): string {
+		let first = '';
+		try {
+			if (on) throw new Error('gamma');
+			const text = 'gamma';
+			first = text + first;
+		} catch (error) { if (error.message === 'gamma') first = 'caught'; }
+		return first === 'gamma' ? 'same' : first;
+	}
+	function grown(count: i32): string {
+		const start = 'gamma';
+		let text = start;
+		for (let i = 0; i < count; i++) if (text !== 'gamma' || i < 2) text += i;
+		return text + start;
+	}
+	console.log(same(5), changed(5), later(false), later(true), grown(4));
+	`, ['10 3 same caught gamma0123gamma'], ir => assert.match(ir, /@uvm_str_eq\(/)));
+
 test('results of try blocks keep their values and handlers', { timeout: 420000 }, t => compareTyped(t, `
 	interface Conf { gain: i32; steps: i32[]; }
 	interface Item { id: i32; on: boolean; name: string; }

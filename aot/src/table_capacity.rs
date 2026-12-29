@@ -2,11 +2,21 @@
 use crate::{ir::{Function, Operation, Program}, primitive, values::writes};
 use uvm_runtime::aot::Constant;
 
+/// The number of rows that a counted loop adds to a new table.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct Hint {
+    /// What the runtime understands: a count of at most 16 bits, bit 16 and
+    /// an argument that it reads from the frame, or 0 for nothing.
+    pub general: usize,
+    /// The register with the limit. Each pass of the loop reads it and none
+    /// writes it, so native code can hand on the value of its local.
+    pub limit: Option<usize>,
+}
+
 // The hint never replaces a lookup or growth check. Only a fresh compact
 // table accepts it, on its first actual insertion (no allocation on zero
-// trips). Literal hints fit in 16 bits. Bit 16 denotes an immutable argument.
-// The runtime independently caps the speculative first batch to 32 KiB.
-pub(super) fn hint(p: &Program, f: &Function, pc: usize) -> Option<usize> {
+// trips). The runtime independently caps the speculative first batch to 32 KiB.
+pub(super) fn hint(p: &Program, f: &Function, pc: usize) -> Option<Hint> {
     use Operation::{Branch, Jump, Poll, Value as V};
     if !f.bindings.machine_numbers || f.is_generator || f.verified_tags.is_empty() { return None; }
     let code = &f.blocks;
@@ -39,7 +49,7 @@ pub(super) fn hint(p: &Program, f: &Function, pc: usize) -> Option<usize> {
     if a != register || kind != lane || op_code != 13 { return None; }
 
     // Walk only local aliases on the straight-line path. The bound must
-    // originate at a constant or an unwritten function argument.
+    // originate at a constant or a register that the loop does not write.
     let origin = |mut reg: usize, to: usize| {
         for i in (head + 1..to).rev() {
             if !writes(op(i)).contains(&Some(reg)) { continue; }
@@ -54,7 +64,7 @@ pub(super) fn hint(p: &Program, f: &Function, pc: usize) -> Option<usize> {
     if origin(left, branch - 1)? != (counter, None) || origin(key, pc)? != (counter, None) {
         return None;
     }
-    let (mut reg, constant) = origin(right, branch - 1)?;
+    let (limit, constant) = origin(right, branch - 1)?;
     // A checked parameter may follow a captured environment. An in-place
     // UNBOX is a guard, not a conversion: on success the argument slot has
     // exactly its entry value. Fused entry guards have become ProvenUnwrap.
@@ -63,34 +73,37 @@ pub(super) fn hint(p: &Program, f: &Function, pc: usize) -> Option<usize> {
     // Parameter bindings start with a copy to a local register. Trace
     // that copy only if it dominates the loop and neither slot can be
     // reassigned. The helper still reads the original argument slot.
-    if constant.is_none() && reg >= f.arity {
-        let mut defs = code.iter().filter(|b| b.changes(reg));
-        let def = defs.next()?;
-        // MOVE_LAST_LEAF can transfer managed leaves but always copies
-        // machine integers. The reserve helper also checks that the source
-        // still contains an i32/u32. Never rely on a consumed MOVE_OWNED.
-        let V { opcode: 3, b, c: 0 | uvm_runtime::aot::MOVE_LAST_LEAF, .. } = def.operation else { return None };
-        if b >= f.arity || defs.next().is_some() || def.pc >= head - 2 ||
-            !code[..def.pc].iter().all(|prefix| argument_guard(prefix.operation)
-                || matches!(prefix.operation, V { opcode: 3, c: 0 | uvm_runtime::aot::MOVE_LAST_LEAF, .. }))
-        { return None; }
-        reg = b;
-    }
+    let argument = || {
+        let mut reg = limit;
+        if reg >= f.arity {
+            let mut defs = code.iter().filter(|b| b.changes(reg));
+            let def = defs.next()?;
+            // MOVE_LAST_LEAF can transfer managed leaves but always copies
+            // machine integers. The reserve helper also checks that the source
+            // still contains an i32/u32. Never rely on a consumed MOVE_OWNED.
+            let V { opcode: 3, b, c: 0 | uvm_runtime::aot::MOVE_LAST_LEAF, .. } = def.operation else { return None };
+            if b >= f.arity || defs.next().is_some() || def.pc >= head - 2 ||
+                !code[..def.pc].iter().all(|prefix| argument_guard(prefix.operation)
+                    || matches!(prefix.operation, V { opcode: 3, c: 0 | uvm_runtime::aot::MOVE_LAST_LEAF, .. }))
+            { return None; }
+            reg = b;
+        }
+        code.iter().all(|b| !b.changes(reg) || argument_guard(b.operation)).then_some(0x10000 | reg)
+    };
     let hint = match constant {
         Some(id) => {
             let &Constant::Primitive { kind, bits } = p.constants.get(id)? else { return None };
             if kind != lane || bits == 0 || bits > i32::MAX as u64 { return None; }
-            (bits as usize).min(usize::from(u16::MAX))
+            Hint { general: (bits as usize).min(usize::from(u16::MAX)), limit: None }
         }
-        None if reg < f.arity && reg <= u16::MAX as usize => 0x10000 | reg,
-        None => return None,
+        None => Hint { general: argument().unwrap_or(0), limit: Some(limit) },
     };
     for block in code {
         let at = block.pc;
-        if constant.is_none() && block.changes(reg)
-            && !argument_guard(block.operation) { return None; }
         if !(head..=end).contains(&at) {
             if block.enters(|to| (head - 1..=end).contains(&to)) { return None; }
+        } else if hint.limit.is_some_and(|limit| block.changes(limit)) {
+            return None;
         } else if ![head, branch, end].contains(&at) {
             if !matches!(block.operation, V { opcode: 0 | 3 | 60, .. } |
                 V { opcode: 55, b: 162 | 168, .. })

@@ -346,7 +346,7 @@ fn native_operation<'a>(function: &'a ir::Function, program: Option<&Program>, p
     if typed && opcode == 55 {
         if let Some((name, source, second)) = direct_value_call(b, c) {
             let hinted = matches!(b, 162 | 168);
-            return Some((name, source, if hinted { table_capacity::hint(program?, function, pc).unwrap_or(0) } else { second }));
+            return Some((name, source, if hinted { table_capacity::hint(program?, function, pc).map_or(0, |hint| hint.general) } else { second }));
         }
     }
     Some((operation_name(opcode)?, b, c))

@@ -14,11 +14,13 @@ export function packageSections(bytes) {
 	const u32 = () => { const value = bytes.readUInt32LE(offset); offset += 4; return value; };
 	const string = () => { const length = u32(); offset += length; };
 	const table = (name, size) => { sections[name] = offset; const count = u16(); offset += count * size; return count; };
-	for (let count = u16(); count > 0; count--) {
+	// The constants that are texts, by their number.
+	sections.texts = new Set();
+	for (let count = u16(), id = 0; id < count; id++) {
 		const tag = u8();
 		if (tag === 1) offset += 8;
 		else if (tag === 2) offset++;
-		else if (tag === 3) string();
+		else if (tag === 3) { sections.texts.add(id); string(); }
 		else if (tag === 5) offset += 9;
 		else if (tag === 6) { offset++; const length = u16(); offset += length; }
 		else if (tag === 7 || tag === 10) string();

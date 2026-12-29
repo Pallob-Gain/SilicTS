@@ -195,8 +195,9 @@ then run on their own.
 register would count as an owner.
 [replaced.rs](../../runtime/src/typed/replaced.rs) therefore plans a release of
 each dead register that can hold the record of the same variable, field or
-destination, directly before the `STRUCT_NEW`. The interpreter follows the same
-rows.
+destination, directly before the `STRUCT_NEW`. If a loop around it never fills the
+register again, the release stands in front of that loop. The interpreter follows the
+same rows.
 
 The interpreter holds the old and the new record for a moment. A helper
 therefore declines unless there is room for both, by the conditions of a
@@ -1089,8 +1090,11 @@ SameValueZero equality, including across different integer widths.
   charges. Discard the admission flag on every loop exit.
 * The last argument of `uvm_aot_map_set` and `uvm_aot_set_add` is a
   physical reserve hint for a zero-based, unit-step insertion loop. Zero
-  disables it. A literal supplies up to 65,535 rows. Bit 16 marks an
-  unwritten argument register in the low half. Only a fresh numeric table
+  disables it. A literal supplies up to 65,535 rows. Native code that has the
+  limit of the loop in a local passes its value, at most 65,535. A direct call
+  does not write its arguments to the frame, so the runtime cannot read them
+  there. Other code sets bit 16 and names an unwritten argument register in
+  the low half. Only a fresh numeric table
   uses this hint at its first insertion, bounded to 32 KiB. Physical growth
   on the system heap doubles through 32 KiB, then grows by half, adding at
   most 32 KiB per step. ESP-IDF checks headroom before speculative growth.

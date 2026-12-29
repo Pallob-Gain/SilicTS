@@ -22,7 +22,7 @@ pub(super) fn prove(
 ) -> Option<Run> {
     use Operation::{Branch, Jump, Value as V};
     let hint = crate::table_capacity::hint(p, f, pc)?;
-    if hint < 0x10000 && !(MIN_ROWS..=MAX_ROWS).contains(&hint) { return None; }
+    if hint.limit.is_none() && !(MIN_ROWS..=MAX_ROWS).contains(&hint.general) { return None; }
     let op = |i: usize| f.blocks[i].operation;
     let V { opcode: 55, a: dst, b: selector @ (162 | 168), c } = op(pc) else { return None };
     let src = c & 65535;

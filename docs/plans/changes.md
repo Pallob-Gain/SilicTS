@@ -1981,6 +1981,22 @@ thread test and the unpacking test of the USB DFU source failed on the loaded PC
 alone. `numeric-editor` passes in the main checkout, the only place where it works. All
 tests of `cargo test --workspace --release` passed.
 
+**First board session (claude-88).** Calls take 5.5 % of the time before (`calls.ts`, geometric
+mean), but some other rows got slower. The cycle simulator (`out/claude/xsim`, not in the
+repository) shows the causes:
+
+- `map-set-256` took 285 instead of 75 cycles. The runtime read the limit of the loop from the
+  frame to reserve the table, and a direct call no longer writes it there. Native code now
+  passes the value itself (`capacity` in `aot/src/scalar/lookup.rs`). This also works for a
+  limit in a local variable. Now 65 cycles.
+- `class-escaping-store` took 638 instead of 266 cycles. `release_replaced` put the release of
+  a dead copy into the loop, and the native code then stored one record at a time. If the
+  loop never fills the register again, the release now stands before the loop. Now 271 cycles.
+- `string-equals` took 6 cycles more, because the loop loaded a text that another register
+  already held. The comparison now reads that register (`held` in `compiler/scalar-copies.mjs`).
+- `JSON.parse` takes about 60 cycles more (1.5 to 2 %). This is the price of the bounded
+  release of nested values and stays.
+
 **Ownership audit.** `node tools/check-ownership-asan.mjs` stopped, because the compiler now
 removes the copies that D7 lends. The compiler option `keepCopies` keeps them for this tool
 only. With it the tool passes again, and normal packages do not change.

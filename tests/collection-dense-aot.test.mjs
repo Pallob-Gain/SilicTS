@@ -64,6 +64,40 @@ test('a hinted Map with undefined rows keeps keys and live cursor order when a v
 		assert.match(ir, /call i32 @uvm_aot_map_set\([^\n]+i32 4\)/);
 	}));
 
+/** What the program below prints for a size. */
+function both(size) {
+	let sum = 2 * size;
+	for (let i = 0; i < size; i++) sum += i + i * i + i;
+	return sum;
+}
+
+test('a loop limit that a direct call passes in a register reserves the table', {
+	timeout: 360000,
+}, t => compareTyped(t, `
+	function squares(size: i32) {
+		const m = new Map<i32, i32>();
+		for (let i: i32 = 0; i < size; i++) m.set(i, i * i);
+		let sum: i32 = 0;
+		for (const [k, v] of m) sum += k + v;
+		return sum + m.size;
+	}
+	function odds(size: i32) {
+		const s = new Set<i32>();
+		for (let i: i32 = 0; i < size; i++) s.add(i);
+		let sum: i32 = 0;
+		for (const k of s) sum += k;
+		return sum + s.size;
+	}
+	function both(size: i32) { return squares(size) + odds(size); }
+	for (const size of [0, 1, 7, 64, 256, 1000]) console.log(both(size), both(size + 1));
+	console.log(both(-3));
+	`, [...[0, 1, 7, 64, 256, 1000].map(size => `${both(size)} ${both(size + 1)}`), '0'], ir => {
+		const inserts = [...ir.matchAll(/call i32 @uvm_aot_(?:map_set|set_add)(?:_i32)?\([^\n]*, i32 ([^ ,)]+)\)/g)];
+		assert.ok(inserts.length >= 2);
+		// The number 65,536 plus a register would make the runtime read the frame.
+		for (const [, hint] of inserts) assert.match(hint, /^%hint_/);
+	}));
+
 test('integer lookup windows survive pure outer passes and reopen after a mutation', {
 	timeout: 360000,
 }, t => compareTyped(t, `
@@ -167,8 +201,8 @@ test('direct reads pin dense keys for just one stable pass, then recheck after m
 		assert.match(ir, /store i1 %hit_\d+, ptr %r\d+/);
 		assert.match(ir, /%needs_receiver_\d+ = icmp eq/);
 		assert.match(ir, /call i32 @uvm_aot_map_get_word\(/);
-		assert.match(ir, /call i32 @uvm_aot_map_set_i32\([^\n]+i32 65536\)/);
-		assert.match(ir, /call i32 @uvm_aot_set_add_i32\([^\n]+i32 65536\)/);
+		assert.match(ir, /call i32 @uvm_aot_map_set_i32\([^\n]+i32 %hint_\d+\)/);
+		assert.match(ir, /call i32 @uvm_aot_set_add_i32\([^\n]+i32 %hint_\d+\)/);
 	}));
 
 // The mutable capture puts the checked size in argument slot 1. A native
@@ -191,8 +225,8 @@ test('guarded captured bounds retain capacity hints and immutable next projectio
 	fill(8); console.log(seen);
 	fill(0); console.log(seen);
 	`, ['36', '0'], ir => {
-		assert.match(ir, /call i32 @uvm_aot_map_set_i32\([^\n]+i32 65537\)/);
-		assert.match(ir, /call i32 @uvm_aot_set_add_i32\([^\n]+i32 65537\)/);
+		assert.match(ir, /call i32 @uvm_aot_map_set_i32\([^\n]+i32 %hint_\d+\)/);
+		assert.match(ir, /call i32 @uvm_aot_set_add_i32\([^\n]+i32 %hint_\d+\)/);
 		assert.equal(ir.match(/call i32 @uvm_aot_private_i32_run\(/g)?.length, 2);
 		const step = /call i32 @uvm_aot_value_scalar\(ptr %ctx, i32 \d+, i32 214, i32 (\d+), i32 262,/.exec(ir);
 		assert.ok(step, 'nullable i32 projection must stay fused');

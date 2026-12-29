@@ -65,7 +65,7 @@ fn cycles(edges: &[Vec<usize>]) -> (Vec<bool>, Vec<usize>) {
 
 /// The instruction before the entry of a loop that can release these values
 /// once. A loop over a table without an iterator needs its creation free.
-fn entry(f: &Function, proof: &Proof, edges: &[Vec<usize>], pc: usize, dead: Registers) -> Option<(usize, Registers)> {
+pub(super) fn entry(f: &Function, proof: &Proof, edges: &[Vec<usize>], pc: usize, dead: Registers) -> Option<(usize, Registers)> {
     if f.code[pc].opcode != 55 || f.code[pc].b != 173 {
         return Some((pc, dead));
     }

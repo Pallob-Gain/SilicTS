@@ -73,7 +73,7 @@ export const FORWARD_LIMIT = 48;
 // Copies at its end move in front of the jump, next to the source.
 export function forwardOperands(compiler, fn, reps, info, boundary, reads, rename) {
 	const code = fn.instructions;
-	if (fn.fixedRegisters || !code.some(([op]) => op === OP.MOVE)) return false;
+	if (fn.fixedRegisters || !code.some(([op]) => op === OP.MOVE || op === OP.CONST)) return false;
 	const handlers = info.handlers.get(fn.id) ?? [];
 	const arity = info.arity.get(fn.id) ?? 0;
 	const defs = new Uint32Array(fn.registers), uses = new Uint32Array(fn.registers);
@@ -90,11 +90,22 @@ export function forwardOperands(compiler, fn, reps, info, boundary, reads, renam
 	}
 	const map = Array.from({ length: fn.registers }, (_, r) => r);
 	const remove = new Set();
+	// The texts that a register holds from the start of the function to its end.
+	// `mode === 'auto'` in a loop does not load the text again.
+	const held = new Map();
+	for (let pc = 0; pc < code.length && !split.has(pc) && !handlers.some(h => h.start === pc); pc++) {
+		const [op, r, constant] = code[pc];
+		if (LEAVES.has(op) || op === OP.JUMP_FALSE) break;
+		if (op === OP.CONST && r >= arity && defs[r] === 1 && reps[r] === REP.STRING && !held.has(constant) &&
+			!code.some(ins => ins[0] === OP.MOVE && ins[2] === r && ins[3])) held.set(constant, r);
+	}
 	for (let pc = 0; pc < code.length; pc++) {
-		const [op, copy, source, transfer] = code[pc];
-		if (op !== OP.MOVE || remove.has(pc) || transfer || copy === source || copy < arity || defs[copy] !== 1 || uses[copy] > 1 ||
+		const [op, copy, from, transfer] = code[pc];
+		const source = op === OP.CONST ? held.get(from) ?? copy : from;
+		if (op !== OP.MOVE && op !== OP.CONST || remove.has(pc) || transfer || copy === source || copy < arity || defs[copy] !== 1 || uses[copy] > 1 ||
 			reps[copy] !== reps[source] || reps[copy] !== REP.STRING && reps[copy] !== REP.DYN && reps[copy] < RECORD_REP) continue;
 		if (!uses[copy]) {
+			if (op === OP.CONST) continue;
 			remove.add(pc);
 			continue;
 		}
@@ -104,7 +115,7 @@ export function forwardOperands(compiler, fn, reps, info, boundary, reads, renam
 				if (to <= at || jumps[to] !== 1 || !LEAVES.has(code[to - 1][0])) break;
 				while (remove.has(to) && !split.has(to + 1)) to++;
 				const [next, target, value, moves] = code[to];
-				if (at === pc + 1 && next === OP.MOVE && value === copy && target !== source && !moves && !remove.has(to)) {
+				if (op === OP.MOVE && at === pc + 1 && next === OP.MOVE && value === copy && target !== source && !moves && !remove.has(to)) {
 					code[pc][1] = target;
 					// The new copy can have a single use as well.
 					remove.add(to);
