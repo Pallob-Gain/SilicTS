@@ -253,6 +253,48 @@ fn a_field_read_opens_the_window_of_the_view_it_stores() {
     assert!(body(&fields(6)).contains("byte_checked_10:"));
 }
 
+/// for (let i = 0; i < n; i++) total += a[k], where `load` reads k.
+fn indexed(load: Operation, tag: u8) -> Program {
+    let mut p = typed(vec![
+        op(3, 3, 0, 0), op(3, 4, 1, 0), op(0, 5, 0, 0), op(0, 6, 0, 0),
+        Operation::Poll, op(3, 7, 6, 0), op(3, 8, 2, 0), i32_op(13, 9, 7, 8),
+        Operation::Branch { register: 9, when_false: 18 },
+        op(3, 13, 4, 0), op(3, 14, 6, 0), load,
+        op(3, 10, 3, 0), op(54, 12, 63, 2 << 16 | 10), i32_op(1, 5, 5, 12),
+        op(0, 15, 1, 0), i32_op(1, 6, 6, 15), Operation::Jump { target: 4 },
+        Operation::Return { register: 5 },
+    ], 17, &[0, 1, 3, 4, 10, 13, 16]);
+    p.constants.push(Constant::String("at".into()));
+    p.functions[0].verified_tags[11] = Some(5 + tag);
+    p
+}
+
+#[test]
+fn a_narrow_index_is_extended_by_its_own_type() {
+    for (tag, extend) in [(1, "zext i8"), (2, "sext i8"), (3, "zext i16"), (4, "sext i16")] {
+        let p = indexed(op(54, 11, 57 + usize::from(tag), 2 << 16 | 13), tag);
+        let text = body(&p);
+        // A negative index is above every length, so the checked read reports it.
+        assert!(text.contains(&format!("%byte_index_13 = {extend} %byte_index_narrow_13 to i32
+  %byte_limit_13 = load i32, ptr %byte_len_13
+  %byte_inside_13 = icmp ult i32 %byte_index_13, %byte_limit_13")), "{text}");
+        assert_eq!(windows(&p), [11, 13]);
+        // The checked read takes the index from the frame.
+        let checked = text.split("byte_checked_13:").nth(1).unwrap();
+        assert!(checked.find("flush_13_11:").unwrap() < checked.find("@uvm_aot_buffer").unwrap(), "{checked}");
+    }
+}
+
+#[test]
+fn a_field_can_be_the_index_of_an_access() {
+    let p = indexed(op(73, 11, 1, 1 << 24 | 6 << 16 | 2), 6);
+    let text = body(&p);
+    assert_eq!(windows(&p), [13]);
+    assert!(text.contains("%byte_index_13 = load i32, ptr %r11"), "{text}");
+    // A field that can hold any number has no index in a local.
+    assert!(windows(&indexed(op(73, 11, 1, 1 << 24 | 11 << 16 | 2), 6)).is_empty());
+}
+
 #[test]
 fn an_element_moves_within_a_list_without_a_call() {
     // Store b[i] = a[i], whose value comes from the checked read before it.

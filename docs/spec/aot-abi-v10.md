@@ -624,7 +624,9 @@ declined window stays closed until the next operation that would close it. A hit
 leaves its operands in native locals only. If another checked operation reads
 one of them from the frame, that operation writes it back itself. An index or a
 stored or pushed value may come from a checked element read, as in
-`v[j + 1] = v[j]`.
+`v[j + 1] = v[j]`, or from a scalar field, as in `v[p.at]`. An index of 8 or 16
+bits is extended by its own type. A negative one is then above every length, so
+the checked operation reports it.
 
 ### Element reads
 
@@ -637,7 +639,7 @@ int32_t uvm_aot_field_get_open(Context *ctx, uint32_t destination, uint32_t rece
 ```
 
 A `SEQ_GET` or `SEQ_AT` whose result is managed uses this helper if its index is a
-native `i32` or `u32`. Bit 31 of `destination` marks a `u32` and bit 30 a `SEQ_AT`,
+native integer of at most 32 bits. Bit 31 of `destination` marks a `u32` and bit 30 a `SEQ_AT`,
 which never opens a view or a window. The helper stores the element in the
 destination register and reports the traps of the operation. The index does not
 reach the frame. If the register already refers to a record or list and the element

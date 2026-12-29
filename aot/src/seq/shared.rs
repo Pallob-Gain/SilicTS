@@ -18,7 +18,7 @@
 //! test, a native result, and the unchanged operation for any other value.
 use super::{eligible, target, Mode, Read, Transform, VIEW_ELEMENTS};
 use crate::ir::{Function, Operation, Program};
-use crate::scalar::{checked::Checked, machine_read_kind, refs::Staged, rep_kind, Analysis, Kind};
+use crate::scalar::{checked::Checked, machine_read_kind, field_kind, refs::Staged, rep_kind, Analysis, Kind};
 use crate::values::{reads, writes};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
@@ -83,6 +83,8 @@ struct Window {
 
 struct Site {
     access: Access,
+    /// The kind of the index.
+    word: Kind,
     window: usize,
     limit: usize,
     /// Native operands that another checked operation still reads from the frame.
@@ -108,6 +110,33 @@ enum Access {
     Write(Writer),
     /// The register that receives the length.
     Length(usize),
+}
+
+impl Access {
+    fn index(self) -> Option<usize> {
+        match self {
+            Self::Element(read) => Some(read.index),
+            Self::Write(write) => Some(write.base + 2),
+            Self::Length(_) => None,
+        }
+    }
+}
+
+/// Load an index as an i32. A negative one is above every length, so the
+/// checked operation reports it.
+fn load_index(out: &mut String, name: &str, pc: usize, register: usize, kind: Kind) {
+    let (ty, extend) = match kind {
+        Kind::Primitive(1) => ("i8", "zext"),
+        Kind::Primitive(2) => ("i8", "sext"),
+        Kind::Primitive(3) => ("i16", "zext"),
+        Kind::Primitive(4) => ("i16", "sext"),
+        _ => {
+            writeln!(out, "  %{name}_{pc} = load i32, ptr %r{register}").unwrap();
+            return;
+        }
+    };
+    writeln!(out, "  %{name}_narrow_{pc} = load {ty}, ptr %r{register}
+  %{name}_{pc} = {extend} {ty} %{name}_narrow_{pc} to i32").unwrap();
 }
 
 /// BUFFER_OP 27 with a literal element kind and byte order, and a value that
@@ -179,7 +208,7 @@ struct Element {
 
 #[derive(Clone, Copy)]
 enum Place {
-    Index { register: usize, unsigned: bool },
+    Index { register: usize, kind: Kind },
     /// The operand of FIELD_GET.
     Field(usize),
 }
@@ -310,8 +339,8 @@ struct Plan<'a> {
     /// PCs of effects that read each register from the frame.
     managed: Vec<Vec<usize>>,
     /// Every definition of the register is a native operation or a checked
-    /// element read. Both leave the value in the local if a native operation
-    /// consumes it.
+    /// read of an element or field. Each leaves the value in the local if a
+    /// native operation consumes it.
     loaded: Vec<bool>,
     taken: Vec<bool>,
     staged: &'a Staged,
@@ -343,7 +372,8 @@ impl<'a> Plan<'a> {
                 let pure = analysis.pure[pc] && analysis.omitted[pc].is_none();
                 loaded[r] &= pure || !taken[pc] && (analysis.buffer_reads[pc]
                     || matches!(block.operation, Operation::Value { opcode, b, c, .. }
-                        if opcode == 60 || machine_read_kind(opcode, b, c) == Some(analysis.kinds[r])));
+                        if opcode == 60 || opcode == 73 && field_kind(c) == analysis.kinds[r]
+                            || machine_read_kind(opcode, b, c) == Some(analysis.kinds[r])));
             }
         }
         for &pc in &analysis.resumes { joins[pc] = true; }
@@ -549,7 +579,7 @@ impl<'a> Plan<'a> {
     }
 
     fn word(&self, register: usize) -> bool {
-        matches!(self.analysis.kinds[register], Kind::Primitive(5 | 6))
+        matches!(self.analysis.kinds[register], Kind::Primitive(1..=6))
     }
 
     fn access(&self, pc: usize) -> Option<Candidate> {
@@ -637,17 +667,16 @@ impl<'a> Plan<'a> {
     fn managed_element(&self, pc: usize, spills: &mut BTreeSet<(usize, usize)>) -> Option<Element> {
         let Operation::Value { opcode: opcode @ (81 | 83), a: destination, b: receiver, c: index } = self.operation(pc) else { return None };
         let a = self.analysis;
-        let unsigned = matches!(a.kinds[index], Kind::UInt32 | Kind::Primitive(5));
         // Text has its own inline character read.
         if a.kinds[destination].native() || a.kinds[receiver].native() || a.buffer_reads[pc]
             || self.function.verified_tags[receiver] == Some(3)
-            || !unsigned && a.kinds[index] != Kind::Primitive(6) || !self.loaded[index]
+            || a.kinds[index] != Kind::UInt32 && !self.word(index) || !self.loaded[index]
             || a.dirty_at[pc].iter().any(|&r| r != index)
         { return None; }
         let (mut keep, mut written) = (Vec::new(), Vec::new());
         if !self.written_back(pc, index, &mut keep, &mut written) { return None; }
         spills.extend(written);
-        let place = Place::Index { register: index, unsigned };
+        let place = Place::Index { register: index, kind: a.kinds[index] };
         Some(Element { destination, receiver, place, optional: opcode == 83, opened: None })
     }
 
@@ -854,7 +883,8 @@ impl Windows {
             // Another list window can close at a checked store that misses.
             let open = reached.contains(&pc) && !site.class.list();
             if let Some(copy) = site.copy { result.copies.insert(copy.pc); }
-            result.sites.insert(pc, Site { access: site.access, window, limit, keep: site.keep, copy: site.copy, open });
+            let word = site.access.index().map_or(Kind::Dynamic, |index| analysis.kinds[index]);
+            result.sites.insert(pc, Site { access: site.access, word, window, limit, keep: site.keep, copy: site.copy, open });
             result.spills.extend(site.spills);
         }
         // Close every window at the exact set of accesses that remain.
@@ -961,10 +991,11 @@ impl Windows {
             Place::Field(_) if want == 0 => return false,
             Place::Field(operand) => writeln!(out,
                 "  %element_{pc} = call i32 @uvm_aot_field_get_open(ptr %ctx, i32 {destination}, i32 {receiver}, i32 {operand}, i32 {want}, ptr %element)").unwrap(),
-            Place::Index { register, unsigned } => {
+            Place::Index { register, kind } => {
+                let unsigned = matches!(kind, Kind::UInt32 | Kind::Primitive(5));
                 let target = destination as u32 | if unsigned { OPEN_UNSIGNED } else { 0 } | if optional { OPEN_OPTIONAL } else { 0 };
-                writeln!(out, "  %element_at_{pc} = load i32, ptr %r{register}
-  %element_{pc} = call i32 @uvm_aot_seq_get_open(ptr %ctx, i32 {target}, i32 {receiver}, i32 %element_at_{pc}, i32 {want}, ptr %element)").unwrap();
+                load_index(out, "element_at", pc, register, kind);
+                writeln!(out, "  %element_{pc} = call i32 @uvm_aot_seq_get_open(ptr %ctx, i32 {target}, i32 {receiver}, i32 %element_at_{pc}, i32 {want}, ptr %element)").unwrap();
             }
         }
         crate::scalar::fast_status(out, &format!("element_{pc}"), &format!("element_{pc}"), &next);
@@ -1025,10 +1056,10 @@ impl Windows {
         if self.casts.contains_key(&pc) { return Some(super::Bound::Value); }
         let site = self.sites.get(&pc)?;
         let slot = format!("byte_len_{}", site.limit);
-        Some(match site.access {
-            Access::Element(read) => super::Bound::Index { slot, index: read.index },
-            Access::Write(write) => super::Bound::Index { slot, index: write.base + 2 },
-            Access::Length(_) => super::Bound::Nonzero(slot),
+        // A narrow index wraps around, so it has no range over several passes.
+        Some(match site.access.index().filter(|_| matches!(site.word, Kind::Primitive(5 | 6))) {
+            Some(index) => super::Bound::Index { slot, index },
+            None => super::Bound::Nonzero(slot),
         })
     }
 
@@ -1064,11 +1095,7 @@ impl Windows {
                 writeln!(out, "  store i32 %byte_limit_{pc}, ptr %r{to}\n  store i1 false, ptr %dirty_{to}").unwrap();
             }
             Access::Element(_) | Access::Write(_) => {
-                match site.access {
-                    Access::Element(read) => read.load_index(out),
-                    Access::Write(write) => writeln!(out, "  %byte_index_{pc} = load i32, ptr %r{}", write.base + 2).unwrap(),
-                    Access::Length(_) => unreachable!(),
-                }
+                load_index(out, "byte_index", pc, site.access.index().unwrap(), site.word);
                 if test {
                     writeln!(out, "  %byte_limit_{pc} = load i32, ptr %byte_len_{slot}").unwrap();
                     self.test(out, pc, "ult", &format!("%byte_index_{pc}, %byte_limit_{pc}"));

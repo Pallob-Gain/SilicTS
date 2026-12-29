@@ -633,6 +633,49 @@ test('a variable without a value stops at its first use in a loop', { timeout: 6
 	let late = new Int32Array(4);
 	console.log(late[0]);`, () => {}, 'Cannot access lexical variable before initialization', ['0']));
 
+test('a field or a narrow integer selects an element without a call', { timeout: 600000 }, t => run(t, `
+	class Cursor { at: i32 = 0; step: i32 = 3; near: u8 = 0; }
+	function walk(a: Int32Array, c: Cursor, k: i32): i32 {
+		let sum: i32 = 0;
+		for (let i: i32 = 0; i < k; i++) {
+			c.at = (c.at + c.step) & 15;
+			a[c.at] = i;
+			c.near = c.at >> 1;
+			sum += a[c.near];
+			if (i % 10 === 9) { c.step += 2; c.at = 1; sum += a[c.at]; }
+		}
+		return sum;
+	}
+	function narrow(a: Int32Array, bytes: Uint8Array, signed: Int8Array, words: Uint16Array, halves: Int16Array): i32 {
+		let sum: i32 = 0;
+		for (let i: i32 = 0; i < bytes.length; i++) {
+			const b: u8 = bytes[i], s: i8 = signed[i], w: u16 = words[i], h: i16 = halves[i];
+			a[b] = i; a[s] += 2; a[w] += 3; a[h] += 5;
+			sum += a[b] * 7 + a[s] - a[w] * 3 + a[h];
+		}
+		return sum;
+	}
+	function pick(rows: Int32Array[], order: Uint8Array, k: i32): i32 {
+		let sum: i32 = 0;
+		for (let i: i32 = 0; i < k; i++) { const r: u8 = order[i & 3]; rows[r][i & 1] = i; sum += rows[r][0]; }
+		return sum;
+	}
+	const cursor = new Cursor();
+	console.log(walk(new Int32Array(16), cursor, 55), cursor.at, cursor.near, cursor.step);
+	const cells = new Int32Array(300), order = new Uint8Array([200, 7, 255, 0, 128]);
+	console.log(narrow(cells, order, new Int8Array([0, 127, 5, 7, 1]), new Uint16Array([299, 256, 0, 7, 40]), new Int16Array([1, 2, 299, 0, 7])));
+	console.log(cells.join('/'));
+	console.log(pick([new Int32Array(2), new Int32Array(2), new Int32Array(3)], new Uint8Array([2, 0, 1, 0]), 21));`, ir => {
+	for (const extend of ['zext i8', 'sext i8', 'zext i16', 'sext i16']) assert.match(ir, new RegExp(`%byte_index_\\d+ = ${extend} %byte_index_narrow_`), extend);
+	assert.match(ir, /%element_at_\d+ = zext i8 /);
+}));
+
+test('a negative narrow index stops at its own access', { timeout: 600000 }, t => run(t, `
+	const cells = new Int32Array(200), at = new Int16Array([5, 100, -200, 3]);
+	let sum: i32 = 0;
+	for (let i: i32 = 0; i < at.length; i++) { const n: i16 = at[i]; console.log(i); sum += cells[n] + i; }
+	console.log(sum);`, ir => assert.match(ir, /sext i16/), 'panic: index -200 outside sequence of length 200', ['0', '1', '2']));
+
 test('checked conversions in range stay native and any other value traps in place', { timeout: 600000 }, async t => {
 	const source = last => `
 		function narrow(input: Int32Array, out: Uint8Array): i32 {
