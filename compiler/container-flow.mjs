@@ -215,16 +215,19 @@ export function containerFlow(compiler) {
 		roots.add(site);
 		return site;
 	}
+	/** Tables and tuples. The last loop opens each one that can also be a list. */
+	const tables = [];
 	function mixed({ isFunction = false, isSlotted = false } = {}) {
 		const site = fresh();
 		site.isMixed = true;
 		site.hasOthers = !isFunction;
 		site.isBuiltin = !isSlotted;
+		// A tuple is an ordinary array, also if the program names none of its slots.
+		if (isSlotted) tables.push(site);
 		return site;
 	}
 	/** Whether a literal lists the slots of a tuple one by one. */
 	const isSlots = node => isTuple(typeOf(node)) && node.elements.every(item => !ts.isSpreadElement(item) && !ts.isOmittedExpression(item));
-	const tables = [];
 	/** One slot of a tuple. */
 	function slot(site, index) {
 		tables.push(site);

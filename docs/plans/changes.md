@@ -1973,7 +1973,8 @@ measured them.
   `Map` with 7 reads and 1 write has none left (1,986 to 1,796 bytes).
 - **Tuples and cursors.** Each slot of a tuple is a member of its own. `new Map(pairs)`,
   `map.entries()` in a loop and `[...map.values()]` hand on their records. A cursor in a
-  variable still opens them.
+  variable still opens them, and so does a tuple that is also a list, as in
+  `const l: i32[] = pair`.
 - **Dictionaries.** A computed key joins all members of its object, because it can name each
   of them. The table still finds a member by name. Its records are direct.
 - **Promises.** `then`, `catch`, `finally`, `Promise.resolve`, `all`, `race`, `any` and the
