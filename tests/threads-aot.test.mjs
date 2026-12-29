@@ -53,3 +53,51 @@ test('real workers, shared wrappers, async joins and throws agree under LLVM O0/
 		}
 	} finally { files.close(); }
 });
+
+// TypeScript shows number for each of these results.
+const helpers = `const g = (x: i32): i32 => x + 1, h = (x: f32): f32 => x * 0.5, d = (x: f64): f64 => x / 4, wide = (x: u64): u64 => x + u64(1);
+	const total = new Shared<i32>(4); async function show(w: ThreadResult<i32>): Promise<void> { console.log((await w.join()) + 1); }`;
+const sums = [
+	['g(1) + g(2)', 5], ['{ let s = g(1); for (let i: i32 = 0; i < 3; i++) s += i; return s * 2; }', 10], ['{ if (g(1) > 5) return 7; return g(1) + g(2); }', 5],
+	['-g(1)', -2], ['1 + 2', 3], ["'abc'.length + 2", 5], ['h(1) + h(2)', 1.5], ['0.1 + g(1)', 2.1], ['g(2) + d(2)', 3.5], ['total.value + 1', 5], ['g(2147483645) + g(0)', 2147483647],
+	['wide(u64(9007199254740993n)) + u64(1)', '9007199254740995'], ['wide(u64(1)) + u64(1)', 3],
+].map(([entry, value]) => [`console.log(await Thread.spawn(() => ${entry}).join());`, value]);
+const exact = [...sums,
+	['const w = Thread.spawn(() => g(1) + g(2)); console.log((await w.join()) + 1);', 6],
+	['let later = Thread.spawn(function () { return g(1) + g(2); }); later = Thread.spawn((() => g(2) + g(2))); console.log((await later.join()) + 1);', 7],
+	['const held = { w: Thread.spawn(() => g(2147483645) + g(0), { priority: Thread.Priority.normal }) }; console.log((await held.w.join()) + 1);', -2147483648],
+	['const list = [Thread.spawn(() => g(1) + g(2)), Thread.spawn(() => g(3) + g(4))]; let sum = 0; for (const item of list) sum += await item.join(); console.log(sum);', 14],
+	['const [a, b] = await Promise.all([1, 2].map(() => Thread.spawn(() => g(1) + g(2)).join())); console.log(a + b);', 10],
+	["const names = await Promise.all([1, 2].map(() => Thread.spawn((): string => 'a').join())); console.log(names.join(''));", 'aa'],
+	['function make() { return Thread.spawn(() => g(1) + g(2)); } console.log((await make().join()) + 1);', 6],
+	['await show(Thread.spawn(() => g(1) + g(2))); await show(w);', '6,6'],
+	['const half: ThreadResult<f64> = Thread.spawn(() => g(1) + g(2)); console.log((await half.join()) / 2);', 2.5],
+	['await Thread.spawn(() => g(1) + g(2)).join().then(n => { console.log(n + 1); });', 6],
+	['const outer = Thread.spawn(async () => { const inner = Thread.spawn(() => g(1) + g(2)); return (await inner.join()) * 2; }); console.log((await outer.join()) + 1);', 11],
+];
+// These places hold threads with an i32 and an f64.
+const mixed = [...sums,
+	['const either = g(1) > 5 ? Thread.spawn(() => g(1) + g(2)) : Thread.spawn(() => d(1)); console.log((await either.join()) + 1);', 1.25],
+	['const both = [Thread.spawn(() => g(1) + g(2)), Thread.spawn(() => d(1))]; both.push(Thread.spawn(() => g(2) + g(2))); for (const item of both) console.log((await item.join()) + 1);', '6,1.25,7'],
+	['let next = Thread.spawn(() => g(1) + g(2)); console.log((await next.join()) + 1); next = Thread.spawn(() => d(1)); console.log((await next.join()) + 1);', '6,1.25'],
+	['function pick(b: boolean) { if (b) return Thread.spawn(() => g(1) + g(2)); return Thread.spawn(() => d(1)); } console.log((await pick(true).join()) + 1, (await pick(false).join()) + 1);', '6 1.25'],
+	['const w = Thread.spawn(() => g(2147483645) + g(0)); console.log((await w.join()) + 1);', 2147483648],
+	['await show(Thread.spawn(() => g(1) + g(2)));', 6],
+];
+
+test('join() delivers the number type of a sum that a thread returns without a written type', {
+	skip: missing && process.env.UVM_REQUIRE_LLVM !== '1' ? missing : false,
+	timeout: 600000,
+}, async () => {
+	assert.ok(clang, missing);
+	for (const [name, rows] of Object.entries({ exact, mixed })) {
+		const files = fixture();
+		try {
+			const { file } = files.compile(`import { ThreadResult } from '@silicts/thread'; ${helpers}\n${rows.map(([text]) => text).join('\n')}\nconsole.log('done');`);
+			const expected = [...rows.flatMap(([, value]) => String(value).split(',')), 'done'];
+			assert.deepEqual((await execute(runtime, [file])).logs, expected);
+			const app = await buildAot({ input: file, clang, output: join(files.directory, name + (process.platform === 'win32' ? '.exe' : '.native')) }, { build: name === 'exact', quiet: true });
+			assert.deepEqual((await execute(app.output, [])).logs, expected);
+		} finally { files.close(); }
+	}
+});

@@ -26,7 +26,7 @@ import { discardableResult, indirectEntries, markBoundaries, markBoxes, promised
 import { MACHINE_OP, MACHINE_PACKAGE_VERSION, RECORD_REP, checkMachineOperands, unaryMachineOp } from './numeric-bytecode.mjs';
 import { holdLoopFields } from './loop-fields.mjs';
 import { insertPolls } from './polls.mjs';
-import { fuseStringJoins } from './string-joins.mjs';
+import { fuseStringJoins, joinNumbers, keepsTypes, sharedTypes } from './string-joins.mjs';
 import { foldRecordCopies, forwardOperands } from './scalar-copies.mjs';
 import { argumentSources, checkCopies, shareArgumentWindows } from './collection-keys.mjs';
 import { cellView } from './cells.mjs';
@@ -167,14 +167,26 @@ function intervals(code, registers, handlerAt) {
 	return { first, last };
 }
 
-/** How many registers of the code hold a value at the same time. The allocation needs about as many slots. */
-export function registerPeak(code, registers, handlers) {
+/**
+ * How many registers of the code hold a value at the same time, and how many
+ * slots the allocation needs at least. Values of different types never share a
+ * slot, so each type needs as many as it has values at one time.
+ */
+export function registerPeak(code, registers, handlers, types) {
 	const { first, last } = intervals(code, registers, handlerTable(handlers, code.length));
-	const change = new Int32Array(code.length + 1);
-	for (let register = 0; register < registers; register++) if (first[register] >= 0) { change[first[register]]++; change[last[register] + 1]--; }
-	let peak = 0, held = 0;
-	for (const step of change) peak = Math.max(peak, held += step);
-	return peak;
+	const changes = new Map(), all = new Int32Array(code.length + 1);
+	for (let register = 0; register < registers; register++) {
+		if (first[register] < 0) continue;
+		const type = types[register];
+		if (!changes.has(type)) changes.set(type, new Int32Array(code.length + 1));
+		for (const change of [all, changes.get(type)]) { change[first[register]]++; change[last[register] + 1]--; }
+	}
+	const most = change => {
+		let peak = 0, held = 0;
+		for (const step of change) peak = Math.max(peak, held += step);
+		return peak;
+	};
+	return { values: most(all), slots: [...changes.values()].reduce((sum, change) => sum + most(change), 0) };
 }
 
 function information(compiler) {
@@ -1130,6 +1142,32 @@ function proofWith(compiler, fn, { registers, instructions, handlers }) {
 	}
 }
 
+/**
+ * Replace each argument check of an expanded call by a copy if the type of the
+ * argument is known. Each such check writes a fresh register, so inspect the
+ * type of its input before simplification or slot reuse can conflate the two.
+ * The result of a check has its type at once and a copy only that of its input.
+ * If a type of another function would then come too late, those checks stay.
+ */
+function dropInlineChecks(compiler, proof, prove) {
+	const dropped = [], late = [];
+	for (const fn of compiler.functions) {
+		if (!fn.inlineArgumentChecks) continue;
+		const reps = proof.registers[fn.id], settled = proof.settled[fn.id];
+		let shared;
+		for (const ins of fn.instructions) {
+			const [op, dst, src, expected] = ins;
+			if (op !== OP.UNBOX || dst === src || !fn.inlineArgumentChecks.has(ins) || reps[src] !== expected) continue;
+			if (settled[src] && (shared ??= sharedTypes(fn, reads))[dst]) late.push([ins, expected]);
+			ins[0] = OP.MOVE;
+			ins[3] = 0;
+			dropped.push(ins);
+		}
+	}
+	if (late.length && !keepsTypes(proof, prove)) for (const [ins, expected] of late) { ins[0] = OP.UNBOX; ins[3] = expected; }
+	return dropped.length > 0;
+}
+
 const adopt = (info, { registers, parameters, results, settled, promises, delivered, cells }) =>
 	Object.assign(info, { machineReps: registers, parameters, results, settled, promises, delivered, cells });
 
@@ -1178,24 +1216,14 @@ export function allocateRegisters(compiler, { enabled = process.env.SILICTS_REGI
 		for (const fn of compiler.functions) held = holdLoopFields(compiler, fn, proof.registers[fn.id], info, boundaries[fn.id]) || held;
 		if (held) reproof();
 		let joins = false;
+		const converted = joinNumbers(compiler, proof, info, reads, () => programTypes(compiler, { lowerOrdering }));
 		for (const fn of compiler.functions) {
-			if (fuseStringJoins(compiler, fn, proof.registers[fn.id], info, boundaries[fn.id], reads)) joins = true;
+			if (fuseStringJoins(compiler, fn, proof.registers[fn.id], info, boundaries[fn.id], reads, converted)) joins = true;
 		}
 		if (joins) reproof();
 		info.machineReps = proof.registers;
-		let edited = false;
+		let edited = dropInlineChecks(compiler, proof, () => programTypes(compiler, { lowerOrdering }));
 		for (const fn of compiler.functions) {
-			// Each inline argument check writes a fresh destination. Inspect
-			// the independent representation of its input across all writes,
-			// before simplification or slot reuse can conflate the two.
-			if (fn.inlineArgumentChecks) for (const ins of fn.instructions) {
-				const [op, dst, src, expected] = ins;
-				if (op === OP.UNBOX && dst !== src && fn.inlineArgumentChecks.has(ins) &&
-					info.machineReps[fn.id][src] === expected) {
-					ins[0] = OP.MOVE;
-					ins[3] = 0;
-				}
-			}
 			const before = fn.instructions;
 			foldRecordCopies(compiler, fn, proof.registers[fn.id], info, boundaries[fn.id], reads);
 			forwardOperands(compiler, fn, proof.registers[fn.id], info, boundaries[fn.id], reads, rename);

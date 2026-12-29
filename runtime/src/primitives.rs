@@ -193,19 +193,58 @@ impl Primitive {
     }
 }
 
+// A value can lie exactly between two shortest texts. ECMAScript then takes the
+// even last digit, while Rust rounds up. Such a value has one decimal place more
+// than both texts, and its places equal its fractional bits, because each factor
+// of 1/2 adds a digit. Both texts read back as the value only if the distance to
+// the next value is at least one unit of their last digit: 5^(places - 1) must
+// be greater than 2^zeros. Below a power of two that distance is half as large.
+// Returns 0 if no such texts exist. The rest needs at most 25 places, because
+// 5^26 has more digits than any shortest text and the final 5.
+#[inline(never)]
+fn halfway_places(magnitude: u64, fraction: u32, bias: i32) -> usize {
+    let zeros = (magnitude | 1 << fraction).trailing_zeros();
+    let places = bias - (magnitude >> fraction) as i32 - zeros as i32;
+    let gap = zeros + (zeros == fraction) as u32;
+    // 1189 / 512 is log2(5), exact enough for these few places.
+    if (2..=25).contains(&places) && ((places - 1) as u32 * 1189) >> 9 > gap {
+        places as usize
+    } else {
+        0
+    }
+}
+
+// The text is one of the two if it has all places but the last one. The parity
+// of an ASCII digit is that of its value. An odd digit is at least 1, so the
+// other text differs only there.
+#[inline(never)]
+fn round_to_even(text: &mut String, places: usize) {
+    if places == 0 {
+        return;
+    }
+    let bytes = text.as_bytes();
+    let (end, exponent) = match bytes {
+        [digits @ .., b'e', b'-', exponent] => (digits.len(), (exponent - b'0') as usize),
+        _ => (bytes.len(), 0),
+    };
+    if bytes[end - 1] % 2 == 1 && (end + exponent).checked_sub(places).is_some_and(|point| bytes[point] == b'.') {
+        // SAFETY: an ASCII digit replaces an ASCII digit.
+        unsafe { text.as_bytes_mut()[end - 1] -= 1 };
+    }
+}
+
 // Compare positive IEEE bit patterns so the MCU does not need software
 // double comparisons. Keep both decimal cutoffs in the original precision.
 macro_rules! float_format {
-    ($name:ident, $write_json:ident, $scientific:ident, $integral:ident, $ty:ty) => {
+    ($name:ident, $write_json:ident, $scientific:ident, $integral:ident, $halfway:ident, $ty:ty, $bits:ty) => {
         pub(super) fn $name(value: $ty) -> String {
             let magnitude = value.abs().to_bits();
+            let mut text;
             if ((1e-6 as $ty).to_bits()..(1e21 as $ty).to_bits()).contains(&magnitude) {
-                return value.to_string();
-            }
-            if magnitude == 0 {
+                text = value.to_string();
+            } else if magnitude == 0 {
                 return "0".into();
-            }
-            if magnitude >= <$ty>::INFINITY.to_bits() {
+            } else if magnitude >= <$ty>::INFINITY.to_bits() {
                 return if magnitude > <$ty>::INFINITY.to_bits() {
                     "NaN"
                 } else if value.is_sign_negative() {
@@ -213,12 +252,20 @@ macro_rules! float_format {
                 } else {
                     "Infinity"
                 }.into();
+            } else {
+                // Rust supplies the shortest significand and omits a positive
+                // exponent sign. Allow room for the sign without a second allocation.
+                text = String::with_capacity(24);
+                $scientific(&mut text, value);
             }
-            // Rust supplies the shortest significand and omits a positive
-            // exponent sign. Allow room for the sign without a second allocation.
-            let mut text = String::with_capacity(24);
-            $scientific(&mut text, value);
+            round_to_even(&mut text, $halfway(magnitude));
             text
+        }
+
+        #[inline]
+        fn $halfway(magnitude: $bits) -> usize {
+            let fraction = <$ty>::MANTISSA_DIGITS - 1;
+            halfway_places(magnitude.into(), fraction, <$ty>::MAX_EXP - 1 + fraction as i32)
         }
 
         // JSON writes straight into its existing allocation. Formatting
@@ -230,7 +277,9 @@ macro_rules! float_format {
             let magnitude = value.abs().to_bits();
             if let Some((negative, n)) = $integral(value) {
                 out.integer(negative, n);
-            } else if ((1e-6 as $ty).to_bits()..(1e21 as $ty).to_bits()).contains(&magnitude) {
+            } else if ((1e-6 as $ty).to_bits()..(1e21 as $ty).to_bits()).contains(&magnitude)
+                && $halfway(magnitude) == 0
+            {
                 write!(out, "{value}").unwrap();
             } else if magnitude >= <$ty>::INFINITY.to_bits() {
                 out.ascii("null");
@@ -262,8 +311,8 @@ fn integral_f32(value: f32) -> Option<(bool, u64)> {
 fn integral_f64(value: f64) -> Option<(bool, u64)> {
     super::kernel::strings::integral(value.to_bits())
 }
-float_format!(format_f32, json_f32, scientific_f32, integral_f32, f32);
-float_format!(format_f64, json_f64, scientific_f64, integral_f64, f64);
+float_format!(format_f32, json_f32, scientific_f32, integral_f32, halfway_f32, f32, u32);
+float_format!(format_f64, json_f64, scientific_f64, integral_f64, halfway_f64, f64, u64);
 
 fn numeric(value: &Value) -> Option<Numeric> {
     match value {
@@ -633,6 +682,52 @@ mod tests {
         assert_eq!(format_f64(f64::from_bits(1)), "5e-324");
         assert_eq!(format_f32(f32::MAX), "3.4028235e+38");
         assert_eq!(format_f64(f64::MAX), "1.7976931348623157e+308");
+    }
+    #[test]
+    fn a_value_between_two_shortest_texts_takes_the_even_digit() {
+        fn json(write: impl Fn(&mut crate::text::json_output::JsonText)) -> String {
+            let mut out = crate::text::json_output::JsonText::new();
+            write(&mut out);
+            out.written().to_string()
+        }
+        for (value, text) in [
+            (2.43650054931640625, "2.4365005493164062"),
+            (-2.49997711181640625, "-2.4999771118164062"),
+            (2f64.powi(-25), "2.9802322387695312e-8"),
+            (3.0 * 2f64.powi(-24), "1.7881393432617188e-7"),
+            // The lower text would read back as the value below this power of two.
+            (2f64.powi(-24), "5.960464477539063e-8"),
+        ] {
+            assert_eq!(format_f64(value), text);
+            assert_eq!(json(|out| json_f64(out, value)), text);
+        }
+        for (value, text) in [
+            (2f32.powi(-12), "0.00024414062"),
+            (3.0 * 2f32.powi(-12), "0.0007324219"),
+            (-1048576.25, "-1048576.2"),
+            (1048576.75, "1048576.8"),
+            (512.00048828125, "512.0005"),
+        ] {
+            assert_eq!(format_f32(value), text);
+            assert_eq!(json(|out| json_f32(out, value)), text);
+        }
+        // An exact decimal has one digit for each fractional bit. A shortest
+        // text with one digit less is therefore one of two equally close texts.
+        let mut halfway = 0;
+        for places in 2..=25u32 {
+            for odd in (0..4000u64).map(|i| (i * 0x9e37_79b9_7f4a_7c15 >> (12 + i % 52)) | 1) {
+                let value = odd as f64 / f64::from(1 << places);
+                let text = format_f64(value);
+                assert_eq!(text.parse::<f64>().unwrap(), value);
+                let (digits, exponent) = text.split_once("e-").unwrap_or((&text, "0"));
+                let digits = digits.split_once('.').map_or("", |parts| parts.1);
+                if digits.len() as u32 + exponent.parse::<u32>().unwrap() + 1 == places && value != 2f64.powi(-24) {
+                    halfway += 1;
+                    assert_eq!(digits.as_bytes()[digits.len() - 1] % 2, 0, "{text}");
+                }
+            }
+        }
+        assert!(halfway > 1000, "{halfway}");
     }
     #[test]
     fn exact_wide_values_and_checked_conversions() {

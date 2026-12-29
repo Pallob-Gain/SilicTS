@@ -2951,7 +2951,7 @@ export function machineExpressions(validator, declarations, options) {
 			args[0] && !args[0].type && (ts.isArrowFunction(args[0]) || ts.isFunctionExpression(args[0])) &&
 			!args[0].asteriskToken && !contextOf(node)) {
 			const worker = args[0], payload = checker.getTypeArguments(typeAt(node))[0];
-			if (payload === checker.getNumberType()) resolved.worker = { width: returns(worker) };
+			if (payload === checker.getNumberType()) resolved.worker = { width: isAsync(worker) ? returns(worker) : contexts.get(worker) ?? 'f64' };
 			else if (payload?.symbol?.flags & ts.SymbolFlags.ObjectLiteral) {
 				const arms = numericReturns(worker.body);
 				if (arms.length === 1 && ts.isObjectLiteralExpression(arms[0]) &&
@@ -4221,7 +4221,7 @@ export function machineExpressions(validator, declarations, options) {
 		const async = fn && isAsync(node);
 		// The readers of a const list ask its initializer.
 		const isFollowed = ts.isVariableDeclaration(node) && node.parent.flags & ts.NodeFlags.Const;
-		const literal = values.some(value => alternatives(value).some(item => isFresh(item) && !isTable(item) || !isFollowed && isWidenedList(item))), hides = fn && !literal && hidesResult(node), settles = !literal && (async || hides) && returns(node);
+		const literal = values.some(value => alternatives(value).some(item => isFresh(item) && !isTable(item) || !isFollowed && isWidenedList(item))), hides = fn && !literal && hidesResult(node), worker = fn && !literal && !async && !hides && workerResult(node), settles = worker || !literal && (async || hides) && returns(node);
 		// The i32 of i32 | 0 stands for both. A name of the Promise asks this type.
 		const settledShown = async && settles && checker.getPromisedTypeOfPromise(checker.getReturnTypeOfSignature(checker.getSignatureFromDeclaration(node)));
 		const isOneKind = settledShown && (type => type.isUnion() && type.types.some(part => types.nativeKind(part)) && type.types.every(part => types.nativeKind(part) || part.flags === ts.TypeFlags.NumberLiteral) && annotated(type) === settles)(checker.getNonNullableType(settledShown));
@@ -4233,6 +4233,7 @@ export function machineExpressions(validator, declarations, options) {
 		const kinds = !literal && settled?.isUnion() ? settled.types.filter(part => part.flags & ts.TypeFlags.EnumLike || types.nativeKind(part)) : [];
 		if (new Set(kinds).size > 1 && !holdsNumber(settled)) return;
 		projectLiteral(node, literal ? values : [], settled ?? result, settles, settled);
+		if (worker && inferredLiterals.has(node)) inferredLiterals.get(node).projection.isThread = true;
 	}
 	// (v: string | f64) => typeof v === 'string' ? v : 0.5 shows string | 0.5, but v gives the result an f64.
 	// The declarations of other modules that a script uses. It has already planned its reads with the types shown there.
@@ -4248,6 +4249,15 @@ export function machineExpressions(validator, declarations, options) {
 		}
 		const { parent } = node;
 		return scripted.has(node) || ts.isVariableDeclaration(parent) && scripted.has(parent);
+	}
+	// The entry of Thread.spawn(() => size(1) + size(2)) returns an i32, and TypeScript shows number.
+	// If the program needs one type for several threads, they deliver f64. Only a 64-bit integer does not fit there.
+	function workerResult(fn) {
+		const call = ts.walkUpParenthesizedExpressions(fn.parent);
+		if (!(ts.isArrowFunction(fn) || ts.isFunctionExpression(fn)) || !ts.isCallExpression(call) || call.typeArguments || unwrap(call.arguments[0]) !== fn ||
+			!types.intrinsic(unwrap(call.expression), 'thread-spawn') || checker.getReturnTypeOfSignature(checker.getSignatureFromDeclaration(fn)) !== checker.getNumberType()) return;
+		const own = ownResult(fn), place = contextOf(call), stored = place && annotated(typeArguments(checker.getNonNullableType(place))[0]);
+		return own !== 'f64' && (place ? stored === own : options.exactThreads !== false || /64|size/.test(own)) ? own : undefined;
 	}
 	function hidesResult(fn) {
 		if (isScripted(fn)) return false;

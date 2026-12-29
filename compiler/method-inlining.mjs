@@ -2,7 +2,7 @@
 import { OP, writes } from './opcodes.mjs';
 import { WINDOWS, awaitedOnce, catchable, reads, rename, window } from './operands.mjs';
 import { followTable } from './reachability.mjs';
-import { REP } from './types.mjs';
+import { REP, programTypes } from './types.mjs';
 import { provenTypes } from './absent-operands.mjs';
 import { registerPeak, scalarBodies } from './registers.mjs';
 import { expansionKey } from './crowded-records.mjs';
@@ -11,8 +11,11 @@ const BODY_LIMIT = 80, GROWTH_LIMIT = 600, REGISTER_LIMIT = 224, DEPTH_LIMIT = 4
 // Outside of a loop, a body of this size is about as long as its call. A body with one call moves as a whole.
 const SMALL_LIMIT = 24, SMALL_GROWTH_LIMIT = 300;
 // The allocation can share registers. Then only those that hold a value at the same time count.
-const PEAK_LIMIT = 144;
+// Values of different types need different slots. There the rest of the frame holds windows and checks.
+const PEAK_LIMIT = 144, SLOT_LIMIT = 208;
 const HANDLER_LIMIT = 4096, NESTED_HANDLERS = 32;
+// A function can have 65,536 instructions and 65,535 virtual registers. The passes after this one add polls and checks.
+const CODE_LIMIT = 60000;
 // These operations belong to the activation they run in.
 const ACTIVATION = new Set([OP.AWAIT, OP.GENERATOR_START, OP.GENERATOR_YIELD]);
 
@@ -39,6 +42,15 @@ function describe(fn, arity, handlers) {
 
 /** The number of handlers around an instruction. */
 const handled = (handlers, pc) => handlers.filter(handler => pc >= handler.start && pc < handler.end).length;
+
+/** The type of each register. They only tell which registers can share a slot, so an operand of a wrong type does not matter here. */
+function registerTypes(compiler) {
+	try { return programTypes(compiler).registers; }
+	catch (error) {
+		if (!error.registers) throw error;
+		return error.registers;
+	}
+}
 
 /** The functions that direct calls can lead back to themselves. */
 function recursive(functions) {
@@ -114,12 +126,13 @@ export function inlineCalls(compiler) {
 	if (!bodies.some(Boolean)) return false;
 	let expanded = false;
 	const waits = functions.some(fn => fn.instructions.some(([op, , target]) => op === OP.ASYNC_CALL && bodies[target]));
-	const { registers: reps } = waits ? provenTypes(compiler, {}, { handlers: own, edited() { bodies = describeAll(); } }) : {};
+	const shares = process.env.SILICTS_REGISTER_ALLOCATION !== '0';
+	const reps = waits ? provenTypes(compiler, {}, { handlers: own, edited() { bodies = describeAll(); } }).registers : registerTypes(compiler);
 	for (const [id, body] of bodies.entries())
 		if (body?.fn.async && !(waits && body.fn.instructions.every(([op], pc) => op !== OP.RETURN || returnsPlain(body.fn.instructions, pc, reps[id], body.handlers)))) bodies[id] = undefined;
 	// Expand from the original bodies, whatever happens to a function itself.
 	const originals = bodies.map((body, id) => body && {
-		...body, foldsCopies: !!functions[id].recordSlots?.size, code: functions[id].instructions.map(instruction => followTable(compiler, instruction, [...instruction])), registers: functions[id].registers,
+		...body, foldsCopies: !!functions[id].recordSlots?.size, code: functions[id].instructions.map(instruction => followTable(compiler, instruction, [...instruction])), registers: functions[id].registers, types: reps[id].slice(0, functions[id].registers),
 		scalarReads: (functions[id].scalarReads ?? []).filter(({ pc, op }) => functions[id].instructions[pc] === op),
 		argumentChecks: new Set([...functions[id].instructions.entries()].filter(([, ins]) => functions[id].inlineArgumentChecks?.has(ins)).map(([pc]) => pc)),
 		positions: compiler.sourceMap?.positions.get(id),
@@ -127,8 +140,7 @@ export function inlineCalls(compiler) {
 	const uses = countUses(functions), loops = originals.map(body => !!body && loopPCs(body.code).some(Boolean));
 	// A call costs little beside the loop of its body. The loop gains nothing here.
 	const isSmall = target => !loops[target] && originals[target].code.length <= (uses[target] === 1 ? BODY_LIMIT : SMALL_LIMIT);
-	const peaks = [], bodyPeak = target => peaks[target] ??= registerPeak(originals[target].code, originals[target].registers, originals[target].handlers);
-	const shares = process.env.SILICTS_REGISTER_ALLOCATION !== '0';
+	const peaks = [], bodyPeak = target => peaks[target] ??= registerPeak(originals[target].code, originals[target].registers, originals[target].handlers, originals[target].types);
 	for (const fn of functions) {
 		if (fn.generator || fn.fixedRegisters) continue;
 		if (!handlers.has(fn.id)) handlers.set(fn.id, []);
@@ -137,9 +149,18 @@ export function inlineCalls(compiler) {
 		let growth = 0, smallGrowth = 0;
 		// A function that found no room for more keeps its other calls.
 		const isNarrow = !shares || !!compiler.closedHelpers?.has(expansionKey(compiler, fn));
-		let peak;
+		let peak, isExact = false;
+		const types = [...reps[fn.id].slice(0, fn.registers)];
+		// An expansion adds at most what its body needs. Count again only if that is too much.
+		const shareable = target => {
+			const body = bodyPeak(target), isLow = () => !!peak && peak.values + body.values + 2 <= PEAK_LIMIT && peak.slots + body.slots + 2 <= SLOT_LIMIT;
+			if (isLow() || isExact) return isLow();
+			peak = registerPeak(fn.instructions, fn.registers, own, types);
+			isExact = true;
+			return isLow();
+		};
 		const fits = target => fn.registers + originals[target].registers + 2 <= REGISTER_LIMIT ||
-			!isNarrow && (peak ??= registerPeak(fn.instructions, fn.registers, own)) + bodyPeak(target) + 2 <= PEAK_LIMIT;
+			!isNarrow && fn.registers + originals[target].registers <= CODE_LIMIT && shareable(target);
 		// The functions an instruction came from. A body never enters itself.
 		let origin = fn.instructions.map(() => []);
 		for (;;) {
@@ -148,12 +169,12 @@ export function inlineCalls(compiler) {
 				target !== fn.id && (op === OP.CALL || awaitedOnce(fn.instructions, own, at)) && origin[at].length < DEPTH_LIMIT && !origin[at].includes(target) &&
 				(!originals[target].handlers.length || compiler.handlers.length + originals[target].handlers.length <= HANDLER_LIMIT &&
 					handled(own, at) + originals[target].handlers.length <= NESTED_HANDLERS) &&
-				fits(target));
+				fn.instructions.length + originals[target].code.length <= CODE_LIMIT && fits(target));
 			let pc = find((target, at) => inside[at] && growth + originals[target].code.length <= GROWTH_LIMIT);
 			const isLoop = pc >= 0;
 			if (!isLoop && isRepeated) pc = find((target, at) => !inside[at] && isSmall(target) && smallGrowth + originals[target].code.length <= SMALL_GROWTH_LIMIT);
 			if (pc < 0) break;
-			const body = originals[fn.instructions[pc][2]];
+			const [, result, target] = fn.instructions[pc], body = originals[target];
 			if (isLoop) growth += body.code.length;
 			else smallGrowth += body.code.length;
 			// The copies of record fields can go here as well.
@@ -161,8 +182,11 @@ export function inlineCalls(compiler) {
 			// The references of the body now end in this function.
 			expanded = fn.expanded = true;
 			origin = expand(compiler, fn, pc, body, own, origin);
+			types.push(...body.types);
+			while (types.length < fn.registers) types.push(types[result]);
 			if (fn.registers > REGISTER_LIMIT) fn.sharesExpansions = true;
-			peak = undefined;
+			isExact = false;
+			if (peak) { peak.values += bodyPeak(target).values + 2; peak.slots += bodyPeak(target).slots + 2; }
 		}
 	}
 	return expanded;
@@ -276,19 +300,24 @@ function moveSources(compiler, fn, call, shift, prefix, from, positions, tail) {
 
 /** Remove the copies and constants that only the call would have read. */
 function dropUnused(compiler, fn, handlers, mine, origin) {
-	for (;;) {
-		const used = new Set(fn.instructions.flatMap(reads)), remove = new Set();
-		for (const [pc, [op, a, , transfer]] of fn.instructions.entries())
-			if ((op === OP.CONST || op === OP.MOVE && !transfer) && mine(a) && !used.has(a)) remove.add(pc);
-		if (!remove.size) return origin;
-		const positions = new Uint32Array(fn.instructions.length + 1);
-		for (let pc = 0; pc < fn.instructions.length; pc++) positions[pc + 1] = positions[pc] + !remove.has(pc);
-		for (const instruction of fn.instructions) if (jumps(instruction[0])) instruction[3] = positions[instruction[3]];
-		for (const handler of handlers) for (const key of ['start', 'end', 'catchPC']) handler[key] = positions[handler[key]];
-		fn.instructions = fn.instructions.filter((_, pc) => !remove.has(pc));
-		if (fn.implicitReturns) fn.implicitReturns = fn.implicitReturns.filter(pc => !remove.has(pc)).map(pc => positions[pc]);
-		if (fn.scalarReads) fn.scalarReads = fn.scalarReads.filter(read => !remove.has(read.pc)).map(read => ({ ...read, pc: positions[read.pc] }));
-		compiler.sourceMap?.remapPCs(fn.id, positions);
-		origin = origin.filter((_, pc) => !remove.has(pc));
+	const uses = new Uint32Array(fn.registers), remove = new Set();
+	for (const instruction of fn.instructions) for (const register of reads(instruction)) uses[register]++;
+	for (let count = -1; count !== remove.size;) {
+		count = remove.size;
+		for (const [pc, [op, a, source, transfer]] of fn.instructions.entries()) {
+			if (op !== OP.CONST && (op !== OP.MOVE || transfer) || uses[a] || !mine(a) || remove.has(pc)) continue;
+			remove.add(pc);
+			if (op === OP.MOVE) uses[source]--;
+		}
 	}
+	if (!remove.size) return origin;
+	const positions = new Uint32Array(fn.instructions.length + 1);
+	for (let pc = 0; pc < fn.instructions.length; pc++) positions[pc + 1] = positions[pc] + !remove.has(pc);
+	for (const instruction of fn.instructions) if (jumps(instruction[0])) instruction[3] = positions[instruction[3]];
+	for (const handler of handlers) for (const key of ['start', 'end', 'catchPC']) handler[key] = positions[handler[key]];
+	fn.instructions = fn.instructions.filter((_, pc) => !remove.has(pc));
+	if (fn.implicitReturns) fn.implicitReturns = fn.implicitReturns.filter(pc => !remove.has(pc)).map(pc => positions[pc]);
+	if (fn.scalarReads) fn.scalarReads = fn.scalarReads.filter(read => !remove.has(read.pc)).map(read => ({ ...read, pc: positions[read.pc] }));
+	compiler.sourceMap?.remapPCs(fn.id, positions);
+	return origin.filter((_, pc) => !remove.has(pc));
 }

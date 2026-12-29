@@ -46,9 +46,20 @@ export class CallbackContracts {
 			return this.callback(declaration.initializer, next);
 		}
 	}
+	/** Whether this is a name behind import * as lib, also through other modules. */
+	isModuleMember(node) {
+		return ts.isPropertyAccessExpression(node) && !!this.compiler.resolveSymbol(unwrapValue(node.expression))?.declarations?.some(ts.isSourceFile);
+	}
 	captures(root, contract) {
-		const compiler = this.compiler, visited = new Set([root]);
+		const { compiler } = this, visited = new Set([root]);
 		const scalarFlags = ts.TypeFlags.BooleanLike | ts.TypeFlags.StringLike | ts.TypeFlags.Null | ts.TypeFlags.Undefined;
+		// A default value also runs in the worker.
+		const enter = fn => {
+			if (visited.has(fn)) return;
+			visited.add(fn);
+			fn.parameters.forEach(visit);
+			visit(fn.body);
+		};
 		const visit = node => {
 			if (ts.isTypeNode(node)) return;
 			// Static function namespaces lower to direct calls, without reading or
@@ -58,10 +69,12 @@ export class CallbackContracts {
 				&& node.parent.expression === node && !node.parent.questionDotToken) {
 				const target = compiler.graph.functionDeclaration(node);
 				if (target) {
-					if (target.body && !visited.has(target)) { visited.add(target); visit(target.body); }
+					if (target.body) enter(target);
 					return;
 				}
 			}
+			// lib.name of a module is the same variable, function or class as an imported name.
+			if (this.isModuleMember(node)) return check(node);
 			if (node.kind === ts.SyntaxKind.ThisKeyword && ts.isArrowFunction(root)) {
 				let localReceiver = false;
 				for (let parent = node.parent; parent && parent !== root; parent = parent.parent) {
@@ -70,34 +83,31 @@ export class CallbackContracts {
 				}
 				if (!localReceiver) compiler.fail(node, 'An isolated thread cannot capture this; capture an explicit shared handle instead');
 			}
-			if (ts.isIdentifier(node) && !(ts.isPropertyAccessExpression(node.parent) && node.parent.name === node)) {
-				const symbol = compiler.resolveSymbol(node), declaration = symbol?.valueDeclaration;
-				if (declaration && ![...visited].some(scope => contains(scope, declaration)) && !declaration.getSourceFile().isDeclarationFile) {
-					if (ts.isFunctionDeclaration(declaration)) {
-						if (!visited.has(declaration)) { visited.add(declaration); visit(declaration.body); }
-					} else if (ts.isClassDeclaration(declaration)) {
-						if (!contract.transferable.has(declaration)) compiler.fail(node, 'An isolated thread cannot capture an ordinary class constructor');
-					} else if (ts.isVariableDeclaration(declaration) || ts.isParameter(declaration) || ts.isBindingElement(declaration)) {
-						// Imported static hardware handles are capabilities too, but they
-						// remain with their original hardware owner and cannot be copied.
-						const type = compiler.checker.getTypeAtLocation(node);
-						const shared = type.getSymbol()?.declarations?.some(item => contract.transferable.has(item));
-						if (!shared) {
-							const callable = this.callback(node);
-							if (callable) {
-								if (!visited.has(callable)) { visited.add(callable); visit(callable.body); }
-							} else {
-								const immutable = ts.isVariableDeclaration(declaration) && ts.isVariableDeclarationList(declaration.parent)
-									&& !!(declaration.parent.flags & ts.NodeFlags.Const);
-								const scalar = (type.isUnion() ? type.types : [type]).every(item => numericRepresentation(item).like || (item.flags & scalarFlags) || compiler.primitiveLanguage.typeKind(item));
-								if (!immutable || !scalar) compiler.fail(node, 'An isolated thread may capture const scalars or explicit Shared/Mutex/Signal/Notify/SignalQueue handles; ordinary mutable variables and objects are not shared');
-							}
-						}
-					}
-				}
-			}
+			if (ts.isIdentifier(node) && !(ts.isPropertyAccessExpression(node.parent) && node.parent.name === node)) check(node);
 			ts.forEachChild(node, visit);
 		};
+		const check = node => {
+			const symbol = compiler.resolveSymbol(node), declaration = symbol?.valueDeclaration;
+			if (!declaration || [...visited].some(scope => contains(scope, declaration)) || declaration.getSourceFile().isDeclarationFile) return;
+			if (ts.isFunctionDeclaration(declaration)) {
+				const target = symbol.declarations.find(item => item.body);
+				if (target) enter(target);
+			} else if (ts.isClassDeclaration(declaration)) {
+				if (!contract.transferable.has(declaration)) compiler.fail(node, 'An isolated thread cannot capture an ordinary class constructor');
+			} else if (ts.isVariableDeclaration(declaration) || ts.isParameter(declaration) || ts.isBindingElement(declaration)) {
+				// Imported static hardware handles are capabilities too, but they
+				// remain with their original hardware owner and cannot be copied.
+				const type = compiler.checker.getTypeAtLocation(node);
+				if (type.getSymbol()?.declarations?.some(item => contract.transferable.has(item))) return;
+				const callable = this.callback(node);
+				if (callable) return enter(callable);
+				const immutable = ts.isVariableDeclaration(declaration) && ts.isVariableDeclarationList(declaration.parent)
+					&& !!(declaration.parent.flags & ts.NodeFlags.Const);
+				const scalar = (type.isUnion() ? type.types : [type]).every(item => numericRepresentation(item).like || (item.flags & scalarFlags) || compiler.primitiveLanguage.typeKind(item));
+				if (!immutable || !scalar) compiler.fail(node, 'An isolated thread may capture const scalars or explicit Shared/Mutex/Signal/Notify/SignalQueue handles; ordinary mutable variables and objects are not shared');
+			}
+		};
+		root.parameters.forEach(visit);
 		visit(root.body);
 	}
 }

@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { compileSourceArtifact } from '../compiler/index.mjs';
 import { OP } from '../compiler/opcodes.mjs';
+import { compareAll } from './compare-programs.mjs';
 import { instructionOffset } from './package-sections.mjs';
 import { compareTyped } from './typed-executors.mjs';
 
@@ -87,4 +88,38 @@ test('float joins preserve the source precision and share the native append path
 		if (previous===undefined) delete process.env.SILICTS_REGISTER_ALLOCATION;
 		else process.env.SILICTS_REGISTER_ALLOCATION=previous;
 	}
+});
+
+// Each call hands the type of the text on one proof round later.
+const steps = 'let steps: i32 = 0; function step(): void { for (let i: i32 = 0; i < 3; i++) steps++; }';
+const plain = 'function plain(a: string, n: i32): string { step(); return a + n; }';
+const chains = [
+	['a function with a captured text', `${steps} ${plain}
+		function outer(k: i32): string { let text = 'x'; function say(n: i32): string { step(); text += '-'; return text + n; } return say(k); }
+		console.log(plain(outer(1), 2), steps);`, 'x-12 6'],
+	['an arrow function', `${steps} ${plain}
+		function outer(k: i32): string { let text = 'x'; const say = (n: i32): string => { step(); text += '-'; return text + n; }; return say(k); }
+		console.log(plain(outer(1), 2), steps);`, 'x-12 6'],
+	['a nested function', `${steps} ${plain}
+		function outer(k: i32): string { function say(n: i32): string { step(); return 'x' + n; } return say(k); }
+		console.log(plain(outer(1), 2), steps);`, 'x12 6'],
+	['functions of a module', `${steps} ${plain} function say(n: i32): string { step(); return 'x' + n; } function outer(k: i32): string { step(); return say(k); }
+		console.log(plain(outer(1), 2), steps);`, 'x12 9'],
+	['a captured variable and a template', `${steps} ${plain}
+		function say(n: f64): string { step(); let t = \`<\${n}\`; const add = (m: f64): void => { step(); t += m; }; add(n); return t; }
+		function outer(k: f64): string { step(); return say(k / 2) + '>'; }
+		console.log(plain(outer(1), 2), plain(outer(5), 4), steps);`, '<0.50.5>2 <2.52.5>4 24'],
+];
+
+test('a join leaves the conversion of a number to TEXT if another function would know the type of the text too late', async t => {
+	for (const expandCalls of [true, false]) for (const [title, source] of chains)
+		assert.doesNotThrow(() => compileSourceArtifact(source, { fileName: 'fixture.ts', expandCalls }), title);
+	await compareAll(t, chains);
+	// The joins whose text stays in its function convert the number themselves.
+	const { binary, sourceMap } = compileSourceArtifact(`${chains[3][1]} function show(n: i32): void { step(); console.log('n=' + n); } show(4); show(5);`, { fileName: 'joins.ts', expandCalls: false });
+	const conversions = name => {
+		const start = instructionOffset(binary, sourceMap.functions.find(fn => fn.name === name).id);
+		return Array.from({ length: binary.readUInt32LE(start - 4) }, (_, i) => binary[start + 8 * i]).filter(op => op === OP.TEXT).length;
+	};
+	assert.deepEqual(['say', 'plain', 'show'].map(conversions), [1, 0, 0]);
 });

@@ -14,8 +14,23 @@ import { hostWordBits } from './native-signatures.mjs';
 import { readNumericConfig } from './numeric-config.mjs';
 import { validateSoundTypes, previewMachineTypes } from './sound.mjs';
 /** Type-check only; no lowering, package generation, runtime execution or board access. */
-export function checkProject(configFile, { sdkOnly = false, virtualFiles = new Map(), numerics = 'machine', sdkDirectory,
-	entryFile, target, pointer, softwareDouble, onReport, ...policy } = {}) {
+export function checkProject(configFile, options = {}) {
+	const isError = item => item.category === ts.DiagnosticCategory.Error;
+	let results;
+	const check = exactThreads => checkFiles(configFile, { ...options, exactThreads, onReport: (...items) => { results = items; } });
+	let diagnostics = check(true);
+	// A list can hold a thread with an i32 and one with an f64. Then both deliver an f64.
+	if (results?.[1]?.exactThreads && diagnostics.some(isError)) {
+		const first = results, others = check(false);
+		if (others.some(isError)) results = first;
+		else diagnostics = others;
+	}
+	if (results) options.onReport?.(...results);
+	return diagnostics;
+}
+
+function checkFiles(configFile, { sdkOnly = false, virtualFiles = new Map(), numerics = 'machine', sdkDirectory,
+	entryFile, target, pointer, softwareDouble, onReport, exactThreads, ...policy }) {
 	const catalog = selectSdk(numerics, sdkDirectory), sdk = catalog.root;
 	rejectTrustedOverrides(virtualFiles, sdk);
 	const file = path.resolve(configFile);
@@ -69,7 +84,7 @@ export function checkProject(configFile, { sdkOnly = false, virtualFiles = new M
 	const sound = { numerics, primitiveFile: path.join(sdk, 'primitives.d.ts'), trustedIntrinsics: builtins.intrinsics };
 	const entry = entryFile ?? roots.find(name => !inSdkDirectory(sdk, name) && !program.getSourceFile(name)?.isDeclarationFile) ?? file;
 	const report = machineReport(program, catalog, builtins, entry, {
-		target, pointer, softwareDouble, projectRoot: path.dirname(file), ...policy });
+		target, pointer, softwareDouble, exactThreads, projectRoot: path.dirname(file), ...policy });
 	const diagnostics = ordinary.length ? ordinary : validateSoundTypes(program, {
 		...sound, machineReport: report?.kinds ? report : undefined,
 	});
@@ -83,7 +98,7 @@ export function machineDiagnostics(...args) {
 }
 export function machineReport(program, catalog, builtins, entry, {
 	projectRoot = path.dirname(ts.findConfigFile(path.dirname(entry), ts.sys.fileExists) ?? entry),
-	target, pointer, softwareDouble, ...policy
+	target, pointer, softwareDouble, exactThreads, ...policy
 } = {}) {
 	if (catalog.numerics !== 'machine' || !builtins.type('int')) return;
 	const settings = readNumericConfig(entry, projectRoot, policy);
@@ -91,7 +106,7 @@ export function machineReport(program, catalog, builtins, entry, {
 	const desktop = (target ?? settings.target) === 'desktop';
 	return previewMachineTypes(program, {
 		numerics: catalog.numerics, primitiveFile: path.join(catalog.root, 'primitives.d.ts'), builtins,
-		pointer: pointer ?? (desktop ? hostWordBits() : 32), softwareDouble: softwareDouble ?? !desktop,
+		pointer: pointer ?? (desktop ? hostWordBits() : 32), exactThreads, softwareDouble: softwareDouble ?? !desktop,
 		numericWarnings: settings.numericWarnings, warningsAsErrors: settings.warningsAsErrors,
 	});
 }

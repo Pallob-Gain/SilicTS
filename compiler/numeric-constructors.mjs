@@ -456,9 +456,11 @@ export function withNumericConstructors(program, check) {
 			[...names ?? []].every(([name, decl]) => previous.names?.get(name) === decl);
 	};
 	const rounds = { isSettled, projections, hasProjection: node => projections.has(node) };
+	let hasThreads = false;
 	const discover = checker => {
 		const pending = new Map(), result = check(checker, pending, rounds);
 		for (const [node, projection] of pending) if (isSettled(node, projection)) pending.delete(node);
+		hasThreads ||= [...pending.values()].some(projection => projection.isThread);
 		return { result, pending };
 	};
 	const restore = () => {
@@ -512,5 +514,6 @@ export function withNumericConstructors(program, check) {
 			messageText: 'The numeric types of this ' + (ts.isCallExpression(node) || ts.isNewExpression(node) ? 'call cannot be inferred. Specify its type arguments.'
 				: 'value cannot be inferred. Declare its type.') });
 	}
+	if (hasThreads) result.exactThreads = true;
 	return result;
 }

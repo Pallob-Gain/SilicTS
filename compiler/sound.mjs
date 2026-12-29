@@ -1610,7 +1610,8 @@ class SoundValidator {
 		return { reads, calls };
 	}
 	checkCallTdz(call, declaration, seen) {
-		if (seen.has(declaration)) return;
+		// Another run of the function around the call has its own variables.
+		if (declaration === functionOwner(call) || seen.has(declaration)) return;
 		seen.add(declaration);
 		const summary = this.functions.get(declaration);
 		if (!summary) return;

@@ -88,13 +88,14 @@ export function compileFileArtifact(fileName, options = {}) {
 	return compileSourceArtifact(fs.readFileSync(fileName, 'utf8'), { ...options, fileName });
 }
 
-function throwSourceDiagnostics(diagnostics) {
-	throw new Error(diagnostics.map(diagnostic => {
+function throwSourceDiagnostics(diagnostics, exactThreads) {
+	const error = new Error(diagnostics.map(diagnostic => {
 		const message = ts.flattenDiagnosticMessageText(diagnostic.messageText, '\n');
 		if (!diagnostic.file || diagnostic.start === undefined) return message;
 		const { line, character } = diagnostic.file.getLineAndCharacterOfPosition(diagnostic.start);
 		return diagnostic.file.fileName + ':' + (line + 1) + ':' + (character + 1) + ': ' + message;
 	}).join('\n'));
+	throw Object.assign(error, { isSource: true, exactThreads });
 }
 
 export function compileSourceArtifact(source, options) {
@@ -102,19 +103,24 @@ export function compileSourceArtifact(source, options) {
 	// registers. When a function no longer fits its frame, compile again
 	// without some of them.
 	const crowding = new Crowding(), closedCalls = new Set();
-	for (let copyCleanups = true, dropHandlers = true;;) {
-		try { return compileProgram(source, { ...options, copyCleanups, dropHandlers }, crowding.refused, closedCalls); }
+	// A list can hold a thread with an i32 and one with an f64. Then both deliver an f64.
+	let mixedThreads;
+	for (let copyCleanups = true, dropHandlers = true, expandCalls = options?.expandCalls ?? true;;) {
+		try { return compileProgram(source, { ...options, copyCleanups, dropHandlers, expandCalls, exactThreads: !mixedThreads }, crowding.refused, closedCalls); }
 		catch (error) {
+			if (mixedThreads && error.isSource) throw mixedThreads;
+			if (error.exactThreads) { mixedThreads = error; continue; }
 			if (error.closedCalls) continue;
 			if (error.copiedCleanups && copyCleanups) copyCleanups = false;
 			else if (error.droppedHandlers && dropHandlers) dropHandlers = false;
+			else if (error.expandedCalls && expandCalls) expandCalls = false;
 			else if (!crowding.retry(error)) throw crowding.error ?? error;
 		}
 	}
 }
 
 function compileProgram(source, { fileName = 'app.tsx', files = {}, target, assets = 'embedded', publicDir, prune = true, packageVersion = MACHINE_PACKAGE_VERSION, numerics = 'machine', sdkDirectory: directory,
-	projectRoot, numericWarnings, warningsAsErrors, copyCleanups, dropHandlers = true, expandCalls = true } = {}, closedHelpers, closedCalls = new Set()) {
+	projectRoot, numericWarnings, warningsAsErrors, copyCleanups, dropHandlers = true, expandCalls = true, exactThreads = true } = {}, closedHelpers, closedCalls = new Set()) {
 	if (packageVersion !== MACHINE_PACKAGE_VERSION)
 		throw new Error(`Package version must be ${MACHINE_PACKAGE_VERSION}. Rebuild from source with the current compiler.`);
 	assets = assetMode(assets);
@@ -192,7 +198,7 @@ function compileProgram(source, { fileName = 'app.tsx', files = {}, target, asse
 	compiler.builtins = createBuiltinRegistry(program, { sdk: sdkDirectory, numerics, nativeSymbols, nativeTypes: compiler.sdk.nativeTypes });
 	const pointer = compiler.profile.chip === 'desktop' ? hostWordBits() : 32;
 	const report = machineReport(program, catalog, compiler.builtins, fileName, {
-		projectRoot, pointer,
+		projectRoot, pointer, exactThreads,
 		softwareDouble: compiler.profile.chip !== 'desktop',
 		...(numericWarnings !== undefined ? { numericWarnings } : {}),
 		...(warningsAsErrors !== undefined ? { warningsAsErrors } : {}),
@@ -209,7 +215,7 @@ function compileProgram(source, { fileName = 'app.tsx', files = {}, target, asse
 	report.release?.();
 	for (const diagnostic of numeric)
 		if (diagnostic.category === ts.DiagnosticCategory.Error) soundDiagnostics.push(diagnostic);
-	if (soundDiagnostics.length) throwSourceDiagnostics(soundDiagnostics);
+	if (soundDiagnostics.length) throwSourceDiagnostics(soundDiagnostics, !diagnostics.length && exactThreads && report.exactThreads);
 	compiler.machine = new NumericEmission(report, pointer);
 	if (report.adapters.size) compiler.numericAdapters = new NumericAdapters(compiler, report.adapters);
 	compiler.sourceMap = new SourceMapCollector(lowered.keys());
@@ -285,10 +291,10 @@ class Compiler {
 		const { line, character } = sourceFile.getLineAndCharacterOfPosition(node.getStart(sourceFile));
 		throw new Error(`${sourceFile.fileName}:${line + 1}:${character + 1}: ${message}`);
 	}
-	/** A limit is reached. The copies of `finally` blocks can be the reason. */
+	/** A limit is reached. The copies of `finally` blocks or the expanded calls can be the reason. */
 	full(node, message) {
 		try { this.fail(node, message); }
-		catch (error) { throw Object.assign(error, { copiedCleanups: this.copiedCleanups }); }
+		catch (error) { throw Object.assign(error, { copiedCleanups: this.copiedCleanups, expandedCalls: this.expandedCalls }); }
 	}
 	api(node) { return this.apiSymbols.get(this.checker.getSymbolAtLocation(node)); }
 	checkBindingCount(node) {
@@ -966,12 +972,14 @@ class BootstrapCompiler extends Compiler {
 		captureValues(this);
 		try {
 			// An expanded function can lose its last call.
-			if (this.expandCalls && inlineCalls(this)) pruneLoweredProgram(this);
+			if (this.expandCalls && inlineCalls(this)) { this.expandedCalls = true; pruneLoweredProgram(this); }
 			allocateRegisters(this);
 		} catch (error) {
 			// The proof found a width that the source rules did not. The only
-			// store of the right type can lie in a handler that is gone.
-			if (error.operand && this.droppedHandlers) throw Object.assign(error, { droppedHandlers: true });
+			// store of the right type can lie in a handler that is gone. An
+			// expanded call has no signature that could help the proof.
+			if (error.operand && (this.droppedHandlers || this.expandedCalls))
+				throw Object.assign(error, { droppedHandlers: this.droppedHandlers, expandedCalls: this.expandedCalls });
 			// Name the expression instead of the instruction.
 			const at = error.operand && this.sourceMap?.nearest(error.operand.id, error.operand.pc);
 			if (!at) throw error;

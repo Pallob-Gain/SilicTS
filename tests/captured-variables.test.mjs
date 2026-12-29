@@ -5,6 +5,7 @@ import { runInNewContext } from 'node:vm';
 import ts from 'typescript';
 import { compileSource } from '../compiler/index.mjs';
 import { OP, REP } from '../compiler/opcodes.mjs';
+import { compareAll } from './compare-programs.mjs';
 import { packageSections } from './package-sections.mjs';
 import { compareCountdown, compareTyped } from './typed-executors.mjs';
 
@@ -218,4 +219,101 @@ test('suspended functions share exact variables', { timeout: 600000 }, async t =
 	await new Promise(resolve => setImmediate(resolve));
 	assert.equal(logs.length, 4);
 	return compareTyped(t, source, logs, () => {});
+});
+
+// Each run of a function has its own variables. A call that starts another run reads none of this one.
+const runs = [
+	['walk', `function walk(n: i32): i32 {
+			let below = 0;
+			if (n > 0) below = walk(n - 1);
+			const depth = below + 1;
+			const report = (): i32 => depth;
+			return report();
+		}
+		console.log(walk(2), walk(5));`, '3 6'],
+	['function reader', `function walk(n: i32): i32 {
+			const below = n > 0 ? walk(n - 1) : 0;
+			let depth = below + 1;
+			function report(): i32 { depth++; return depth; }
+			return report() + report();
+		}
+		console.log(walk(2), walk(5));`, '35 315'],
+	['mutual', `function even(n: i32): string {
+			const rest = n > 0 ? odd(n - 1) : '';
+			const mark = 'e' + n;
+			const add = (): string => rest + mark;
+			return add();
+		}
+		function odd(n: i32): string {
+			const rest = n > 0 ? even(n - 1) : '';
+			const mark = 'o' + n;
+			const add = (): string => rest + mark;
+			return add();
+		}
+		console.log(even(4), odd(3));`, 'e0o1e2o3e4 e0o1e2o3'],
+	['through an inner function', `function walk(n: i32): i32 {
+			const again = (): i32 => n > 0 ? walk(n - 1) : 0;
+			const below = again();
+			const depth = below * 2 + n;
+			const report = (): i32 => depth + 1;
+			return report();
+		}
+		console.log(walk(2), walk(5));`, '11 120'],
+	['loop', `let steps: i32 = 0;
+		function walk(n: i32): i32 {
+			let sum = 0;
+			for (let i: i32 = 0; i < n; i++) sum += walk(i);
+			const total = sum + n;
+			const report = (by: i32): i32 => { steps += by; return total; };
+			return report(1);
+		}
+		console.log(walk(4), steps);`, '15 16'],
+	['method', `class Tree { constructor(readonly size: i32) {}
+			walk(n: i32): i32 { const below = n > 0 ? this.walk(n - 1) : 0; const depth = below + this.size; const report = (): i32 => depth; return report(); } }
+		console.log(new Tree(3).walk(4));`, '15'],
+	['nested owner', `function outer(k: i32): i32 {
+			function walk(n: i32): i32 { const below = n > 0 ? walk(n - 1) : k; const depth = below + 1; const report = (): i32 => depth + k; return report(); }
+			return walk(3);
+		}
+		console.log(outer(2));`, '14'],
+	['generator', `function* walk(n: i32): Generator<i32, void, undefined> {
+			if (n > 0) yield* walk(n - 1);
+			const depth = n * 2;
+			const report = (): i32 => depth;
+			yield report();
+		}
+		for (const v of walk(3)) console.log(v);`, '0', '2', '4', '6'],
+	['arrow constant', `const walk = (n: i32): i32 => {
+			const below = n > 0 ? walk(n - 1) : 0;
+			const depth = below + 1;
+			const report = (): i32 => depth;
+			return report();
+		};
+		console.log(walk(3));`, '4'],
+	['text and list', `function walk(n: i32): string[] {
+			const below: string[] = n > 0 ? walk(n - 1) : [];
+			const name = 'n' + n;
+			const put = (): void => { below.push(name); };
+			put(); return below;
+		}
+		console.log(walk(3).join(','));`, 'n0,n1,n2,n3'],
+];
+
+test('a recursive call can come before a captured variable of the same function', async t => {
+	await compareAll(t, runs);
+	return compareTyped(t, `async function walk(n: i32): Promise<i32> {
+		const below = n > 0 ? await walk(n - 1) : 0;
+		const depth = below + 1, report = (): i32 => depth;
+		await Promise.resolve();
+		return report();
+	}
+	console.log(await walk(3));`, ['4'], () => {});
+});
+
+test('a call in the same run cannot come before the variable that it reads', () => {
+	for (const source of [
+		'function walk(n: i32): i32 { const early = report(); const depth = n + 1; function report(): i32 { return depth; } return early; } walk(2);',
+		'function walk(n: i32): i32 { const early = n > 0 ? help(n) : 0; const depth = n + 1; function help(m: i32): i32 { return m > 5 ? walk(m - 1) : report(); } function report(): i32 { return depth; } return early; } walk(2);',
+		'function read(): i32 { return other(); } function other(): i32 { return limit; } const first = read(); const limit = 4; console.log(first, limit);',
+	]) assert.throws(() => compileSource(source, { fileName: 'fixture.ts' }), /before initialization/, source);
 });
