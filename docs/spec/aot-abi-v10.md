@@ -191,6 +191,13 @@ registry, and no private, symbol or constructor data. Null or zero
 declines and changes nothing that the program can see. Both instructions
 then run on their own.
 
+`this.at = this.at.plus(v)` reads the old record into a register first, and that
+register would count as an owner.
+[replaced.rs](../../runtime/src/typed/replaced.rs) therefore plans a release of
+each dead register that can hold the record of the same variable, field or
+destination, directly before the `STRUCT_NEW`. The interpreter follows the same
+rows.
+
 The interpreter holds the old and the new record for a moment. A helper
 therefore declines unless there is room for both, by the conditions of a
 [record page](#record-pages). Charges, positions and the instruction that
