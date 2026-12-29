@@ -1837,14 +1837,15 @@ for the general way. The native code of three examples grew by 2.6 to 4.6 percen
 table takes 16 bytes for each of these functions on the ESP32-S3. A program without
 function values stays as it was.
 
-**Checks.** Node, the interpreter and native code agree on 24 written programs, 356
-random programs (60 of them in native code, 30 with a debug-assertion runtime) and the
-limits of depth and text storage (`tests/closure-calls-aot.test.mjs`,
-`tests/called-fields.test.mjs`, `tests/loop-variables.test.mjs`). Rust tests compare the
-general and the native call, the owner counts of lent arguments and each reason to
-decline (`runtime/src/closure_calls_tests.rs`), also under AddressSanitizer.
-`verify-firmware` compares the table with the bodies and the registration, and the stack
-planner counts the new helpers.
+**Checks.** Node, the interpreter and native code agree on 83 written programs, 580
+random programs (88 of them in native code) and the limits of depth and text storage
+(`tests/closure-calls-aot.test.mjs`, `tests/called-fields.test.mjs`,
+`tests/loop-variables.test.mjs`). The first of these tests and 26 of the programs also ran
+with a debug-assertion runtime. Rust tests compare the general and the native call, the
+owner counts of lent arguments and each reason to decline
+(`runtime/src/closure_calls_tests.rs`), also under AddressSanitizer. `verify-firmware`
+compares the table with the bodies and the registration, and the stack planner counts
+the new helpers.
 
 **Limits.** A function with a written `this` parameter keeps the slow read of its field.
 No firmware image was built with this change.
