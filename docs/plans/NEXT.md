@@ -17,8 +17,10 @@ remaining NG and N1 work.
 [changes.md](changes.md#completion-of-the-ng-stages-on-dev_claude-from-2026-12-22-utc)
 records what landed. `node tools/board-kit.mjs analyze` prints all 60 cycle limits
 for a sealed session. The baseline meets 32 of them, the tree of 2026-12-23 meets 44
-([final session](changes.md#final-es3c28p-session-2026-12-23)) and that of 2026-12-27
-meets 43 ([reason](changes.md#async-functions-at-the-speed-of-ordinary-functions-2026-12-23)). The
+([final session](changes.md#final-es3c28p-session-2026-12-23)), that of 2026-12-27
+meets 43 ([reason](changes.md#async-functions-at-the-speed-of-ordinary-functions-2026-12-23))
+and that of 2026-12-29 meets 45
+([session](changes.md#corrections-of-the-combined-version-2026-12-29)). The
 [status per stage](roadmap.md#measured-status-on-dev_claude-2026-12-23) is in the
 roadmap.
 
@@ -63,6 +65,18 @@ mean of 33 such loops falls to 0.092 of the earlier value
 The old-format inventory is the local file `out/claude/analysis/old-formats.json`. Board
 policy versions 1 to 3, JSON schema versions, native binding versions and the external
 C-library ABIs stay, because current builds use them.
+
+In progress since 2026-12-29, each in a branch of its own that starts from the version with
+the fast calls:
+
+- `claude/more-consts`, `more-reads`, `more-plans` and `more-visible`: items 1 to 5, 7 and 9
+  of [compiler-first.md](design/compiler-first.md).
+- `claude/rows`: elements of a list of objects without a runtime call. The loop
+  `for (const p of points) sum += p.x * p.y` takes 316 cycles for each object, and C++
+  takes 8.
+- `claude/texts`: comparisons, characters and stores of texts.
+- `claude/forms`: calls with several possible classes, callbacks from a list and recursive
+  functions.
 
 What is left:
 

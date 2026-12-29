@@ -99,10 +99,44 @@ bitwise AND for `i & 1`. When the compiler can identify one method implementatio
 across all possible receivers, it can call that method directly. Code that
 depends on a runtime value retains the checks it needs.
 
+### SilicTS and C++
+
+The same small programs exist in SilicTS and in C++. Both ran on the same ES3C28P at
+240 MHz, C++ with `-O2` and SilicTS with the speed profile. Each number is the median
+time for one operation, and lower is better.
+
+| Work | C++ | SilicTS |
+| --- | ---: | ---: |
+| Call a small function | 47 ns | 109 ns |
+| Call a method that changes a `#private` field | 43 ns | 125 ns |
+| Return a new object and read its fields | 64 ns | 107 ns |
+| One step of a PID controller | 453 ns | 660 ns |
+| Choose one of six texts in a `switch` | 775 ns | 167 ns |
+| Read a value from a `Map` with 256 entries | 200 ns | 158 ns |
+| Add an entry to a growing `Map` | 4,505 ns | 594 ns |
+| Build the text `v=17 t=170` | 5,289 ns | 7,002 ns |
+| Parse 1 KB of JSON into a typed object | 90,545 ns | 23,008 ns |
+| Read one element of a number list in a loop | 13 ns | 45 ns |
+| Read two fields of each object in a list | 35 ns | 1,324 ns |
+| Call the functions of a list | 109 ns | 3,657 ns |
+
+- C++ is faster at the smallest operations. SilicTS checks each list index and stops the
+  program at an error, and C++ does not.
+- The last two rows show the largest gaps. The compiler does not yet read objects or
+  functions out of a list without a runtime call. This is the next work.
+- The C++ side uses `std::string` and `std::unordered_map`. Its JSON reader is a small one
+  that was written for this comparison, so other C++ libraries give other times.
+
+The programs are [functions.ts](examples/benchmark/functions.ts),
+[calls.ts](examples/benchmark/calls.ts), [main.ts](examples/benchmark/main.ts) and
+[extended.ts](examples/benchmark/extended.ts). [The notes](examples/benchmark/floors/suites.md)
+describe the C++ versions and their build settings.
+
+### What single optimizations gain
+
 These measurements compare **two SilicTS builds** on an ES3C28P using the
 speed profile. Each row shows the median time per operation, including loop
-overhead, before and after the named optimization. C++ and Rust parity remains
-a goal to measure separately for each workload.
+overhead, before and after the named optimization.
 
 | Workload | Optimization | Before | After |
 | --- | --- | ---: | ---: |

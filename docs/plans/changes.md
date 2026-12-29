@@ -1997,6 +1997,33 @@ repository) shows the causes:
 - `JSON.parse` takes about 60 cycles more (1.5 to 2 %). This is the price of the bounded
   release of nested values and stays.
 
+**Second board session (claude-89).** The control is the version with the finished async
+work (`b4c89212e` and the new benchmark `calls.ts`), the candidate `48627c3a2`. The geometric
+means of the times, new to old:
+
+| Suite | First session | Second session | Candidate/C++ (`int`) |
+|---|---:|---:|---:|
+| calls, 18 cases | 0.055 | 0.056 | 5.40 (97.1 before) |
+| functions, 33 cases | 0.631 | 0.626 | 7.00 (11.2 before) |
+| async-parity, 28 cases | 0.261 | 0.260 | |
+| main, 25 cases | 0.972 | 0.918 | 0.92 |
+| extended, 34 cases | 1.124 | 0.981 | 1.13 |
+| async, 3 cases | 1.085 | 1.093 | |
+
+- The repaired cases: `map-set-256` 164 cycles before the calls, 385 in the first session and
+  143 now. `set-add-256` 76, 423 and 79. `class-escaping-store` 376, 729 and 362. `string-equals`
+  33, 39 and 9. Its word is the same constant as the literal, so the comparison ends at the
+  address now.
+- 45 of the 60 fixed limits are met. `class-local-read` joined them, which completes NG6.
+- Slower than before: `JSON.parse` by 2.2 to 5.1 % (110 to 180 cycles), `text-sync` by 3.9 %,
+  the first `await` by 14 % (3,360 to 3,840 cycles) and 16 awaits by 12 % (300 to 338 cycles
+  for each). The board simulator shows no difference for the last two. They run once after a
+  pause, so their time depends on the position of the code in flash. `set-add-64` takes
+  180 instead of 161 cycles and `map-keys-next-8` 1,320 instead of 1,170. Both cases run only
+  a few times after a new table, and the second one had its old value in the first session.
+- The four workloads use the same memory: at most 72 bytes less free internal RAM and 112
+  bytes more of the main stack. Their application code grows by 1.6 to 3.6 KB (0.2 to 0.6 %).
+
 **Ownership audit.** `node tools/check-ownership-asan.mjs` stopped, because the compiler now
 removes the copies that D7 lends. The compiler option `keepCopies` keeps them for this tool
 only. With it the tool passes again, and normal packages do not change.

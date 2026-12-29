@@ -56,8 +56,9 @@ The [final session](changes.md#final-es3c28p-session-2026-12-23) compares the
 finished tree with `a4177d444` on the ES3C28P. All stages are implemented. Over
 64 cases the tree takes 0.420 of the control's time and 0.092 of `4908aadab`. It
 takes 1.68 times the C reference, 1.01 with the workload weights. No case is
-slower. 44 of the 60 fixed limits are met, 32 before. Gate rule 12 applies to the
-others.
+slower. 44 of the 60 fixed limits are met, 32 before, and 45 since the
+[session of 2026-12-29](changes.md#corrections-of-the-combined-version-2026-12-29).
+Gate rule 12 applies to the others.
 
 | Stage | Implemented | Fixed limits met |
 | --- | --- | ---: |
@@ -66,7 +67,7 @@ others.
 | NG3 | Checked divisions and numbers in place, no loop checks where a proof exists | 6 of 6 |
 | NG4 | Joined children, the ready path as one linked group in internal RAM | 4 of 4 |
 | NG5 | Characters, text loops and comparisons without runtime calls | 2 of 2 |
-| NG6 | Direct fields for records and constructed objects across the program | 1 of 2 |
+| NG6 | Direct fields for records and constructed objects across the program | 2 of 2 (2026-12-29) |
 | NG7 | Lists, rows, Maps and Sets as parameters, class fields and module variables | 8 of 15 |
 | NG8 | Continuations in native code, ready awaits without a job | 1 of 5 |
 | NG9 | Schema readers and writers, compile-time records | 2 of 5 |
@@ -118,7 +119,10 @@ still slow. All of them are implemented
 5. Typed arrays in objects and in loops with calls.
 
 A small function is copied into its caller, and a larger one has a native call without a
-managed frame. The next largest cost in ordinary code is a class whose constructor does
+managed frame. On the ES3C28P the 18 cases of `calls.ts` take 0.056 of the time before, and
+the 33 cases of `functions.ts` 0.626. C++ is still 5.4 and 7.0 times faster in these two
+suites. The largest gaps are lists of objects, texts that change, callbacks from a list and
+recursive functions. The next largest cost in ordinary code is a class whose constructor does
 more than set fields ([next topic](NEXT.md#start-here-on-dev_claude)).
 
 ### Measured status after session 81 (2026-12-21 UTC)
