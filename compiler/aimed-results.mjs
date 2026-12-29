@@ -3,6 +3,7 @@ import { OP, REP, writes } from './opcodes.mjs';
 import { catchable, reads } from './operands.mjs';
 import { RECORD_REP } from './numeric-bytecode.mjs';
 import { removeCopies } from './scalar-copies.mjs';
+import { aimsKey } from './crowded-records.mjs';
 
 // Operations that write one managed result after they have read all operands.
 const PRODUCERS = new Set([OP.CONST, OP.STRUCT_NEW, OP.CALL, OP.VALUE_OP, OP.FIELD_GET, OP.INVOKE, OP.CELL_GET, OP.MOVE, OP.ADD, OP.TEXT, OP.SEQ_GET]);
@@ -23,7 +24,7 @@ const holds = (to, from) => to === from ? to === REP.STRING || to === REP.DYN ||
  */
 export function aimResults(compiler, fn, reps, info, boundary) {
 	const code = fn.instructions;
-	if (fn.fixedRegisters || fn.generator || !code.some(([op]) => op === OP.MOVE)) return false;
+	if (fn.fixedRegisters || fn.generator || !code.some(([op]) => op === OP.MOVE) || compiler.closedHelpers?.has(aimsKey(compiler, fn))) return false;
 	const handlers = info.handlers.get(fn.id) ?? [], arity = info.arity.get(fn.id) ?? 0;
 	const defs = new Uint32Array(fn.registers), uses = new Uint32Array(fn.registers), split = new Set(), remove = new Set();
 	for (const { start, end, catchPC, catchRegister } of handlers) {
@@ -56,5 +57,6 @@ export function aimResults(compiler, fn, reps, info, boundary) {
 				reads(instruction).includes(variable) || writes(instruction).includes(variable)) break;
 		}
 	}
+	if (remove.size) fn.aimsResults = true;
 	return removeCopies(compiler, fn, boundary, handlers, remove);
 }

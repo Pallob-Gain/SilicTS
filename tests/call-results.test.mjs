@@ -1,13 +1,16 @@
 // SilicTS variables that take the result of a call. Project license not selected.
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { OP, REP } from '../compiler/opcodes.mjs';
+import { OP, REP, writes } from '../compiler/opcodes.mjs';
 import { callResults } from './call-results-fixtures.mjs';
 import { functionCode, inLoops } from './helpers/function-code.mjs';
 
 for (const [title, source, count] of callResults) test(`the result of a call in a variable: ${title}`, () => {
-	const [{ code, types }] = functionCode(source).filter(({ name }) => name === 'run'), inside = inLoops(code);
+	// The callee stays unknown without a comparison of the functions that the program shows.
+	const [{ code, types }] = functionCode(source, { callbackHints: false }).filter(({ name }) => name === 'run'), inside = inLoops(code);
+	// The registers that only calls write.
 	const called = new Set(code.filter(([op]) => op === OP.CALL || op === OP.AWAIT).map(([, register]) => register));
+	for (const instruction of code) if (instruction[0] !== OP.CALL && instruction[0] !== OP.AWAIT) for (const register of writes(instruction)) called.delete(register);
 	// A copy that forgets the type of its value, or a check of a value without a type.
 	const checks = code.filter(([op, , source], pc) => inside[pc] &&
 		(op === OP.BOX || op === OP.UNBOX && types[source] === REP.DYN && !called.has(source)));

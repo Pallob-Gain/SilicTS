@@ -1,6 +1,6 @@
 // SilicTS values that are always objects. Project license not selected.
 import ts from 'typescript';
-import { OP } from './opcodes.mjs';
+import { OP, writes } from './opcodes.mjs';
 
 const REFERENCE = 13;
 const classOf = type => type.getSymbol()?.declarations?.find(ts.isClassDeclaration);
@@ -65,6 +65,12 @@ function presentType(compiler, name) {
 export function markVariable(compiler, fn, name) {
 	const type = fn.instructions.at(-1)?.[0] === OP.MOVE && presentType(compiler, name);
 	if (type) (compiler.presentValues ??= new WeakMap()).set(fn.instructions.at(-1), type);
+}
+
+/** The same for a variable that is the register of its value. Only the last write of the register gets the mark. */
+export function markRegister(compiler, fn, name, register) {
+	const type = presentType(compiler, name), write = type && fn.instructions.findLast(instruction => writes(instruction).includes(register));
+	if (write) (compiler.presentValues ??= new WeakMap()).set(write, type);
 }
 
 /** The same for the receiver of a method of a class, for the whole function. */

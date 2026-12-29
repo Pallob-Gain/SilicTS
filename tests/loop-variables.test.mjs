@@ -48,7 +48,7 @@ test('a loop reads its element into the variable', () => {
 	// Each trip needs a cell of its own for a function that sees assignments.
 	assert.equal(steps('for (let node of nodes) { kept.push(() => node.v); if (node.v > 1) node = nodes[0]; }').cells, 1);
 	// An assignment changes only the variable.
-	assert.ok(steps('for (let node of nodes) { if (node.v > 1) node = nodes[0]; sum += node.v; }').copies > 0);
+	assert.equal(steps('for (let node of nodes) { if (node.v > 1) node = nodes[0]; sum += node.v; }').reads, 2);
 });
 
 // The output of the programs is that of Node.

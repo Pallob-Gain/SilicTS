@@ -6,6 +6,7 @@ import { REP } from './types.mjs';
 import { listCounter } from './number-map.mjs';
 import { VALUE } from './library.mjs';
 import { MACHINE_OP as M } from './numeric-bytecode.mjs';
+import { markRegister } from './present-values.mjs';
 
 // Fold only inert string leaves. Check each operand independently so a
 // malformed surrogate pair cannot be hidden by concatenating its halves.
@@ -592,6 +593,7 @@ export class ControlFlowLanguage {
 			const { asyncLanguage: { captured }, checker } = this.compiler;
 			if (!ownItem || !ts.isIdentifier(name) || captured.has(this.compiler.parameterSymbol(name) ?? checker.getSymbolAtLocation(name))) return false;
 			fn.bind(name, { register, cell: false, mutable: false });
+			markRegister(this.compiler, fn, name, register);
 			return true;
 		};
 		const body=()=>{

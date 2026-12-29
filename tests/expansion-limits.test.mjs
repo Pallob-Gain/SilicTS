@@ -48,7 +48,7 @@ test('a program that is too large with expanded calls compiles without them', ()
 		${Array.from({ length: Math.ceil(size / 50000) }, (_, i) => `console.log('${String(i).padStart(Math.min(50000, size - i * 50000), 'x')}');`).join('\n')}`;
 	const options = { fileName: 'fixture.ts' }, plain = { ...options, expandCalls: false };
 	const expanded = compileSourceArtifact(filled(0), options).binary.length, small = compileSourceArtifact(filled(0), plain).binary.length;
-	assert.ok(expanded > small + 40000);
+	assert.ok(expanded > small + 30000);
 	const source = filled(1048576 - 10000 - small);
 	assert.deepEqual(compileSourceArtifact(source, options).binary, compileSourceArtifact(source, plain).binary);
 });

@@ -19,6 +19,8 @@ export const resultsKey = (compiler, fn) => fn ? 'results ' + functionKey(compil
 /** The choice to call every callback of a function through its object. */
 export const callbacksKey = (compiler, fn) => 'callbacks ' + functionKey(compiler, fn);
 
+/** The choice to copy each result into its variable. The result can then share the register of an argument. */
+export const aimsKey = (compiler, fn) => 'aims ' + functionKey(compiler, fn);
 /** The choice to keep the records that only bytecode shows as new on the heap. */
 export const fieldsKey = (compiler, fn) => 'fields ' + functionKey(compiler, fn);
 
@@ -144,10 +146,11 @@ export class Crowding {
 		state.next = [];
 		while (!fresh(trial) && state.trials < TRIALS) {
 			trial = offers.filter(({ key, size }) => !size && !tried.has(key) && !kept.has(key)).map(({ key }) => [key]);
-			// A load in the loop or a check at each use costs less than a new
+			// A copy costs less than a load in the loop or a check at each use.
+			// Both cost less than a new
 			// record, that less than a call, and a call less than what the
 			// other choices give up.
-			for (const kind of [/^loads /, /^results /, /^fields /, /^(?:expansions|callbacks) /]) {
+			for (const kind of [/^aims /, /^loads /, /^results /, /^fields /, /^(?:expansions|callbacks) /]) {
 				const chosen = trial.filter(([key]) => kind.test(key));
 				if (chosen.length) { trial = chosen; break; }
 			}
