@@ -84,13 +84,10 @@ What is left:
    the raw IR API. Release code treats it as always true.
 2. D7 is evaluated and stays off. Almost no copies are left for it to remove.
 3. Work that the compiler can take from the device. [design/compiler-first.md](design/compiler-first.md)
-   ranks 23 checked ideas. Direct fields for more classes belong to its item 3. A constructor with one
-   statement beside `this.x = value`, such as a test of an argument, a local or a loop,
-   takes the direct fields from all instances. So does a field of the type `T` of a
-   generic class. In one example 200,000 pushes then take 1,401 ms instead of 3 ms on the
-   desktop. `compiler/class-layouts.mjs` refuses these classes. One way is to build the
-   record from the plan and to run the other statements as an expanded method on the new
-   instance.
+   ranks 23 checked ideas. Its item 3 has landed, also for constructors with
+   [statements](changes.md#statements-in-constructors-2026-12-29). Still open there: a class
+   in a function, a spread argument, and the cost of a `new`. An object with a class takes
+   about 4 us to allocate on the desktop, much more than a plain record.
 4. The fixed limit of 256 live Promises, reactions, callbacks, captured variables,
    suspended tasks and timers. The user wants memory to be the only limit. Nothing is
    reserved for the 256 places, but the runtime reads these lists from start to end:

@@ -137,11 +137,11 @@ test('a converted read keeps the fixed slots of a class', () => {
 		run(3); owner.show();`)('run'), OP.FIELD_SET) > 0;
 	for (const read of ['f64(this.count)', 'u8.wrap(this.count)', 'String(this.count)', 'f32(this.count) / 2'])
 		assert(fixed(read), read);
-	// An optional number has no scalar slot.
-	assert(!fixed('f64(this.extra ?? 0)', 'count: i32 = 0; extra?: f32;'));
+	// An optional number has a managed slot.
+	assert(fixed('f64(this.extra ?? 0)', 'count: i32 = 0; extra?: f32;'));
 });
 
-test('only a fresh container joins the fixed slots of a class', () => {
+test('any container joins the fixed slots of a class', () => {
 	const fixed = (initializer, type = '') => {
 		const fn = compile(`function make(): Int16Array { console.log('make'); return new Int16Array(4); }
 			class Owner { value${type} = ${initializer}; count: i32 = 0; add() { this.count++; } }
@@ -152,25 +152,25 @@ test('only a fresh container joins the fixed slots of a class', () => {
 	};
 	for (const [initializer, type] of [['new Int16Array(4)'], ['new Float32Array(300)'], ['[]', ': i32[]'], ['new Map<i32, i32>()'], ['new Set<string>()']])
 		assert(fixed(initializer, type), initializer);
-	// These run application code or read a value which can change.
+	// These run application code.
 	for (const [initializer, type] of [['make()'], ['new Int16Array(make().length)'], ['[make()]', ': Int16Array[]']])
-		assert(!fixed(initializer, type), initializer);
+		assert(fixed(initializer, type), initializer);
 });
 
 /** A class with a loop over one method. Fixed slots leave no keyed access in the loop. */
 const sampler = constructor => `class Sampler { total: i32 = 0; limit: i32; ${constructor} add(v: i32): i32 { this.total += v % this.limit; return this.total; } }`;
 const sampling = 'const sampler = new Sampler(5); function run(n: i32): i32 { let all = 0; for (let i = 0; i < n; i++) all += sampler.add(i); return all; } console.log(run(4));';
 
-test('a constructor that only computes its fields keeps fixed slots', () => {
+test('a constructor keeps fixed slots', () => {
 	const fixed = constructor => count(compile(`let offset = 2; ${sampler(constructor)} offset++; ${sampling}`)('run'), OP.FIELD_SET) > 0;
-	for (const body of ['this.limit = n;', 'this.limit = n * 2 + 1;', 'this.limit = n > 3 ? n : 3;', 'this.limit = i32(f32(n) / 2);', 'this.total = 4; this.limit = -n;'])
+	for (const body of ['this.limit = n;', 'this.limit = n * 2 + 1;', 'this.limit = n > 3 ? n : 3;', 'this.limit = i32(f32(n) / 2);', 'this.total = 4; this.limit = -n;', 'this.limit = n + offset;', 'this.limit = n; this.limit = 3;'])
 		assert(fixed(`constructor(n: i32) { ${body} }`), body);
-	// These read other state, have an effect or use the object.
-	for (const body of ['this.limit = n + offset;', 'console.log(n); this.limit = n;', 'this.limit = n; this.total = this.limit;', 'this.limit = n; this.limit = 3;'])
-		assert(!fixed(`constructor(n: i32) { ${body} }`), body);
+	// These do more or use the object, so the constructor runs on an object that has all fields.
+	for (const body of ['console.log(n); this.limit = n;', 'this.limit = n; this.total = this.limit;'])
+		assert(fixed(`constructor(n: i32) { ${body} }`), body);
 	// Nothing reads this field, so its store can go. A setter must still run.
 	assert(fixed('private unread: i32 = 0; constructor(n: i32) { this.limit = n * 2; this.unread = n; }'));
-	assert(!fixed('set twice(n: i32) { this.limit = n * 2; } constructor(n: i32) { this.limit = n * 3; this.twice = n; }'));
+	assert(fixed('set twice(n: i32) { this.limit = n * 2; } constructor(n: i32) { this.limit = n * 3; this.twice = n; }'));
 });
 
 test('a class keeps fixed slots across modules', () => {

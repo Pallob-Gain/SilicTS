@@ -137,8 +137,9 @@ test('programs that keep a general call', { timeout: 600000 }, t => compareGroup
 
 test('a function without room for these calls keeps the general ones', { timeout: 600000 }, async t => {
 	const names = Array.from({ length: 244 }, (_, i) => 'v' + i), row = 'for (let i: i32 = 0; i < 3; i++) { const y = this.l[i];';
-	const source = `${pair} class C extends B { override m(k: i32): i32 { return this.b - k; } } class H { l: S[] = [new A(), new B(), new C()]; few(k: i32): i32 { let t: i32 = 0; ${row} t += y.m(k); } return t; }
-		many(k: i32): i32 { ${names.map((v, i) => `let ${v}: i32 = k * ${i} + ${i};`).join(' ')} ${row} ${names.map((v, i) => `${v} += i ^ ${i};`).join(' ')} v0 = y.m(v1) & 0xffff; } return (${names.join(' + ')}) & 0xffff; } } const h = new H(); console.log(h.few(3), h.many(2));`;
+	// A direct call also passes the variable that the method captures.
+	const source = `let calls: i32 = 0; ${pair} class C extends B { override m(k: i32): i32 { calls++; return this.b - k; } } class H { l: S[] = [new A(), new B(), new C()]; few(k: i32): i32 { let t: i32 = 0; ${row} t += y.m(k); } return t; }
+		many(k: i32): i32 { ${names.map((v, i) => `let ${v}: i32 = k * ${i} + ${i};`).join(' ')} ${row} ${names.map((v, i) => `${v} += i ^ ${i};`).join(' ')} v0 = y.m(v1) & 0xffff; } return (${names.join(' + ')}) & 0xffff; } } const h = new H(); console.log(h.few(3), h.many(2), calls);`;
 	assert.deepEqual([count(source, OP.INVOKE_METHOD, undefined, 'H_few'), count(source, OP.INVOKE_METHOD, undefined, 'H_many')], [0, 1]);
 	return compareTyped(t, source, await model(source), () => {});
 });

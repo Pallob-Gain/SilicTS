@@ -2062,6 +2062,65 @@ longer loads the same text twice: `main` needs 98,503 instead of 98,593 instruct
 removes the copies that D7 lends. The compiler option `keepCopies` keeps them for this tool
 only. With it the tool passes again, and normal packages do not change.
 
+### Statements in constructors (2026-12-29)
+
+One more statement in a constructor, such as a test of an argument, a local, a loop or the
+call of a private helper, took the direct fields from all instances of the class.
+
+- The `new` now creates the object with all fields. The rest of the constructor is a function
+  that gets this object, like a method (`compiler/constructor-runs.mjs`). `super()` calls the
+  function of the base class.
+- No code can read the first content of a field. The compiler walks through the constructor and
+  its helpers in the order of the execution. A field that something can read too early, or that
+  one way never sets, starts as undefined in a managed slot.
+- A constructor can read its own fields, call accessors, store functions that use `this`, and
+  end early with `return` or an error. This also holds for generic classes and subclasses.
+- These classes keep the ordinary form: classes in a function, classes with decorators or hidden
+  slots, constructors that return a value, a spread argument, and objects whose keys the program
+  lists. A constructor with more than 32 parameters and captured variables keeps it as well.
+- These constructors have no function object any more. 50 random programs have 126 general
+  accesses instead of 1,106 and shrink from 217 to 195 KB. Their functions use a third more
+  registers. In three programs at the register limit the largest function that still compiles
+  is the same.
+
+Native times on a busy desktop, with the start of the program. "Before" is the version
+without this change and the next one:
+
+| Program | Before | Now |
+| --- | ---: | ---: |
+| 2,000,000 pushes into a ring buffer that tests its size | 3,353 ms | 186 ms |
+| The same class without the test | 132 ms | 140 ms |
+| 200,000 new points with a test in the constructor, then one read of each | 1,498 ms | 611 ms |
+| Points with a text and a test | 2,524 ms | 783 ms |
+| A loop in the constructor, then updates | 380 ms | 21 ms |
+| A private helper that builds a text | 395 ms | 96 ms |
+| A subclass and a base class with statements | 3,972 ms | 955 ms |
+
+No board has run this version yet.
+
+### Ordinary values in constructors (2026-12-29)
+
+A class got direct fields only if its constructor copied parameters, numbers and new
+containers. One enum member or one `i32 | null` made each field access of the class general
+in the whole program.
+
+- The plan of a construction accepts any expression that does not read the new object and
+  creates no function. Examples are module constants, enum members, calls, texts,
+  templates, `a ?? b`, records, seeded maps and `next++`. The `new` evaluates them in the
+  order of the constructor, together with default parameters and `super()` arguments.
+- A field of a type such as `i32 | null`, `boolean | undefined` or the `T` of a generic class
+  has a managed slot. An optional field without a value starts there as undefined.
+- A constructor can store a field twice, and a subclass can declare a field again. The effects
+  of the replaced value stay.
+- The package leaves out constructors that no `new` runs any more. A program with nested
+  constructions shrinks from 10,590 to 6,663 bytes and one with many fields from calls from
+  14,764 to 9,505.
+- Each `new` gets a copy of the expressions. A class with large ones and several `new` keeps
+  its constructor.
+- The SDK classes for threads keep ordinary properties, because a worker gets copies of their
+  objects. `ThreadResult` had direct fields before, so a worker that stopped another thread
+  ended the program.
+
 ### Captured variables of direct calls (2026-12-28)
 
 A direct call of a function, method or accessor passes the captured variables of its

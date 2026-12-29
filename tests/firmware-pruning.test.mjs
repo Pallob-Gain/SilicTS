@@ -150,8 +150,9 @@ test('base references retain the selected overrides, super and getter without th
 	assert.doesNotMatch(names, /SensorBase_read|deadBase|deadGetter|deadDerived|UnusedLeaf|Pressure_unused|Catalogue_constructor|Listing_constructor|StagedChannel_constructor|Temperature_constructor|Pressure_constructor/);
 	checkBytes(current.binary, 'inheritance package', inheritance);
 	const control = artifact(inheritance, { prune: false });
+	// A construction stores only the last value of a field.
 	for (const marker of inheritance.match(/SILICTS_\w+/g))
-		assert.ok(control.binary.includes(marker), marker);
+		assert.equal(control.binary.includes(marker), !/SHADOWED_UNUSED|INTERMEDIATE_FIELD_UNUSED/.test(marker), marker);
 	await compareTyped(t, inheritance, [
 		'SILICTS_BASE_FIELD_ALIVE_D83A6ASILICTS_SUPER_ALIVE_694BF2 SILICTS_OVERRIDE_ALIVE_946CD2',
 		'SILICTS_BASE_FIELD_ALIVE_D83A6A SILICTS_SECOND_ALIVE_E97126',
@@ -235,9 +236,9 @@ test('forwarded initializers keep receiver identity, arguments, super methods, e
 	`;
 	const names = artifact(source).sourceMap.functions.map(f => f.name).join(' ');
 	assert.match(names, /Origin_constructor/);
-	assert.match(names, /Child_constructor/);
 	assert.match(names, /Explicit_constructor/);
-	assert.doesNotMatch(names, /Middle_constructor|Leaf_constructor/);
+	// The construction stores the 1 of check, so the constructor of Origin serves a Child as well.
+	assert.doesNotMatch(names, /Middle_constructor|Leaf_constructor|Child_constructor/);
 	await compareTyped(t, source, [
 		'true true true default-middle 3', 'true yes-middle 6', 'rejected', 'explicit', '7 4',
 	], () => {});

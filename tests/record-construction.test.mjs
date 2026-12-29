@@ -216,8 +216,7 @@ const ring = new Ring();
 for (let i: i32 = 1; i < 7; i++) ring.push(i * i);
 console.log(ring.head, ring.items.join());
 `, ['11 10 3 4 7 true false false true lamp', 'argument 1', 'argument 2', '104 41 q 2 0.5 2.75', '2 25,36,9,16'], ir =>
-		// Only the unused body of Pair's constructor keeps its three stores.
-		assert.equal((ir.match(/call [^\n]*@uvm_aot_property_set\w*\(/g) ?? []).length, 3, 'every executed store is direct'));
+		assert.equal((ir.match(/call [^\n]*@uvm_aot_property_set\w*\(/g) ?? []).length, 0, 'every store is direct'));
 });
 
 test('a constructor that does more than set its fields keeps its order', { timeout: 300000 }, async t => {

@@ -335,6 +335,14 @@ test('a retained failed worker can be joined later without a premature unjoined 
 	assert.deepEqual(result.logs,['handled Error: expected failure','done']);
 });
 
+test('a worker can use the handle of another thread', async () => {
+	const result = await run(`
+		const first=Thread.spawn(()=>{while(!Thread.shouldStop())Thread.sleep(1);return 5;});
+		const second=Thread.spawn(()=>{first.requestStop();return 2;});
+		console.log(await second.join(),await first.join());console.log('done');`);
+	assert.deepEqual(result.logs,['2 5','done']);
+});
+
 test('completed unreferenced workers are reaped during synchronous spawn loops', async () => {
 	const result = await run(`
 		for(let i=0;i<300;i++){Thread.spawn(()=>'x'.repeat(4096));Thread.sleep(2);}

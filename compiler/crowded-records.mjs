@@ -1,5 +1,6 @@
 // SilicTS limit for records in registers. Project license not selected.
 import ts from 'typescript';
+import { compileAgain } from './direct-calls.mjs';
 import { helperKey } from './module-owners.mjs';
 import { RECORD_REP } from './numeric-bytecode.mjs';
 import { OP } from './opcodes.mjs';
@@ -42,7 +43,13 @@ export function followedClasses(compiler, declaration) {
 
 /** The choice to run the constructor of a class. Otherwise its fields are the arguments of the construction. */
 const constructorKey = declaration => 'constructor ' + helperKey(declaration);
-export const runsConstructor = (compiler, declaration) => !!compiler.closedHelpers?.has(constructorKey(declaration));
+export const runsConstructor = (compiler, declaration) =>
+	!!compiler.closedHelpers?.has(constructorKey(declaration)) || !!compiler.closedCalls?.has(constructorKey(declaration));
+/** Compiles the program again. The class then runs its constructor. */
+export function runConstructor(compiler, declaration) {
+	compiler.closedCalls.add(constructorKey(declaration));
+	throw compileAgain(compiler, 'A construction needs the constructor of its class');
+}
 
 /** Notes that this construction of a class has this layout. */
 export function noteLayout(compiler, node, layout) {

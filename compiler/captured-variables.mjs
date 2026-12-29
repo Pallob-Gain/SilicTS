@@ -1,7 +1,8 @@
 // SilicTS captured variables of functions and classes. Project license not selected.
 import ts from 'typescript';
 import { compiledNode } from './reachability.mjs';
-import { innerConstructions } from './class-layouts.mjs';
+import { plannedCode } from './class-layouts.mjs';
+import { ConstructorRuns } from './constructor-runs.mjs';
 import { helperKey } from './module-owners.mjs';
 import { memberKey } from './private-names.mjs';
 import { MAX_REGISTERS } from './registers.mjs';
@@ -83,8 +84,8 @@ export class Captures {
 	}
 
 	/** Whether this function can name every captured variable of the other one. */
-	isNamed(node, fn, from) {
-		return this.#solved(node).order.every(variable => !this.#hasLocal(variable) || this.#find(fn, variable, from));
+	isNamed(node, fn, from, isInstance) {
+		return this.#solved(node, isInstance).order.every(variable => !this.#hasLocal(variable) || this.#find(fn, variable, from));
 	}
 
 	/** The name of a captured variable in the code at `to`, from its name in the code at `from`. */
@@ -168,11 +169,11 @@ export class Captures {
 			if (compiler.classGuards?.has(item)) return visit(item.left);
 			const cell = compiler.numericAdapters?.nodes.get(item)?.cell;
 			if (cell) read(this.#variable(cell));
-			const constructions = innerConstructions(compiler, item);
-			if (constructions.length) {
+			const code = plannedCode(compiler, item);
+			if (code.length) {
 				const wasPlanned = isPlanned;
 				isPlanned = true;
-				constructions.forEach(visit);
+				code.forEach(visit);
 				isPlanned = wasPlanned;
 			}
 			if (item !== node && ts.isClassLike(item)) return enter(item);
@@ -194,6 +195,7 @@ export class Captures {
 				this.#enterName(item, isPlanned ? node : item, read, enter);
 			}
 			this.#enterMethods(item, enter);
+			this.#enterRun(compiler.machineFields?.starts.get(item), item, enter);
 			ts.forEachChild(item, visit);
 		};
 		if (ts.isClassLike(node)) this.#scanClass(unit, visit, enter);
@@ -206,16 +208,19 @@ export class Captures {
 	#scanClass({ node, isInstance }, visit, enter) {
 		const { compiler } = this, isField = member => ts.isPropertyDeclaration(member) && !isStatic(member);
 		if (isInstance) {
+			if (compiler.machineFields?.unrun.has(node)) return;
 			for (const member of node.members) {
 				if (!compiledNode(compiler, member)) continue;
 				if (ts.isConstructorDeclaration(member)) { member.parameters.forEach(visit); visit(member.body); }
 				else if (isField(member) && member.initializer) visit(member.initializer);
 			}
+			this.#enterRun(compiler.machineFields?.running.get(node)?.base, node, enter);
 			return;
 		}
 		node.modifiers?.forEach(visit);
 		node.heritageClauses?.forEach(visit);
-		enter(node, { isInstance: true });
+		// Its constructions call such a constructor. The class does not have it.
+		if (!compiler.machineFields?.running.has(node)) enter(node, { isInstance: true });
 		for (const member of node.members) {
 			if (!compiledNode(compiler, member) || ts.isConstructorDeclaration(member)) continue;
 			if (!isField(member)) { visit(member); continue; }
@@ -249,6 +254,12 @@ export class Captures {
 			const key = callKey(node, method);
 			if (!compiler.closedCalls.has(key)) enter(method, { key, isMethod: true });
 		}
+	}
+
+	// The constructor that a construction or super() calls directly.
+	#enterRun(plan, node, enter) {
+		const target = ConstructorRuns.owner(plan)?.node, key = target && callKey(node, target);
+		if (target && !this.compiler.closedCalls.has(key)) enter(target, { key, isInstance: true, isMethod: true, isRun: true });
 	}
 
 	#variable(symbol, place, options) {
@@ -289,7 +300,7 @@ export class Captures {
 
 	// The variable of the callee as the caller names it, undefined if the
 	// caller creates it, or LOST if a direct call of a method cannot pass it.
-	#across({ from, to, isMethod }, variable) {
+	#across({ from, to, isMethod, isRun }, variable) {
 		// Only the members of a class can name its hidden table. The brand of a
 		// private method shows that the object belongs to the same table. The
 		// caller of a function that takes the table for a public method could
@@ -299,8 +310,9 @@ export class Captures {
 			return ts.isPrivateIdentifier(to.node.name) ? variable : isSingle(variable.place) ? OWN : LOST;
 		}
 		// The name inside of a class has its value before the outer one, while
-		// the static members still start.
-		if (isMethod && (!variable.isSingle || variable.isInner && !this.compiler.classes.isReady(variable.place))) return LOST;
+		// the static members still start and can call a method. A construction
+		// reads the outer name first, so its constructor never runs too early.
+		if (isMethod && (!variable.isSingle || !isRun && variable.isInner && !this.compiler.classes.isReady(variable.place))) return LOST;
 		if (variable.isInner && !inside(from.node, variable.place)) {
 			variable = variable.outer;
 			if (!variable) return isMethod ? LOST : undefined;
@@ -396,6 +408,8 @@ export class Captures {
 			const record = classes.record(owner);
 			return Number(![...need].some(variable => variable.record === record) && (isInstance ? !record.plain || record.table : classes.needsEnvironment(record, node)));
 		};
+		const run = isInstance && this.compiler.machineFields?.running.get(node);
+		if (run) return count + 1 + run.parameters.length - CALL_SLOTS;
 		if (ts.isClassLike(node)) return count + (isInstance ? token(node) + 2 : 0) - CALL_SLOTS;
 		const parameters = node.parameters.filter(parameter => parameter.name.text !== 'this').length;
 		const free = CALL_SLOTS - count - parameters;

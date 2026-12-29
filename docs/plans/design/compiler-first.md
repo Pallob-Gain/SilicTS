@@ -15,7 +15,7 @@ fields. So one general access costs at most about 800 cycles.
 | --- | --- | --- | --- | --- |
 | 1 | Done: enum members, typed module constants and `static readonly` literals are constants, also as keys and conditions | | `compiler/enums.mjs`, `typed-constants.mjs`, `static-constants.mjs`, `constant-keys.mjs` | |
 | 2 | Done: object patterns and optional chains read direct fields | `for (const { q, r } of list)` and `a.next?.v` use general reads although the record has direct fields | `bindPattern` in `library.mjs`, `patternMember`, `chainRead` and `checkField` in `typed-heap.mjs` | small |
-| 3 | Constructor plans accept ordinary values | One enum member, `i32 \| null`, default parameter, text join, arrow function or seeded Map takes the direct fields from the whole class | `compiler/class-layouts.mjs` | small to medium |
+| 3 | Constructor plans accept ordinary values | Landed for [values](../changes.md#ordinary-values-in-constructors-2026-12-29) and [statements](../changes.md#statements-in-constructors-2026-12-29) | `compiler/class-layouts.mjs`, `constructor-runs.mjs` | small to medium |
 | 4 | `if (node)` as an inline test. Done: no check for a `!` that cannot fail | `VALUE.TRUTHY` calls the runtime, and `list[i]!` on numbers loses the window of the loop | `aot/src/scalar/strings.rs`, `checkPresent` in `compiler/index.mjs` | small |
 | 5 | `JSON.stringify` and `Object.keys` keep the direct fields | One log line with `JSON.stringify(row)` makes every access to these records general | `compiler/container-flow.mjs` | small |
 | 6 | Measure only changed labels and skip an unchanged layout | One changed node measures every label and lays out the whole screen in `f64` | `platforms/lvgl/src/lib.rs` | small to medium |
@@ -36,9 +36,6 @@ fields. So one general access costs at most about 800 cycles.
 | 21 | No new object for `/x/.test(s)` in a loop | Each evaluation creates a `RegExp`, and each search four vectors | `compiler/regexp.mjs`, `runtime/src/regexp.rs` | small |
 | 22 | Run pure module initialization in the builder | A CRC or sine table is computed at every start | after item 10 | medium |
 | 23 | More rounds of the type proof | Four rounds are part of the package contract | `types.mjs`, `verify.rs` | small, with a format change |
-
-[NEXT.md](../NEXT.md) lists two related points: constructors with further statements,
-and fields of the type `T` of a generic class. They belong to item 3.
 
 Each item needs programs that compare the result with Node and with the native code, a
 test that names the removed operation, and a count that proves the gain. A proof must

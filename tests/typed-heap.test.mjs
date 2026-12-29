@@ -55,6 +55,8 @@ test('promoted field snapshots survive writes and conditional merges before arit
 const accesses = (code, op) => code.filter(i => i.op === OP.VALUE_OP && i.b === op);
 const machine = (op, kind) => i => i.op === OP.PRIMITIVE && (i.c & 0xffff) === (op << 8 | kind);
 const fields = code => code.filter(i => i.op === OP.FIELD_GET || i.op === OP.FIELD_SET);
+/** The number of classes that the package defines. A class without a definition has no function for it. */
+const definitions = names => names.filter(name => name.startsWith('Object_definition')).length;
 
 test('UVM40 benchmark uses closed class and mixed literal fields through local aliases', () => {
 	const { flags, body, names } = inspect(compileFileArtifact('examples/benchmark/main.ts', { packageVersion: 40 }));
@@ -169,7 +171,7 @@ test('copy planning keeps reordered super calls, decorated classes, optional inp
 	await checkOutput(t, result, ['2 1 1 7 12 1']);
 });
 
-test('constructors that copy or compute preserve argument order and prototype, and one with effects stays general', async t => {
+test('constructors that copy, compute or have effects preserve the order of the arguments and the prototype', async t => {
 	const { body, id, binary, app } = compile(`
 		class Pair { a:f64; b:f64; constructor(a:f64,b:f64){this.a=a;this.b=b;} }
 		class Other { n:f64; constructor(n:f64){this.n=n+1;} }
@@ -182,14 +184,14 @@ test('constructors that copy or compute preserve argument order and prototype, a
 		console.log(pair instanceof Pair, pair.a, pair.b, other.n, custom.n);
 	`);
 	const code = body('startup'), news = code.filter(i => i.op === OP.STRUCT_NEW);
-	assert.deepEqual(news.map(i => i.c >>> 16), [3, 2]);
+	assert.deepEqual(news.map(i => i.c >>> 16), [3, 2, 2]);
 	const calls = code.filter(i => i.op === OP.CALL && [id('first'), id('second')].includes(i.b));
 	assert.deepEqual(calls.map(i => i.b), [id('first'), id('second')]);
 	assert.ok(calls[1].pc < news[0].pc);
 	assert.ok(!code.some(i => i.op === OP.VALUE_OP && [VALUE.IS_PROTOTYPE, VALUE.CLASS_TAG].includes(i.b)));
 	assert.equal(news[0].prototypeRep, REP.UNDEFINED);
-	assert.deepEqual(fields(code).map(i => [i.op, i.c >>> 16]), Array(3).fill([OP.FIELD_GET, 10]));
-	assert.ok(accesses(code, VALUE.GET).length);
+	assert.deepEqual(fields(code).map(i => [i.op, i.c >>> 16]), Array(4).fill([OP.FIELD_GET, 10]));
+	assert.deepEqual(fields(body('Custom_constructor')).map(i => [i.op, i.c >>> 16]), [[OP.FIELD_SET, 10]]);
 	await checkOutput(t, { binary, app }, ['first', 'second', 'custom', 'true 1 2 3 4']);
 });
 
@@ -375,7 +377,7 @@ test('closed data classes need no class definition, prototype, constructor closu
 	assert.ok(!result.body('inc').some(i => [OP.STRUCT_NEW, OP.FIELD_GET, OP.FIELD_SET].includes(i.op)));
 	assert.ok(!result.all.some(i => i.op === OP.VALUE_OP || i.op === OP.INVOKE || i.op === OP.CLOSURE || i.op === OP.CELL));
 	const kept = compile(source, { prune: false });
-	assert.ok(kept.names.includes('Vec_constructor'));
+	assert.deepEqual([definitions(result.names), definitions(kept.names)], [0, 1]);
 	for (const program of [result, kept]) await checkOutput(t, program, ['2 5 false']);
 });
 
@@ -461,7 +463,7 @@ test('a hoisted call before the declaration cannot bypass class initialization',
 		run();
 		class Vec { x:f64; constructor(x:f64){this.x=x;} }
 	`);
-	assert.ok(names.includes('Vec_constructor'));
+	assert.equal(definitions(names), 1);
 });
 
 test('literal length selection removes only calls with a complete, effect-free proof', () => {
@@ -527,7 +529,8 @@ test('observable instances keep inheritance, accessors, class identity and enume
 	// The private identity helper returns its sole argument. No observer
 	// inspects Escaped's prototype, unlike the remaining class families.
 	assert.ok(!names.includes('Escaped_constructor'));
-	for (const name of ['Base', 'Ordered', 'Named', 'Child']) assert.ok(names.includes(name + '_constructor'), name);
+	assert.equal(definitions(names), 4);
+	for (const name of ['Ordered', 'Named']) assert.ok(names.includes(name + '_constructor'), name);
 	await checkOutput(t, { binary, app }, ['1 3 true true', '16', '12 24', 'z,a {"z":4,"a":5}']);
 });
 
@@ -1140,7 +1143,7 @@ test('private copy projection cannot erase a constructor width conversion', asyn
 		const packet = new Packet(257);
 		console.log(packet.code);
 	`);
-	assert.ok(result.names.some(name => name.includes('Packet_constructor')));
+	assert.equal(definitions(result.names), 1);
 	await checkOutput(t, result, ['1']);
 });
 
@@ -1610,7 +1613,8 @@ test('retained class layout proof rejects array and element escapes, unverified 
 	await checkOutput(t, result, ['[{"x":1}] {"x":2} 5 4']);
 	const mixed = compile(source.replace('class D { constructor(public x:f64) {} }',
 		'class D { constructor(public y:f64) {} get x():f64 { console.log("read"); return this.y; } set x(v:f64){this.y=v;} }'));
-	for (const name of ['A','B','C','D']) assert.ok(mixed.names.includes(name + '_constructor'),name);
+	for (const name of ['A','B']) assert.ok(mixed.names.includes(name + '_constructor'),name);
+	assert.equal(definitions(mixed.names), 4);
 	assert.deepEqual(fields(mixed.body('work')), []);
 	await checkOutput(t, mixed, ['read', 'read', '[{"x":1}] {"x":2} 5 4']);
 });
@@ -1641,7 +1645,7 @@ test('retained class values keep aliases live across reentrant writes and opaque
 			return list[0].n;
 		}
 		work();console.log(run(),opaque());`);
-	for (const name of ['Counter','Track','Reading']) assert.ok(result.names.includes(name + '_constructor'),name);
+	assert.equal(definitions(result.names), 3);
 	// Every read is made again after a call or a write through an alias.
 	assert.deepEqual(['work','run','opaque'].map(name => fields(result.body(name)).length), [4, 1, 2]);
 	await checkOutput(t, result, ['4 8', '2 4']);
