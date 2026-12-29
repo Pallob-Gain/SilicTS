@@ -7,12 +7,16 @@ use std::collections::VecDeque;
 use uvm_runtime::aot::GC_FRESH;
 
 #[derive(Default)]
-pub(super) struct Polls(Vec<bool>);
+pub(super) struct Polls {
+    fresh: Vec<bool>,
+    breaks: Vec<bool>,
+}
 
 impl Polls {
     pub(super) fn plan(
         f: &Function, analysis: &Analysis, mixed: bool, buffers: &seq::Loops, dense: &lookup::Dense,
     ) -> Self {
+        let text = |r: usize| f.verified_tags.get(r) == Some(&Some(3));
         Self::flow(f, &analysis.resumes, |pc, incoming| {
             let op = f.blocks[pc].operation;
             match op {
@@ -23,6 +27,13 @@ impl Polls {
                 // Text lengths, code units and searches. Their direct forms
                 // poll as well, and no result can own storage.
                 Operation::Value { opcode: 55, b: 64 | 66 | 69..=72 | 236, a, .. } if f.storage_free(a) => true,
+                // A character is no node of the collector either.
+                Operation::Value { opcode: 55, b: 65 | 237, a, .. } if text(a) => true,
+                Operation::Value { opcode: 81, a, b, .. } if text(a) && text(b) => true,
+                Operation::Value { opcode: 84, a, b, c: 0 } if f.storage_free(a) && text(b) => incoming,
+                // A text replaces another text.
+                Operation::Value { opcode: 9, a, .. } if f.storage_free(a) => incoming,
+                Operation::Value { opcode: 0 | 3 | 38, a, .. } if text(a) => incoming,
                 Operation::Value { opcode: 55, a, b, .. }
                     if matches!(b, 163 | 169) || matches!(b, 161 | 217) && f.storage_free(a) =>
                 {
@@ -70,10 +81,16 @@ impl Polls {
                 }
             });
         }
-        Self(states.into_iter().map(|state| state == Some(true)).collect())
+        Self {
+            fresh: states.into_iter().map(|state| state == Some(true)).collect(),
+            breaks: (0..f.blocks.len()).map(|pc| !transfer(pc, true)).collect(),
+        }
     }
 
+    /// Can this instruction make a collection due?
+    pub(super) fn breaks(&self, pc: usize) -> bool { self.breaks[pc] }
+
     pub(super) fn hint(&self, pc: usize) -> usize {
-        if self.0.get(pc) == Some(&true) { GC_FRESH } else { 0 }
+        if self.fresh.get(pc) == Some(&true) { GC_FRESH } else { 0 }
     }
 }

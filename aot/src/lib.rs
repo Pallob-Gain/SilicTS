@@ -42,6 +42,8 @@ pub fn helper_effects(name: &str) -> Option<(PositionEffect, StorageEffect)> {
     if matches!(name, "uvm_kernel_alloc_str" | "uvm_kernel_free" |
         "uvm_str_store" | "uvm_str_assign" | "uvm_sref_retain" | "uvm_sref_release" | "uvm_str_add" | "uvm_str_integer" |
         "uvm_str_at" | "uvm_str_code" | "uvm_str_next" |
+        "uvm_str_is" | "uvm_str_is_byte" | "uvm_str_count" | "uvm_str_light" | "uvm_str_ascii" | "uvm_str_follow" |
+        "uvm_str_hold" | "uvm_str_get" | "uvm_str_set" | "uvm_str_put" |
         "uvm_sview_of" | "uvm_fnv1a" | "uvm_sview_eq_bytes" | "uvm_str_eq" | "uvm_str_eq_lit") {
         return Some(conservative);
     }
@@ -1233,6 +1235,10 @@ fn emit_llvm_reporting(
         out.push_str("declare i32 @uvm_str_integer(ptr, ptr, ptr, ptr, i32)\n");
         out.push_str("declare i32 @uvm_str_at(ptr, ptr, ptr, ptr, i32)\ndeclare i32 @uvm_str_code(ptr, ptr, ptr, i32)\n");
         out.push_str("declare i32 @uvm_str_next(ptr, ptr, ptr, ptr, i32)\n");
+        out.push_str("declare i32 @uvm_str_is(ptr, ptr, i32, i32, i32)\ndeclare i32 @uvm_str_is_byte(ptr, i32)\n");
+        out.push_str("declare i32 @uvm_str_count(ptr, i32)\ndeclare i32 @uvm_str_light(ptr)\ndeclare i32 @uvm_str_ascii(ptr)\n");
+        out.push_str("declare void @uvm_str_follow(ptr, ptr)\ndeclare i32 @uvm_str_hold(ptr, ptr, ptr, i32, ptr)\n");
+        out.push_str("declare void @uvm_str_put(ptr, i32)\ndeclare i32 @uvm_str_get(ptr, ptr, ptr, i32)\ndeclare i32 @uvm_str_set(ptr, ptr, ptr, i32, ptr)\n");
         out.push_str("%uvm_sview = type { ptr, i32, i32, i32, i16 }\n");
         out.push_str("declare void @uvm_aot_collect_if_due(ptr)\ndeclare void @uvm_sview_of(ptr, ptr)\n");
         out.push_str("declare i32 @uvm_fnv1a(i32, ptr, i32)\ndeclare i32 @uvm_sview_eq_bytes(ptr, ptr, i32)\n");

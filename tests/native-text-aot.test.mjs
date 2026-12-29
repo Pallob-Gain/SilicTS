@@ -192,7 +192,7 @@ test('text loops and single characters agree in every executor', { timeout: 9000
 	async function later(text: string): Promise<void> { let out = ''; for (const c of text) { await Promise.resolve(); out += c; } console.log(out); }
 	later('späte 😀');
 `, ir => {
-	for (const name of ['uvm_str_next', 'uvm_str_at', 'uvm_str_code']) assert.match(ir, new RegExp(`call i32 @${name}\\(`));
+	for (const name of ['uvm_str_put', 'uvm_str_at', 'uvm_str_code']) assert.match(ir, new RegExp(`call (?:i32|void) @${name}\\(`));
 }));
 
 for (const [name, text, body, trap] of [

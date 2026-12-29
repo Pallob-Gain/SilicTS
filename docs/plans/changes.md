@@ -1997,6 +1997,14 @@ repository) shows the causes:
 - `JSON.parse` takes about 60 cycles more (1.5 to 2 %). This is the price of the bounded
   release of nested values and stays.
 
+**Texts of a loop.** `state === 'idle'`, `c === 'x'`, `text[i]`, `charCodeAt` and `length`
+copied each text into the frame and called the runtime several times. `aot/src/scalar/texts.rs`
+now compares a literal with constants of its length and first bytes, reads ASCII characters
+through a window on the text and keeps the character in a native local. A literal that nothing
+else reads is not stored. The frame still accounts for its length, so the storage limit stops
+a program at the same instruction. A variable that only gets literals is read and assigned in
+its cell. The rules are in the [ABI](../spec/aot-abi-v10.md#texts-of-a-loop).
+
 **Ownership audit.** `node tools/check-ownership-asan.mjs` stopped, because the compiler now
 removes the copies that D7 lends. The compiler option `keepCopies` keeps them for this tool
 only. With it the tool passes again, and normal packages do not change.

@@ -116,10 +116,11 @@ typedef struct test_slot {
 } test_slot;
 static int reject_growth, fail_allocation;
 static unsigned allocations;
+static int64_t free_room;
 int64_t uvm_aot_strings_grow(void *ctx, uintptr_t next) {
 	if (reject_growth) return -2;
 	*(uintptr_t *)ctx = next;
-	return 0;
+	return free_room;
 }
 
 uvm_str *uvm_kernel_alloc_str(void *ctx, uint32_t len, uint32_t spare) {
@@ -425,9 +426,140 @@ static void additions(void) {
 #undef ADD
 }
 
+// Every form of a text against every literal, with the words that the native
+// compiler writes for the literal.
+static void literals(void) {
+	const char *samples[] = {"", "a", "b", "ab", "abc", "abd", "abcd", "abce", "abcde", "abcdef", "abcdeg", "abcdefg", "abcdefh",
+		"abcdefgh", "abcdefgi", "xbcdefgh", "abcdefghi", "abcdefghj", "a much longer text", "\xc3\xa9", "\xe2\x82\xac"};
+	enum { count = sizeof(samples) / sizeof(*samples) };
+	uvm_sref full[count];
+	uint32_t units[count];
+	for (uint32_t i = 0; i < count; i++) {
+		const uint8_t *bytes = (const uint8_t *)samples[i];
+		uint32_t n = (uint32_t)strlen(samples[i]);
+		units[i] = uvm_units(bytes, n);
+		full[i] = record(bytes, n, units[i], uvm_fnv1a(SEED, bytes, n), 0);
+	}
+	for (uint32_t i = 0; i < count; i++) {
+		const uint8_t *bytes = (const uint8_t *)samples[i];
+		uint32_t n = (uint32_t)strlen(samples[i]), words[2] = {0, 0};
+		if (n <= 6) {
+			uvm_sref inline_text = small(bytes, n, units[i], 0);
+			memcpy(words, &inline_text, 8);
+		} else memcpy(words, bytes, n < 8 ? n : 8);
+		for (uint32_t j = 0; j < count; j++) {
+			uvm_sref texts[2] = {full[j], full[j]};
+			uint32_t len = (uint32_t)strlen(samples[j]);
+			if (len <= 6) texts[1] = small((const uint8_t *)samples[j], len, units[j], uvm_fnv1a(SEED, (const uint8_t *)samples[j], len));
+			for (uint32_t k = 0; k < 2; k++) {
+				assert(uvm_str_is(&texts[k], &full[i], n, words[0], words[1]) == (i == j));
+				if (n == 1) assert(uvm_str_is_byte(&texts[k], bytes[0]) == (i == j));
+				assert(uvm_str_count(&texts[k], 1) == len && uvm_str_count(&texts[k], 0) == units[j]);
+			}
+			assert(uvm_str_ascii(&texts[1]) == (len == 1 ? samples[j][0] : -1));
+			assert(uvm_str_light(&texts[1]) == (len <= 6 ? (int32_t)len : -1));
+		}
+	}
+	for (uint32_t i = 0; i < count; i++) drop(&full[i]);
+	const uvm_sref fixed = {(uintptr_t)&literal, {0}};
+	assert(uvm_str_light(&fixed) == 5);
+}
+
+typedef struct test_frame {
+	uint8_t slots[4][32];
+} test_frame;
+static uint8_t variable[32];
+static unsigned general_reads, general_writes;
+int32_t uvm_aot_cell_get(void *ctx, uint32_t destination, uint32_t cell, uint32_t unused) {
+	(void)ctx, (void)destination, (void)cell, (void)unused;
+	++general_reads;
+	return 7;
+}
+int32_t uvm_aot_cell_set(void *ctx, uint32_t cell, uint32_t source, uint32_t unused) {
+	(void)ctx, (void)cell, (void)source, (void)unused;
+	++general_writes;
+	return 0;
+}
+
+// Registers 1 and 2 are rows and register 3 holds the variable.
+static void waits(void) {
+	static const struct { uvm_header header; uint32_t len, units, hash; char bytes[12]; } mode = {{UVM_IMMORTAL, 1, 0}, 11, 11, 1, "maintenance"};
+	const uvm_sref gamma = {(uintptr_t)&literal, {0}}, longer = {(uintptr_t)&mode, {0}};
+	const uint8_t *text = (const uint8_t *)"owned text";
+	uvm_sref owned = record(text, 10, 10, uvm_fnv1a(SEED, text, 10), 0);
+	uvm_str *owner = (uvm_str *)owned.word;
+	test_frame frame = {0};
+	uint8_t *boxed = variable;
+	memcpy(frame.slots[3] + 8, &boxed, sizeof(boxed));
+	struct { uvm_text_rows table; uvm_text_row rows[2]; } rows = {{0, 0, 2, {1, 2}, {0}}, {{-1, -1, NULL}, {-1, -1, NULL}}};
+	uvm_invocation at = {0, 0, frame.slots[0], 0, NULL, 100};
+	test_slot *first = (test_slot *)frame.slots[1], *second = (test_slot *)frame.slots[2];
+	// An empty slot, then a check that leaves enough room for each row.
+	free_room = 1000;
+	assert(uvm_str_hold(&at.charge, &at, &rows.table, 0, &gamma) == 0);
+	assert(rows.table.room == UVM_TEXT_ROOM && rows.rows[0].held == 5 && at.charge == 105 && first->tag == 3);
+	assert(uvm_str_hold(&at.charge, &at, &rows.table, 1, NULL) == 0 && at.charge == 106 && second->tag == 3);
+	// A row that waits changes only the account.
+	rows.rows[0].want = 11;
+	rows.rows[0].record = (const uvm_str *)&mode;
+	rows.rows[1].want = 0;
+	rows.table.pending = 1;
+	uvm_str_follow(&at, &rows.table);
+	assert(!rows.table.pending && at.charge == 111 && first->payload.word == (uintptr_t)&mode);
+	uvm_sview view;
+	uvm_sview_of(&view, &second->payload);
+	assert(view.len == 0 && rows.rows[1].held == 0);
+	// Too little room gives the ordinary store with its status and position.
+	reject_growth = 1;
+	assert(uvm_str_hold(&at.charge, &at, &rows.table, 1, &gamma) == 2 && at.charge == 111);
+	reject_growth = 0;
+	free_room = 100;
+	assert(uvm_str_hold(&at.charge, &at, &rows.table, 1, &gamma) == 0 && at.charge == 116 && rows.table.room == UVM_TEXT_COVERED);
+	// The slot takes an owner and gives it back.
+	assert(uvm_str_hold(&at.charge, &at, &rows.table, 1, &owned) == 0);
+	assert(at.charge == 121 && rows.rows[1].held == -1 && owner->header.rc == 2 && !rows.table.room);
+	assert(uvm_str_hold(&at.charge, &at, &rows.table, 1, NULL) == 0);
+	assert(at.charge == 112 && rows.rows[1].held == 1 && owner->header.rc == 1);
+	// Reads of a variable: nothing, an owner, a short text and the same length.
+	assert(uvm_str_get(&at.charge, &at, &rows.table, 0 | 3 << 16) == 7 && general_reads == 1 && rows.rows[0].held == -1);
+	variable[0] = 3;
+	memcpy(variable + 8, &owned, sizeof(owned));
+	uvm_sref_retain(&owned);
+	assert(uvm_str_get(&at.charge, &at, &rows.table, 0 | 3 << 16) == 0);
+	assert(owner->header.rc == 3 && at.charge == 111 && rows.rows[0].held == -1);
+	// A longer literal than the variable may hold goes to the runtime.
+	free_room = 1000;
+	assert(uvm_str_hold(&at.charge, &at, &rows.table, 1, &longer) == 0 && at.charge == 121);
+	assert(uvm_str_set(&at.charge, &at, &rows.table, 1 | 3 << 16 | 2 << 24, &longer) == 0 && general_writes == 1);
+	assert(rows.table.room == UVM_TEXT_COVERED && rows.table.covered[0] == 11);
+	// Everything up to that length replaces the text in place.
+	assert(uvm_str_set(&at.charge, &at, &rows.table, 1 | 3 << 16 | 2 << 24, &longer) == 0 && general_writes == 1);
+	assert(owner->header.rc == 2 && !memcmp(variable + 8, &longer, sizeof(uintptr_t)));
+	assert(uvm_str_get(&at.charge, &at, &rows.table, 0 | 3 << 16) == 0 && owner->header.rc == 1);
+	assert(rows.rows[0].held == 11 && at.charge == 122);
+	assert(uvm_str_set(&at.charge, &at, &rows.table, 1 | 3 << 16 | 2 << 24, &gamma) == 0 && general_writes == 1);
+	rows.table.room = UVM_TEXT_ROOM;
+	assert(uvm_str_get(&at.charge, &at, &rows.table, 0 | 3 << 16) == 0 && rows.table.pending && rows.rows[0].want == 5);
+	assert(uvm_str_set(&at.charge, &at, &rows.table, 1 | 3 << 16 | 2 << 24, &longer) == 0 && general_writes == 1);
+	// Without the bounds only the present length is covered.
+	assert(uvm_str_set(&at.charge, &at, &rows.table, 1 | 3 << 16 | 2 << 24, &gamma) == 0 && general_writes == 1);
+	rows.table.room = 0;
+	assert(uvm_str_set(&at.charge, &at, &rows.table, 1 | 3 << 16 | 2 << 24, &longer) == 0 && general_writes == 2);
+	assert(at.charge == 116 && rows.rows[0].held == 5);
+	rows.table.room = 0;
+	variable[0] = 16;
+	assert(uvm_str_set(&at.charge, &at, &rows.table, UVM_TEXT_ROWS | 3 << 16 | 2 << 24, &gamma) == 0 && general_writes == 3 && at.charge == 116);
+	uvm_str_put((uint8_t *)second, 'q');
+	check_join(second, "q", 1);
+	drop(&owned);
+	free_room = 0;
+}
+
 int main(void) {
 	strings();
 	stores();
+	literals();
+	waits();
 	additions();
 	integer_text();
 	char line[64];

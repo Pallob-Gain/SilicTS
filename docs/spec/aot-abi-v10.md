@@ -101,7 +101,8 @@ scalar, so no old value needs a release.
 
 ### Characters
 
-A fixed body reads one character without a runtime call. `uvm_str_at` serves
+A fixed body reads one character without a runtime call. Outside of the
+[loops below](#texts-of-a-loop) `uvm_str_at` serves
 an index and `charAt`, `uvm_str_code` serves `String.fromCharCode` with one
 integer of at most 32 bits, and `uvm_str_next` is one step of a text loop.
 `charCodeAt` reads its unit in place. An index is a UTF-16 position, so the
@@ -123,6 +124,71 @@ A native scalar with a permanent frame slot is written there directly before
 a helper that needs the frame. The verifier must prove that the register only
 ever holds this scalar kind. Other slots use the setter, which releases an
 old owner.
+
+### Texts of a loop
+
+A comparison with a literal needs no copy of it. `uvm_str_is` gets the length
+and the first eight bytes as constants. It tests the length first. A literal
+of more than eight bytes also compares the pointer, then all bytes.
+`aot/src/scalar/texts.rs` plans these comparisons for the whole body and the
+rest of this section for loops.
+
+**Windows.** A loop that reads characters, code units or lengths opens the
+text once. The locals `text_data`, `text_ascii`, `text_units`, `text_bytes`
+and `text_open` of a register hold its address and its counts. `text_ascii` is
+zero unless all characters are ASCII, so each other text takes the checked
+operation, which also reports each trap. The address can lie in the frame or
+in the record of the text. Both stay valid because the window ends
+
+- at each write, release or transfer of that register,
+- at each operation outside of `keeps_windows`. These are the ones that can
+  move the frame or run code of the program: calls, suspensions, allocations
+  of objects and unknown accessors,
+- before another body runs in this frame.
+
+No text changes in place while two slots or a slot and a window name it. The
+append in place needs a register that owns the text alone, and it writes this
+register. A body that resumes starts without a window.
+
+A character that only comparisons, lengths and assignments read has its code
+in the local `text_code`, or -1 for a text that is no single ASCII character.
+Its slot is only written if another operation reads it.
+
+**Rows.** The frame accounts for the bytes of each text slot, so a literal that
+native code compares directly still changes this account. `uvm_text_rows` holds
+up to eight registers whose text only native code reads. `held` is the length
+of the text in the slot and `want` the length that the interpreter would
+charge. `held` is -1 for a slot that owns something. Four rules keep this
+exact:
+
+- A row may differ from its slot only after the storage check has found free
+  space for 64 bytes in every row (`UVM_TEXT_ROOM`). No row can wait with a
+  longer text. The difference can therefore never hide a storage error.
+- A waiting row owns nothing. Its slot has an inline text or an immortal
+  record, and the literal is one of these as well. A literal with a counted
+  record takes the ordinary store. `uvm_str_follow` can write the slots later
+  without a count and without a check.
+- Each operation that can use storage, read the account or the slot, suspend,
+  leave the body or run other code first calls `uvm_str_follow`. Only
+  operations in `keeps_room` do none of this. They work on scalars alone.
+- The first literal that finds no known row takes `uvm_str_hold`. This is the
+  ordinary store with its storage check, so a storage error has the position
+  of the original instruction.
+
+A checkpoint, a collection and each checked operation can change the known
+free space. They clear `room`, and the next literal checks it again.
+
+A captured variable that a loop reads and assigns stays in its cell.
+`uvm_str_get` takes the place of `CELL_GET` when only comparisons and lengths
+read the register and nothing can write the variable before them
+(`Place::Variable`). They read the cell itself. `uvm_str_set` takes the place
+of `CELL_SET` for a literal. The runtime keeps an upper bound of all retained
+bytes and only checks a store that can raise it. `covered` is the length of
+the longest text of this variable that the bound surely includes, because the
+variable had it since `room` was set. A longer literal takes the checked store.
+
+If another lowering takes over an instruction of this plan, the emitter plans
+the body again and leaves this instruction alone.
 
 ### Results without a register
 

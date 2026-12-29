@@ -32,6 +32,7 @@ mod strings;
 mod string_switch;
 mod string_add;
 mod string_writes;
+mod texts;
 mod unboxed;
 mod checked;
 mod refs;
@@ -3537,12 +3538,13 @@ const CHECK_DUE: &str = r#"!{!"branch_weights", i32 1, i32 64}"#;
 
 fn conditional_checkpoint(
     out: &mut String, id: usize, pc: usize, label: &str, threshold: usize,
-    pairs: Option<&stack_pair::Pairs>,
+    pairs: Option<&stack_pair::Pairs>, texts: Option<&texts::Texts>,
 ) {
     writeln!(out, "  %before_{label} = load i32, ptr %pending\n  %needs_check_{label} = icmp ugt i32 %before_{label}, {threshold}\n  br i1 %needs_check_{label}, label %check_{label}, label %body_{label}, !prof {CHECK_DUE}\ncheck_{label}:").unwrap();
     checkpoint(out, id, pc, &format!("group_{label}"));
     // Mixed expressions and failed read checks cannot continue a native pair.
     if let Some(pairs) = pairs { pairs.after_checkpoint(out, pc); }
+    if let Some(texts) = texts { texts.after_checkpoint(out); }
     writeln!(out, "  br label %body_{label}\nbody_{label}:").unwrap();
 }
 
@@ -4065,7 +4067,7 @@ fn scalar_reload_after_effect(
         load(out, &name);
         writeln!(out, "  store i1 false, ptr %dirty_{destination}\n  br label %{next}\n{name}:\n  ; silicts-internal\n  store i1 false, ptr %dirty_{destination}").unwrap();
         if let Some(threshold) = site {
-            conditional_checkpoint(out, id, first, &name, threshold, None);
+            conditional_checkpoint(out, id, first, &name, threshold, None, None);
         }
         for block in expression {
             let Operation::Value { opcode, a, b, c } = block.operation else { unreachable!() };
@@ -4294,10 +4296,45 @@ pub(super) fn emit(
     dispatch: crate::Dispatch,
     xtensa: bool,
     definition: &str,
-    loops: Option<&mut crate::loopemit::Request>,
+    mut loops: Option<&mut crate::loopemit::Request>,
     native_layout: Option<uvm_runtime::kernel::layout::Layout10>,
     bodies: &[Option<calls::Body>],
 ) -> bool {
+    // The rows and windows of texts give way to a lowering that covers more.
+    let (start, mut given, mut rounds) = (out.len(), Some(BTreeSet::new()), 0);
+    loop {
+        out.truncate(start);
+        match emit_body(out, program, function, id, analysis, kernels, property_kernels, verified_fixed, dispatch,
+            xtensa, definition, loops.as_deref_mut(), native_layout, bodies, given.as_ref()) {
+            Ok(strict) => return strict,
+            Err(taken) => {
+                rounds += 1;
+                given = given.filter(|_| !taken.is_empty() && rounds < 4).map(|all| &all | &taken);
+            }
+        }
+    }
+}
+
+/// The error has the instructions that another lowering took from the texts,
+/// or none if their labels do not hold at all.
+#[allow(clippy::too_many_arguments)]
+fn emit_body(
+    out: &mut String,
+    program: &Program,
+    function: &Function,
+    id: usize,
+    analysis: &Analysis,
+    kernels: &[Option<Kernel>],
+    property_kernels: &[Option<uvm_runtime::aot::PropertyKernel>],
+    verified_fixed: bool,
+    dispatch: crate::Dispatch,
+    xtensa: bool,
+    definition: &str,
+    loops: Option<&mut crate::loopemit::Request>,
+    native_layout: Option<uvm_runtime::kernel::layout::Layout10>,
+    bodies: &[Option<calls::Body>],
+    direct_texts: Option<&BTreeSet<usize>>,
+) -> Result<bool, BTreeSet<usize>> {
     let mut layout = crate::loopemit::Layout::default();
     let mut body = String::new();
     let out_final = out;
@@ -4344,8 +4381,10 @@ pub(super) fn emit(
     let invokes_bodies = single && calls::closures::present(bodies) && function.blocks.iter().any(|block|
         matches!(block.operation, Operation::Value { opcode: 40 | 57, .. }));
     let direct_strings = single && native_layout.is_some();
+    let mut texts = texts::Texts::plan(program, function, analysis,
+        direct_strings && !mixed_reads && dispatch == crate::Dispatch::FastOnly, direct_texts);
     let staged = if single {
-        refs::Staged::plan_native(program, function, analysis, direct_strings)
+        refs::Staged::plan_native(program, function, analysis, direct_strings, &texts.dead_copies())
     } else {
         refs::Staged::default()
     };
@@ -4384,7 +4423,7 @@ pub(super) fn emit(
                 consumers[pc] |= matches!(strings::read(function, block.operation), Some(strings::Read::Unit { .. }));
             }
             // An inline range test or window access reads the local as well.
-            for pc in byte_loops.consumers() { consumers[pc] = true; }
+            for pc in byte_loops.consumers().chain(texts.consumers()) { consumers[pc] = true; }
             for (pc, store) in direct_stores.iter().enumerate() { consumers[pc] |= store; }
             // A native call takes its scalar arguments from their locals.
             for (pc, native) in consumers.iter_mut().enumerate() { *native |= entered(pc).is_some(); }
@@ -4493,6 +4532,8 @@ pub(super) fn emit(
         &spilled
     } else { dirty_at };
     staged.entry(out);
+    texts.settle(program, function, analysis, dirty_at);
+    if let Some(layout) = native_layout { texts.entry(out, layout); }
     constructors.plan_runs(program, function, analysis, &sites, dirty_at, &arithmetic, (&captured, native_layout));
     // Bound expansion across repeated call sites as well as per projection.
     let mut alias_budget = function.share(256);
@@ -4628,6 +4669,7 @@ pub(super) fn emit(
     } else {
         polls::Polls::default()
     };
+    if texts.any() { texts.polls(|pc| polls.breaks(pc)); }
     let stack_pairs = stack_pair::Pairs::plan(function, analysis, &sites, single && !mixed_reads);
     stack_pairs.entry(out);
     let cursor_steps = cursor::plan(function, analysis, &sites, single && !mixed_reads);
@@ -4674,12 +4716,15 @@ pub(super) fn emit(
                 kernels[target].as_ref().is_some_and(|k| k.branching && k.depth > 1),
             _ => false,
         });
+    // Another lowering can step over the labels which clear a pointer.
+    let fused = stack_pairs.any() || !cursor_steps.is_empty() || !insertion_runs.is_empty()
+        || public_windows.any() || constructors.has_runs();
+    if fused && texts.any() { return Err(BTreeSet::new()); }
     let views = if single && !mixed_reads {
         views::Views::plan(program, function, analysis, views::Context {
             taken: &|pc| field_loops.at(pc).is_some() || constructors.forwards(pc),
             restored: &restored,
-            fused: stack_pairs.any() || !cursor_steps.is_empty() || !insertion_runs.is_empty()
-                || public_windows.any() || constructors.has_runs(),
+            fused,
             layout: native_layout.filter(|_| dispatch == crate::Dispatch::FastOnly),
             opens: byte_loops.records().into_iter().filter(|&(pc, _)| !constructors.forwards(pc)).collect(),
             staged: &staged,
@@ -4701,6 +4746,7 @@ pub(super) fn emit(
         byte_loops.reset(out, start);
         staged.invalidate(out, start, end);
         views.reset(out, start);
+        texts.passed(out, start, end);
         for pc in start..end { forget(out, pc); }
     };
     // One word for each await that is reached again both directly and after
@@ -4987,7 +5033,7 @@ pub(super) fn emit(
             // edge, then charge just the original UNBOX, never its group.
             writeln!(out, "read_trap_{start}:\n  ; silicts-internal").unwrap();
             if let Some(threshold) = sites[group] {
-                conditional_checkpoint(out, id, start, &format!("read_{start}"), threshold, None);
+                conditional_checkpoint(out, id, start, &format!("read_{start}"), threshold, None, None);
             }
             writeln!(out, "  ; silicts-pc {start}\n  store i32 {start}, ptr %position_pc, !alias.scope !2\n  %read_pending_{start} = load i32, ptr %pending\n  %read_charged_{start} = add i32 %read_pending_{start}, 1\n  store i32 %read_charged_{start}, ptr %pending\n  %read_error_{start} = call i32 @uvm_aot_unbox(ptr %ctx, i32 {reg}, i32 {reg}, i32 {tag}) cold\n  store i32 %read_error_{start}, ptr %exit_status\n  br label %exit").unwrap();
         }
@@ -5007,6 +5053,8 @@ pub(super) fn emit(
         // A strip may leave this out. It replaces no record: the managed copies
         // in it are the ones already done, so each view pointer stays exact.
         views.reset(out, start);
+        texts.reset(out, start, end);
+        for (from, to) in strips.members(&strip_input, start) { texts.passed(out, from, to); }
         // Only a helper of this body can leave a root, and none runs without
         // the label of its group. A strip skips the labels in its loop, but
         // the code behind it relies on them, so its entry stands for them.
@@ -5016,7 +5064,7 @@ pub(super) fn emit(
             writeln!(out, "  store i32 {AWAIT_READY_FRESH}, ptr %after_work_{site}").unwrap();
         }
         if let Some(threshold) = sites[group] {
-            conditional_checkpoint(out, id, start, &start.to_string(), threshold, Some(&stack_pairs));
+            conditional_checkpoint(out, id, start, &start.to_string(), threshold, Some(&stack_pairs), Some(&texts));
         }
         strips.enter(out, start);
         let mut prologue = out.len();
@@ -5028,6 +5076,7 @@ pub(super) fn emit(
         if dispatch == crate::Dispatch::FastOnly {
             if let Some(table) = function.bindings.tables.iter().find(|table| table.start == start) {
                 let mut resets = String::new();
+                texts.passed(&mut resets, start, table.end);
                 for pc in start + 1..table.end {
                     byte_loops.reset(&mut resets, pc);
                     staged.invalidate(&mut resets, pc, pc + 1);
@@ -5111,6 +5160,7 @@ pub(super) fn emit(
                         writeln!(out, "  %depth_pending_{pc} = load i32, ptr %pending\n  call void @uvm_aot_account(ptr %ctx, i32 %depth_pending_{pc})\n  %depth_trap_{pc} = call i32 @uvm_aot_call_depth_trap(ptr %ctx, i32 {id}, i32 {pc}) cold\n  ret i32 %depth_trap_{pc}").unwrap();
                     } else {
                         checkpoint(out, id, pc, &format!("depth_{pc}"));
+                        texts.entered(out, pc);
                         // The prepared call can trap here. A countdown poll
                         // may skip the helper, so it never sets the position.
                         writeln!(out, "  store i32 {pc}, ptr %position_pc, !alias.scope !2").unwrap();
@@ -5133,7 +5183,8 @@ pub(super) fn emit(
                                 check_status(out, &format!("depth_finish_{pc}"), &format!("depth_finish_{pc}"), &format!("depth_return_{pc}"));
                                 writeln!(out, "depth_return_{pc}:").unwrap();
                                 produced_bits(out, pc, destination, kernel.result);
-                                writeln!(out, "  store i1 false, ptr %dirty_{destination}\n  br label %pc_{end}").unwrap();
+                                writeln!(out, "  store i1 false, ptr %dirty_{destination}").unwrap();
+                                writeln!(out, "  br label %pc_{end}").unwrap();
                             } else {
                                 // Straight-line kernels always reach full depth.
                                 writeln!(out, "  %depth_status_{pc} = call i32 @uvm_aot_finish_call(ptr %ctx, i32 %depth_callee_{pc})\n  %depth_failed_{pc} = icmp ne i32 %depth_status_{pc}, 0\n  %depth_exit_{pc} = select i1 %depth_failed_{pc}, i32 %depth_status_{pc}, i32 2\n  ret i32 %depth_exit_{pc}").unwrap();
@@ -5226,6 +5277,18 @@ pub(super) fn emit(
         // reaches the position store below before any flush or helper.
         byte_loops.emit(out, pc);
         staged.missed(out, pc);
+        if let Some(layout) = native_layout.filter(|_| texts.contains(pc)) {
+            let mut flush = String::new();
+            if texts.flushes(pc) {
+                writeln!(out, "  store i32 {pc}, ptr %position_pc, !alias.scope !2").unwrap();
+                publish(out, &dirty_at[pc], &format!("{pc}_text"));
+            } else if !dirty_at[pc].is_empty() {
+                publish(&mut flush, &dirty_at[pc], &format!("{pc}_text"));
+            }
+            let input = texts::Context { program, function, kinds: &analysis.kinds, layout, flush: &flush, gc_hint: polls.hint(pc) };
+            texts.emit(out, &input, pc);
+            continue;
+        }
         // A cached collection read cannot fail. Its probe emits the PC
         // immediately before entering the checked path. If a frame write
         // might run first it must still have the original diagnostic PC.
@@ -5901,6 +5964,8 @@ class_ready_{pc}:
     layout.finish(out.len());
     strips.emit(out, &strip_input);
     unwind.emit(out, fast_status);
+    let taken = texts.taken();
+    if !taken.is_empty() { return Err(taken); }
     // Keep structural validity for unreachable bytecode fallthrough, just as in
     // the strict emitter. The package verifier rejects reachable fallthrough.
     writeln!(
@@ -5940,7 +6005,7 @@ class_ready_{pc}:
         };
     }
     out_final.push_str(&body);
-    strict
+    Ok(strict)
 }
 
 #[cfg(test)]

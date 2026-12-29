@@ -102,8 +102,8 @@ const rules = [
 	[/^(?:value_op|value_scalar)$/, (dst, selector, c) => newValue.has(selector) ? { reason: 'allocates' }
 		: { kinds: window(c), reason: newText.has(selector) ? 'allocates' : readsText.has(selector) ? 'text' : undefined }],
 ];
-const native = [[/^uvm_(?:sref_\w+|str_store|str_assign|kernel_free)$/, 'ownership'], [/^uvm_(?:str_add|str_integer|kernel_alloc\w*)$/, 'allocates'],
-	[/^uvm_(?:machine_\w+|str_eq\w*|sview_\w+|fnv1a)$/, 'shared-native']];
+const native = [[/^uvm_(?:sref_\w+|str_(?:store|assign|follow|hold|get|set)|kernel_free)$/, 'ownership'], [/^uvm_(?:str_add|str_integer|kernel_alloc\w*)$/, 'allocates'],
+	[/^uvm_(?:machine_\w+|str_eq\w*|str_is|sview_\w+|fnv1a)$/, 'shared-native']];
 
 /**
  * The reason for one call, such as 'ownership' or 'unproven-kind r3 r7', or
