@@ -9,6 +9,9 @@ const variables = ir => places(ir).filter(([, field]) => field === '-1').length;
 const fields = ir => places(ir).length - variables(ir);
 
 const instances = ir => [...ir.matchAll(/call i32 @uvm_aot_place_record\(ptr %ctx/g)].length;
+// Places whose old record first leaves the dead registers that read it.
+const freed = ir => ir.split(/^pc_\d+:$/m)
+	.filter(block => /@uvm_aot_release\(ptr[^]*@uvm_aot_place_(?:scalar|record)\(ptr/.test(block)).length;
 
 const POINT = `interface Point { x: i32; y: f64; }
 function point(n: i32): Point { return { x: n, y: n * 0.5 }; }
@@ -78,7 +81,7 @@ ball.step();
 console.log(ball.at.x, ball.at.y, ball.speed.x, ball.speed.y, saved.x, saved.y, before.x, other.at === before, ball.at === before);
 other.step();
 console.log(other.at.x, before.x, other.name);
-`, ['13 126.5 2 16 -2 8 11 true false', '13 11 ball'], ir => assert.ok(fields(ir) > 0)));
+`, ['13 126.5 2 16 -2 8 11 true false', '13 11 ball'], ir => { assert.ok(fields(ir) > 0); assert.ok(freed(ir) > 0); }));
 
 test('an instance gives its memory to the next one of its class', { timeout: 300000 }, t => compareTyped(t, VECTOR + `
 class Ball {
@@ -105,7 +108,7 @@ console.log(last.name(), last.x);
 last = last.plus(1);
 console.log(last.name(), last.x, last instanceof Named, last instanceof Vector);
 `, ['20100 100 200 100 820,40,3240,80,7260,120,12880,160,20100,200', '20100 6 vector vector', 'named 7', 'vector 8 false true'],
-	ir => assert.ok(instances(ir) > 1)));
+	ir => { assert.ok(instances(ir) > 1); assert.ok(freed(ir) > 0); }));
 
 test('conditions, handlers, awaits and iterators keep the right record', { timeout: 300000 }, t => compareTyped(t, POINT + `
 let held: Point | null = null;

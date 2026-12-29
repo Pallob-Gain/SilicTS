@@ -2500,6 +2500,9 @@ impl Package {
                 function.release_error_paths();
             }
             typed::release_expanded(&mut functions, &constants);
+            for function in &mut functions {
+                function.release_replaced(&constants);
+            }
         }
         Ok(Self {
             identity: if CHECK_CODE {

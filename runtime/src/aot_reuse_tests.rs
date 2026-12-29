@@ -1,8 +1,8 @@
 // SilicTS tests of record construction without a scan. Project license not yet selected.
 //! The quick construction and the reuse of a dead record must reach every limit
 //! at the same record as the checked construction, with the same error.
-use super::*;
 use super::aot_scalar_tests::with_function_machine;
+use super::*;
 use crate::aot::PLACE_IN_VARIABLE;
 use crate::primitives::Bits;
 use crate::record_layout::{Layout, LayoutRef};
@@ -10,14 +10,19 @@ use crate::tests::{function, instruction};
 use crate::variable::CellRef;
 
 fn layout(names: &[&str], kind: u8) -> Value {
-    Value::RecordLayout(LayoutRef::new(Layout::new(names.iter().map(|&n| (n.into(), kind)).collect()).unwrap()))
+    Value::RecordLayout(LayoutRef::new(
+        Layout::new(names.iter().map(|&n| (n.into(), kind)).collect()).unwrap(),
+    ))
 }
 
 /// Constants 0 and 1 are scalar layouts, 2 has the managed fields `at` and `to`.
 fn with_records(registers: Vec<Option<Value>>, test: impl FnOnce(&mut Machine<'_>)) {
     let constants: &'static [Value] = Box::leak(Box::new([
-        layout(&["x", "y"], 11), layout(&["x"], 11), layout(&["at", "to"], 13),
-        Value::String("at".into()), Value::String("x".into()),
+        layout(&["x", "y"], 11),
+        layout(&["x"], 11),
+        layout(&["at", "to"], 13),
+        Value::String("at".into()),
+        Value::String("x".into()),
     ]));
     let functions = [function(vec![instruction(16, 0, 0, 0)], registers.len())];
     with_function_machine(&functions, registers, 0, None, |m| {
@@ -32,19 +37,28 @@ fn write(address: *mut u8, x: f64) {
 }
 
 fn x(value: &Value) -> f64 {
-    let Value::Heap(record) = value else { panic!("no scalar record") };
-    let Value::Number(x) = record.access("x", 11, None).unwrap() else { panic!() };
+    let Value::Heap(record) = value else {
+        panic!("no scalar record")
+    };
+    let Value::Number(x) = record.access("x", 11, None).unwrap() else {
+        panic!()
+    };
     x
 }
 
-fn held(m: &Machine<'_>, register: usize) -> f64 { x(m.registers[register].as_ref().unwrap()) }
+fn held(m: &Machine<'_>, register: usize) -> f64 {
+    x(m.registers[register].as_ref().unwrap())
+}
 
 /// The field operand of `at`, with its position in the layout.
 const AT: usize = 3 | 13 << 16 | 1 << 24;
 
 /// How the two instructions run: as one step, or each through its checked path.
 #[derive(Clone, Copy, Debug, PartialEq)]
-enum Path { Quick, Checked }
+enum Path {
+    Quick,
+    Checked,
+}
 
 fn construct(m: &mut Machine<'_>, path: Path, dst: usize, id: usize) -> Result<*mut u8> {
     match path {
@@ -64,7 +78,9 @@ fn replace(m: &mut Machine<'_>, path: Path, id: usize, field: usize, value: f64)
     }
     write(construct(m, path, 0, id)?, value);
     if field == PLACE_IN_VARIABLE {
-        let Some(Value::Cell(cell)) = &m.registers[1] else { panic!() };
+        let Some(Value::Cell(cell)) = &m.registers[1] else {
+            panic!()
+        };
         *cell.borrow_mut() = m.registers[0].clone().unwrap();
     } else {
         m.rooted_field(1, field, Some(0))?;
@@ -74,7 +90,9 @@ fn replace(m: &mut Machine<'_>, path: Path, id: usize, field: usize, value: f64)
 }
 
 fn variable(m: &Machine<'_>) -> f64 {
-    let Some(Value::Cell(cell)) = &m.registers[1] else { panic!() };
+    let Some(Value::Cell(cell)) = &m.registers[1] else {
+        panic!()
+    };
     let value = x(&cell.borrow());
     value
 }
@@ -86,7 +104,11 @@ fn the_container_limit_stops_the_same_record() {
         with_records(vec![None; 1100], |m| {
             for i in 0..1100 {
                 let result = construct(m, path, i, usize::from(i % 7 == 3));
-                trace.push((m.native.values.container_slots(), m.native.gc_quiet(), result.is_ok()));
+                trace.push((
+                    m.native.values.container_slots(),
+                    m.native.gc_quiet(),
+                    result.is_ok(),
+                ));
                 match result {
                     Ok(address) => write(address, i as f64),
                     Err(error) => {
@@ -96,7 +118,9 @@ fn the_container_limit_stops_the_same_record() {
                     }
                 }
             }
-            for i in [0, 3, 500, 1000] { assert_eq!(held(m, i), i as f64); }
+            for i in [0, 3, 500, 1000] {
+                assert_eq!(held(m, i), i as f64);
+            }
         });
         trace
     };
@@ -116,7 +140,10 @@ fn the_storage_limit_stops_the_same_record() {
             *m.live_strings = MAX_STRING_STORAGE_BYTES - 4 * used - room;
             for i in 1..24 {
                 let result = construct(m, path, i, 0);
-                trace.push((m.native.retained_storage_bytes(), result.as_ref().err().cloned()));
+                trace.push((
+                    m.native.retained_storage_bytes(),
+                    result.as_ref().err().cloned(),
+                ));
                 match result {
                     Ok(address) => write(address, i as f64),
                     Err(_) => break,
@@ -128,7 +155,10 @@ fn the_storage_limit_stops_the_same_record() {
     for room in [0, 1, 7, 8, 23, 24, 25, 48] {
         let quick = run(Path::Quick, room);
         assert_eq!(quick, run(Path::Checked, room), "{room}");
-        assert!(quick.last().unwrap().1.as_ref().unwrap().contains("4 MiB"), "{room}");
+        assert!(
+            quick.last().unwrap().1.as_ref().unwrap().contains("4 MiB"),
+            "{room}"
+        );
     }
 }
 
@@ -143,7 +173,13 @@ fn a_dead_record_of_the_same_layout_gives_its_memory() {
             assert_eq!(next, first);
             write(next, i as f64);
         }
-        assert_eq!((m.native.values.container_slots(), m.native.values.storage_bytes()), (1, bytes));
+        assert_eq!(
+            (
+                m.native.values.container_slots(),
+                m.native.values.storage_bytes()
+            ),
+            (1, bytes)
+        );
 
         // Another name keeps the old record.
         m.registers[1] = m.registers[0].clone();
@@ -159,7 +195,13 @@ fn a_dead_record_of_the_same_layout_gives_its_memory() {
         assert_eq!((held(m, 0), held(m, 1)), (10.0, 199.0));
         assert_eq!(m.native.values.container_slots(), 2);
         m.release_slots(0, 0b11);
-        assert_eq!((m.native.values.container_slots(), m.native.values.storage_bytes()), (0, 0));
+        assert_eq!(
+            (
+                m.native.values.container_slots(),
+                m.native.values.storage_bytes()
+            ),
+            (0, 0)
+        );
     });
 }
 
@@ -190,12 +232,25 @@ fn a_variable_gives_the_memory_of_its_last_record() {
     for field in [PLACE_IN_VARIABLE, AT] {
         with_records(vec![None, cell(), None, None], |m| {
             if field == AT {
-                let Some(Value::RecordLayout(owner)) = m.constants.get(2) else { panic!() };
-                m.registers[1] = Some(m.native.values
-                    .new_struct(owner, &Value::Null, &[Some(Value::Null), Some(Value::Null)], 0).unwrap());
+                let Some(Value::RecordLayout(owner)) = m.constants.get(2) else {
+                    panic!()
+                };
+                m.registers[1] = Some(
+                    m.native
+                        .values
+                        .new_struct(
+                            owner,
+                            &Value::Null,
+                            &[Some(Value::Null), Some(Value::Null)],
+                            0,
+                        )
+                        .unwrap(),
+                );
             }
             let value = |m: &mut Machine<'_>| {
-                if field == PLACE_IN_VARIABLE { return variable(m); }
+                if field == PLACE_IN_VARIABLE {
+                    return variable(m);
+                }
                 x(&m.rooted_field(1, field, None).unwrap())
             };
             // Null has no memory to give.
@@ -223,7 +278,10 @@ fn a_variable_gives_the_memory_of_its_last_record() {
                 _ => m.rooted_field(1, field, None).unwrap(),
             });
             assert!(replace(m, Path::Quick, 0, field, 201.0).unwrap());
-            assert_eq!((value(m), m.native.values.container_slots()), (201.0, slots));
+            assert_eq!(
+                (value(m), m.native.values.container_slots()),
+                (201.0, slots)
+            );
 
             // Another layout takes a new record.
             assert!(!replace(m, Path::Quick, 1, field, 3.0).unwrap());
@@ -246,19 +304,34 @@ fn a_place_of_another_kind_declines() {
     with_records(vec![None; 3], |m| {
         write(construct(m, Path::Quick, 2, 0).unwrap(), 1.0);
         for (owner, field) in [
-            (None, PLACE_IN_VARIABLE), (None, AT),
-            (Some(Value::Number(1.0)), PLACE_IN_VARIABLE), (Some(Value::Null), AT),
-            (Some(Value::Cell(CellRef::new(Value::Number(2.0)))), PLACE_IN_VARIABLE),
-            (Some(Value::Cell(CellRef::new(Value::Uninitialized))), PLACE_IN_VARIABLE),
+            (None, PLACE_IN_VARIABLE),
+            (None, AT),
+            (Some(Value::Number(1.0)), PLACE_IN_VARIABLE),
+            (Some(Value::Null), AT),
+            (
+                Some(Value::Cell(CellRef::new(Value::Number(2.0)))),
+                PLACE_IN_VARIABLE,
+            ),
+            (
+                Some(Value::Cell(CellRef::new(Value::Uninitialized))),
+                PLACE_IN_VARIABLE,
+            ),
             (Some(Value::Cell(CellRef::new(Value::Null))), AT),
         ] {
             m.registers[1] = owner;
             assert!(m.place_scalar(0, 0, 1, field).is_none());
         }
         // A record without managed fields, a wrong name and a register out of range.
-        let Some(Value::RecordLayout(plain)) = m.constants.first() else { panic!() };
+        let Some(Value::RecordLayout(plain)) = m.constants.first() else {
+            panic!()
+        };
         let number = || Some(Value::Number(1.0));
-        m.registers[1] = Some(m.native.values.new_struct(plain, &Value::Null, &[number(), number()], 0).unwrap());
+        m.registers[1] = Some(
+            m.native
+                .values
+                .new_struct(plain, &Value::Null, &[number(), number()], 0)
+                .unwrap(),
+        );
         m.retained_storage = None;
         write(construct(m, Path::Quick, 2, 0).unwrap(), 1.0);
         assert!(m.place_scalar(0, 0, 1, AT).is_none());
@@ -278,15 +351,25 @@ fn a_store_in_place_needs_the_room_of_both_records() {
         with_records(vec![None; 1100], |m| {
             m.registers[1] = Some(Value::Cell(CellRef::new(Value::Null)));
             replace(m, path, 0, PLACE_IN_VARIABLE, 0.5).unwrap();
-            for i in 2..others + 2 { write(construct(m, path, i, 0).unwrap(), i as f64); }
+            for i in 2..others + 2 {
+                write(construct(m, path, i, 0).unwrap(), i as f64);
+            }
             if let Some(room) = room {
-                *m.live_strings = MAX_STRING_STORAGE_BYTES - m.native.retained_storage_bytes() - room;
+                *m.live_strings =
+                    MAX_STRING_STORAGE_BYTES - m.native.retained_storage_bytes() - room;
             }
             for i in 0..4 {
                 let result = replace(m, path, 0, PLACE_IN_VARIABLE, i as f64);
                 let failed = result.is_err();
-                trace.push((result.err(), m.native.values.container_slots(), m.native.gc_quiet(), variable(m)));
-                if failed { break; }
+                trace.push((
+                    result.err(),
+                    m.native.values.container_slots(),
+                    m.native.gc_quiet(),
+                    variable(m),
+                ));
+                if failed {
+                    break;
+                }
             }
         });
         trace
@@ -300,9 +383,19 @@ fn a_store_in_place_needs_the_room_of_both_records() {
         charge
     };
     for (others, room) in [
-        (3, None), (1005, None), (1006, None), (1007, None), (1008, None), (1022, None), (1023, None),
-        (3, Some(charge - 1)), (3, Some(charge)), (3, Some(charge + 1)), (3, Some(2 * charge)),
-        (3, Some(MAX_STRING_STORAGE_BYTES / 4)), (3, Some(MAX_STRING_STORAGE_BYTES / 4 + charge)),
+        (3, None),
+        (1005, None),
+        (1006, None),
+        (1007, None),
+        (1008, None),
+        (1022, None),
+        (1023, None),
+        (3, Some(charge - 1)),
+        (3, Some(charge)),
+        (3, Some(charge + 1)),
+        (3, Some(2 * charge)),
+        (3, Some(MAX_STRING_STORAGE_BYTES / 4)),
+        (3, Some(MAX_STRING_STORAGE_BYTES / 4 + charge)),
     ] {
         let quick = run(Path::Quick, others, room);
         assert_eq!(quick, run(Path::Checked, others, room), "{others} {room:?}");
@@ -312,7 +405,9 @@ fn a_store_in_place_needs_the_room_of_both_records() {
     }
 }
 
-fn numbers(fields: &[f64]) -> Vec<Option<Value>> { fields.iter().map(|&n| Some(Value::Number(n))).collect() }
+fn numbers(fields: &[f64]) -> Vec<Option<Value>> {
+    fields.iter().map(|&n| Some(Value::Number(n))).collect()
+}
 
 /// Registers 4 to 6 hold the inputs of a STRUCT_NEW with the prototype of register 3.
 const INPUTS: usize = 4 | 3 << 16;
@@ -324,14 +419,18 @@ fn instance(m: &mut Machine<'_>, place: Option<(usize, usize)>, x: f64) -> bool 
     m.registers[5] = Some(Value::Number(x));
     m.registers[6] = Some(Value::Number(-x));
     let is_placed = m.renew_record(0, 0, INPUTS, place);
-    for i in 4..7 { m.registers[i] = None; }
+    for i in 4..7 {
+        m.registers[i] = None;
+    }
     is_placed
 }
 
 #[test]
 fn an_instance_gives_its_memory_to_the_next_one_of_its_class() {
     let read = |value: &Value| {
-        let Value::Object(object) = value else { panic!() };
+        let Value::Object(object) = value else {
+            panic!()
+        };
         let object = object.borrow();
         let number = |i| match object.properties.get(i).unwrap().value.into_owned() {
             Value::Number(n) => n,
@@ -342,8 +441,14 @@ fn an_instance_gives_its_memory_to_the_next_one_of_its_class() {
     with_records(vec![None; 8], |m| {
         let prototype = |m: &mut Machine<'_>| m.native.values.new_object(None, 0).unwrap();
         let (class, other) = (prototype(m), prototype(m));
-        let Some(Value::RecordLayout(plain)) = m.constants.first() else { panic!() };
-        let first = m.native.values.new_struct(plain, &class, &numbers(&[1.0, 2.0]), 0).unwrap();
+        let Some(Value::RecordLayout(plain)) = m.constants.first() else {
+            panic!()
+        };
+        let first = m
+            .native
+            .values
+            .new_struct(plain, &class, &numbers(&[1.0, 2.0]), 0)
+            .unwrap();
         let bytes = m.native.values.storage_bytes();
         let slots = m.native.values.container_slots();
         m.registers[3] = Some(class.clone());
@@ -365,12 +470,20 @@ fn an_instance_gives_its_memory_to_the_next_one_of_its_class() {
         };
         assert!(instance(m, place, 6.0) && m.registers[0].is_none());
         assert_eq!(read(&current(m)), (6.0, -6.0));
-        assert_eq!((m.native.values.container_slots(), m.native.values.storage_bytes()), (slots, bytes));
+        assert_eq!(
+            (
+                m.native.values.container_slots(),
+                m.native.values.storage_bytes()
+            ),
+            (slots, bytes)
+        );
 
         // Every other owner keeps it: a name, a weak reference and a borrow.
         m.registers[2] = Some(current(m));
         assert!(!instance(m, place, 7.0));
-        let Some(Value::Object(object)) = m.registers[2].take() else { panic!() };
+        let Some(Value::Object(object)) = m.registers[2].take() else {
+            panic!()
+        };
         let weak = Rc::downgrade(&object);
         drop(object);
         assert!(!instance(m, place, 7.0));
@@ -390,7 +503,10 @@ fn an_instance_gives_its_memory_to_the_next_one_of_its_class() {
 
         // An instance with one more field is no plain record any more.
         let value = current(m);
-        m.native.values.set_key(&value, "z", Value::Number(1.0), 0).unwrap();
+        m.native
+            .values
+            .set_key(&value, "z", Value::Number(1.0), 0)
+            .unwrap();
         drop(value);
         assert!(!instance(m, place, 9.0));
         assert_eq!(read(&current(m)), (7.0, -7.0));
@@ -402,11 +518,19 @@ fn an_instance_in_place_needs_the_room_of_both() {
     for (live, is_placed) in [(1000, true), (1006, true), (1007, false), (1023, false)] {
         with_records(vec![None; 1100], |m| {
             let class = m.native.values.new_object(None, 0).unwrap();
-            let Some(Value::RecordLayout(plain)) = m.constants.first() else { panic!() };
-            let first = m.native.values.new_struct(plain, &class, &numbers(&[1.0, 2.0]), 0).unwrap();
+            let Some(Value::RecordLayout(plain)) = m.constants.first() else {
+                panic!()
+            };
+            let first = m
+                .native
+                .values
+                .new_struct(plain, &class, &numbers(&[1.0, 2.0]), 0)
+                .unwrap();
             m.registers[3] = Some(class);
             m.registers[0] = Some(first);
-            for i in 0..live - 2 { construct(m, Path::Checked, 10 + i, 0).unwrap(); }
+            for i in 0..live - 2 {
+                construct(m, Path::Checked, 10 + i, 0).unwrap();
+            }
             assert_eq!(m.native.values.container_slots(), live);
             assert_eq!(instance(m, None, 2.0), is_placed, "{live}");
         });
@@ -415,8 +539,14 @@ fn an_instance_in_place_needs_the_room_of_both() {
     for (room, is_placed) in [(1 << 20, false), ((1 << 20) + 4096, true)] {
         with_records(vec![None; 8], |m| {
             let class = m.native.values.new_object(None, 0).unwrap();
-            let Some(Value::RecordLayout(plain)) = m.constants.first() else { panic!() };
-            let first = m.native.values.new_struct(plain, &class, &numbers(&[1.0, 2.0]), 0).unwrap();
+            let Some(Value::RecordLayout(plain)) = m.constants.first() else {
+                panic!()
+            };
+            let first = m
+                .native
+                .values
+                .new_struct(plain, &class, &numbers(&[1.0, 2.0]), 0)
+                .unwrap();
             m.registers[3] = Some(class);
             m.registers[0] = Some(first);
             *m.live_strings = MAX_STRING_STORAGE_BYTES - m.native.retained_storage_bytes() - room;
@@ -431,7 +561,10 @@ fn a_record_from_the_frame_takes_the_same_memory() {
         m.registers[3] = Some(Value::Undefined);
         write(construct(m, Path::Quick, 0, 0).unwrap(), 1.0);
         let address = |m: &Machine<'_>| match &m.registers[1] {
-            Some(Value::Cell(cell)) => match &*cell.borrow() { Value::Heap(record) => record.init_address(), _ => panic!() },
+            Some(Value::Cell(cell)) => match &*cell.borrow() {
+                Value::Heap(record) => record.init_address(),
+                _ => panic!(),
+            },
             _ => panic!(),
         };
         let held_record = m.registers[0].take().unwrap();
@@ -442,7 +575,9 @@ fn a_record_from_the_frame_takes_the_same_memory() {
         assert_eq!((address(m), variable(m)), (first, 2.5));
 
         // A second owner, another layout and a prototype decline.
-        let Some(Value::Cell(cell)) = &m.registers[1] else { panic!() };
+        let Some(Value::Cell(cell)) = &m.registers[1] else {
+            panic!()
+        };
         let other = cell.borrow().clone();
         assert!(!instance(m, place, 3.0));
         drop(other);

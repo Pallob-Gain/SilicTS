@@ -894,6 +894,8 @@ allocation either. Its calls belong to the `await`.
   memory of the old one, if no other name has it
   ([rules](../spec/aot-abi-v10.md#memory-of-a-replaced-record)). Such a loop needs
   no allocation. For an instance this saves two blocks and a scan of the registry.
+  A dead register that still holds the old record is released first
+  (`runtime/src/typed/replaced.rs`).
 
 No board or simulator timing exists yet for this change.
 

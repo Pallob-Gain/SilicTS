@@ -21,6 +21,8 @@ mod expansion;
 #[cfg(not(target_os = "espidf"))]
 mod liveness;
 #[cfg(not(target_os = "espidf"))]
+mod replaced;
+#[cfg(not(target_os = "espidf"))]
 mod verify;
 pub(super) use reps::Rep;
 #[cfg(not(target_os = "espidf"))]
