@@ -41,7 +41,8 @@ fn loops(f: &Function, edges: &[Vec<usize>]) -> Vec<Loop> {
         })
         .map(|(head, back)| {
             let written = (head..=back)
-                .flat_map(|pc| [0, 1].map(|edge| definitions(f, pc, edge)))
+                .flat_map(|pc| (0..2).filter(move |&edge| successors(f, pc)[edge].is_some())
+                    .map(move |edge| definitions(f, pc, edge)))
                 .fold(EMPTY, union);
             Loop { head, back, written }
         })
@@ -269,5 +270,7 @@ mod tests {
         assert_eq!(looped(op(0, 6, 0, 0)), [(2, 1 << 1)]);
         // Each pass fills the register again.
         assert_eq!(looped(op(3, 1, 0, 0)), [(6, 1 << 1)]);
+        // A call without a handler has only one way out of the instruction.
+        assert_eq!(looped(op(40, 4, 0, 0)), [(2, 1 << 1)]);
     }
 }
