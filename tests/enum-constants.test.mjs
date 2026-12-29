@@ -70,6 +70,12 @@ test('members keep their values in the interpreter and in native code', t => com
 		console.log(f(), x, F.X, F.Y, E[201]);`, '-1 201 9007199254740993 44 0.1 16777216 C'],
 	['an integer division in a constant', `enum E { A = 1, B = 2 } const enum C { A = 1, B = 2 }
 		const big = E.A / E.B > 0.4, other = C.A / C.B > 0.4; console.log(big, other, E.A / E.B);`, 'false false 0'],
+	['a member with another value than in TypeScript', `enum E { A = 7 / 2 * 2, B = A + 1, C = -7 / 2 } enum F { X = 2 ** -1, Y = 2 ** 3, Z = 0.5 } enum G { P = 2.5, Q = 7 }
+		console.log(E.A, E.B, E.C, E[6], E[7], Object.keys(E).join()); console.log(F.X, F.Y, F.Z, \`\${G.Q / 2} \${G.P}\`);`, '6 7 -3 A B 6,7,A,B,C,-3', '0.5 8 0.5 3 2.5'],
+	['a text with a calculated number', `const W = 325, NAME = \`\${W / 2}px\`; enum T { Half = \`\${325 / 2}px\`, Default = Half, Named = NAME, Long = 'x' + Default, Plain = 'p', Same = Plain }
+		const enum Fixed { Half = \`\${325 / 2}px\` } enum U { A = T.Half, B = \`<\${T.Plain}>\`, C = Fixed.Half }
+		function f(t: string): string { switch (t) { case T.Default: return 'half'; case U.B: return 'plain'; } return '?'; }
+		console.log(T.Half, T.Default, T.Named, T.Long, T.Same, U.A, U.B, U.C, f('162px'), f('<p>'), T.Half === T.Default);`, '162px 162px 162px x162px p 162px <p> 162.5px half plain true'],
 	['a name hides another one', `${MODE} function f(): string { enum Mode { Off = 'x', Heat = 'y' } const g = (): string => Mode.Heat + Object.keys(Mode).join(); return g(); }
 		for (const i of [1, 2]) { enum Mode { Off = 'q' } console.log(i, Mode.Off); }
 		console.log(f(), Mode.Heat);`, '1 q', '2 q', 'yOff,Heat heat'],

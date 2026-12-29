@@ -54,8 +54,11 @@ export class ComponentTemplates {
 		else if (prop?.kind === 'scalar') value = prop.value;
 		else if (prop) return undefined;
 		else try { value = this.compiler.staticValue(index, true); } catch { return undefined; }
-		if (!Number.isInteger(value) || value < 0 || value >= group.members.length)
+		if (!Number.isInteger(value) || value < 0 || value >= group.members.length) {
+			// The code around t[Slot.Extra] can still prevent such a read.
+			if (this.compiler.readsMember(index)) return undefined;
 			this.compiler.fail(node, `State index ${String(value)} is outside ${group.name} (0..${group.members.length - 1})`);
+		}
 		return value;
 	}
 	/**
@@ -126,7 +129,7 @@ export class ComponentTemplates {
 				// including integer digits outside Number's exact range.
 				const initial = typeof constant === 'number' ?
 					forwarded?.initial ?? compiler.machine?.stateLiteral(value) : undefined;
-				props.set(name, { kind: 'scalar', value: constant, initial });
+				props.set(name, { kind: 'scalar', value: constant, initial, readsMember: compiler.readsMember(value) });
 			}
 		}
 		this.render(declaration, parent, props);

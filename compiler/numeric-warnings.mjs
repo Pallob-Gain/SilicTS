@@ -163,7 +163,8 @@ export function numericDiagnostics(file, { checker, pointer = 32, constant, conv
 	function quotient(node, to, round) {
 		const origin = origins.get(node) ?? node;
 		const q = operations.get(origin);
-		if (!q || !quotientLoss(q) || constant(origin)) return;
+		// A constant such as Size.Large / 2 has its own rule, and its operands can be fractions.
+		if (!q || constant(origin) || !quotientLoss(q)) return;
 		if (round === 'floor' && q.a.lo >= 0n && q.b.lo > 0n) return;
 		const detail = round ? `The integer division already rounds toward zero, so Math.${round} has no effect. Convert an operand to f32 before dividing.`
 			: explain(98113, q.result.kind, to, pointer);

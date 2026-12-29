@@ -26,9 +26,13 @@ const NAMED_COLORS = Object.freeze({
 });
 export const NUMERIC_F64 = 0x80;
 
-/** Resolve a CSS-style color (#rgb, #rgba, #rrggbb, #rrggbbaa or a supported name) to RGBA bytes. */
+/** Resolve a CSS-style color (#rgb, #rgba, #rrggbb, #rrggbbaa or a supported name) or a 0xRRGGBBAA number to RGBA bytes. */
 export function resolveColor(value) {
-	if (typeof value !== 'string') throw new Error('Style colors must be strings');
+	if (typeof value === 'number') {
+		if (!Number.isInteger(value) || value < 0 || value > 0xffffffff) throw new Error('Style color numbers must be 0xRRGGBBAA integers');
+		return [24, 16, 8, 0].map(shift => value >>> shift & 255);
+	}
+	if (typeof value !== 'string') throw new Error('Style colors must be strings or numbers');
 	if (value.startsWith('#')) {
 		const hex = value.slice(1);
 		if (![3, 4, 6, 8].includes(hex.length) || !/^[0-9a-f]+$/i.test(hex)) throw new Error(`Unsupported color ${value}`);
@@ -72,10 +76,6 @@ export function styleBindingCode(key) {
  */
 export function styleCode(key, value) {
 	const index = STYLE_PROPERTIES.indexOf(key);
-	if (index >= 8 && index <= 10 && typeof value === 'number') {
-		if (!Number.isInteger(value) || value < 0 || value > 0xffffffff) throw new Error(`Style ${key} numbers must be 0xRRGGBBAA integers`);
-		return value;
-	}
 	encodeStyle({ [key]: value });
 	if (index < 8) return value;
 	if (index <= 10) { const [r, g, b, a] = resolveColor(value); return ((r << 24) | (g << 16) | (b << 8) | a) >>> 0; }
