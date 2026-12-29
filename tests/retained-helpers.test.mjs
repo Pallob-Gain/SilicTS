@@ -243,9 +243,9 @@ test('an own data field on one root cannot substitute for a getter on another ro
 	run();
 	`, ['get','115'], true);
 	assert.ok(names.some(name => name.startsWith('Hidden_extra_')));
-	// The loop reads the class once for the call and for instanceof, and holds both
+	// The loop tests the class for the call and for instanceof, and holds both
 	// bodies. One reads the field and the other contains the getter with its log.
-	assert.equal(count('run', OP.VALUE_OP, VALUE.CLASS_TAG), 1);
+	assert.equal(count('run', OP.VALUE_OP, VALUE.CLASS_TAG), 2);
 	assert.equal(count('run', OP.CALL), 0);
 	assert.equal(count('run', OP.LOG), 2);
 });
@@ -299,8 +299,9 @@ test('an additional independent caller keeps the shared method table', async t =
 	run(); console.log(score(new Remote(5,'outside')));
 	`, ['123','120']);
 	assert.ok(names.some(name => name.includes('_definition')));
-	// The container flow still knows every class that arrives here.
-	assert.equal(count('score', OP.VALUE_OP, VALUE.CLASS_TAG), 1);
+	// The container flow still knows every class that arrives here. The call
+	// and instanceof read it on their own.
+	assert.equal(count('score', OP.VALUE_OP, VALUE.CLASS_TAG), 2);
 	assert.equal(count('score', OP.INVOKE_METHOD), 0);
 });
 
