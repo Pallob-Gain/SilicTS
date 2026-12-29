@@ -279,3 +279,108 @@ test('a tuple behind other types behaves as before', t => compareAll(t, [
 		handlers[1][1](p); console.log(p.x);`,
 	'null 1 none', 'inc 2 none', '4'],
 ]));
+
+test('a dictionary keeps the direct fields of its records', () => {
+	// The other accesses find a record under its key and the keys of the loop.
+	direct(`const d: Record<string, P> = {}; d['a' + s] = { x: 1, y: 2 }; for (const k in d) { const p = d[k]; s += p.x * p.y; p.x++; }`, 4);
+	direct(`const d: Record<string, P> = { a: { x: 1, y: 2 } }; d['b' + s] = { x: 3, y: 4 }; const p = d.a, q = d['a']; s += p.x * q.y; p.y = q.x;`, 4);
+	direct(`const d: Record<string, P[]> = {}; d['a' + s] = [{ x: 1, y: 2 }]; for (const k in d) for (const p of d[k]) { s += p.x; p.x = p.y; }`, 4);
+	direct(`const d: Record<'low' | 'high', P> = { low: { x: 1, y: 2 }, high: { x: 3, y: 4 } }, l = [d]; for (const r of l) { s += r.low.x * r.high.y; r.low.x++; }`);
+	direct(`const l: [P, P][] = [[{ x: 1, y: 2 }, { x: 3, y: 4 }]]; for (const t of l) for (let i: i32 = 0; i < 2; i++) { s += t[i].x; t[i].y = s; }`);
+	// So does the loop over a tuple with its slots.
+	direct(`const l: [P, P][] = [[{ x: 1, y: 2 }, { x: 3, y: 4 }]]; for (const t of l) for (const p of t) { s += p.x * t.length; p.y = s; }`, 4);
+	// A computed key of an ordinary record hides its own fields only.
+	direct(`interface R { a: P; b: P } const l: R[] = [{ a: { x: 1, y: 2 }, b: { x: 3, y: 4 } }], keys: (keyof R)[] = ['a', 'b']; for (const r of l) for (const k of keys) { const p = r[k]; s += p.x; p.x = p.y; }`, 3);
+});
+
+test('records in a dictionary behave as before', t => compareAll(t, [
+	['dict-basic', `interface P { x: i32; y: i32 } const d: Record<string, P> = {}; for (let i: i32 = 0; i < 6; i++) d['k' + i % 3] = { x: i, y: i * 2 }; let s: i32 = 0;
+		for (const k of Object.keys(d)) { const p = d[k]; s += p.x * p.y; p.x += 1; } for (const k in d) s += d[k].x; console.log(s, JSON.stringify(d));`,
+	'115 {"k0":{"x":4,"y":6},"k1":{"x":5,"y":8},"k2":{"x":6,"y":10}}'],
+	['dict-literal', `interface P { x: i32; y: i32 } const d: Record<string, P> = { a: { x: 1, y: 2 }, b: { y: 4, x: 3 } }; d['c'] = { x: 5, y: 6 }; d.e = { x: 7, y: 8 }; let s: i32 = 0;
+		for (const k of ['a', 'b', 'c', 'e']) { s = s * 3 + d[k].x * d[k].y; d[k].y = 1; } console.log(s, d.a.y, d['e'].x, 'q' in d, Object.keys(d).join());`,
+	'308 1 7 false a,b,c,e'],
+	['dict-null', `interface P { x: i32; v: i32 | null } const d: Record<string, P> = { a: { x: 1, v: 2 } }; d['b' + d.a.x] = { x: 3, v: 4 }; for (const k in d) d[k].v = null;
+		let s: i32 = 0; for (const k in d) s += d[k].x + (d[k].v ?? 100); console.log(s);`,
+	'204'],
+	['dict-group', `interface P { k: string; n: i32 } const l: P[] = []; for (let i: i32 = 0; i < 8; i++) l.push({ k: 'g' + i % 3, n: i }); const g: Record<string, P[]> = {};
+		for (const p of l) { if (!(p.k in g)) g[p.k] = []; g[p.k].push(p); } let s: i32 = 0; for (const k in g) for (const p of g[k]) { s = s * 2 + p.n; p.n = 0; }
+		console.log(s, g['g1'].length, l[3].n);`,
+	'469 3 0'],
+	['dict-count', `const c: Record<string, i32> = {}; for (const w of 'a b a c b a'.split(' ')) { if (w in c) c[w]++; else c[w] = 1; } console.log(c['a'], c.b, JSON.stringify(c));`,
+	'3 2 {"a":3,"b":2,"c":1}'],
+	['dict-union-key', `interface P { x: i32 } type K = 'lo' | 'hi'; const d: Record<K, P> = { lo: { x: 1 }, hi: { x: 9 } }; const ks: K[] = ['lo', 'hi']; let s: i32 = 0;
+		for (const k of ks) { s += d[k].x; d[k].x *= 2; } console.log(s, d.lo.x, d.hi.x); d.lo = { x: 50 }; d[ks[1]] = d.lo; d.hi.x++; console.log(d.lo.x);`,
+	'10 2 18', '51'],
+	['dict-mapped-static', `interface P { x: i32; v: i32 | null } const d: Record<'lo' | 'hi', P> = { lo: { x: 1, v: 1 }, hi: { v: 2, x: 9 } }; let s: i32 = 0;
+		for (let i: i32 = 0; i < 3; i++) { d.lo.x += i; s += d.lo.x * d.hi.x; } d.hi.v = null; console.log(s, d.hi.v ?? 5, d.lo.v);`,
+	'63 5 1'],
+	['record-key-of', `interface R { a: i32; b: i32; c: i32 } const r: R = { a: 1, b: 2, c: 3 }; const l: R[] = [r, { c: 7, a: 8, b: 9 }]; const ks: (keyof R)[] = ['a', 'c'];
+		let s: i32 = 0; for (const x of l) for (const k of ks) { s = s * 10 + x[k]; x[k] = 0; } console.log(s, r.a, r.b, r.c);`,
+	'1387 0 2 0'],
+	['record-key-objects', `interface P { x: i32; v: i32 | null } interface R { a: P; b: P } const r: R = { a: { x: 1, v: 1 }, b: { x: 2, v: 2 } }; const ks: (keyof R)[] = ['a', 'b'];
+		for (const k of ks) { r[k].x += 5; r[k].v = null; } console.log(r.a.x + r.b.x, r.a.v === null); const q = r.a; r[ks[0]] = { x: 9, v: 9 }; console.log(r.a.x, q.x);`,
+	'13 true', '9 6'],
+	['dict-spread', `interface P { x: i32; v: i32 | null } const a: Record<string, P> = { p: { x: 1, v: 1 } }; const b: Record<string, P> = { ...a, q: { x: 2, v: 2 } }; b['p'].v = null;
+		b.q.x = 9; let s: i32 = 0; for (const e in b) s += b[e].x; console.log(s, a.p.v === null, Object.keys(b).join());`,
+	'10 true p,q'],
+	['dict-handlers', `interface S { n: i32; log: string } const h: Record<string, (s: S, v: i32) => void> = { add: (s, v) => { s.n += v; }, mul: (s, v) => { s.n *= v; s.log += 'm'; } };
+		h['neg'] = s => { s.n = -s.n; }; const s: S = { n: 1, log: '' }; for (const [k, v] of [['add', 4], ['mul', 3], ['neg', 0]] as [string, i32][]) h[k](s, v);
+		console.log(s.n, s.log);`,
+	'-15 m'],
+	['dict-method-object', `const o = { n: 3, inc(): void { this.n++; }, get twice(): i32 { return this.n * 2; } }; const d: Record<string, { n: i32; inc(): void }> = { a: o }; d['a'].inc();
+		d.a.n += 10; console.log(o.n, o.twice, d['a'].n);`,
+	'14 28 14'],
+	['dict-classes', `class A { x: i32 = 1; inc(): void { this.x++; } } class B extends A { override inc(): void { this.x += 10; } } const d: Record<string, A> = { a: new A() };
+		d['b' + d.a.x] = new B(); let s: i32 = 0; for (const k in d) { d[k].inc(); s = s * 100 + d[k].x; } console.log(s, d['b1'] instanceof B, d['a'] instanceof B);`,
+	'211 true false'],
+]));
+
+test('dictionaries in classes, lists and other dictionaries behave as before', t => compareAll(t, [
+	['dict-in-class', `interface P { x: i32; hits: i32 }
+		class Store { #d: Record<string, P> = {}; all: Record<string, i32> = {}; get(k: string): P { if (!(k in this.#d)) this.#d[k] = { x: k.length, hits: 0 }; const p = this.#d[k]; p.hits++; this.all[k] = p.hits; return p; } }
+		const st = new Store(); st.get('a'); st.get('bcd').x += 5; st.get('a'); console.log(st.get('bcd').x, st.get('a').hits, JSON.stringify(st.all));`,
+	'8 3 {"a":3,"bcd":2}'],
+	['dict-nested', `interface P { x: i32 } const d: Record<string, Record<string, P>> = { a: { b: { x: 1 } } }; d['c'] = { e: { x: 2 } }; d['a']['f'] = d.c.e; let s: i32 = 0;
+		for (const k in d) for (const j in d[k]) { d[k][j].x += 1; s = s * 10 + d[k][j].x; } console.log(s, d.c.e.x);`,
+	'234 4'],
+	['dict-same-site', `interface P { x: i32; y: i32 } const d: Record<string, i32> = {}; d['x'] = 1; const p: P = { x: 1, y: 2 }; const e: Record<string, i32> = { x: 5, y: 6 };
+		e['z' + p.x] = 7; let s: i32 = 0; for (const k in e) s += e[k]; for (let i: i32 = 0; i < 2; i++) { p.x++; s += p.x; } console.log(s, d.x, p.y);`,
+	'23 1 2'],
+	['dict-tuple-dynamic', `interface P { x: i32; v: i32 | null } const t: [P, P] = [{ x: 1, v: 1 }, { x: 2, v: 2 }]; for (let i: i32 = 0; i < 2; i++) { t[i].x += i; t[i].v = null; }
+		console.log(t[0].x, t[1].x, t[0].v ?? t[1].v ?? 9); const l: [P, P][] = [t]; for (const u of l) for (let i: i32 = 0; i < 2; i++) { u[i] = { x: u[i].x * 10, v: 3 }; }
+		console.log(t[1].x, t[0].v);`,
+	'1 3 9', '30 3'],
+	['dict-number-keys', `interface P { x: i32; v: i32 | null } const d: Record<i32, P> = {}; for (let i: i32 = 5; i > 0; i--) d[i * 7] = { x: i, v: i }; let s: i32 = 0;
+		for (const k in d) { s = s * 10 + k.length; } d[14].v = null; s += d[14].x; console.log(s, d[7].x, d[14].v === null, Object.keys(d).join());`,
+	'12224 1 true 7,14,21,28,35'],
+	['dict-assert', `interface P { x: i32 } const d: Record<string, P> = { a: { x: 1 } }; d.b = { x: 4 }; let s: i32 = 0;
+		for (let i: i32 = 0; i < 3; i++) { d.a.x += i; s += d.a!.x + d['b']!.x + (d.a).x; const { a, b } = d; a.x++; s += b.x; } console.log(s, d.a.x);`,
+	'44 7'],
+	['dict-optional-chain', `interface P { x: i32; n?: P } const d: Record<string, P | undefined> = { a: { x: 1, n: { x: 6 } } }; let s: i32 = 0;
+		for (const k of ['a', 'b']) { s += d[k]?.x ?? 10; s += d[k]?.n?.x ?? 100; const p = d[k]; if (p) p.x = 50; } s += d.a?.x ?? 1000; s += d.q?.x ?? 2000; console.log(s);`,
+	'2167'],
+	['dict-index-signature', `interface P { x: i32; v: i32 | null } interface D { [key: string]: P } const d: D = { a: { x: 1, v: 2 } }; d['b'] = { v: 3, x: 5 }; const e = d;
+		for (const k in e) e[k].v = null; console.log(d.a.x + d['b'].x, d.a.v === null);`,
+	'6 true'],
+	['dict-index-and-field', `interface D { [key: string]: i32 | string; name: string } const d: D = { name: 'q', a: 5 }; d['b'] = 'text'; const v = d['a'];
+		console.log(d.name, typeof v === 'string' ? 0 : v + 1, Object.keys(d).join()); d.name += '!'; console.log(d.name, d['name']);`,
+	'q 6 name,a,b', 'q! q!'],
+	['mapped-optional', `interface P { x: i32; v: i32 | null } const d: { [K in 'a' | 'b']?: P } = { a: { x: 1, v: 1 } }; d.b = { x: 3, v: 3 }; if (d.a) { d.a.v = null; d.a.x += 4; }
+		console.log(d.a?.x ?? 0, d.b?.v ?? 9, d.a?.v ?? 8);`,
+	'5 3 8'],
+	['dict-returned', `interface P { x: i32; v: i32 | null }
+		const make = (n: i32): Record<string, P> => { const d: Record<string, P> = {}; for (let i: i32 = 0; i < n; i++) d['p' + i] = { x: i, v: i }; return d; };
+		const all: Record<string, P>[] = [make(2), make(3)]; let s: i32 = 0; for (const d of all) for (const k in d) { d[k].v = null; s += d[k].x; }
+		console.log(s, all[1]['p2'].v === null);`,
+	'4 true'],
+	['dict-generic', `class Table<T> { rows: Record<string, T> = {}; put(k: string, v: T): T { this.rows[k] = v; return v; } each(f: (v: T, k: string) => void): void { for (const k in this.rows) f(this.rows[k], k); } }
+		interface P { x: i32; v: i32 | null } const a = new Table<P>(), b = new Table<string>(); a.put('q', { x: 1, v: 2 }).x += 4; b.put('w', 'text');
+		a.each((p, k) => { p.v = null; console.log(k, p.x); }); b.each(t => { console.log(t.length); }); console.log(a.rows['q'].v === null);`,
+	'q 5', '4', 'true'],
+	['dict-async', `interface P { x: i32; v: i32 | null } const d: Record<string, P> = {};
+		const load = async (k: string): Promise<P> => { if (k in d) return d[k]; await Promise.resolve(); d[k] = { x: k.length, v: 1 }; return d[k]; };
+		const run = async (): Promise<void> => { const a = await load('ab'); a.v = null; const b = await load('ab'); b.x += 3; console.log(a.x, b.v === null, a === b); };
+		void run();`,
+	'5 true true'],
+]));

@@ -111,7 +111,8 @@ differ:
 - In a union such as `{ kind: 'a'; x: i32 } | { kind: 'b'; y: f64 }` a number that
   the program only reads behind its test takes no slot in the other records.
 
-The records keep their direct fields in a `Map`, a `Set` or a tuple. `map.get(key)`,
+The records keep their direct fields in a `Map`, a `Set`, a tuple or a dictionary such as
+`Record<string, P>`. `map.get(key)`, `dictionary[key]`,
 `for (const [key, record] of map)`, `new Map(pairs)` and `[...map.values()]` hand them on.
 A cursor such as `map.entries()` has to stand directly in the loop or the spread. In a
 variable it can go anywhere, so its records use general reads.

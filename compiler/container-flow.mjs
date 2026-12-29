@@ -54,6 +54,7 @@ const isHeld = key => key.startsWith('.') || key === '[]';
  * one. Everything reachable from it is open too.
  * `general`: some use needs an ordinary Array or a property table.
  * `stored`: a Map or a Set can hold the value, so a list is an ordinary one.
+ * `keyed`: the program computes a key of the value, so all its members are one.
  * `late`: a read can find undefined although no type says so.
  * `visible`: something lists the keys of the value or tests for one, so their
  * order and a missing key count. Nothing can change the value that way.
@@ -75,6 +76,7 @@ class Site {
 	add(list, item) { ((this.find())[list] ??= []).push(item); }
 	child(key) {
 		const site = this.find();
+		if (site.keyed && key[0] === '.') key = '.*';
 		site.children ??= new Map();
 		let child = site.children.get(key);
 		if (!child) {
@@ -90,6 +92,22 @@ class Site {
 	get receiver() { return this.child('(this'); }
 	argument(index) { return this.child(`(${index}`); }
 	member(name) { return this.child(`.${name}`); }
+	/** The program computes a key, which can name each member. So all members are one place, and it can lack a value. */
+	setKeyed() {
+		const site = this.find();
+		if (!site.keyed) for (const pair of site.mergeMembers()) join(...pair);
+		const item = this.member('*');
+		item.setLate();
+		return item;
+	}
+	/** The members that have to join the common one. */
+	mergeMembers() {
+		const own = [...this.children ?? []].filter(([key]) => key[0] === '.');
+		for (const [key] of own) this.children.delete(key);
+		this.keyed = true;
+		const item = this.member('*');
+		return own.map(([, child]) => [item, child]);
+	}
 	setGeneral() { this.find().general = true; }
 	setLate() { this.find().late = true; }
 	/** `isDeep`: also for every value inside of this one. */
@@ -126,7 +144,7 @@ function join(first, second) {
 		let a = left.find(), b = right.find();
 		if (a === b) continue;
 		if ((a.children?.size ?? 0) < (b.children?.size ?? 0)) [a, b] = [b, a];
-		const open = a.open || b.open, listed = a.listed || b.listed;
+		const open = a.open || b.open, listed = a.listed || b.listed, keyed = !!a.keyed !== !!b.keyed;
 		b.link = a;
 		a.general ||= b.general;
 		a.stored ||= b.stored;
@@ -134,6 +152,7 @@ function join(first, second) {
 		a.visible ||= b.visible;
 		a.isMixed ||= b.isMixed;
 		a.hasOthers ||= b.hasOthers;
+		a.isBuiltin ||= b.isBuiltin;
 		for (const name of lists) if (b[name]) a[name] = a[name] ? a[name].concat(b[name]) : b[name];
 		for (const [key, child] of b.children ?? []) {
 			const own = (a.children ??= new Map()).get(key);
@@ -141,6 +160,7 @@ function join(first, second) {
 			else a.children.set(key, child);
 		}
 		b.children = undefined;
+		if (keyed) pending.push(...a.mergeMembers());
 		if (open) {
 			a.spread = false;
 			a.setOpen();
@@ -169,6 +189,7 @@ export function containerFlow(compiler) {
 	// Any other key, such as a name or Symbol.iterator, can select a method.
 	const indexType = type => type.isUnion() ? type.types.every(indexType) :
 		!!(type.flags & ts.TypeFlags.NumberLike) || !!compiler.primitiveLanguage.typeKind(type);
+	const nameType = type => type.isUnion() ? type.types.every(nameType) : !!(type.flags & ts.TypeFlags.StringLike) || indexType(type);
 	const arrayType = type => {
 		type = checker.getNonNullableType(type);
 		return checker.isArrayType(type) ? type : undefined;
@@ -191,19 +212,33 @@ export function containerFlow(compiler) {
 		roots.add(site);
 		return site;
 	}
-	function mixed(isFunction = false) {
+	function mixed({ isFunction = false, isSlotted = false } = {}) {
 		const site = fresh();
 		site.isMixed = true;
 		site.hasOthers = !isFunction;
+		site.isBuiltin = !isSlotted;
 		return site;
 	}
 	/** Whether a literal lists the slots of a tuple one by one. */
 	const isSlots = node => isTuple(typeOf(node)) && node.elements.every(item => !ts.isSpreadElement(item) && !ts.isOmittedExpression(item));
-	const tuples = [];
+	const tables = [];
 	/** One slot of a tuple. */
 	function slot(site, index) {
-		tuples.push(site);
+		tables.push(site);
 		return site.member(index);
+	}
+	/** The common member of a table, for a key that the source does not show. */
+	function keyed(site) {
+		tables.push(site);
+		return site.setKeyed();
+	}
+	function keyedMember(node) {
+		if (moduleName(node.expression)) return;
+		const type = checker.getNonNullableType(typeOf(node.expression)), key = ts.isPropertyAccessExpression(node) ? node.name : unwrap(node.argumentExpression);
+		const isTable = ts.isPropertyAccessExpression(node) || ts.isStringLiteralLike(key) ? type.getStringIndexType() && !checker.getPropertyOfType(type, key.text) :
+			!arrayType(type) && nameType(typeOf(key));
+		const site = isTable && value(node.expression);
+		return site ? keyed(site) : undefined;
 	}
 	/** The slot that an access with a constant index names. */
 	function tupleSlot(node) {
@@ -220,7 +255,7 @@ export function containerFlow(compiler) {
 
 	function functionSite(decl) {
 		let site = functions.get(decl);
-		if (!site) functions.set(decl, site = mixed(true));
+		if (!site) functions.set(decl, site = mixed({ isFunction: true }));
 		return site;
 	}
 	const implementation = symbol => symbol.declarations.find(d => ts.isFunctionLike(d) && d.body);
@@ -299,7 +334,9 @@ export function containerFlow(compiler) {
 		const symbol = graph.resolve(checker.getSymbolAtLocation(ts.isPropertyAccessExpression(node) ? node.name : node.argumentExpression)) ??
 			checker.getPropertyOfType(checker.getNonNullableType(typeOf(node.expression)), key);
 		const decls = symbol?.declarations;
-		if (!decls?.length || decls.some(external)) return;
+		// A key of Record<'low' | 'high', T> has no declaration.
+		if (!decls?.length) return symbol && checker.getNonNullableType(typeOf(node.expression)).objectFlags & ts.ObjectFlags.Mapped ? value(node.expression)?.member(key) : undefined;
+		if (decls.some(external)) return;
 		const decl = decls[0];
 		if (ts.isClassLike(decl.parent) && isStatic(decl)) return classSite(decl.parent).member(key);
 		if (moduleName(node.expression)) return nameSite(symbol);
@@ -320,11 +357,11 @@ export function containerFlow(compiler) {
 	function evaluate(node) {
 		if (ts.isIdentifier(node)) return nameSite(compiler.resolveSymbol(node));
 		if (node.kind === K.ThisKeyword || node.kind === K.SuperKeyword) return thisSite(node);
-		if (ts.isPropertyAccessExpression(node)) return member(node, node.name.text) ?? opened();
+		if (ts.isPropertyAccessExpression(node)) return member(node, node.name.text) ?? keyedMember(node) ?? opened();
 		if (ts.isElementAccessExpression(node)) {
 			if (arrayType(typeOf(node.expression))) return value(node.expression).element;
 			const key = unwrap(node.argumentExpression);
-			return tupleSlot(node) ?? (ts.isStringLiteralLike(key) && member(node, key.text) || opened());
+			return tupleSlot(node) ?? (ts.isStringLiteralLike(key) && member(node, key.text) || keyedMember(node) || opened());
 		}
 		if (ts.isObjectLiteralExpression(node)) {
 			const site = fresh();
@@ -332,7 +369,7 @@ export function containerFlow(compiler) {
 			return site;
 		}
 		if (ts.isArrayLiteralExpression(node)) {
-			if (!arrayType(typeOf(node))) return isSlots(node) ? mixed() : opened();
+			if (!arrayType(typeOf(node))) return isSlots(node) ? mixed({ isSlotted: true }) : opened();
 			const site = fresh();
 			site.add('literals', node);
 			return site;
@@ -470,6 +507,9 @@ export function containerFlow(compiler) {
 			join(site.element, source.element);
 			if (compiler.machine.report.conversions.get(node)?.mode === 'copy') return source.add('copies', node);
 			source.setGeneral();
+		} else if (isTuple(typeOf(node.expression))) {
+			join(site.element, keyed(source));
+			site.setGeneral();
 		} else {
 			source.setOpen();
 			site.setOpen();
@@ -542,6 +582,11 @@ export function containerFlow(compiler) {
 		// `owner` is a record or an instance. A static member belongs to
 		// the constructor function object.
 		const key = node.name && literalName(node.name);
+		if (key === undefined && ts.isPropertyAssignment(node) && nameType(typeOf(node.name.expression))) {
+			const input = value(node.initializer), item = keyed(owner);
+			if (input) join(item, input);
+			return;
+		}
 		if (key === undefined) {
 			owner.setOpen();
 			if (node.initializer) open(node.initializer);
@@ -688,7 +733,7 @@ export function containerFlow(compiler) {
 		const site = value(source), part = isCursor ? call.name.text : kind === 'map' ? 'entries' : 'values';
 		const key = isList ? fresh() : site.collected('key'), item = isList ? site.element : kind === 'map' ? site.collected('value') : key;
 		if (part !== 'entries') return part === 'keys' ? key : item;
-		const entry = mixed();
+		const entry = mixed({ isSlotted: true });
 		join(slot(entry, '0'), key);
 		join(slot(entry, '1'), item);
 		return entry;
@@ -698,7 +743,7 @@ export function containerFlow(compiler) {
 		const receiver = value(node.expression);
 		if (!receiver) return;
 		const target = outermost(node), parent = target.parent, chain = ts.isOptionalChain(node);
-		if (ts.isDeleteExpression(parent)) return receiver.setOpen();
+		if (ts.isDeleteExpression(parent)) return arrayType(typeOf(node.expression)) ? receiver.setOpen() : void keyed(receiver);
 		if (collection(node.expression) && ts.isPropertyAccessExpression(node)) {
 			if (node.name.text === 'size' && !ts.isAssignmentTarget(target) || ts.isCallExpression(parent) &&
 				unwrap(parent.expression) === node && (collectionMethod(parent) ||
@@ -718,10 +763,11 @@ export function containerFlow(compiler) {
 			receiver.add('reads', node);
 			return;
 		}
+		if (isTuple(typeOf(node.expression)) && ts.isPropertyAccessExpression(node) && node.name.text === 'length' && !ts.isAssignmentTarget(target)) return;
 		if (tupleSlot(node)) return;
 		const key = ts.isPropertyAccessExpression(node) ? node.name.text :
 			ts.isStringLiteralLike(unwrap(node.argumentExpression)) ? unwrap(node.argumentExpression).text : undefined;
-		if (key === undefined || !member(node, key)) return receiver.setOpen();
+		if (key === undefined || !member(node, key)) return keyedMember(node) ? undefined : receiver.setOpen();
 		if (chain || !ts.isPropertyAccessExpression(node)) receiver.setGeneral();
 		receiver.add('accesses', node);
 	}
@@ -764,7 +810,8 @@ export function containerFlow(compiler) {
 		else if (array && !node.awaitModifier) {
 			item = source.element;
 			source.add('loops', node);
-		} else {
+		} else if (isTuple(typeOf(node.expression)) && !node.awaitModifier) item = keyed(source);
+		else {
 			// The items of a cursor come from an array that is open already.
 			source?.setOpen();
 		}
@@ -845,10 +892,12 @@ export function containerFlow(compiler) {
 	// A function that a tuple or a Promise hands on can run on the record of each unknown call.
 	for (let isDone = false; !isDone;) {
 		isDone = true;
-		// The slots of a tuple have no common element. A list that meets one can store into each of them.
-		for (const site of tuples) {
-			const { open, literals, results, typed, children } = site.find();
-			if (!open && (literals || results || typed || children?.has('[]'))) site.setOpen(), isDone = false;
+		// A list that meets a tuple or a table can store into each of its members.
+		// The members of a class have more uses than the program shows here.
+		const owners = [...classes.values()].map(site => site.member('prototype')).filter(site => site.find().keyed);
+		for (const site of [...tables, ...owners]) {
+			const { open, literals, results, typed, children, instances, isBuiltin, keyed } = site.find();
+			if (!open && (literals || results || typed || children?.has('[]') || keyed && (instances || isBuiltin || owners.includes(site)))) site.setOpen(), isDone = false;
 		}
 		const isLost = [...functions.values()].some(site => site.find().open && site.find().children?.has('(this'));
 		for (const [target, node] of calls) {
@@ -878,6 +927,8 @@ export function containerFlow(compiler) {
 	const known = new Set([...functions.values()].map(site => site.find()).filter(site => !site.open));
 	// A list in a Map or a Set is an ordinary one. Its records keep their proof.
 	for (const site of sites) if (site.stored && (site.literals || site.results || site.typed)) site.general = true;
+	// Its values keep their proof, but the table itself has no known fields.
+	for (const site of sites) if (site.keyed) site.open = true;
 	const members = new Map();
 	for (const [decl, own] of functions) {
 		if (!members.has(own.find())) members.set(own.find(), []);
