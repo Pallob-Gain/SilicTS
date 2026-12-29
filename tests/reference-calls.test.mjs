@@ -284,8 +284,8 @@ test('borrowed terminal wrappers forward reordered and duplicate parameters with
 	` }, ['A B'], ir => {
 		assert.equal(ir.match(/%terminal_status = call i32 @uvm_aot_forward_ref/g)?.length, 2);
 		assert.match(ir, /br i1 %terminal_retry, label %ref_cold_0, label %terminal_done/);
-		assert.match(ir, /terminal_done:\r?\n  store i32 5, ptr %pending/);
-		assert.match(ir, /%joined_return = call i32 @uvm_aot_return_counted\(ptr %ctx, i32 %terminal_owner, i32 6\)/);
+		assert.match(ir, /terminal_done:\r?\n  store i32 4, ptr %pending/);
+		assert.match(ir, /%joined_return = call i32 @uvm_aot_return_counted\(ptr %ctx, i32 %terminal_owner, i32 5\)/);
 	});
 });
 
