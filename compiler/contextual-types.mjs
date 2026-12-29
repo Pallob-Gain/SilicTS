@@ -41,6 +41,15 @@ export function contextualType(checker, node) {
 	return slot(checker, checker.getTypeOfSymbolAtLocation(rest, parent), index - parameters.length + 1) ?? type;
 }
 
+/** The signatures of the function that a place takes. TypeScript gives the functions of a union one common signature,
+ * but none to (() => f64) | string | null. */
+export function placeCalls(checker, type) {
+	const present = checker.getNonNullableType(type), calls = present.getCallSignatures();
+	if (calls.length || !present.isUnion()) return calls;
+	const functions = present.types.filter(part => part.getCallSignatures().length);
+	return functions.length ? checker.getUnionType(functions).getCallSignatures() : [];
+}
+
 function propertyType(checker, owner, name) {
 	const field = (ts.isIdentifier(name) || ts.isStringLiteralLike(name)) && checker.getPropertyOfType(checker.getNonNullableType(owner), name.text);
 	return field ? checker.getTypeOfSymbol(field) : undefined;

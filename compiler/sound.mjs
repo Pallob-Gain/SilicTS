@@ -1,6 +1,6 @@
 // SilicTS compile-time sound-subset validation. Project license not selected.
 import ts from 'typescript';
-import { contextualType } from './contextual-types.mjs';
+import { contextualType, placeCalls } from './contextual-types.mjs';
 import { mixedBigIntOrder } from './bigint-comparisons.mjs';
 import { numericRepresentation } from './numeric-representation.mjs';
 import { DISJOINT, SoundTypes } from './sound-types.mjs';
@@ -1037,14 +1037,7 @@ class SoundValidator {
 				: this.checker.getIndexTypeOfType(rest, ts.IndexKind.Number) : type;
 			// Promise reaction operands include null and undefined. Obtain the
 			// actual callback signature before instantiating its result.
-			const nonNull = callback && this.checker.getNonNullableType(callback);
-			let signature = nonNull?.getCallSignatures()[0];
-			if (!signature && nonNull?.isUnion()) {
-				// A replacement can be a string or a function. The whole union
-				// isn't callable, but the arrow has one declared return contract.
-				const choices = nonNull.types.flatMap(type => type.getCallSignatures());
-				if (choices.length === 1) signature = choices[0];
-			}
+			const signature = callback && placeCalls(this.checker, callback)[0];
 			if (signature) {
 				const returned = this.checker.getReturnTypeOfSignature(signature);
 				if (!hasModifier(owner, ts.SyntaxKind.AsyncKeyword)) return this.types.type(returned, bindings);
@@ -1058,7 +1051,7 @@ class SoundValidator {
 		// TypeScript shows only number for the 5 of const f: () => i32 | null = () => 5,
 		// and the result of v => v for a (v: string | i32) => string | f64 converts to f64.
 		const place = !owner.type && !owner.asteriskToken && (ts.isArrowFunction(owner) || ts.isFunctionExpression(owner)) && !ts.isInJSFile(owner) && this.checker.getContextualType(owner);
-		const calls = place ? this.types.parts(place).flatMap(part => part.getCallSignatures()) : [];
+		const calls = place ? placeCalls(this.checker, place) : [];
 		const delivered = type => hasModifier(owner, ts.SyntaxKind.AsyncKeyword) ? this.checker.getPromisedTypeOfPromise(type) ?? type : type;
 		const holdsNumbers = (type, depth = 0) => depth < 4 && this.types.parts(type).some(part => this.types.nativeKind(part) || part.flags & ts.TypeFlags.Number || this.checker.isArrayType(part) && holdsNumbers(this.checker.getTypeArguments(part)[0], depth + 1) ||
 			part.getCallSignatures().some(call => holdsNumbers(this.checker.getReturnTypeOfSignature(call), depth + 1)) ||

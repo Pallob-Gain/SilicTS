@@ -11,7 +11,7 @@ import { inferConstantBindings, integralExpression, numericReturns } from './num
 import { alternatives, assigns, eachValue, elementOf, fits, isFresh, isLiteral, pairLiterals, readValues } from './literal-types.mjs';
 import { freshWidths, isMixed, isProjected, isWidened, joinWidths, projectedArgument } from './numeric-constructors.mjs';
 import { commonType, constantType, defaultType, holds, isFloat, resultType, sharedType, underlyingType } from './numeric-rules.mjs';
-import { chosenMember, contextualType, recordPlace, targetType } from './contextual-types.mjs';
+import { chosenMember, contextualType, placeCalls, recordPlace, targetType } from './contextual-types.mjs';
 import { isLengthKey, isList, keyTypes, readsLength } from './length-keys.mjs';
 import { presentType } from './optional-types.mjs';
 import { elementType, indexedType, isInferredField, patternTypes } from './pattern-members.mjs';
@@ -480,7 +480,7 @@ export function machineExpressions(validator, declarations, options) {
 		if (field) return annotated(field) ?? literalKind(field);
 		const method = ts.isMethodDeclaration(fn);
 		if (method ? !ts.isObjectLiteralExpression(fn.parent) : !ts.isArrowFunction(fn) && !ts.isFunctionExpression(fn)) return;
-		const place = functionPlace(fn), signature = place && callOf(place), decl = signature?.declaration;
+		const place = functionPlace(fn), signature = place && placeCalls(checker, place)[0], decl = signature?.declaration;
 		if (!decl?.type || decl.body || builtins?.isOwnedSource(decl.getSourceFile()) || namesParameter(decl.type, decl) || isInferred(fn)) return;
 		const result = signature.getReturnType(), type = checker.getNonNullableType(checker.getPromisedTypeOfPromise(result) ?? result);
 		const isOpen = !method && namesGeneric(decl.type) && isOpenArgument(fn);
@@ -488,11 +488,6 @@ export function machineExpressions(validator, declarations, options) {
 		const kind = type.isUnion() && type.types.filter(numeric).every(part => part.flags & ts.TypeFlags.NumberLiteral) ? literalKind(type) : undefined;
 		// The T of run<T>(o: { load: () => T }) has the values of { load: () => on ? 1.0 : 0.0 }, not their storage.
 		return kind && !isFloat(kind) && isOpen && isFloat(ownResult(fn)) ? undefined : kind;
-	}
-	// The only function of a type such as (() => f64) | string | null.
-	function callOf(type) {
-		const calls = (type.isUnion() ? type.types : [type]).flatMap(part => part.getCallSignatures());
-		return calls.length === 1 ? calls[0] : undefined;
 	}
 	function namesGeneric(type) { return ts.isTypeReferenceNode(type) && !!(symbolOf(type.typeName)?.flags & ts.SymbolFlags.TypeParameter) || !!ts.forEachChild(type, namesGeneric); }
 	// run<Bit>({ load: () => 1 }) names the T, and run({ load: () => 1 }) does not.
