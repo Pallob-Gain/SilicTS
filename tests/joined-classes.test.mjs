@@ -152,6 +152,115 @@ const values: T[] = [new A(), false, 'x', E.Y, () => 'y'];
 console.log(values.map(v => new H(v).go()).join());`, '1,5,5,5,5'],
 ]));
 
+// A test keeps only the types that TypeScript can assign to the tested one. So
+// it drops an interface beside a subclass, although an object of the base class
+// can be there.
+const S = `${A} class D extends A { override m(): i32 { return 2; } more(): i32 { return 5; } } ${I}`, other = '{ m: (): i32 => 9 }';
+
+test('a test of a base class keeps the class of each value', t => compareAll(t, [
+	['a parameter', `${S}
+const f = (x: D | I): i32 => x instanceof A ? x.m() : 0, g = (x: D | I): i32 => { if (!(x instanceof A)) return 0; return x.m(); };
+const h = (x: D | I): i32 => { const isA = x instanceof A; return isA ? x.m() : 0; };
+for (const x of [f, g, h]) console.log(x(new D()), x(new A()), x(${other}));`, '2 1 0', '2 1 0', '2 1 0'],
+	['fields and variables', `${S}
+class H { v: D | I; constructor(v: D | I) { this.v = v; }
+	go(): i32 { return this.v instanceof A ? this.v.m() : 0; } copy(): i32 { if (this.v instanceof A) { const { v } = this; return v.m(); } return 0; } }
+let v: D | I = new D(); const set = (): void => { v = new A(); }; set();
+const go = (): i32 => v instanceof A ? v.m() : 0, a = new H(new A());
+console.log(new H(new D()).go(), a.go(), a.copy(), new H(${other}).go(), go());`, '2 1 1 0 1'],
+	['a loop', `${S}
+const xs: (D | I | null)[] = [new D(), null, new A(), ${other}];
+for (const x of xs) if (x instanceof A) console.log(x.m());
+for (const x of xs) { if (!(x instanceof A)) continue; const y = x; console.log(y.m()); }`, '2', '1', '2', '1'],
+	['a getter', `
+class A { get m(): i32 { return 1; } } class D extends A { override get m(): i32 { return 2; } more(): i32 { return 5; } } interface I { readonly m: i32 }
+const f = (x: D | I): i32 => x instanceof A ? x.m : 0;
+console.log(f(new D()), f(new A()));`, '2 1'],
+	['fields of the subclass', `${NA} class D extends A { k: i32 = 7; override m(): i32 { return this.n * 100 + this.k; } } interface I { m(): i32 }
+const xs: (D | I)[] = [new D(), new A(), ${other}];
+for (const x of xs) if (x instanceof A) console.log(x.m());`, '107', '1'],
+	['another subclass', `
+interface Drawable { draw(): string } class Widget { draw(): string { return 'widget'; } } class Panel extends Widget { override draw(): string { return 'panel'; } }
+class Dialog extends Widget { override draw(): string { return 'dialog'; } close(): string { return 'closed'; } }
+const items: (Dialog | Drawable)[] = [new Dialog(), new Panel(), { draw: () => 'literal' }];
+for (const item of items) if (item instanceof Widget) console.log(item.draw());`, 'dialog', 'panel'],
+	['a class in a variable', `${S} class E { m(): i32 { return 4; } }
+const f = (x: D | I): i32 => { let sum = 0; for (const Kind of [A, E]) if (x instanceof Kind) sum = sum * 10 + x.m(); return sum; };
+console.log(f(new A()), f(new D()), f(new E()), f(${other}));`, '1 2 4 0'],
+	['a filter without a written result', `${S}
+const xs: (D | I)[] = [${other}, new A(), new D()], isGood = (x: D | I) => x instanceof A;
+function isFine(x: D | I) { return x instanceof A; }
+console.log(xs.filter(x => x instanceof A).map(x => x.m()).join(), xs.find(x => x instanceof A)?.m(), xs.filter(isFine).map(x => x.m()).join());
+for (const x of xs) if (isGood(x)) console.log(x.m());`, '1,2 1 1,2', '1', '2'],
+]));
+
+const Q = `interface K { k(): i32 } class D { m(): i32 { return 1; } k(): i32 { return 5; } } class Q { m(): i32 { return 2; } k(): i32 { return 6; } } ${I}`;
+test('a comparison keeps the class of each value', t => compareAll(t, [
+	['an equal value', `${Q}
+const run = (d: D): i32 => d.m(), f = (x: D | I, y: K): i32 => x === y ? x.m() : 0, g = (x: D | I, y: K): i32 => x === y ? run(x) : 0;
+const q = new Q(), d = new D(), i: I = ${other};
+console.log(f(q, q), f(d, d), f(i, q), g(q, q), g(d, d));`, '2 1 0 2 1'],
+	['an unequal value and a label', `${Q}
+const q = new Q(), d = new D(), xs: (D | I)[] = [q, d], ks: K[] = [q, d];
+function f(x: D | I, y: K): i32 { switch (x) { case y: return x.m(); default: return 0; } }
+for (const x of xs) for (const y of ks) { if (x !== y) continue; console.log(x.m(), f(x, y), f(x, q)); }`, '2 2 2', '1 1 0'],
+	['classes with fields', `
+class D { k: i32 = 5; m(): i32 { return this.k; } } class Q { k: i32 = 6; m(): i32 { return this.k * 100; } } interface K { k: i32 } ${I}
+const q = new Q(), d = new D(), xs: (D | I)[] = [q, d], ks: K[] = [q, d];
+for (const x of xs) for (const y of ks) if (x === y) console.log(x.m());`, '600', '5'],
+	['a field of a record', `${Q}
+type T = { k: null; u: I } | { k: I; u: I } | { k: K; u: D };
+const f = (r: T, y: K): i32 => r.k === y ? r.u.m() : 0, g = (r: T, y: K): i32 => { const { k, u } = r; if (k === y) return u.m(); return 0; };
+const q = new Q(), r: { k: I; u: I } = { k: q, u: ${other} };
+console.log(f(r, q), g(r, q));`, '9 9'],
+]));
+
+test('a call after a finished test of a class changes no narrowing', t => compareAll(t, [
+	['a variable', `${A} ${I}
+let v: I | null = new A();
+function set(): void { v = { m: (): i32 => 3 }; }
+function f(): i32 { if (v !== null) { if (v instanceof A) console.log('a'); set(); return v?.m() ?? 7; } return 0; }
+console.log(f());`, 'a', '3'],
+	['a field', `${A} ${B} ${I}
+class K { v: A | I = new A(); n: i32 = 0; set(): void { this.n += 1; this.v = this.n > 1 ? new B() : { m: (): i32 => 3 }; }
+	go(): string { let t = ''; if (this.v instanceof A || this.v instanceof B) t += 'a'; this.set(); t += this.v.m(); return t; } }
+const k = new K(); console.log(k.go(), k.go(), k.go());`, 'a3 2 a2'],
+	['reads one after the other', `${A} ${B} ${I}
+let v: A | I = new B(), sum: i32 = 0;
+function set(): void { v = ${other}; }
+function f(): i32 { if (v instanceof A || v instanceof B) { sum += v.m(); sum += v.m(); } set(); return sum * 10 + v.m(); }
+console.log(f());`, '49'],
+]));
+
+test('a value of another class can change what a read or call does', () => {
+	const refused = (first, make, read) => assert.throws(() => compileSourceArtifact(`let state: i32 | string = 5;
+		const word = (): i32 => { state = 'word'; return 2; };
+		${first}
+		function g(k: i32): string { const { u } = k > 0 ? { u: new A() } : ${make}; state = 7; if (typeof state !== 'string') { ${read} return 'r' + (state + 1); } return 'no'; }
+		console.log(g(1), g(0));`, { fileName: 'app.ts' }), /This narrowing is invalid after a call/, read);
+	const accessor = "class A { v: i32 = 1; } class B { get v(): i32 { return word(); } set v(k: i32) { state = 'x'; } }";
+	refused(accessor, '{ u: new B() }', 'const n = u.v;');
+	refused(accessor, '{ u: new B() }', 'const { v } = u;');
+	refused(accessor, '{ u: new B() }', 'u.v = 4;');
+	refused(A, "{ u: { m: (): i32 => { state = 'word'; return 2; } } }", 'const n = u.m();');
+	refused(A, '{ u: { m: word } }', 'const n = u.m();');
+	refused(`${A} class G { m = (): i32 => word(); }`, '{ u: new G() }', 'const n = u.m();');
+	refused(`class A { *[Symbol.iterator](): Generator<i32, void, void> { yield 1; } } function* other(): Generator<i32, void, void> { word(); }`, '{ u: { [Symbol.iterator]: other } }', 'for (const n of u) console.log(n);');
+	refused(`class A { forEach(f: (v: i32, k: string) => void): void { } get size(): i32 { return 0; } } const map = new Map<string, i32>([['a', 1]]);`, '{ u: map }', "u.forEach(() => { word(); });");
+});
+
+test('a value that is always of its class changes nothing else', t => compareAll(t, [
+	['a field and a method', `
+let state: i32 | string = 5;
+class A { v: i32 = 1; m(): i32 { return 3; } } class B { get v(): i32 { state = 'word'; return 2; } n(): i32 { state = 'x'; return 1; } }
+function g(u: A): string { state = 7; if (typeof state !== 'string') { const n = u.v + u.m(); return 'r' + (state + n); } return 'no'; }
+console.log(g(new A()), new B().v, new B().n());`, 'r11 2 1'],
+	['a joined value without such a function', `
+let state: i32 | string = 5; ${A}
+function g(k: i32): string { const { u } = k > 0 ? { u: new A() } : { u: { m: (): i32 => 2 } }; state = 7; if (typeof state !== 'string') { const n = u.m(); return 'r' + (state + n); } return 'no'; }
+console.log(g(1), g(0));`, 'r8 r9'],
+]));
+
 /** The calls of a named function that look for their method while the program runs. */
 function searches(source, name) {
 	const { binary, sourceMap } = compileSourceArtifact(source, { fileName: 'app.ts', expandCalls: false });
@@ -184,4 +293,52 @@ test('classes of equal shape keep their direct calls', () => {
 	const joined = `for (const r of [{ u: new A() }, { u: new B() }]) console.log(r.u.m());`;
 	assert(find(joined) > 0);
 	assert.equal(find(joined, 'other'), 0);
+});
+
+test('a place with a written type hides no class', () => {
+	const classes = `abstract class Shape { abstract area(): i32; }
+		class Square extends Shape { s: i32 = 2; area(): i32 { return this.s * this.s; } } class Circle extends Shape { s: i32 = 3; area(): i32 { return this.s * this.s * 3; } }
+		function read(list: Square[]): i32 { let sum = 0; for (const item of list) sum += item.area(); return sum; }
+		console.log(read([new Square(), new Square()]));
+		interface Item { name?: string; shape: Shape; more?: Shape[] } class Box<T> { v: T; constructor(v: T) { this.v = v; } }
+		class Holder { items: Item[] = [{ shape: new Square() }, { shape: new Circle() }]; }
+		const show = (items: Item[]): i32 => items.length, some: Item[] = [{ shape: new Square() }];
+		const one = { shape: new Square() };`;
+	const find = text => searches(classes + text, 'read');
+	assert.equal(find(''), 0);
+	// Every reader of these places sees a Shape.
+	for (const text of [
+		'const grid: Shape[][] = [[new Square()], [new Circle()]];',
+		"const items: Item[] = [{ name: 'sq', shape: new Square() }, { name: 'ci', shape: new Circle() }, { shape: new Square(), more: [new Circle()] }];",
+		'show([{ shape: new Square() }, { shape: new Circle() }]);',
+		'const make = (k: i32): Item => k > 0 ? { shape: new Square() } : { shape: new Circle() }; make(1);',
+		'function make(k: i32): Item { if (k > 0) return { shape: new Square() }; return { shape: new Circle() }; } make(1);',
+		'const load = async (k: i32): Promise<Item> => k > 0 ? { shape: new Square() } : { shape: new Circle() }; load(1);',
+		'new Holder();',
+		'const factories: (() => Shape)[] = [() => new Square(), () => new Circle()];',
+		"const map = new Map<string, Shape[]>([['a', [new Square()]], ['b', [new Circle()]]]);",
+		"const entries: [string, Shape][] = [['a', new Square()], ['b', new Circle()]];",
+		'const table: Record<string, Shape[]> = { a: [new Square()], b: [new Circle()] };',
+		'const boxes: Box<Shape>[] = [new Box<Shape>(new Square()), new Box<Shape>(new Circle())];',
+		'let items: Item[] = []; items = [{ shape: new Square() }, { shape: new Circle() }]; items.push({ shape: new Square() }, { shape: new Circle() });',
+		'const all: Item[] = [...some, { shape: new Circle() }, { shape: new Square() }];',
+		`class C { s: i32 = 2; area(): i32 { return 1; } } const rows: { u: Square | C }[] = [{ u: new Square() }, { u: new C() }];`,
+	]) assert.equal(find(text), 0, text);
+	// These lists show one class for both.
+	for (const text of ['for (const { shape } of [{ shape: new Square() }, { shape: new Circle() }]) console.log(shape.area());',
+		'const pick = (k: i32) => k > 0 ? [new Square()] : [new Circle()]; console.log(pick(0)[0].area());']) assert(find(text) > 0, text);
+});
+
+test('a test hides a class only where a read shows it for another value', () => {
+	const classes = `${NA} ${NB} interface I { n: i32; m(): i32 }
+		function read(a: A, list: A[]): i32 { let sum = a.m(); for (const item of list) sum += item.m(); return sum; }
+		console.log(read(new A(), [new A()]), new B().m());`;
+	const find = text => searches(classes + text, 'read');
+	for (const text of [
+		'function f(x: I): i32 { switch (true) { case x instanceof A: return x.m() * 3; default: return x.m(); } }',
+		'function f(x: I): i32 { const isA = x instanceof A; if (isA) return x.m() * 3; return x.m(); }',
+		'function f(x: I): i32 { if (x instanceof A) return x.m() * 3; return x.m(); }',
+		'function f(x: I): i32 { return [x].filter(x => x instanceof A).length; }',
+	]) assert.equal(find(text + ' console.log(f(new A()), f(new B()));'), 0, text);
+	assert(find("function f(x: I): i32 { if (x instanceof A) console.log('a'); return x.m(); } console.log(f(new A()), f(new B()));") > 0);
 });

@@ -50,7 +50,7 @@ export function classCalls(compiler, records, narrowing, taken) {
 		let found;
 		while (open.length) {
 			const node = open.pop();
-			if (!node || isJoined(node)) return;
+			if (!node) return;
 			if (seen.has(node)) continue;
 			seen.add(node);
 			open.push(...derived.get(node) ?? []);
@@ -58,7 +58,7 @@ export function classCalls(compiler, records, narrowing, taken) {
 			if (isAbstract(node) ? !membersOf(node) : !slot || found && slot !== found) return;
 			if (!isAbstract(node)) found = slot;
 		}
-		return found;
+		return found && !types.some(type => isJoined(classOf(type))) ? found : undefined;
 	}
 	const isEmpty = type => !!(type.flags & (ts.TypeFlags.Undefined | ts.TypeFlags.Null | ts.TypeFlags.Void));
 	const partsOf = type => type.isUnion() ? type.types : [type];

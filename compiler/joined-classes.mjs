@@ -1,11 +1,13 @@
 // SilicTS classes whose type can stand for another value. Project license not selected.
 import ts from 'typescript';
-import { items } from './effects.mjs';
+import { contextualType } from './contextual-types.mjs';
+import { isAccess, isFunction, items } from './effects.mjs';
 import { compiledNode } from './reachability.mjs';
 
 const K = ts.SyntaxKind, F = ts.TypeFlags;
 const unparen = node => { while (ts.isParenthesizedExpression(node) || ts.isNonNullExpression(node)) node = node.expression; return node; };
 const choices = new Set([K.BarBarToken, K.BarBarEqualsToken, K.QuestionQuestionToken, K.QuestionQuestionEqualsToken]);
+const equality = new Set([K.EqualsEqualsEqualsToken, K.ExclamationEqualsEqualsToken, K.EqualsEqualsToken, K.ExclamationEqualsToken]);
 // Programs stay far below both limits. A type that holds itself with other type arguments has no end.
 const MAX_PAIRS = 200000, MAX_DEPTH = 64;
 const known = new WeakMap();
@@ -17,27 +19,40 @@ const known = new WeakMap();
  * them by shape. Where it joins several types, as in a list, a `?:` or two
  * `return` statements, it drops each one that fits another one. Then
  * `[{ u: new A() }, { u: new B() }]` is a list of `{ u: A }`, and a B can also
- * reach every other place for an A. So a rule that takes the class of a value
- * from its type has to ask here first.
+ * reach every other place for an A. A test such as `x === y` or
+ * `x instanceof A` can drop the type of a value in the same way. So a rule that
+ * takes the class of a value from its type has to ask here first.
  */
 export function joinedClasses(compiler) {
+	return ask(compiler, () => new Joins(compiler.sourceFacts.narrowing.through(compiler.checker), compiler.graph.files, node => compiledNode(compiler, node)));
+}
+/** The same for the source check. It also counts code that the program never runs. */
+export function joinedSourceClasses(sound) {
+	return ask(sound, () => new Joins(sound.narrowing, sound.files.filter(file => !file.isDeclarationFile), node => node));
+}
+function ask(owner, find) {
 	return declaration => {
-		if (!known.has(compiler)) known.set(compiler, new Joins(compiler));
-		const { classes, isOpen } = known.get(compiler);
+		if (!known.has(owner)) {
+			// Nothing in the search may ask for its result.
+			known.set(owner, { isOpen: true });
+			known.set(owner, find());
+		}
+		const { classes, isOpen } = known.get(owner);
 		return isOpen || classes.has(declaration);
 	};
 }
 
 class Joins {
-	/** The declarations of the classes and of their base classes. */
+	/** The declarations of the classes. */
 	classes = new Set();
 	/** Whether some type has no end. Then every class counts. */
 	isOpen = false;
-	#seen = new Set(); #plain = new Map(); #count = 0; #depth = 0; #function; #tests = new Map(); #reads = [];
-	constructor(compiler) {
-		this.compiler = compiler;
-		this.checker = compiler.checker;
-		for (const file of compiler.graph.files) this.#visit(file);
+	#seen = new Set(); #plain = new Map(); #count = 0; #depth = 0; #function; #tests = new Set(); #reads = [];
+	constructor(narrowing, files, compiled) {
+		this.narrowing = narrowing;
+		this.checker = narrowing.checker;
+		this.compiled = compiled;
+		for (const file of files) this.#visit(file);
 		if (this.#tests.size) for (const node of this.#reads) this.#read(node);
 	}
 
@@ -51,11 +66,13 @@ class Joins {
 		const own = this.#classOf(type);
 		return !!own && (own === symbol || this.#basesOf(type).some(base => this.#isInstance(base, symbol)));
 	}
-	#hide(type, classes) {
-		for (const declaration of this.#classOf(type)?.declarations ?? []) classes.add(declaration);
-		for (const base of this.#classOf(type) ? this.#basesOf(type) : []) for (const part of base.isIntersection() ? base.types : [base]) this.#hide(part, classes);
+	/** Adds a class and its base classes, except for those that the value belongs to. */
+	#hide(from, type, classes) {
+		const own = this.#classOf(type);
+		if (!own || this.#isInstance(from, own)) return;
+		for (const declaration of own.declarations ?? []) classes.add(declaration);
+		for (const base of this.#basesOf(type)) for (const part of base.isIntersection() ? base.types : [base]) this.#hide(from, part, classes);
 	}
-	#extendsClass(type) { return this.#basesOf(type).some(base => this.#classOf(base) || this.#extendsClass(base)); }
 	/** Whether a type holds only scalars, also in its fields and elements. Then a join hides no class. */
 	#isPlain(type) {
 		if (!(type.flags & (F.StructuredOrInstantiable | F.NonPrimitive))) return true;
@@ -107,13 +124,13 @@ class Joins {
 		}
 		if (to.isUnion()) return this.#choose(from, to, literal, classes, seen);
 		if (to.isIntersection()) return to.types.forEach(part => this.#compare(from, part, literal, classes, seen));
-		const key = from.id + (literal ? '!' : ' ') + to.id;
-		if (!(to.flags & F.Object) || seen.some(list => list.has(key))) return;
+		const key = from.id + ' ' + to.id;
+		if (!(to.flags & F.Object) || !literal && seen.some(list => list.has(key))) return;
 		if (++this.#count > MAX_PAIRS || this.#depth > MAX_DEPTH) { this.isOpen = true; return; }
-		seen.at(-1).add(key);
+		if (!literal) seen.at(-1).add(key);
 		this.#depth++;
-		const own = this.#classOf(to), read = (a, b, inner) => this.#compare(a, b, inner, classes, seen);
-		if (own && !this.#isInstance(from, own)) this.#hide(to, classes);
+		const read = (a, b, inner) => this.#compare(a, b, inner, classes, seen);
+		this.#hide(from, to, classes);
 		this.#members(from, to, literal, read, (a, b, inner) => {
 			read(a, b, inner);
 			if (!literal) read(b, a);
@@ -136,6 +153,8 @@ class Joins {
 	#members(from, to, literal, read, both) {
 		const { checker } = this, args = type => checker.getTypeArguments(type);
 		if (this.#isList(from) && this.#isList(to)) {
+			if (literal?.elements?.every(value => !ts.isSpreadElement(value)))
+				return literal.elements.forEach((value, i) => read(this.#typeAt(value), checker.isTupleType(to) && args(to)[i] || this.#item(to) || to, newObject(value)));
 			const pair = to.target.readonly || to.symbol?.name === 'ReadonlyArray' ? read : both;
 			if (checker.isTupleType(from) && checker.isTupleType(to) && args(from).length === args(to).length) return args(from).forEach((slot, i) => pair(slot, args(to)[i]));
 			const [a, b] = [from, to].map(type => this.#item(type));
@@ -178,8 +197,31 @@ class Joins {
 		if (type && this.#isPlain(type)) return;
 		for (const value of values) {
 			const own = type && typeOf(value);
-			if (own) this.#compare(own, type, newObject(value)); else this.isOpen = true;
+			if (own) this.#compare(own, this.#place(value) ?? type, newObject(value)); else this.isOpen = true;
 		}
+	}
+	/** The type of the place that takes a value, if no reader can see the type of the expression itself. */
+	#place(node) {
+		if (!this.#isTaken(node)) return;
+		const { parent } = node, type = contextualType(this.checker, ts.isSpreadElement(node) ? parent : node);
+		return type && !(type.flags & F.Any) ? ts.isSpreadElement(node) ? this.#item(this.checker.getNonNullableType(type)) : type : undefined;
+	}
+	// `const list: Shape[][] = [[new Square()], [new Circle()]]` shows a Shape to every reader.
+	#isTaken(node) {
+		const { parent } = node, isUp = ts.isParenthesizedExpression(parent) || ts.isNonNullExpression(parent) || ts.isConditionalExpression(parent) && parent.condition !== node ||
+			ts.isBinaryExpression(parent) && (parent.operatorToken.kind === K.QuestionQuestionToken || parent.operatorToken.kind === K.BarBarToken || parent.right === node && parent.operatorToken.kind === K.AmpersandAmpersandToken) ||
+			ts.isPropertyAssignment(parent) && parent.initializer === node || ts.isSpreadElement(parent) || ts.isArrayLiteralExpression(parent) || ts.isObjectLiteralExpression(parent);
+		if (isUp) return !ts.isSpreadElement(parent) && this.#isTaken(parent);
+		// A variable shows only the members of its type that fit the value.
+		const shows = type => items(type).every(part => part.flags & (F.Primitive | F.Void) || items(this.#typeAt(node)).some(own => this.checker.isTypeAssignableTo(own, part)));
+		if (ts.isVariableDeclaration(parent) || ts.isParameter(parent) || ts.isPropertyDeclaration(parent)) return parent.initializer === node && !!parent.type && shows(this.checker.getTypeFromTypeNode(parent.type));
+		if (ts.isBinaryExpression(parent)) return parent.right === node && parent.operatorToken.kind === K.EqualsToken && ts.isExpressionStatement(parent.parent) && isAccessOrName(parent.left) &&
+			shows(this.checker.getTypeAtLocation(parent.left));
+		if (ts.isCallExpression(parent) || ts.isNewExpression(parent)) return parent.expression !== node;
+		if (ts.isAsExpression(parent) || ts.isTypeAssertionExpression(parent)) return !ts.isConstTypeReference(parent.type);
+		if (ts.isJsxExpression(parent)) return ts.isJsxAttribute(parent.parent);
+		const owner = ts.isArrowFunction(parent) && parent.body === node ? parent : ts.isReturnStatement(parent) ? ts.findAncestor(parent, isFunction) : undefined;
+		return !!owner && !owner.asteriskToken && (!!owner.type || (ts.isArrowFunction(owner) || ts.isFunctionExpression(owner) && !owner.name) && this.#isTaken(owner));
 	}
 	#list(node) {
 		const type = this.#typeAt(node), values = node.elements.filter(item => !ts.isOmittedExpression(item));
@@ -201,7 +243,7 @@ class Joins {
 	}
 	// A default in a pattern stands beside the value that it replaces.
 	#default(node) {
-		const { checker } = this, owner = this.#typeAt(node.parent), type = this.#typeAt(node.name), key = this.#key(node);
+		const { checker } = this, owner = this.#typeAt(node.parent), type = this.#typeAt(node.name), key = this.narrowing.key(node, node.parent.elements.indexOf(node));
 		if (this.#isPlain(type)) return;
 		const field = key !== undefined && checker.getPropertyOfType(owner, key), source = field ? checker.getTypeOfSymbol(field) : this.#item(owner);
 		this.#join(type, [node.initializer, node], value => value === node ? source : this.#typeAt(value));
@@ -217,7 +259,7 @@ class Joins {
 		ts.forEachChild(node, child => this.#visit(child));
 		this.#function = outer;
 		if (node.type || !own.returns.length && !own.yields.length) return;
-		const result = checker.getSignatureFromDeclaration(node).getReturnType();
+		const signature = checker.getSignatureFromDeclaration(node), result = signature.getReturnType();
 		if (node.asteriskToken) {
 			// Generator<yielded, returned, sent>.
 			const [yielded, returned] = checker.getTypeArguments(result);
@@ -225,67 +267,47 @@ class Joins {
 			this.#join(returned, own.returns);
 		} else if (ts.getCombinedModifierFlags(node) & ts.ModifierFlags.Async) this.#join(checker.getAwaitedType(result), own.returns, value => checker.getAwaitedType(this.#typeAt(value)));
 		else this.#join(result, own.returns);
+		// For x => x instanceof A TypeScript finds the type that the test shows, and filter() makes a list of it.
+		const tested = result.flags & F.Boolean && checker.getTypePredicateOfSignature(signature), parameter = tested?.type && node.parameters[tested.parameterIndex];
+		if (parameter) for (const type of this.narrowing.passing(node, parameter)) this.#compare(type, tested.type);
 	}
 
 	// After `if (i instanceof A) log();` TypeScript joins the A of that branch
-	// with the declared I of the other one.
-	/** The name of a field or element, or undefined. */
-	#key(node) {
-		if (ts.isBindingElement(node)) {
-			if (ts.isArrayBindingPattern(node.parent)) return String(node.parent.elements.indexOf(node));
-			const name = node.propertyName ?? node.name;
-			return ts.isComputedPropertyName(name) ? this.#constant(name.expression) : name.text;
-		}
-		return ts.isPropertyAccessExpression(node) ? node.name.text : this.#constant(node.argumentExpression);
-	}
-	#constant(node) { const { value } = this.#typeAt(node); return value === undefined ? undefined : String(value); }
-	#variable(symbol) { return symbol && '#' + ts.getSymbolId(symbol) + ';'; }
+	// with the declared I of the other one. The flow of the source check tells
+	// what the value can be. It is only asked for a value that some test reads.
 	/** The text that all reads of one variable, field or element share, or undefined. */
-	#place(node) {
-		const { checker } = this;
-		if (ts.isVariableDeclaration(node) || ts.isBindingElement(node)) return ts.isIdentifier(node.name) ? this.#variable(checker.getSymbolAtLocation(node.name)) : undefined;
+	#name(node) {
 		node = unparen(node);
 		// A test of (v = next()) also tells the type of v.
-		if (ts.isSatisfiesExpression(node)) return this.#place(node.expression);
-		if (ts.isBinaryExpression(node)) return ts.isAssignmentOperator(node.operatorToken.kind) ? this.#place(node.left) : node.operatorToken.kind === K.CommaToken ? this.#place(node.right) : undefined;
-		if (node.kind === K.ThisKeyword) return 'this;';
-		if (ts.isIdentifier(node)) return this.#variable(ts.isShorthandPropertyAssignment(node.parent) && node.parent.name === node ? checker.getShorthandAssignmentValueSymbol(node.parent) : checker.getSymbolAtLocation(node));
-		if (!ts.isPropertyAccessExpression(node) && !ts.isElementAccessExpression(node)) return;
-		const owner = this.#place(node.expression), key = this.#key(node) ?? (ts.isIdentifier(node.argumentExpression) ? this.#place(node.argumentExpression) : undefined);
-		return owner && key && owner + key + ';';
+		if (ts.isSatisfiesExpression(node)) return this.#name(node.expression);
+		if (ts.isBinaryExpression(node)) return ts.isAssignmentOperator(node.operatorToken.kind) ? this.#name(node.left) : node.operatorToken.kind === K.CommaToken ? this.#name(node.right) : undefined;
+		return this.#text(this.narrowing.reference(node));
 	}
-	/** The place that a name of a pattern reads, as in `const { v } = this`. */
-	#source(node) {
-		const { parent } = node.parent, key = this.#key(node);
-		const owner = ts.isBindingElement(parent) ? this.#source(parent) : ts.isVariableDeclaration(parent) && parent.initializer ? this.#place(parent.initializer) : undefined;
-		return owner && key && owner + key + ';';
+	#text(reference) { return reference && [reference.root, ...reference.steps].map(step => typeof step === 'string' ? step : '#' + ts.getSymbolId(step)).join(); }
+	#note(node) {
+		const name = this.#name(node);
+		if (name) this.#tests.add(name);
 	}
-	/** The value that a call tests, and the type that it can prove. */
-	#asserted(call) {
-		const signature = this.checker.getResolvedSignature(call), predicate = signature && this.checker.getTypePredicateOfSignature(signature), value = predicate?.type && call.arguments[predicate.parameterIndex];
-		return value ? { value, type: predicate.type } : undefined;
-	}
-	/** Notes a value whose type a test changes. A function such as isA(value) drops all types of this shape where it is false. */
-	#test(node, isShape) {
-		const place = this.#place(node);
-		if (place) this.#tests.set(place, isShape || this.#tests.get(place));
-	}
-	/** Whether a test with this result leaves no value of the type `part` that the type `shown` hides. */
-	#settles(test, result, place, part, shown) {
-		const next = (node, same = result) => this.#settles(node, same, place, part, shown);
-		test = unparen(test);
-		if (ts.isPrefixUnaryExpression(test) && test.operator === K.ExclamationToken) return next(test.operand, !result);
-		if (ts.isBinaryExpression(test) && test.operatorToken.kind === (result ? K.AmpersandAmpersandToken : K.BarBarToken)) return next(test.left) || next(test.right);
-		let tested;
-		if (ts.isBinaryExpression(test) && test.operatorToken.kind === K.InstanceOfKeyword && this.#place(test.left) === place) {
-			const prototype = this.#typeAt(test.right).getProperty('prototype');
-			tested = prototype && this.checker.getTypeOfSymbol(prototype);
-		} else if (ts.isCallExpression(test)) {
-			const asserted = this.#asserted(test);
-			if (asserted && this.#place(asserted.value) === place) tested = asserted.type;
+	/** Notes a comparison. It keeps only the types that TypeScript can compare with the other side, also of the record around a field. */
+	#compared(node, other) {
+		if (this.#isPlain(this.#typeAt(node)) || this.#isPlain(this.#typeAt(other))) return;
+		for (let at of [node, other]) {
+			this.#note(at);
+			at = unparen(at);
+			const declaration = ts.isIdentifier(at) ? this.checker.getSymbolAtLocation(at)?.valueDeclaration : undefined, source = declaration && this.narrowing.earlier(at);
+			for (const access of [at, source]) if (access && isAccess(access)) this.#note(access.expression);
+			// const { kind, item } = event: a test of the kind tells the type of the item.
+			const names = declaration && (ts.isBindingElement(declaration) || ts.isParameter(declaration)) ? declaration.parent.elements ?? declaration.parent.parameters : [];
+			for (const { name } of names) if (name && ts.isIdentifier(name)) this.#note(name);
+			if (declaration && ts.isBindingElement(declaration) && ts.isVariableDeclaration(declaration.parent.parent) && declaration.parent.parent.initializer) this.#note(declaration.parent.parent.initializer);
 		}
-		if (!tested) return false;
-		return result ? !this.#hidden(tested, shown).size : this.#classOf(tested) ? this.#isInstance(part, this.#classOf(tested)) : this.#isList(tested) && this.#isList(part);
+	}
+	#read(node) {
+		const isPattern = ts.isBindingElement(node), read = isPattern ? this.narrowing.patternRead(node) : { reference: this.narrowing.reference(node) };
+		if (this.isOpen || !read || !this.#tests.has(this.#text(read.reference))) return;
+		const shown = this.#typeAt(isPattern ? node.name : node), declared = read.declared ?? this.narrowing.declared(node);
+		if (declared.some(part => !items(shown).includes(part) && !this.#isPlain(part) && this.#hidden(part, shown).size))
+			for (const type of this.narrowing.view(read.node ?? node, isPattern ? read : undefined)) this.#compare(type, shown);
 	}
 	/** The classes that a value of the type `from` does not belong to in a place of the type `to`. */
 	#hidden(from, to) {
@@ -293,49 +315,9 @@ class Joins {
 		this.#compare(from, to, undefined, classes, [new Set()]);
 		return classes;
 	}
-	/** Whether a test on every way to this read settles the type. The binder of TypeScript has connected the ways. */
-	#isSettled(node, place, part, shown) {
-		const flags = ts.FlowFlags, open = [node.flowNode], seen = new Set();
-		while (open.length) {
-			const flow = open.pop();
-			if (!flow) return false;
-			if (seen.has(flow) || flow.flags & flags.Unreachable) continue;
-			seen.add(flow);
-			if (flow.flags & flags.Label) { open.push(...flow.antecedent ?? []); continue; }
-			// A function also reads the variables around it.
-			if (flow.flags & flags.Start) { open.push(ts.isIdentifier(node) ? flow.node?.flowNode : undefined); continue; }
-			if (flow.flags & flags.Assignment) {
-				const written = this.#place(flow.node), { parent } = flow.node, value = ts.isVariableDeclaration(flow.node) ? flow.node.initializer :
-					ts.isBinaryExpression(parent) && parent.operatorToken.kind === K.EqualsToken && parent.left === flow.node ? parent.right : undefined;
-				if (written === place && value && !this.#hidden(this.#typeAt(value), shown).size) continue;
-				if (!written || place.includes(written)) return false;
-			}
-			if (flow.flags & flags.Condition && this.#settles(flow.node, !!(flow.flags & flags.TrueCondition), place, part, shown) ||
-				flow.flags & flags.Call && this.#settles(flow.node, true, place, part, shown)) continue;
-			open.push(flow.antecedent);
-		}
-		return true;
-	}
-	#read(node) {
-		const isPattern = ts.isBindingElement(node), place = isPattern ? this.#source(node) : this.#place(node), { checker } = this;
-		if (this.isOpen || !this.#tests.has(place)) return;
-		const owner = isPattern ? this.#typeAt(node.parent) : ts.isIdentifier(node) ? undefined : checker.getNonNullableType(this.#typeAt(node.expression));
-		const key = owner && this.#key(node), symbol = !owner ? ts.isShorthandPropertyAssignment(node.parent) ? checker.getShorthandAssignmentValueSymbol(node.parent) : checker.getSymbolAtLocation(node) :
-			key !== undefined && checker.getPropertyOfType(owner, key);
-		const shown = this.#typeAt(isPattern ? node.name : node), declared = symbol ? checker.getTypeOfSymbol(symbol) : owner && this.#item(owner);
-		if (!declared) { this.isOpen = true; return; }
-		for (const part of items(declared)) {
-			if (items(shown).includes(part) || !(part.flags & F.StructuredOrInstantiable)) continue;
-			// Another type has left through a test of its fields. An interface
-			// leaves with the class that it extends, although its values stay.
-			const isDropped = this.#tests.get(place) || !this.#classOf(part) && this.#extendsClass(part) || items(shown).some(type => checker.isTypeAssignableTo(part, type));
-			const hidden = isDropped ? this.#hidden(part, shown) : new Set();
-			if (hidden.size && !this.#isSettled(node, place, part, shown)) for (const own of hidden) this.classes.add(own);
-		}
-	}
 
 	#visit(node) {
-		if (this.isOpen || !(node = compiledNode(this.compiler, node)) || ts.isTypeNode(node)) return;
+		if (this.isOpen || !(node = this.compiled(node)) || ts.isTypeNode(node)) return;
 		if (ts.isFunctionLike(node)) return this.#body(node);
 		if (ts.isReturnStatement(node)) { if (node.expression) this.#function?.returns.push(node.expression); }
 		else if (ts.isYieldExpression(node)) { if (node.expression) this.#function?.yields.push(node.expression); }
@@ -343,20 +325,24 @@ class Joins {
 		else if (ts.isBinaryExpression(node)) {
 			const { kind } = node.operatorToken;
 			if (choices.has(kind)) this.#join(this.#typeAt(node), [node.left, node.right]);
-			else if (kind === K.InstanceOfKeyword) this.#test(node.left);
-			else if (kind === K.InKeyword) this.#test(node.right);
-		} else if (ts.isArrayLiteralExpression(node)) this.#list(node);
+			else if (equality.has(kind)) this.#compared(node.left, node.right);
+			else if (kind === K.InstanceOfKeyword) this.#note(node.left);
+			else if (kind === K.InKeyword) this.#note(node.right);
+		} else if (ts.isCaseClause(node)) this.#compared(node.parent.parent.expression, node.expression);
+		else if (ts.isArrayLiteralExpression(node)) this.#list(node);
 		else if (ts.isObjectLiteralExpression(node)) this.#spread(node);
 		else if (ts.isBindingElement(node) && node.initializer) this.#default(node);
 		else if (ts.isCallExpression(node)) {
 			this.#call(node);
-			const asserted = this.#asserted(node);
-			if (asserted) this.#test(asserted.value, !!this.#classOf(asserted.type));
+			const signature = this.checker.getResolvedSignature(node), predicate = signature && this.checker.getTypePredicateOfSignature(signature);
+			const tested = predicate?.type && (predicate.parameterIndex === undefined ? isAccess(node.expression) && node.expression.expression : node.arguments[predicate.parameterIndex]);
+			if (tested) this.#note(tested);
 		}
-		if (node.flowNode && (ts.isIdentifier(node) || ts.isPropertyAccessExpression(node) || ts.isElementAccessExpression(node) || ts.isBindingElement(node) && ts.isIdentifier(node.name) && !node.dotDotDotToken)) this.#reads.push(node);
+		if (node.flowNode && (ts.isIdentifier(node) || isAccess(node) || ts.isBindingElement(node) && ts.isIdentifier(node.name) && !node.dotDotDotToken)) this.#reads.push(node);
 		ts.forEachChild(node, child => this.#visit(child));
 	}
 }
+const isAccessOrName = node => isAccess(node) || ts.isIdentifier(node);
 /** The new object that an expression is, or undefined. */
 function newObject(node) {
 	const value = node && unparen(node);
