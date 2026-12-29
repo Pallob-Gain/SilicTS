@@ -9,26 +9,11 @@ const isImported = node => ts.isImportSpecifier(node) || ts.isImportClause(node)
 /** The most arguments of a call, together with its receiver and the captured variables. */
 export const CALL_SLOTS = 32;
 
-/**
- * The captured variables of a function. `collect` also returns the ones that
- * the function needs only to call a method directly, by the pair of the calling
- * function and the method. If all of them need more than `room` slots, some
- * calls go through the object of the method again. A pair of another function
- * can be compiled already, so the program then compiles again.
- */
-export function fitCaptures(compiler, node, room, collect) {
-	let isOther = false;
-	for (;;) {
-		const pairs = new Map(), captures = collect(pairs);
-		if (captures.size > room && pairs.size) {
-			const [key, { caller }] = [...pairs].reduce((widest, pair) => pair[1].symbols.size > widest[1].symbols.size ? pair : widest);
-			compiler.closedCalls.add(key);
-			isOther ||= caller !== node;
-		} else if (isOther) throw compileAgain(compiler, 'A direct call of a method has no room for its variables');
-		else return captures;
-	}
-}
-
+/** Names the direct calls of a function in the code of another one. */
+export const callKey = (site, callee) => {
+	const caller = ts.findAncestor(site.parent, node => ts.isFunctionLike(node) || ts.isClassLike(node));
+	return (caller ? helperKey(caller) : '') + '>' + helperKey(callee);
+};
 /** Names a function whose object can exist, so that no caller passes the class of an argument. */
 export const selectorKey = declaration => '?' + helperKey(declaration);
 /** The error that makes compileSourceArtifact start again with a longer list of closed calls. */
@@ -45,12 +30,13 @@ export function isSingle(declaration) {
 }
 
 // An arrow function in a constant uses the this of the code around it.
-function usesOuterThis(node) {
+export function usesOuterThis(node) {
 	if (node.kind === ts.SyntaxKind.ThisKeyword || node.kind === ts.SyntaxKind.SuperKeyword) return true;
 	return !!ts.forEachChild(node, child => (!ts.isFunctionLike(child) || ts.isArrowFunction(child)) && !ts.isClassLike(child) && usesOuterThis(child));
 }
 
-const hasMarkup = node => ts.isJsxElement(node) || ts.isJsxSelfClosingElement(node) || ts.isJsxFragment(node) || !!ts.forEachChild(node, hasMarkup);
+/** Whether this code draws widgets. Such a function is a component, which the compiler expands. */
+export const hasMarkup = node => ts.isJsxElement(node) || ts.isJsxSelfClosingElement(node) || ts.isJsxFragment(node) || !!ts.forEachChild(node, hasMarkup);
 
 /**
  * Finds the calls of known functions. Such a call passes the captured variables
@@ -67,6 +53,8 @@ export class DirectCalls {
 	shared = new Map();
 	/** The calls that can pass the captured variables. */
 	calls = new Set();
+	/** The calls that pass the variables of the function in a constant. */
+	callers = new Map();
 
 	constructor(compiler) {
 		this.compiler = compiler;
@@ -100,13 +88,13 @@ export class DirectCalls {
 			if (!candidate || candidate.declaration.name === id || isImported(parent) || ts.isTypeQueryNode(parent)) continue;
 			if (this.#isTable(parent)) continue;
 			const callee = member ?? id, call = callee.parent;
-			if ((!member || declared || this.#isModule(member.expression)) && ts.isCallExpression(call) && call.expression === callee &&
-				this.#fits(call, candidate.fn) && this.#isReady(id, candidate)) candidate.calls.push(call);
+			if ((!member || declared || this.isModule(member.expression)) && ts.isCallExpression(call) && call.expression === callee &&
+				this.#fits(call, candidate.fn) && this.#isReady(id, candidate) && !compiler.closedCalls?.has(callKey(call, candidate.fn))) candidate.calls.push(call);
 			else candidate.isShared = true;
 		}
 		for (const [symbol, { fn, declaration, calls, isShared }] of candidates) {
 			if (!calls.length) continue;
-			if (fn !== declaration) (isShared ? this.shared : this.arrows).set(symbol, fn);
+			if (fn !== declaration) { (isShared ? this.shared : this.arrows).set(symbol, fn); this.callers.set(fn, calls); }
 			else if (!isShared) this.functions.add(fn);
 			for (const call of calls) this.calls.add(call);
 		}
@@ -123,7 +111,7 @@ export class DirectCalls {
 	arrow(node) {
 		if (!this.arrows.size && !this.shared.size) return;
 		if (ts.isPropertyAccessExpression(node)) {
-			if (node.questionDotToken || !this.#isModule(node.expression)) return;
+			if (node.questionDotToken || !this.isModule(node.expression)) return;
 			node = node.name;
 		}
 		if (!ts.isIdentifier(node)) return;
@@ -138,6 +126,7 @@ export class DirectCalls {
 	keep(declaration) {
 		const symbol = this.compiler.resolveSymbol(declaration.name);
 		this.arrows.delete(symbol); this.shared.delete(symbol);
+		this.callers.delete(declaration.initializer);
 	}
 
 	#isPlain(fn) { return !fn.asteriskToken && !fn.parameters.some(p => ts.isIdentifier(p.name) && p.name.text === 'this'); }
@@ -159,7 +148,8 @@ export class DirectCalls {
 			this.#isPlain(fn) && !usesOuterThis(fn) && !this.compiler.numericAdapters?.nodes.has(fn) && !this.#isDrawn(node);
 	}
 
-	#isModule(node) {
+	/** Whether this name stands for a whole module, as in import * as lib. */
+	isModule(node) {
 		return ts.isIdentifier(node) && !!this.compiler.resolveSymbol(node)?.declarations?.some(ts.isSourceFile);
 	}
 
@@ -224,6 +214,6 @@ export class DirectCalls {
 			ts.forEachChild(node, visit);
 		};
 		for (const file of graph.files) for (const statement of file.statements) visit(statement);
-		for (const symbol of early) { this.arrows.delete(symbol); this.shared.delete(symbol); }
+		for (const symbol of early) this.keep(symbol.valueDeclaration);
 	}
 }

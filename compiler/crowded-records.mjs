@@ -10,6 +10,11 @@ export const functionKey = (compiler, fn) => {
 	return declaration ? helperKey(declaration) : compiler.constants[fn.name];
 };
 export const cleanupKey = (compiler, fn) => 'cleanups ' + functionKey(compiler, fn);
+/**
+ * The choice that the classes and functions which this function creates or
+ * calls no longer take variables that they only pass on in a direct call.
+ */
+export const passKey = (compiler, fn) => 'passes ' + functionKey(compiler, fn);
 /** The choice to expand only the calls whose registers fit without sharing. */
 export const expansionKey = (compiler, fn) => 'expansions ' + functionKey(compiler, fn);
 /** The choice to load only those fields before a loop whose registers fit without sharing. */

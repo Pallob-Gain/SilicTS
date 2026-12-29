@@ -14,7 +14,7 @@ import { machineRecordSites } from './typed-heap.mjs';
 import { machineFieldKind, reserveLayout } from './records.mjs';
 import { refusedRecord } from './crowded-records.mjs';
 import { helperKey } from './module-owners.mjs';
-import { CALL_SLOTS, fitCaptures, isSingle } from './direct-calls.mjs';
+import { CALL_SLOTS, isSingle } from './direct-calls.mjs';
 import { classCalls } from './class-calls.mjs';
 import { ClassFamilies } from './class-families.mjs';
 import { objectCalls } from './object-calls.mjs';
@@ -87,19 +87,22 @@ export class ClassLanguage {
 						child = compiledNode(this.compiler, child);
 						if (!child) return;
 						if (ts.isExpressionWithTypeArguments(child)) return capture(child.expression);
-						if (ts.isTypeNode(child) || ts.isInterfaceDeclaration(child) || ts.isTypeAliasDeclaration(child)) return;
+						if (ts.isTypeNode(child) || ts.isInterfaceDeclaration(child) || ts.isTypeAliasDeclaration(child) ||
+							ts.isHeritageClause(child) && child.token === ts.SyntaxKind.ImplementsKeyword) return;
 						if (ts.isIdentifier(child)) {
 							const symbol = this.compiler.resolveSymbol(child), declaration = symbol?.valueDeclaration;
 							// A field initializer runs in the constructor. The class that
 							// it names can follow this one in the source.
-							if (declaration && !inside(declaration, node) && (ts.isVariableDeclaration(declaration) || ts.isParameter(declaration) ||
+							if (declaration && !inside(declaration, node) && (ts.isVariableDeclaration(declaration) || ts.isParameter(declaration) || ts.isBindingElement(declaration) ||
 								ts.isClassDeclaration(declaration) && declaration.pos > node.pos && declaration.getSourceFile() === source &&
 								!ts.findAncestor(child, parent => ts.isFunctionLike(parent) || ts.isClassLike(parent))?.body))
 								this.compiler.asyncLanguage.captured.add(symbol);
 						}
 						ts.forEachChild(child, capture);
 					};
-					for (const member of node.members) capture(member);
+					// The definition is a function too. It reads the base class, the
+					// decorators and the computed names.
+					ts.forEachChild(node, capture);
 				}
 				ts.forEachChild(node, visit);
 			};
@@ -238,24 +241,12 @@ export class ClassLanguage {
 			return !!direct && isPassed(keyword)(direct.target);
 		}));
 	}
-	/**
-	 * Visits the methods and accessors that this access runs directly. Its
-	 * function passes the variables that they capture, so it has to capture
-	 * them as well. `entered` lists the methods around the visited code.
-	 */
-	enterMethods(node, pairs, entered, enter) {
-		const slot = this.directSlot(node), wrapper = this.compiler.receiverWrappers?.get(node);
-		if (!slot && !wrapper) return;
-		const caller = ts.findAncestor(node, ts.isFunctionLike), { closedCalls, closedHelpers } = this.compiler;
-		for (const method of [slot?.method, slot?.arrow, slot?.get, slot?.set, wrapper]) {
-			if (!method?.body || method.asteriskToken || closedHelpers?.has(helperKey(method))) continue;
-			const key = (caller ? helperKey(caller) : '') + '>' + helperKey(method);
-			if (closedCalls.has(key)) continue;
-			if (!pairs.has(key)) pairs.set(key, { caller, symbols: new Set() });
-			entered.push(pairs.get(key));
-			enter(method);
-			entered.pop();
-		}
+	/** Whether a call can run this member without its object. */
+	isCallable(member) {
+		if (member.asteriskToken) return false;
+		if (ts.isArrowFunction(member) || ts.isFunctionExpression(member)) return !this.compiler.numericAdapters?.nodes.has(member);
+		const owner = member.parent, isOnly = ts.isClassLike(owner) ? this.record(owner).plain : ts.isObjectLiteralExpression(owner) && isSingle(owner);
+		return isOnly && !member.parameters.some(parameter => parameter.name.text === 'this');
 	}
 	/**
 	 * The captured variables of a direct target as the leading arguments of
@@ -264,10 +255,7 @@ export class ClassLanguage {
 	capturePrefix(fn, target, member, node) {
 		const prefix = [];
 		for (const symbol of target.captureSymbols) {
-			let key = this.captureKey(symbol, node, member);
-			const outer = this.outerNames?.get(key);
-			if (outer && !inside(node, outer.valueDeclaration)) key = outer;
-			const local = fn.localSymbol(key);
+			const local = fn.localSymbol(this.compiler.captures.rename(symbol, member, node));
 			if (!local?.cell) return;
 			prefix.push(local.register);
 		}
@@ -278,8 +266,12 @@ export class ClassLanguage {
 	// its value before the outer one, while the static members still start.
 	isSettled(node, symbols) {
 		if (!symbols.every(symbol => isSingle((this.outerNames?.get(symbol) ?? symbol)?.valueDeclaration))) return false;
-		return !node || !symbols.some(symbol => symbol?.valueDeclaration === node) || !node.members.some(member =>
-			ts.isClassStaticBlockDeclaration(member) || isStatic(member) && ts.isPropertyDeclaration(member) && member.initializer && !isConstant(member.initializer));
+		return !node || !symbols.some(symbol => symbol?.valueDeclaration === node) || this.isReady(node);
+	}
+	/** Whether nothing can call the members of this class while it starts. */
+	isReady(node) {
+		return !node.members.some(member => ts.isClassStaticBlockDeclaration(member) ||
+			isStatic(member) && ts.isPropertyDeclaration(member) && member.initializer && !isConstant(member.initializer));
 	}
 	/** Reads one hidden slot of a plain class. */
 	hidden(fn, record, name, node, environment = this.environment(fn, record, node)) {
@@ -384,106 +376,61 @@ export class ClassLanguage {
 			return ts.isInterfaceDeclaration(node) && /^Class.*Decorator/.test(node.name.text);
 		}) ?? false;
 	}
-	cell(fn, local, node) {
-		if (!local.cell) {
-			const register = fn.register(node); fn.emit(OP.CELL, register, local.register);
-			local.register = register; local.cell = true;
-		}
-		return local.register;
-	}
 	// TypeScript uses one symbol for a declaration's outer binding and
 	// the name available inside its class body. A helper defined outside
 	// the class must still read the outer cell during static initialization.
-	captureKey(symbol, scope, reference) {
-		const target = symbol?.valueDeclaration;
-		if (target && ts.isClassDeclaration(target) && inside(scope, target) && !inside(reference, target)) {
-			const record = this.records.get(target);
-			if (record && !record.outerName) (this.outerNames ??= new Map()).set(record.outerName = Symbol('outer class name'), symbol);
-			if (record) return record.outerName;
+	outerName(node) {
+		const record = this.record(node);
+		if (!record.outerName) (this.outerNames ??= new Map()).set(record.outerName = Symbol('outer class name'), this.compiler.resolveSymbol(node.name));
+		return record.outerName;
+	}
+	// The constructor closure is made before its class value. Its own cell of
+	// the class name gets the value before the static fields run.
+	captures(fn, node, record, instance = false) {
+		const { compiler } = this, symbol = instance && node.name && compiler.resolveSymbol(node.name);
+		if (symbol && !fn.localSymbol(symbol)) {
+			const register = fn.register(node);
+			fn.emit(OP.CELL, register, 65535);
+			fn.scopes.at(-1).set(symbol, { register, cell: true, mutable: false });
 		}
-		return symbol;
-	}
-	captures(fn, node, record, room, instance = false) {
-		const captures = fitCaptures(this.compiler, node, room, pairs => this.outerVariables(fn, node, record, instance, pairs));
-		for (const local of captures.values()) this.cell(fn, local, node);
-		return captures;
-	}
-	outerVariables(fn, node, record, instance, pairs) {
-		const result = new Map(), entered = [];
-		const visitedFunctions=new Set([node]);
-		const add = (key, local) => { result.set(key, local); for (const { symbols } of entered) symbols.add(key); };
-		const enter = called => {
-			if (visitedFunctions.has(called)) return;
-			visitedFunctions.add(called);
-			for (const parameter of called.parameters) if (parameter.initializer) visit(parameter.initializer);
-			visit(called.body);
-		};
+		const captures = new Map();
 		if (record) {
 			const local = fn.localSymbol(record.token);
 			if (!local) fn.fail(node, 'Class environment is unavailable in this scope');
-			result.set(record.token, local);
+			captures.set(record.token, local);
 		}
-		const visit = child => {
-			child = compiledNode(this.compiler, child);
-			if (!child) return;
-			this.compiler.numericAdapters?.capture(fn, child, result);
-			innerConstructions(this.compiler, child).forEach(visit);
-			if (this.compiler.classGuards?.has(child)) { visit(child.left); return; }
-			if (ts.isExpressionWithTypeArguments(child)) return visit(child.expression);
-			if (ts.isTypeNode(child) || ts.isInterfaceDeclaration(child) || ts.isTypeAliasDeclaration(child)) return;
-			if (ts.isPrivateIdentifier(child)) {
-				const info = this.privateInfo(child), local = info && fn.localSymbol(info.record.token);
-				if (local) result.set(info.record.token, local);
+		const from = instance ? node : node.parent;
+		for (const [key, local] of compiler.captures.of(node, fn, from, instance)) {
+			// A register of the startup function has no meaning in another frame.
+			if (fn.localSymbol(compiler.captures.rename(key, node, from)) !== local) {
+				compiler.captures.release(node, key, undefined, instance);
+				fn.fail(node, 'A class or object member must reference a lexical variable in the enclosing scope');
 			}
-			if (ts.isIdentifier(child)||ts.isPropertyAccessExpression(child)) {
-				const valueSymbol=this.compiler.asyncLanguage.valueSymbol(child),symbol = valueSymbol??this.compiler.resolveSymbol(child);
-				const declaration = valueSymbol?this.compiler.graph.functionDeclaration(child):symbol?.valueDeclaration;
-				const key = this.captureKey(symbol, node, child);
-				if (instance && declaration === node && key === symbol) {
-					// The constructor closure is made before its class value.
-					// Install the inner cell now and fill it before static fields run.
-					if (!fn.localSymbol(symbol)) {
-						const register = fn.register(node);
-						fn.emit(OP.CELL, register, 65535);
-						fn.scopes.at(-1).set(symbol, { register, cell: true, mutable: false });
-					}
-					add(symbol, fn.localSymbol(symbol));
-				} else if (declaration && (key !== symbol || !inside(declaration, node))) {
-					const local = fn.localSymbol(key) ?? fn.localSymbol(symbol) ?? this.compiler.asyncLanguage.startup?.localSymbol(symbol);
-					if (local && (!ts.isFunctionDeclaration(declaration) || valueSymbol)) add(key, local);
-				}
-				// Direct imported helpers can themselves capture module variables or
-				// classes. A method needs those cells when it creates the helper's
-				// closure, just as an ordinary nested function does.
-				const called = this.compiler.asyncLanguage.directCalls.called(child, symbol) ?? (declaration && ts.isFunctionDeclaration(declaration) && this.compiler.graph.functions.has(declaration) ? declaration : undefined);
-				if (called) enter(called);
-			}
-			this.enterMethods(child, pairs, entered, enter);
-			ts.forEachChild(child, visit);
-		};
-		if (instance) {
-			// Methods and static initializers have independent environments.
-			for (const member of node.members) {
-				if (ts.isConstructorDeclaration(member)) visit(member);
-				else if (ts.isPropertyDeclaration(member) && !isStatic(member) && !omitted(member) &&
-					member.initializer && !this.compiler.unusedClassMembers?.has(member)) visit(member.initializer);
-			}
-		} else visit(node);
-		return result;
+			captures.set(key, local);
+		}
+		for (const [key, local] of captures) {
+			if (local.cell) continue;
+			if (local.mutable) fn.fail(node, 'A class or object member must reference a lexical variable in the enclosing scope');
+			// This closure has a copy. Another path through the function does not
+			// run this code, so the register of the constant stays as it is.
+			const register = fn.register(node);
+			fn.emit(OP.CELL, register, local.register);
+			captures.set(key, { ...local, register, cell: true });
+		}
+		return captures;
 	}
 	callable(owner, node, record, parameters, receivesThis, compile, label = 'member', prepareDefinition = false) {
 		// A plain class's members capture its hidden values only when they use
 		// a private name or super; decorated classes always capture their environment.
 		let environment = !!record && this.needsEnvironment(record, node);
 		const compiler = this.compiler;
-		const room = CALL_SLOTS - Number(receivesThis) - parameters.filter(parameter => parameter.name?.text !== 'this').length;
 		let captured;
 		if (environment && record.plain) {
 			// A super call that passes the variables of its method needs no table.
-			captured = this.captures(owner, node, undefined, room);
+			captured = this.captures(owner, node);
 			environment = this.needsEnvironment(record, node, captured);
 		}
-		if (environment || !captured) captured = this.captures(owner, node, environment ? record : undefined, room);
+		if (environment || !captured) captured = this.captures(owner, node, environment ? record : undefined);
 		const fn = compiler.makeFunction(`${record?.name ?? 'Object'}_${label}_${compiler.functions.length}`);
 		if (receivesThis && record?.plain && ts.isMethodDeclaration(node) &&
 			!environment && !node.asteriskToken && !node.modifiers?.some(m => m.kind === ts.SyntaxKind.AsyncKeyword) &&
@@ -503,13 +450,14 @@ export class ClassLanguage {
 		if (fn.generator) { if (fn.async) owner.fail(node, 'Async generators are not supported yet'); }
 		const ordinary = parameters.filter(parameter => parameter.name?.text !== 'this');
 		const arity = captured.size + Number(receivesThis) + ordinary.length;
-		if (arity > 32) owner.fail(node, 'Class callable exceeds 32 parameters and captures');
+		if (arity > CALL_SLOTS) {
+			compiler.captures.release(node);
+			owner.fail(node, 'Class callable exceeds 32 parameters and captures');
+		}
 		compiler.callables.push({ fn: fn.id, arity });
 		if (ordinary.at(-1)?.dotDotDotToken) fn.restIndex = arity - 1;
-		if (this.directTargets && (record ? record.plain : ts.isObjectLiteralExpression(node.parent) && isSingle(node.parent)) &&
-			(ts.isMethodDeclaration(node) || ts.isGetAccessorDeclaration(node) || ts.isSetAccessorDeclaration(node)) &&
-			!environment && !fn.generator && !compiler.closedHelpers?.has(helperKey(node)) && this.isSettled(record?.node, fn.captureSymbols) &&
-			ordinary.length === parameters.length) this.directTargets.set(node, fn);
+		if (this.directTargets && (ts.isMethodDeclaration(node) || ts.isAccessor(node)) && this.isCallable(node) && !environment && !compiler.closedHelpers?.has(helperKey(node)) &&
+			this.isSettled(record?.node, fn.captureSymbols)) this.directTargets.set(node, fn);
 		const lower = child => {
 			for (const [symbol, local] of captured) child.scopes[0].set(symbol, { register: child.register(node), cell: true, mutable: local.mutable });
 			if (receivesThis) child.thisRegister = child.register(node);
@@ -957,7 +905,12 @@ export class ClassLanguage {
 			return owner.loadConstant(null, record.node);
 		const node = record.constructor ?? record.node, environment = !record.plain || record.table;
 		// Two explicit internal parameters: allocated receiver and original argument array.
-		const captured = this.captures(owner, record.node, environment ? record : undefined, CALL_SLOTS - 2, true), fn = this.compiler.makeFunction(`${record.name}_constructor`);
+		const captured = this.captures(owner, record.node, environment ? record : undefined, true);
+		if (captured.size + 2 > CALL_SLOTS) {
+			this.compiler.captures.release(record.node, undefined, undefined, true);
+			owner.fail(node, 'Class callable exceeds 32 parameters and captures');
+		}
+		const fn = this.compiler.makeFunction(`${record.name}_constructor`);
 		fn.captureCount = captured.size;
 		const copies = !captured.size && this.initialFieldCopies(record);
 		if (copies && copies.length <= 4 && copies.length === record.constructor.parameters.length &&
@@ -1524,7 +1477,7 @@ export class ClassLanguage {
 	}
 	/** The function in a field of an object that exists once. */
 	arrowTarget(fn, arrow, node) {
-		if (arrow.asteriskToken || this.compiler.closedHelpers?.has(helperKey(arrow)) || this.compiler.numericAdapters?.nodes.has(arrow)) return;
+		if (arrow.asteriskToken || this.compiler.closedHelpers?.has(helperKey(arrow)) || this.compiler.numericAdapters?.nodes.has(arrow) || !this.compiler.captures.isNamed(arrow, fn, node)) return;
 		const target = this.compiler.asyncLanguage.function(fn, arrow, node);
 		if (target.captureThis || target.generator || target.moduleInputs || target.recordSignature || target.privateCallback || target.parameterDispatch?.length) return;
 		if (target.captureSymbols.every(isSingleSymbol)) return target;

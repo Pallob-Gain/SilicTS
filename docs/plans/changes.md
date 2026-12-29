@@ -1775,6 +1775,56 @@ planner counts the new helpers.
 
 **Limits.** A function with a written `this` parameter keeps the slow read of its field.
 No firmware image was built with this change.
+## Captured variables of direct calls (2026-12-28)
+
+A direct call of a function, method or accessor passes the captured variables of its
+callee as leading arguments. The caller therefore captures them too. Several walks through
+the source found these variables, and they did not agree. Programs were refused, stopped or,
+in one case, printed a wrong number.
+
+- `compiler/captured-variables.mjs` now finds the variables of all functions, classes and
+  constructors together, before any code is emitted. The caller, the callee and the function
+  that creates the closure ask the same table.
+- A method that calls the function around it again no longer takes the variables of that
+  function. In `const f = (n: i32): i32 => { let c = 0; do { c++; const o = { go() { return f(n - 1); } }; ... } }`
+  the writes after the first round got lost.
+- Functions, members and classes that nothing uses have no captured variables.
+- A constant that is passed as a plain value (`copiedScalarCaptures`, `moduleOwner`) gets a
+  cell if a method or class reads it through a direct call.
+- Inside of a class its name is another variable than outside. Calls in both directions now
+  use the right one.
+- A call that cannot name a variable of its callee, such as one of a class in a block, uses
+  the object of the function.
+- The defaults of parameters and patterns belong to the function, also for `this`, for click
+  handlers and for the entry function of a thread.
+- The base class and the decorators of a class in a branch stopped the program with
+  "uninitialized register" when the branch did not run. Every version had this fault.
+- One pass finds all calls that have no room for their variables. Before, each of them
+  started the compiler again. A chain of 8 classes with 20 counters each compiled seven more
+  times. It now compiles once, like the programs of 16 functions that each call two methods.
+  Compared with the compiler before direct calls, eight such programs take 0.8 to 1.2
+  times the CPU time.
+- Startup of a program with many classes keeps the variables that its classes only pass on.
+  If they do not fit, these classes call each other through the object. In a chain of classes
+  with four counters each, 56 compile and 62 need too many registers, as before direct calls.
+- `lib.read(n)` after `import * as lib` can use the object of the function. This form also calls
+  a `let` with a function, the result of another call and a function with a spread argument.
+  All these calls were refused.
+- `this.n` of a parameter property (`constructor(private n: i32)`) is a field and no captured
+  variable. Methods that read one are called directly.
+- The code of a component, and of a callback that an array method runs in place, has no slots
+  of its own. A page with many buttons keeps the direct calls of its handlers.
+- The startup of a large program gives up direct calls only if that saves enough registers. The
+  cells of the function objects count too. In a row of 13 classes with 10 variables each, 6 of 12
+  calls now use the object of their method instead of all 12.
+- The entry of a thread cannot use a mutable variable of a module as `lib.count` or through
+  `lib.add(1)`. The imported names `count` and `add` were refused before.
+
+`tests/captured-calls.test.mjs` compares 87 programs in the interpreter and native code. The
+expected values come from Node. In about 1,100 random programs with classes, objects, blocks,
+modules, defaults and calls back into the function around them, the interpreter printed the
+same as Node, except where an `i32` wraps. The compiler refuses about 50 of them as before,
+and about 20 reach the limit of 32 calls.
 
 ## Timing coverage and compiler follow-up (2026-12-21 UTC)
 
