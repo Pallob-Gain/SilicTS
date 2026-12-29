@@ -58,7 +58,7 @@ export function* inputOrder(fn, inputs) {
 		} finally { fn.scopes.pop(); }
 		return;
 	}
-	const fresh = i => inputs[i] && !literal(inputs[i]) && ts.isPropertyDeclaration(inputs[i].parent) && inputs[i].parent.initializer === inputs[i];
+	const fresh = i => inputs[i] && !literal(inputs[i]) && !isConstantRead(fn.compiler, inputs[i]) && ts.isPropertyDeclaration(inputs[i].parent) && inputs[i].parent.initializer === inputs[i];
 	const order = [...inputs.keys()];
 	yield* order.filter(i => !fresh(i));
 	yield* order.filter(fresh);
