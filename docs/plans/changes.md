@@ -1976,6 +1976,11 @@ then found these points:
 - `x.length` gets the number conversion of a list only if the type of `x` has no other
   member. A match result behind a record type keeps the conversion.
 
+**Checks.** The full run of 2026-12-29 at `7bcf0aa69` passed 586 of 589 parts at first. A
+thread test and the unpacking test of the USB DFU source failed on the loaded PC and passed
+alone. `numeric-editor` passes in the main checkout, the only place where it works. All
+tests of `cargo test --workspace --release` passed.
+
 ### Captured variables of direct calls (2026-12-28)
 
 A direct call of a function, method or accessor passes the captured variables of its
