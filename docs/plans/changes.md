@@ -1594,8 +1594,15 @@ general form.
 - The rule did not know that the result of `match` or `exec` is an array, so
   `Object.assign(m, { length: 20000 })` made it longer without elements. Now `isList` in
   `compiler/length-keys.mjs` finds each type that extends an array.
-- The compiler no longer fails with an internal error for a test of a value that can be a
-  number or a record of a class.
+- A read such as `list[key]` with a key of the type `0 | 'length'` has one number type now:
+  the usual type of an element and an `i32`. TypeScript shows `u8 | i32` for a `u8[]` and
+  `string | i32` for a `string[]`. The compiler read the element with its own type and the
+  length as an `i32`, so `list[key] === 3` on a `u8[]` and a result of the type
+  `string | f64` on a `string[]` stopped the program. For a `(u8 | null)[]` the comparison
+  could give a wrong result. `const { [key]: v } = list` follows the same rule.
+- `if (list[key] !== null)` now ends at a store that can change the list, also with such a
+  key. The compiler no longer fails with an internal error for a test of a value that can be
+  a number or a record of a class.
 
 ## Timing coverage and compiler follow-up (2026-12-21 UTC)
 

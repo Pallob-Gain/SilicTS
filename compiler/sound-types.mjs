@@ -7,6 +7,7 @@ import { isProjected, namesHidden } from './numeric-constructors.mjs';
 import { NewValues } from './new-values.mjs';
 import { InferredUnions } from './inferred-unions.mjs';
 import { fixedMember, mayWriteMethod } from './sound-methods.mjs';
+import { readsLength } from './length-keys.mjs';
 import { isChainReceiver } from './optional-types.mjs';
 import { isScriptRead } from './script-numbers.mjs';
 import { resolve } from 'node:path';
@@ -439,6 +440,10 @@ export class SoundTypes {
 		if (name === 'f64') return { kind: 'number' };
 		const enumeration = part.enumeration ?? (this.machine?.enumWidth?.(part.type) === name ? this.checker.getBaseTypeOfLiteralType(part.type) : undefined);
 		return { kind: 'native', name, ...enumeration && { enumeration } };
+	}
+	// The element or the length that list[key] reads. TypeScript shows u8 | i32 for a number that has one type.
+	withNumber(value, name) {
+		return this.union([...(value.kind === 'union' ? value.items : [value]).filter(part => part.kind !== 'number' && part.kind !== 'native'), this.stored({}, name)]);
 	}
 	// open lists the types around this one. type Tree = Map<string, Tree> names itself.
 	infer(pattern, actual, bindings, open = new Set()) {
@@ -946,7 +951,11 @@ export class SoundTypes {
 			result = property && this.containsNative(property) ? this.narrowEffective(property, checked) : checked;
 		} else if (ts.isElementAccessExpression(node)) {
 			const object = this.expression(node.expression, bindings, seen);
-			if (['array', 'tuple'].includes(object.kind)) {
+			// A store through 0 | 'length' takes the type of the elements.
+			if (['array', 'tuple'].includes(object.kind) && !ts.isAssignmentTarget(node) && readsLength(this.checker, this.checker.getTypeAtLocation(node.expression), this.checker.getTypeAtLocation(node.argumentExpression))) {
+				const width = this.machine?.lengthReads?.get(node);
+				if (width) result = this.narrowEffective(this.withNumber(this.made(this.element(object)), width), checked);
+			} else if (['array', 'tuple'].includes(object.kind)) {
 				const element = this.made(this.element(object, ts.isNumericLiteral(node.argumentExpression) ? Number(node.argumentExpression.text) : undefined));
 				// A test of a[0] narrows it like a field.
 				result = element?.kind === 'union' && this.containsNative(element) ? this.narrowEffective(element, checked) : element;
@@ -1198,7 +1207,9 @@ export class SoundTypes {
 		}
 		let value = ts.isArrayBindingPattern(pattern) ? this.element(source, pattern.elements.indexOf(binding)) : this.property(source, (binding.propertyName ?? binding.name).text, binding)?.value;
 		if (binding.initializer && value) value = this.union([...(value.kind === 'union' ? value.items : [value]).filter(item => item.kind !== 'undefined'), this.expression(binding.initializer, bindings, seen)]);
-		return value && this.containsNative(value) ? value : this.type(this.checker.getTypeAtLocation(binding.name), bindings);
+		if (value && this.containsNative(value)) return value;
+		const shown = this.type(this.checker.getTypeAtLocation(binding.name), bindings), width = this.machine?.lengthReads?.get(binding);
+		return width ? this.withNumber(shown, width) : shown;
 	}
 	iterableElement(value) {
 		if (value.kind === 'array' || value.kind === 'tuple') return this.element(value);

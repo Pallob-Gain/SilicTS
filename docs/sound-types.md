@@ -374,6 +374,12 @@ A key of a type such as `0 | 'length'` can name the length too, so
 `list[key] = 0` without a test. Records, classes and dictionaries can use the
 name `length` freely.
 The result of a regular expression is an array and follows the same rule.
+A read through such a key has one number type: the usual type of an element and
+an `i32`. For a `u8[]` or a `string[]` it is `i32`, and for an `f64[]` it is
+`f64`. `const { [key]: value } = list` has the same type. An assertion can name
+another one for a list without numbers, as in `texts[key] as string | f64`. A
+typed array needs a test of the key first. A test of the element such as
+`list[key] !== null` ends at a store or call that can change the list.
 With [UVM40](spec/package-v40.md), a direct `list[i]` outside the array traps.
 Use `list.at(i)` for an optional result. A write at exactly `list.length`
 appends one element. A write beyond it traps. Fixed-size views cannot append.

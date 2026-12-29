@@ -123,14 +123,79 @@ const read = [
 
 test("reads through a key that can be 'length' agree in Node, the interpreter and native code", { timeout: 300000 }, t => compareAll(t, read));
 
+// TypeScript shows string | i32 or u8 | i32 for list[key]. Such a value has one number type: the usual one of an element and an i32.
+const key = "key: 0 | 'length'", sides = (name, rest = '') => `console.log(${name}(0${rest}), ${name}('length'${rest}));`;
+const joined = [
+	['a text or a number of another type', `const list = ['a', 'b']; const half = (v: string | f64) => typeof v === 'number' ? v / 4 : v; class Box { v: string | f64 = 0.5; }
+		function result(${key}): string | f64 { return list[key]; } function variable(${key}) { let v: string | f64 = list[key]; v = list[key]; return half(v); }
+		function byDefault(${key}, v: string | f64 = list[key]) { return half(v); } function field(${key}) { const box = new Box(); box.v = list[key]; const o: { v: string | f64 } = { v: list[key] }; return [box.v, o.v].map(half).join(); }
+		function lists(${key}) { const all: (string | f64)[] = [list[key]]; all.push(list[key]); all[0] = list[key]; const map = new Map<string, string | f64>(); map.set('k', list[key]); return all.map(half).join() + half(map.get('k') ?? 'none'); }
+		function choice(${key}, ready: boolean): string | f64 { return ready ? list[key] : 0.5; } function optional(${key}, l: string[] | undefined): string | f64 { return l?.[key] ?? 0.5; }
+		console.log(half(result(0)), half(result('length'))); ${sides('variable')} ${sides('byDefault')} ${sides('field')} ${sides('lists')}
+		console.log(half(choice('length', true)), half(choice('length', false)), half(optional('length', list)), half(optional(0, undefined)));`, 'a 0.5', 'a 0.5', 'a 0.5', 'a,a 0.5,0.5', 'a,aa 0.5,0.50.5', '0.5 0.125 0.5 0.125'],
+	['a type that an assertion names', `const list = ['a', 'b']; function a(${key}) { return list[key] as string | f64; } function b(${key}) { return { v: (list[key]) satisfies string | i64 }; } function c(${key}) { return list[key] as string | i32; }
+		const half = (v: string | f64) => typeof v === 'number' ? v / 4 : v; const w = b('length').v, x = c('length'); console.log(half(a(0)), half(a('length')), typeof w === 'number' ? w + 1 : w, typeof x === 'number' ? x + 1 : x);`, 'a 0.5 3 3'],
+	['a text or another integer', `function a(list: string[], ${key}): string | u32 { return list[key]; } function b(list: (string | null)[], ${key}): string | i64 | null { return list[key]; }
+		const v = a(['x', 'y'], 'length'), w = b([null, 'y'], 'length'); console.log(a(['x'], 0), typeof v === 'number' ? v + 1 : v, b([null], 0), typeof w === 'number' ? w + 1 : w);`, 'x 3 null 3'],
+	['a boolean, a record or a number', `class Row { n: i32 = 4; } function a(list: boolean[], ${key}): boolean | f64 { return list[key]; } function b(list: Row[], ${key}): Row | f64 { return list[key]; }
+		const v = a([true, true], 'length'), w = b([new Row()], 'length'), r = b([new Row()], 0); console.log(a([true], 0), typeof v === 'number' ? v / 4 : v, typeof w === 'number' ? w / 4 : w.n, typeof r === 'number' ? r : r.n);`, 'true 0.5 0.25 4'],
+	['inferred lists of records and lists', `const rows = [{ x: 1, y: 2.5 }, { x: 3, y: 4.5 }], grid = [[1, 2], [3]]; function a(${key}) { const v = rows[key]; return typeof v === 'number' ? v + 1 : v.x + 1; }
+		function b(${key}) { const v = grid[key]; return typeof v === 'number' ? v + 1 : v.length + v[0]; } ${sides('a')} ${sides('b')}`, '2 3', '3 3'],
+	['narrowed elements', `const list = ['a', 'b']; function a(${key}): string { if (typeof list[key] === 'number') return 'n' + (list[key] + 1); return list[key] + '!'; }
+		function b(list: (i32 | null)[], ${key}): i32 { if (list[key] !== null) return list[key] + 1; return -1; } ${sides('a')} console.log(b([4], 0), b([4], 'length'), b([null], 0));`, 'a! n3', '5 2 -1'],
+	...['i8', 'u8', 'i16', 'u16'].map(name => ['elements of the type ' + name, `const list: ${name}[] = [7, 3, 7];
+		function test(${key}) { const v = list[key], o = { v: list[key] }; return [list[key] === 3, v === 7, list[key] < 5, 7 > list[key], list[key] === list[1], o.v === 3].join(); }
+		function pick(${key}): string { switch (list[key]) { case 7: return 'seven'; case 3: return 'three'; default: return 'other'; } }
+		function sum(${key}, l: ${name}[] | undefined) { const all: i32[] = [list[key]]; all.push(list[key]); let n = list[key]; n += 300; n++; return [...all, n, l?.[key] ?? 500, Math.max(list[key], 5), list.map(x => x + list[key])[1]].join(); }
+		function put(l: ${name}[], ${key}) { l[key] = 0; return l[key] === 0; } ${sides('test')} ${sides('pick')} ${sides('sum', ', list')} console.log(sum(0, undefined)); console.log(put([4, 5], 0), put([4, 5], 'length'));`,
+	'false,true,false,false,false,false true,false,true,true,true,true', 'seven three', '7,7,308,7,7,10 3,3,304,3,5,6', '7,7,308,500,7,10', 'true true']),
+	['small elements that can be null', `function a(list: (u8 | null)[], ${key}) { return list[key] ?? 900; } function b(list: (u8 | null)[], ${key}) { return list[key] === 2; }
+		console.log(a([null], 0), a([null], 'length'), a([7], 0)); console.log(b([2], 0), b([null, 7], 'length'), b([null], 0), b([null], 'length'));`, '900 1 7', 'true true false false'],
+	['a length above the largest u8', `const list: u8[] = []; for (let i = 0; i < 300; i++) list.push(44); function a(${key}) { return list[key]; } console.log(a('length'), a('length') === 300, a('length') === 44, a(0) === 44);`, '300 true false true'],
+	['large and exact elements', `function a(list: u32[], ${key}) { return list[key] + 1; } function b(list: i64[], ${key}) { return list[key] + 1; } function c(list: f32[], ${key}) { return list[key] / 2; }
+		console.log(a([4000000000], 0), a([1, 1], 'length')); console.log(b([9007199254740000], 0), b([1, 1], 'length')); console.log(c([0.5], 0), c([1, 1, 1], 'length'));`, '4000000001 3', '9007199254740001 3', '0.25 1.5'],
+	['literal and enumeration elements', `type Mode = 1 | 5; enum Level { Low = 3, High = 9 } function a(list: Mode[], ${key}) { return list[key] + 1; } function b(list: (0.5 | 5)[], ${key}) { return list[key] + 1; }
+		function c(list: Level[], ${key}) { return list[key] === Level.Low; } console.log(a([5], 0), a([5, 1], 'length'), b([0.5], 0), b([5, 0.5], 'length'), c([Level.Low], 0), c([Level.High, Level.High, Level.High], 'length'));`, '6 3 1.5 3 true true'],
+	['a tuple', `function a(list: [i32, string], ${key}) { return list[key]; } function b(list: [u8, f64], key: 0 | 1 | 'length') { return list[key]; }
+		console.log(a([5, 'a'], 0) + 1, a([5, 'a'], 'length') + 1, b([5, 2.5], 0) + 0.5, b([5, 2.5], 1) + 0.5, b([5, 2.5], 'length') + 0.5);`, '6 3 5.5 3 2.5'],
+	['functions and texts', `function a(list: (() => i32)[], ${key}) { const v = list[key]; return typeof v === 'number' ? v + 1 : v(); } function b(text: string, ${key}) { const v = text[key]; return typeof v === 'number' ? v + 1 : v + '!'; }
+		console.log(a([() => 7], 0), a([() => 7], 'length'), b('abc', 0), b('abc', 'length'));`, '7 2 a! 4'],
+	['a field and another member', `const m = 'xab'.match(/a(b)/)!; function a(${key}) { const v = m[key]; return typeof v === 'number' ? v + 1 : v; } function b(key: 'index' | 'length') { return (m[key] ?? 0) + 1; }
+		function c(list: i32[], key: 0 | 'length' | 'push') { const v = list[key]; return typeof v === 'number' ? v + 1 : -1; } ${sides('a')} console.log(b('index'), b('length'), c([4, 5], 0), c([4, 5], 'length'));`, 'ab 3', '2 3 5 3'],
+	['patterns', `function a(list: i32[], ${key}) { const { [key]: v } = list; return v + 1; } function b(list: u8[], ${key}) { const { [key]: v } = list; return v === 2; } function c(list: string[], ${key}) { const { [key]: v } = list; return typeof v === 'number' ? v + 0.5 : v; }
+		function d(list: f64[], ${key}) { const { [key]: v } = list; return v + 0.25; } function e(list: (u8 | undefined)[], ${key}) { const { [key]: v = 400 } = list; return v + 1; } function f(o: { list: u16[] }, ${key}) { const { list: { [key]: v } } = o; return v === 2; }
+		console.log(a([7], 0), a([7], 'length'), b([2], 0), b([9, 9], 'length'), c(['a'], 0), c(['a'], 'length')); console.log(d([1.5], 0), d([1.5], 'length'), e([undefined], 0), e([7], 0), e([7], 'length'), f({ list: [2] }, 0), f({ list: [9, 9] }, 'length'));`,
+	'8 2 true true a 1.5', '1.75 1.25 401 8 2 true true'],
+	['a missing element of a list that can be missing', "function a(list: string[] | undefined, key: 5 | 'length') { return list?.[key] ?? 'none'; } console.log(a(['x'], 5), a(['x'], 'length'), a(undefined, 5));", 'none 1 none'],
+];
+
+test('an element and a length have one number type in Node, the interpreter and native code', { timeout: 300000 }, t => compareAll(t, joined));
+
+test('an async function delivers an element or a length', { timeout: 300000 }, t => compareAll(t, [['async functions', `async function a(list: u8[], ${key}) { const v = list[key]; await Promise.resolve(); return v === list[key] ? v + 1 : -1; }
+	async function b(list: string[], ${key}): Promise<string | f64> { await Promise.resolve(); return list[key]; }
+	async function main() { console.log(await a([7, 8], 0), await a([7, 8], 'length')); const v = await b(['x'], 'length'); console.log(await b(['x'], 0), typeof v === 'number' ? v / 4 : v); } main();`, '8 3', 'x 0.25']]));
+
 // A script converts each number that it reads. It would hide a wrong read of the programs above.
 const scripts = [
 	['a script', { main: "import { clear, less } from './lib.js'; const list: f64[] = [5.5, 6, 7]; less(list, 0); less(list, 'length'); console.log(list.join()); clear(list, 0); console.log(list.join()); clear(list, 'length'); console.log(list.length);",
 		lib: "/** @param {number[]} d @param {0 | 'length'} k */ export function clear(d, k) { d[k] = 0; }\n/** @param {number[]} d @param {0 | 'length'} k */ export function less(d, k) { d[k]--; d[k] -= 1; }" }, '3.5', '0', '0'],
 	['the numbers of a script', { main: "import { size } from './lib.js'; const list: f64[] = [5.5, 6, 7]; console.log(size(list, 0), size(list, 'length'));", lib: "/** @param {number[]} d @param {0 | 'length'} k */ export function size(d, k) { return d[k] + 1; }" }, '6.5 4'],
+	['the constants of a script', { main: "import { modes, low } from './lib.js'; function a(key: 0 | 'length') { return modes[key]; } function b(key: 0 | 'length'): i32 { const { [key]: v } = modes; return v; } const list: (0.1 | 5)[] = [0.1, 5]; console.log(a(0) + 1, a('length') + 1, a(0) === 5, b(0), b('length'), low(list, 'length'));",
+		lib: "/** @type {(1 | 5)[]} */ export const modes = [5, 1, 1];\n/** @param {(0.1 | 5)[]} d @param {0 | 'length'} k */ export function low(d, k) { return d[k] * 3; }" }, '6 4 true 5 3 6'],
 ];
 
 test('scripts read and shrink lists in the same way', { timeout: 300000 }, t => compareAll(t, scripts));
+
+test("an assertion or an old test cannot hide that list[key] can be the length", () => {
+	// The assertion would hide the length.
+	refuse("function first(list: string[], key: 0 | 'length') { return list[key] as string; } first(['a'], 0);", /Unsafe type assertion/);
+	const OUTDATED = /This narrowing is invalid after a call, await, yield or store/;
+	refuse("function next(list: (i32 | null)[], key: 0 | 'length'): i32 { if (list[key] !== null) { list[0] = null; return list[key] + 1; } return -1; } next([4], 0);", OUTDATED);
+	refuse("const list = ['a']; const add = () => { list.push('b'); }; function size(key: 0 | 'length'): i32 { if (typeof list[key] === 'number') { add(); return list[key] + 1; } return -1; } size(0);", OUTDATED);
+});
+
+test('a typed array needs a test of such a key', () => refuse("function show(bytes: Uint8Array, key: 0 | 'length') { console.log(bytes[key]); } show(new Uint8Array(2), 0);",
+	/This key can be 'length', and a typed array has no common read for its elements and its length\. Test the key first/));
 
 test('a list or record needs a test before its length is read, also in an update', () => {
 	const x = 'function cut(x: i32[] | { length: i32 })';

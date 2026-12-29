@@ -2,6 +2,8 @@
 import ts from 'typescript';
 import { OP } from './bytecode.mjs';
 import { contextualType } from './contextual-types.mjs';
+import { readsLength } from './length-keys.mjs';
+import { mixedRead } from './sequence-at.mjs';
 
 const isLiteral = node => ts.isObjectLiteralExpression(node) || ts.isArrayLiteralExpression(node);
 
@@ -123,7 +125,11 @@ export function patternMember(library, fn, pattern, name, value, key, node) {
 	const sequence = [...kinds].every(kind => kind === 'string' || kind === 'array');
 	const special = [...kinds].some(kind => kind !== undefined && kind !== 'string' && kind !== 'array');
 	const mixed = kinds.size > 1 && library.mixesLength(node, named, kinds);
-	if (!special && !mixed && !(sequence && named === 'length')) return library.get(fn, value, key(), node);
+	const plain = () => library.get(fn, value, key(), node);
+	// const { [key]: v } = list with a key of the type 0 | 'length' reads like list[key].
+	if (sequence && ts.isComputedPropertyName(name) && compiler.machine && types.every(type => readsLength(checker, type, checker.getTypeAtLocation(name.expression))))
+		return mixedRead(library, fn, node, value, key(), plain);
+	if (!special && !mixed && !(sequence && named === 'length')) return plain();
 	if (kinds.size > 1 && !sequence) library.failMixed(fn, node, types.map(type => library.typeText(type)).join(' | '), named);
 	if (named === undefined) fn.fail(name, 'A pattern can read a member of a built-in value only by a literal name');
 	// A cast can hide a key that differs from its type.

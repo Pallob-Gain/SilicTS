@@ -1,6 +1,7 @@
 // SilicTS validity of TypeScript's flow narrowing. Project license not selected.
 import ts from 'typescript';
 import { bare, Effects, isAccess, isFunction, isStep, isTarget, isWrite, items } from './effects.mjs';
+import { readsLength } from './length-keys.mjs';
 import { presentType } from './optional-types.mjs';
 
 const K = ts.SyntaxKind;
@@ -71,10 +72,13 @@ export function declaredRead(checker, node) {
 	if (!owner) return {};
 	// A key with a few names selects one of these fields.
 	const fields = key?.isUnion() ? key.types.map(item => item.flags & ts.TypeFlags.StringLiteral && checker.getPropertyOfType(owner, item.value)) : [];
-	if (fields.length && fields.every(Boolean)) return { parts: fields.flatMap(field => items(fullType(checker, { symbol: field, type: checker.getTypeOfSymbolAtLocation(field, node) }))) };
+	const typeOf = field => fullType(checker, { symbol: field, type: checker.getTypeOfSymbolAtLocation(field, node) });
+	if (fields.length && fields.every(Boolean)) return { parts: fields.flatMap(field => items(typeOf(field))) };
 	// The index of an SDK list has a machine type of its own.
-	const signatures = checker.getIndexInfosOfType(owner), text = info => !!(info.keyType.flags & ts.TypeFlags.String);
-	const signature = key && checker.isTypeAssignableTo(key, number) && signatures.find(info => !text(info)) || signatures.find(text);
+	const signatures = checker.getIndexInfosOfType(owner), text = info => !!(info.keyType.flags & ts.TypeFlags.String), listed = signatures.find(info => !text(info));
+	// The 0 of 0 | 'length' selects an element.
+	if (key && listed && readsLength(checker, owner, key)) return { parts: [...items(listed.type), ...fields.filter(Boolean).flatMap(field => items(typeOf(field)))] };
+	const signature = key && checker.isTypeAssignableTo(key, number) && listed || signatures.find(text);
 	return { symbol, declaration, type: signature?.type ?? (declaration && checker.getTypeOfSymbolAtLocation(symbol, declaration)) };
 }
 const isOptional = symbol => !!(symbol?.flags & ts.SymbolFlags.Optional);

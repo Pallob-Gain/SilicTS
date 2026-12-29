@@ -12,6 +12,7 @@ import { alternatives, assigns, eachValue, elementOf, fits, isFresh, isLiteral, 
 import { freshWidths, isMixed, isProjected, isWidened, joinWidths, projectedArgument } from './numeric-constructors.mjs';
 import { commonType, constantType, defaultType, holds, isFloat, resultType, underlyingType } from './numeric-rules.mjs';
 import { chosenMember, contextualType, recordPlace, targetType } from './contextual-types.mjs';
+import { isLengthKey, keyTypes, readsLength } from './length-keys.mjs';
 import { presentType } from './optional-types.mjs';
 import { elementType, indexedType, isInferredField, patternTypes } from './pattern-members.mjs';
 import { isCounting, isScriptRead, isTarget, scriptProblems } from './script-numbers.mjs';
@@ -170,7 +171,7 @@ export function machineExpressions(validator, declarations, options) {
 		return !!type && !annotated(type) && numbersOf(type).some(part => part.flags & ts.TypeFlags.NumberLiteral);
 	}
 	const fixedWidth = (kind, values) => kind === 'f32' && values.flatMap(alternatives).some(item => constant(item)?.family === 'floating' && isFixedPlace(item)) ? 'f64' : kind;
-	const enumTypes = new Map(), mixedReads = new Map();
+	const enumTypes = new Map(), mixedReads = new Map(), lengthReads = new Map();
 	function enumKind(decl) {
 		const symbol = symbolOf(decl.name);
 		if (!enumTypes.has(symbol)) {
@@ -283,6 +284,7 @@ export function machineExpressions(validator, declarations, options) {
 	function leaf(node) {
 		const own = enumWidth(typeAt(node));
 		if (own) return own;
+		if (isLengthRead(node)) return lengthRead(node);
 		if (ts.isElementAccessExpression(node) || ts.isPropertyAccessExpression(node)) {
 			const key = ts.isPropertyAccessExpression(node) ? node.name : unwrap(node.argumentExpression);
 			const kind = dictionaryWidth(node) ?? lengthWidth(typeAt(node.expression), key?.text);
@@ -792,6 +794,41 @@ export function machineExpressions(validator, declarations, options) {
 		const present = checker.getNonNullableType(type), owner = checker.getBaseConstraintOfType(present) ?? present;
 		return isTuples(checker.getNonNullableType(owner)) ? 'i32' : undefined;
 	}
+	// list[key] and const { [key]: v } = list, where the key can be 0 or 'length'.
+	function isLengthRead(node) {
+		if (ts.isElementAccessExpression(node)) return readsLength(checker, typeAt(node.expression), typeAt(node.argumentExpression));
+		const name = ts.isBindingElement(node) && ts.isObjectBindingPattern(node.parent) && node.propertyName;
+		return !!name && ts.isComputedPropertyName(name) && readsLength(checker, typeAt(node.parent), typeAt(name.expression));
+	}
+	/**
+	 * The number type of such a read: that of the elements, or i32 if they are
+	 * no numbers or too small for a length. TypeScript shows u8 | i32 for a
+	 * u8[], and the read converts both numbers. The result is undefined if the
+	 * elements have no single type. A store needs the type of the elements.
+	 */
+	function elementOrLength(node) {
+		const isAccess = ts.isElementAccessExpression(node), holder = isAccess ? node.expression : node.parent, source = isAccess ? holder : holder.parent.initializer ?? holder;
+		const present = checker.getNonNullableType(typeAt(holder)), owner = checker.getBaseConstraintOfType(present) ?? present;
+		const key = isAccess ? node.argumentExpression : node.propertyName.expression, parts = owner.isUnion() ? owner.types : [owner];
+		const slots = keyTypes(checker, typeAt(key)).filter(item => !isLengthKey(item)).map(item => {
+			const name = item.isStringLiteral() || item.isNumberLiteral() ? String(item.value) : undefined, field = name !== undefined && checker.getPropertyOfType(owner, name);
+			return field ? { types: [checker.getTypeOfSymbol(field)], width: memberWidth(source, holder, name, isAccess ? node : node.name) } :
+				{ types: parts.map(indexType), width: !js(node) && mixesElements(owner) ? undefined : elementWidth(source) };
+		});
+		if (slots.some(slot => !slot.width && slot.types.some(type => type && holdsPlain(type)))) return;
+		const widths = slots.map(slot => slot.width).filter(Boolean);
+		// The length is the only number of texts[key] as string | f64, so the assertion can name its type.
+		let place = node.parent;
+		while (ts.isParenthesizedExpression(place) || ts.isNonNullExpression(place)) place = place.parent;
+		const written = !widths.length && (ts.isAssertionExpression(place) || ts.isSatisfiesExpression(place)) && declared(place);
+		if (written && commonType([written, 'i32'], { pointer }) === written) return { kind: written };
+		return { kind: commonType([...widths, 'i32'], { pointer }), element: widths.every(item => item === widths[0]) ? widths[0] : undefined };
+	}
+	function lengthRead(node) {
+		const { kind } = elementOrLength(node) ?? {};
+		if (kind) lengthReads.set(node, kind);
+		return kind;
+	}
 	// number, or constants such as 5 | 6. Neither names a machine type.
 	function isPlainNumber(type) {
 		return !!type && (type.flags === ts.TypeFlags.Number || !annotated(type) && checker.isTypeAssignableTo(type, checker.getNumberType()));
@@ -1222,6 +1259,7 @@ export function machineExpressions(validator, declarations, options) {
 	// The evidence for a pattern element or a loop variable that needs no
 	// other inferred width. The write solver uses it before that pass.
 	function patternWidth(decl) {
+		if (isLengthRead(decl)) return lengthRead(decl);
 		const pattern = decl.parent, owner = checker.getNonNullableType(typeAt(pattern));
 		const key = ts.isArrayBindingPattern(pattern) ? String(pattern.elements.indexOf(decl)) : patternKey(decl.propertyName ?? decl.name);
 		if (key === undefined || !ts.isIdentifier(decl.name)) return;
@@ -1268,6 +1306,7 @@ export function machineExpressions(validator, declarations, options) {
 	}
 	// A destructured slot or a loop variable has the width of its source.
 	function receivedMember(decl) {
+		if (isLengthRead(decl)) return lengthRead(decl);
 		if (ts.isBindingElement(decl) && !decl.dotDotDotToken &&
 			ts.isObjectBindingPattern(decl.parent) && ts.isIdentifier(decl.name)) {
 			const key = decl.propertyName ?? decl.name;
@@ -1737,6 +1776,7 @@ export function machineExpressions(validator, declarations, options) {
 	function setterWidth(node) {
 		node = unwrap(node);
 		if (!ts.isPropertyAccessExpression(node) && !ts.isElementAccessExpression(node)) return;
+		if (isLengthRead(node)) return elementOrLength(node)?.element;
 		const symbol = symbolOf(ts.isPropertyAccessExpression(node) ? node : unwrap(node.argumentExpression));
 		const slot = symbol?.declarations?.find(ts.isSetAccessorDeclaration)?.parameters[0];
 		return slot && (binding(slot) ?? annotated(typeAt(node)));
@@ -3435,6 +3475,10 @@ export function machineExpressions(validator, declarations, options) {
 		}
 		if (ts.isElementAccessExpression(node)) {
 			const base = unwrap(node.expression), index = unwrap(node.argumentExpression);
+			if (isLengthRead(node)) {
+				if (!js(node)) convert(node.argumentExpression, 'i32', { mode: 'index' });
+				return lengthRead(node);
+			}
 			const field = namedSlot(node, base, index);
 			if (field) return field;
 			const width = dictionaryWidth(node);
@@ -4994,5 +5038,5 @@ export function machineExpressions(validator, declarations, options) {
 	const ownFiles = validator.files.filter(file => !file.isDeclarationFile && !builtins?.isOwnedSource(file));
 	if (!isOpen && ownFiles.some(js)) for (const file of ownFiles) guarded(file, () => acceptBoth(file));
 	const outdated = isOpen ? [] : outdatedValues();
-	return { outdated, either, shares: !isOpen && isSharing(), literalKind, searches, delegated, exactCalls, structuredCalls, inferredCallbackResults, appliedLists, indirectArguments, scriptValues, scriptUpdates, scriptCalls, scriptCopies, bindings, kinds, conversions, casts, operations, adapters, patternStores, patternLiterals, projected, callbacks, callbackReceivers, inferredSets, scalarIntrinsics, facts, constant, enumWidth, elementWidth: storedElement, mixed: [...conflicts.values()].flat().map(item => item.node), diagnostics: validator.diagnostics };
+	return { outdated, either, lengthReads, shares: !isOpen && isSharing(), literalKind, searches, delegated, exactCalls, structuredCalls, inferredCallbackResults, appliedLists, indirectArguments, scriptValues, scriptUpdates, scriptCalls, scriptCopies, bindings, kinds, conversions, casts, operations, adapters, patternStores, patternLiterals, projected, callbacks, callbackReceivers, inferredSets, scalarIntrinsics, facts, constant, enumWidth, elementWidth: storedElement, mixed: [...conflicts.values()].flat().map(item => item.node), diagnostics: validator.diagnostics };
 }

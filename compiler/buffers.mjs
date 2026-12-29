@@ -4,6 +4,7 @@ import { numericRepresentation } from './numeric-representation.mjs';
 import { packedCallback } from './packed-callbacks.mjs';
 import { OP } from './bytecode.mjs';
 import { optionalIndex } from './optional-chains.mjs';
+import { isLengthKey, keyTypes } from './length-keys.mjs';
 import { optionalRead } from './optional-types.mjs';
 
 const names = ['Int8Array', 'Uint8Array', 'Uint8ClampedArray', 'Int16Array', 'Uint16Array', 'Int32Array', 'Uint32Array', 'Float32Array', 'Float64Array', 'DataView', 'Buffer', 'ArrayBuffer', 'PackedArray'];
@@ -195,6 +196,8 @@ export class BufferLanguage {
 		if (kind === undefined) return undefined;
 		if (kind === 9 || kind === 11 || !node.argumentExpression) fn.fail(node, 'Numeric indexing requires a typed array or Buffer');
 		if (kind === 12) this.packedKind(this.compiler.checker.getTypeAtLocation(node.expression), node);
+		const { checker } = this.compiler, keys = keyTypes(checker, checker.getTypeAtLocation(node.argumentExpression));
+		if (keys.length > 1 && keys.some(isLengthKey)) fn.fail(node, "This key can be 'length', and a typed array has no common read for its elements and its length. Test the key first, for example with key !== 'length'");
 		this.use(fn, node); fn.assertType(node.argumentExpression, 'number');
 		// Snapshot the receiver before evaluating an index with side effects.
 		const ref = [fn.expression(node.expression), fn.expression(node.argumentExpression)];
