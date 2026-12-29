@@ -17,7 +17,7 @@ const mapMethods = new Set(['get', 'set', 'has', 'delete', 'clear', 'forEach']);
 const setMethods = new Set(['add', 'has', 'delete', 'clear', 'forEach']);
 // Facts that a site collects: producers first, then uses.
 const lists = ['literals', 'results', 'records', 'instances', 'stores', 'typed', 'loops', 'reads', 'pushes', 'pops',
-	'calls', 'cursors', 'copies', 'updates', 'accesses', 'patterns', 'shrinks', 'slices'];
+	'calls', 'cursors', 'copies', 'updates', 'accesses', 'patterns', 'shrinks', 'slices', 'classObjects'];
 // Their own parent decides what these do with the expression inside.
 const passive = new Set([K.PropertyAssignment, K.ShorthandPropertyAssignment, K.SpreadAssignment, K.SpreadElement, K.Parameter,
 	K.BindingElement, K.PropertyDeclaration, K.ExpressionWithTypeArguments, K.LabeledStatement, K.ExpressionStatement,
@@ -69,6 +69,7 @@ const isHeld = key => key.startsWith('.') || key === '[]';
  * values. No other list of producers names one. `hasOthers` leaves out the
  * functions, which a test of the type tells from an object. `isBuiltin` leaves
  * out the tuples. `isForeign`: the runtime makes one of the functions.
+ * `classObjects`, `hasTuple`: an ordinary read finds members in these as well.
  */
 class Site {
 	find() {
@@ -162,6 +163,7 @@ function join(first, second) {
 		a.hasOthers ||= b.hasOthers;
 		a.isBuiltin ||= b.isBuiltin;
 		a.isForeign ||= b.isForeign;
+		a.hasTuple ||= b.hasTuple;
 		for (const name of lists) if (b[name]) a[name] = a[name] ? a[name].concat(b[name]) : b[name];
 		for (const [key, child] of b.children ?? []) {
 			const own = (a.children ??= new Map()).get(key);
@@ -195,6 +197,8 @@ export function containerFlow(compiler) {
 	const typeOf = node => checker.getTypeAtLocation(node);
 	const scalarType = type => type.isUnion() ? type.types.every(scalarType) :
 		!!(type.flags & scalarFlags) || !!compiler.primitiveLanguage.typeKind(type);
+	const isEmpty = type => type.isUnion() ? type.types.some(isEmpty) : !!(type.flags & ts.TypeFlags.Object) && !checker.getPropertiesOfType(type).length &&
+		!type.getCallSignatures().length && !type.getConstructSignatures().length && !checker.getIndexInfosOfType(type).length;
 	// Any other key, such as a name or Symbol.iterator, can select a method.
 	const indexType = type => type.isUnion() ? type.types.every(indexType) :
 		!!(type.flags & ts.TypeFlags.NumberLike) || !!compiler.primitiveLanguage.typeKind(type);
@@ -221,16 +225,20 @@ export function containerFlow(compiler) {
 		roots.add(site);
 		return site;
 	}
+	/** Tables and tuples. The last loop opens each one that can also be a list. */
+	const tables = [];
 	function mixed({ isFunction = false, isSlotted = false } = {}) {
 		const site = fresh();
 		site.isMixed = true;
 		site.hasOthers = !isFunction;
 		site.isBuiltin = !isSlotted;
+		site.hasTuple = isSlotted;
+		// A tuple is an ordinary array, also if the program names none of its slots.
+		if (isSlotted) tables.push(site);
 		return site;
 	}
 	/** Whether a literal lists the slots of a tuple one by one. */
 	const isSlots = node => isTuple(typeOf(node)) && node.elements.every(item => !ts.isSpreadElement(item) && !ts.isOmittedExpression(item));
-	const tables = [];
 	/** One slot of a tuple. */
 	function slot(site, index) {
 		tables.push(site);
@@ -273,6 +281,7 @@ export function containerFlow(compiler) {
 		let site = classes.get(decl);
 		if (site) return site;
 		classes.set(decl, site = mixed());
+		site.add('classObjects', decl);
 		const heritage = decl.heritageClauses?.find(c => c.token === K.ExtendsKeyword)?.types[0];
 		if (heritage) {
 			const base = baseClass(decl);
@@ -359,6 +368,8 @@ export function containerFlow(compiler) {
 		if (!scalarType(typeOf(input))) {
 			site = wrapper(input) ? value(input.expression) ?? opened() : evaluate(input);
 			typed(site, input);
+			// TypeScript joins a text and an E of `interface E {}` to E.
+			if (!ts.isObjectLiteralExpression(input)) compiler.machine.report.hidesText ||= isEmpty(typeOf(input));
 		}
 		values.set(input, site);
 		return site;

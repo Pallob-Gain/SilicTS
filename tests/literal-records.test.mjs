@@ -13,6 +13,11 @@ test('literals that differ share direct fields', () => {
 	direct('interface R { x: f64; y: string }', `{ x: 1, y: 'a' }, { y: 'b', x: 2 }`, 's += r.x + r.y.length; r.x *= 2;');
 	direct('interface R { x: i32; y?: i32 }', '{ x: 1 }, { x: 2, y: 5 }', 's += r.x * (r.y ?? 3); r.y = r.x;');
 	direct('interface R { x: i32; y?: i32 }', '{ x: 1 }, { x: 2 }', 's += r.x * (r.y ?? 3); r.y = r.x;');
+	// An empty literal lacks every field.
+	direct('interface R { x?: i32; y?: i32 }', '{ x: 1 }, { y: 2, x: 3 }, {}', 's += (r.x ?? 5) * (r.y ?? 3); r.y = 1;');
+	direct('interface R { x?: i32; y?: string }', '{}, {}', `s += (r.x ?? 5) + (r.y ?? 'ab').length; r.x = 1; r.y = 'c';`);
+	assert.equal(generalAccesses(`interface R { w?: i32; h?: i32; t?: string } const area = (o: R = {}): i32 => (o.w ?? 1) * (o.h ?? 2) + (o.t ?? '').length; let s: i32 = 0;
+		for (let i: i32 = 0; i < 9; i++) s += area() + area({ w: i }) + area({ h: 2, w: 3 }) + area({ t: 'abc' }); console.log(s);`), 0);
 	direct(`type R = { kind: 'a'; x: i32 } | { kind: 'b'; y: f64; z: f64 }`, `{ kind: 'a', x: 5 }, { y: 0.5, kind: 'b', z: 3 }`,
 		`if (r.kind === 'a') { s += r.x; r.x++; } else s += r.y * r.z;`);
 	// The keys stay as they are if the program lists them. The common fields are still direct.
@@ -169,6 +174,81 @@ test('a missing key stays missing', t => compareAll(t, [
 		console.log(s);`,
 	'405'],
 ]));
+
+test('an empty literal lacks every field', t => compareAll(t, [
+	['options', `interface O { w?: i32; h?: i32; t?: string } function area(o: O = {}): i32 { const s = (o.w ?? 1) * (o.h ?? 2) + (o.t ?? '').length; o.w = 100; return s; } let s: i32 = 0;
+		for (let i: i32 = 0; i < 9; i++) s += area() + area({ w: i }) + area({ h: 2, w: 3 }) + area({ t: 'abc' }) + area({}); console.log(s);`,
+	'207'],
+	['late-fields', `interface P { x: i32 } interface C { p?: P; n?: i32; t?: string } const c: C = {}; function get(): P { return c.p ??= { x: 3 }; } get().x++; get().x++; c.n = (c.n ?? 0) + get().x;
+		c.t = 'a'; c.t += 'b'; c.n++; console.log(c.n, c.t, c.p === get());`,
+	'6 ab true'],
+	['visible', `interface O { a?: i32; b?: string } const l: O[] = [{}, { a: 1 }, { b: 'x', a: 2 }]; for (const o of l) { console.log(JSON.stringify(o), Object.keys(o).length, 'a' in o, o.a ?? -1, o.b ?? '-'); o.b = 'n'; }
+		console.log(JSON.stringify(l)); for (const o of l) for (const k in o) console.log(k);`,
+	'{} 0 false -1 -', '{"a":1} 1 true 1 -', '{"b":"x","a":2} 2 true 2 x', '[{"b":"n"},{"a":1,"b":"n"},{"b":"n","a":2}]', 'b', 'a', 'b', 'b', 'a'],
+	['union', `type U = { k: 'a'; n: i32; m: f64 } | { k: 'b'; t: string } | { k?: undefined }; const l: U[] = [{ k: 'a', n: 1, m: 0.5 }, { k: 'b', t: 'x' }, {}]; let s: f64 = 0;
+		for (let i: i32 = 0; i < 3; i++) for (const u of l) { if (u.k === 'a') { s += u.n * u.m; u.n++; } else if (u.k === 'b') { s += u.t.length; u.t += 'y'; } else s += 100; } console.log(s);`,
+	'309'],
+	['visible-union', `type U = { k: 'a'; n: i32; m: f64 } | { k: 'b'; t: string } | { k?: undefined }; const l: U[] = [{ k: 'a', n: 1, m: 0.5 }, { k: 'b', t: 'x' }, {}]; let s: f64 = 0;
+		for (const u of l) { if (u.k === 'a') { s += u.n * u.m; u.n++; } else if (u.k === 'b') s += u.t.length; else s += 100; } console.log(s, JSON.stringify(l));`,
+	'101.5 [{"k":"a","n":2,"m":0.5},{"k":"b","t":"x"},{}]'],
+	['many-fields', `interface O { a?: i32; b?: i32; c?: i32; d?: i32; e?: i32; f?: string }
+		function f(o: O = {}): i32 { const r = (o.a ?? 1) + (o.b ?? 2) + (o.c ?? 3) + (o.d ?? 4) + (o.e ?? 5) + (o.f ?? '').length; o.e = r; o.f = 'q' + r; o.a = 2; return r + (o.e ?? 0) + (o.a ?? 0) + o.f.length; }
+		console.log(f(), f({ a: 5 }), f({ f: 'abc', b: 1 }), f({}), f({ a: 1, b: 2, c: 3, d: 4, e: 5, f: 'x' }));`,
+	'35 43 39 35 37'],
+	['copy', `interface O { a?: i32; b?: string } const d: O = {}; const e: O = { ...d, a: 1 }; const f: O = { ...e, ...d }; d.b = 'x'; console.log(JSON.stringify(d), JSON.stringify(e), JSON.stringify(f)); Object.assign(d, { a: 4 });
+		console.log(d.a ?? 0, Object.keys(d).join());`,
+	'{"b":"x"} {"a":1} {"a":1}', '4 b,a'],
+	['collections', `interface O { a?: i32; t?: string } const m = new Map<string, O>([['x', {}], ['y', { a: 1 }]]), d: Record<string, O> = {}; for (const [k, o] of m) { o.a = (o.a ?? 5) + 1; o.t = k; d[k] = o; }
+		d['z'] = {}; for (const k in d) console.log(d[k].a ?? 0, d[k].t ?? '-');`,
+	'6 x', '2 y', '0 -'],
+	['nested', `interface I { v?: i32 } interface O { i: I; j?: I } const l: O[] = [{ i: {} }, { i: { v: 1 }, j: {} }, { j: { v: 3 }, i: {} }]; let s: i32 = 0;
+		for (const o of l) { s = s * 3 + (o.i.v ?? 7) + (o.j?.v ?? 5); o.i.v = s; if (o.j) o.j.v = 1; o.j = o.i; } console.log(s, l[0].j!.v ?? 0, l[2].i.v ?? 0);`,
+	'136 12 136'],
+	['functions', `interface O { f?: (x: i32) => i32; a?: i32 } const l: O[] = [{}, { f: x => x + 1 }]; let s: i32 = 0; for (const o of l) { s += o.f?.(4) ?? 100; if (o.f) s += o.f(1); o.f = x => x * 2; s += o.f(7); } console.log(s);`,
+	'135'],
+	['promises', `interface O { a?: i32; t?: string } async function f(o: O = {}): Promise<O> { await Promise.resolve(); o.a = (o.a ?? 1) * 2; return o; }
+		for (const o of await Promise.all([f(), f({ a: 4 }), f({ t: 'x' })])) console.log(o.a ?? 0, o.t ?? '-');`,
+	'2 -', '8 -', '2 x'],
+	['script', { main: `import { draw, state } from './lib.js'; interface O { size?: f64; color?: string } const l: O[] = [{}, { size: 3 }, { color: 'r' }]; for (const o of l) console.log(draw(o), o.size ?? 0); console.log(draw(), state.n, state.last);`,
+		lib: `export const state = {}; state.n = 0; state.last = 'none';
+			/** @param {{ size?: number, color?: string }} [o] */
+			export function draw(o = {}) { state.n += 1; state.last = o.color || 'k'; o.size = (o.size || 0) + 1; return state.last + o.size; }` },
+	'k1 1', 'k4 4', 'r1 1', 'k1 4 k'],
+]));
+
+test('another value behind the type of a record keeps the ordinary access', async t => {
+	await compareAll(t, [
+		['static-fields', `interface N { size: i32 | null; label?: string } class A { static size: i32 | null = 3; static label?: string; } class B extends A {} const l: N[] = [{ size: null }, A, { size: 4, label: 'x' }, B];
+			for (const n of l) { console.log(n.size ?? -1, n.label ?? '-'); n.size = 9; } console.log(A.size, B.size);`,
+		'-1 -', '3 -', '4 x', '9 -', '9 9'],
+		['static-objects', `interface P { x: i32 } interface N { p: P; make: () => i32 } class A { static p: P = { x: 3 }; static make: () => i32 = () => 4; } const l: N[] = [{ p: { x: 1 }, make: () => 5 }, A];
+			for (const n of l) { n.p.x++; console.log(n.p.x, n.make()); n.p = { x: 9 }; } console.log(A.p.x);`,
+		'2 5', '4 4', '9'],
+		['static-name', `interface N { readonly name: string } class A { static readonly name: string = 'own'; } const l: N[] = [{ name: 'a' }, A]; for (const n of l) console.log(n.name);`,
+		'a', 'own'],
+		['empty-options', `interface N { size?: i32 } class A { static size?: i32; } class H { n: N; constructor(n: N = {}) { this.n = n; } grow(): i32 { this.n.size = (this.n.size ?? 0) + 1; return this.n.size; } }
+			function grow(n: N = {}): i32 { n.size = (n.size ?? 0) + 1; return n.size; } console.log(grow(), grow({ size: 4 }), grow(A), new H().grow(), new H(A).grow(), A.size ?? 0);`,
+		'1 5 1 1 2 2'],
+		['texts', `interface E {} interface N { readonly tag?: string } const e: E = 'abc', es: E[] = ['abc', { tag: 'x' }, {}], l: N[] = [{ tag: 'x' }, {}], n: N = e, ns: readonly N[] = es; l.push(n);
+			for (const x of l) console.log(x.tag ?? '-'); for (const x of ns) console.log(x.tag ?? '-');`,
+		'x', '-', '-', '-', 'x', '-'],
+		['joined-texts', `interface E {} interface N { readonly tag?: string } function count(e: E): i32 { const list = ['abc', e]; const ns: readonly N[] = list; let c: i32 = 0; for (const x of ns) c += x.tag ? 1 : 2; return c; }
+			function either(b: boolean, e: E): E { return b ? 'abc' : e; } const m: N = either(true, {}), n: N = either(false, { tag: 'y' }); console.log(count({}), count({ tag: 'x' }), m.tag ?? '-', n.tag ?? '-');`,
+		'4 3 - y'],
+		['tuples-and-lists', `interface E {} interface N { readonly tag?: string } const pair: [i32, i32] = [1, 2], list: i32[] = [1]; list.push(3); const p: E = pair, q: E = list; const l: N[] = [{ tag: 'x' }, {}], a: N = p, b: N = q; l.push(a); l.push(b);
+			for (const x of l) console.log(x.tag ?? '-'); console.log(pair[1] + list.length);`,
+		'x', '-', '-', '-', '4'],
+		['script', { main: `import { mk, Shape } from './lib.js'; interface N { readonly tag?: string } interface S { size: f64 } const l: readonly N[] = [mk(1), mk(2), {}, { tag: 'z' }]; for (const x of l) console.log(x.tag ?? '-');
+				const s: S[] = [{ size: 1 }, Shape]; for (const x of s) { x.size++; console.log(x.size); }`,
+			lib: `/** @param {number} i @returns {{}} */ export function mk(i) { return i === 1 ? 'abc' : { tag: 'x' }; }
+				export class Shape { static size = 4; }` },
+		'-', 'x', '-', 'z', '2', '5'],
+	]);
+	// A type that leaves out the other values keeps the direct fields.
+	assert.equal(generalAccesses(`interface P { x?: i32; y: string } type U = P | (() => P); const f = (): P => ({ y: 'f', x: 5 }); const l: U[] = [{ y: 'a' }, f, { x: 1, y: 'b' }];
+		for (const u of l) { const p = typeof u === 'function' ? u() : u; p.x = (p.x ?? 0) + 1; console.log(p.x, p.y); }`), 0);
+	assert.equal(generalAccesses(`interface E {} interface P { x: i32; tag?: string } const e: E = 'abc', l: P[] = [{ x: 1 }, { x: 2, tag: 'a' }]; for (const p of l) { p.x++; console.log(p.x, p.tag ?? '-', e === l); }`), 0);
+});
 
 test('the members of a union share a layout', t => compareAll(t, [
 	['tagged', `type E = { kind: 'key'; code: i32 } | { kind: 'move'; x: i32; y: i32 }; const l: E[] = [{ kind: 'key', code: 3 }, { kind: 'move', x: 1, y: 2 }]; let s: i32 = 0;

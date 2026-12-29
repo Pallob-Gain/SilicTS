@@ -14,6 +14,23 @@ const STORES = new Set([K.EqualsToken, K.QuestionQuestionEqualsToken, K.BarBarEq
 const isPlainStore = access => isWrite(access) && !(ts.isPrefixUnaryExpression(access.parent) || ts.isPostfixUnaryExpression(access.parent) ||
 	ts.isBinaryExpression(access.parent) && access.parent.left === access && !STORES.has(access.parent.operatorToken.kind));
 const isKey = key => !!key && key.isWellFormed() && key !== '__proto__';
+/**
+ * Whether the type of the receiver or pattern leaves out each class object, tuple and
+ * text that can meet the records. An ordinary read finds a member in these,
+ * and a direct one stops the program. Each value has all required members of
+ * every type that shows it.
+ */
+function showsRecord(compiler, site, receiver) {
+	const { checker } = compiler, owners = (site.classObjects ?? []).map(decl => {
+		const type = checker.getTypeOfSymbolAtLocation(compiler.resolveSymbol(decl.name), decl);
+		return name => !!checker.getPropertyOfType(type, name);
+	});
+	if (site.hasTuple) owners.push(name => name in [] || /^\d+$/.test(name));
+	if (compiler.machine.report.hidesText) owners.push(name => name in String.prototype);
+	const isOther = type => type.isUnion() ? type.types.some(isOther) : owners.some(owns =>
+		checker.getPropertiesOfType(checker.getApparentType(type)).every(member => member.flags & ts.SymbolFlags.Optional || owns(member.name)));
+	return !owners.length || !isOther(checker.getNonNullableType(checker.getTypeAtLocation(receiver)));
+}
 const isScript = node => (node.flags & ts.NodeFlags.JavaScriptFile) !== 0;
 
 /**
@@ -31,17 +48,20 @@ const isScript = node => (node.flags & ts.NodeFlags.JavaScriptFile) !== 0;
  * stops the program if the field is missing, with and without a direct
  * access. Such a field needs no slot in the other records.
  *
+ * An empty literal, as in `(options: Options = {})`, is a record that lacks
+ * every field.
+ *
  * `orders` gets each literal of a site. Its value tells for each field of the
  * layout which property of the literal it holds, or -1 for a missing one. It
  * is undefined if the layout has exactly the properties. `loose` gets the
  * fields of a literal that have a slot for any value but hold no reference.
  */
-export function literalRecords(compiler, sites, { fields, slots: patternReads, loose, layouts, orders, sealed, isTaken, checkField, checkSlot, reserve, keyOf, outer }) {
+export function literalRecords(compiler, sites, { fields, slots: patternReads, loose, layouts, orders, sealed, isTaken, checkField: check, checkSlot, reserve, keyOf, outer }) {
 	for (const site of sites) {
 		const { records, accesses = [] } = site;
 		if (!records || site.open || site.instances || site.literals || site.results || site.typed || isTaken(records, accesses) ||
 			records.some(node => compiler.closedHelpers?.has(literalKey(node)))) continue;
-		const shapes = records.map(node => recordFields(compiler, node, true, true));
+		const shapes = records.map(node => node.properties.length ? recordFields(compiler, node, true, true) : []);
 		if (!shapes.every(Boolean)) continue;
 		const uses = new Map(), keys = new Map();
 		for (const access of accesses) uses.set(keyOf(access), [...uses.get(keyOf(access)) ?? [], access]);
@@ -49,6 +69,9 @@ export function literalRecords(compiler, sites, { fields, slots: patternReads, l
 		for (const [key, kind] of shapes.flat()) keys.set(key, [...keys.get(key) ?? [], kind]);
 		// A store can add a key that no literal has.
 		for (const [key, found] of uses) if (!keys.has(key) && found.some(access => isWrite(outer(access)))) keys.set(key, []);
+		if (!keys.size) continue;
+		const others = new Set(accesses.filter(access => !showsRecord(compiler, site, access.expression)));
+		const checkField = (access, ...field) => !others.has(access) && check(access, ...field);
 		const kinds = new Map(), direct = new Map(), wanted = [], missing = new Set(), scripts = records.some(isScript) || accesses.some(isScript);
 		for (const [key, found] of keys) {
 			const all = uses.get(key) ?? [], fits = kind => all.filter(access => checkField(access, key, kind, true));
@@ -79,10 +102,12 @@ export function literalRecords(compiler, sites, { fields, slots: patternReads, l
 			const own = shape.map(([key]) => key), names = site.visible ? own : order.filter(key => own.includes(key) || slots.has(key));
 			return { shape: names.map(key => [key, kinds.get(key)]), order: names.every((key, i) => key === own[i]) ? undefined : names.map(key => own.indexOf(key)) };
 		});
-		if (!plans.every(({ shape }) => fitsRecordBody(shape, 0))) continue;
-		const reserved = plans.map(({ shape }) => reserve(shape));
+		if (!plans.every(({ shape }) => !shape.length || fitsRecordBody(shape, 0))) continue;
+		const reserved = plans.map(({ shape }) => !shape.length || reserve(shape));
 		if (!reserved.every(Boolean)) continue;
 		for (const [i, node] of records.entries()) {
+			// An empty literal without a slot stays an ordinary object.
+			if (!plans[i].shape.length) continue;
 			layouts.set(node, reserved[i]);
 			orders.set(node, plans[i].order);
 		}
@@ -95,7 +120,8 @@ export function literalRecords(compiler, sites, { fields, slots: patternReads, l
 		const taken = (site.patterns ?? []).flatMap(patternSlots);
 		if (!site.isMixed) for (const [slot, key] of taken) {
 			const kind = kinds.get(key);
-			if (kind && !missing.has(key) && (kind !== REFERENCE || isStable) && checkSlot(slot, kind)) patternReads.set(slot, { key, kind, isMixed: isMixed(key, kind) });
+			if (kind && !missing.has(key) && (kind !== REFERENCE || isStable) && checkSlot(slot, kind) &&
+				showsRecord(compiler, site, slot.parent)) patternReads.set(slot, { key, kind, isMixed: isMixed(key, kind) });
 		}
 		let count = 0;
 		for (const [key, found] of direct) for (const access of found) {

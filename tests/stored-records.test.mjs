@@ -280,6 +280,41 @@ test('a tuple behind other types behaves as before', t => compareAll(t, [
 	'null 1 none', 'inc 2 none', '4'],
 ]));
 
+test('a tuple of numbers that is also a list behaves as before', t => compareAll(t, [
+	['alias', `const pair: [i32, i32] = [1, 2]; const l: i32[] = pair; l.push(7); let k: i32[] = [1, 2, 3]; if (l.length > 2) k = l; k.push(4); console.log(k.length, k[2], k[3]);`,
+	'4 7 4'],
+	['element', `const p: [i32, i32] = [1, 2]; const grid: i32[][] = [p, [3, 4, 5]]; for (const row of grid) row.push(9); let t: i32 = 0; for (const row of grid) for (const x of row) t += x;
+		console.log(t);`,
+	'33'],
+	['result', `function pair(a: i32): [i32, i32] { return [a, a + 1]; } const all: i32[][] = []; for (let i: i32 = 0; i < 3; i++) all.push(pair(i)); all.push([7, 8, 9]);
+		for (const row of all) row.push(1); console.log(all.length, all[0].length, all[3].length, all[2][2]);`,
+	'4 3 4 1'],
+	['mapped', `function zip(a: i32[], b: i32[]): [i32, i32][] { return a.map((x, i): [i32, i32] => [x, b[i]]); } let t: i32 = 0; const rows: i32[][] = zip([1, 2], [3, 4]); rows.push([5, 6, 7]);
+		for (const r of rows) { r.push(1); t += r.length; for (const x of r) t += x; } console.log(t);`,
+	'41'],
+	['argument', `let t: f64 = 0; function pair(): [i32, i32] { return [1, 2]; } function f(l: i32[]): void { t += l.pop() ?? 0; t += l.length; }
+		for (let i = 0; i < 2; i++) { f(pair()); f([3, 1, 2]); } console.log(t);`,
+	'14'],
+	['fields', `class C { l: f64[]; constructor(l: f64[]) { this.l = l; } } interface R { l: f64[] } const p: [f64, f64] = [0.5, 2]; const rs: R[] = [{ l: p }, new C([7]), new C(p), { l: [] }];
+		for (const r of rs) { r.l.push(3); r.l[0] *= 2; } for (const r of rs) console.log(r.l.join());`,
+	'2,2,3,3', '14,3', '2,2,3,3', '6'],
+	['promise', `async function v(x: i32): Promise<i32> { await Promise.resolve(); return x; } const p: [i32, i32] = await Promise.all([v(1), v(2)]); const g: i32[][] = [p, [5]];
+		for (const l of g) { l.push(7); l[0] *= 2; } console.log(p.join(), g[1].join());`,
+	'2,2,7 10,7'],
+	['entry', `const m = new Map<i32, i32>([[1, 2], [3, 4]]); const g: i32[][] = [...m]; g.push([5, 6, 7]); for (const e of m) { const l: i32[] = e; g.push(l); }
+		for (const l of g) { l.push(0); console.log(l.length, l.pop(), l.pop()); }`,
+	'3 0 2', '3 0 4', '4 0 7', '3 0 2', '3 0 4'],
+	['other-kinds', `const a: [f32, f32] = [0.1, 2], b: [string, string] = ['a', 'b'], c: [boolean, boolean] = [true, false]; const x: f32[][] = [a, [0.3]], y: string[][] = [b, ['c']], z: boolean[][] = [c, [false]];
+		for (const l of x) l.push(0.7); for (const l of y) l.push('z'); for (const l of z) l.push(true); console.log(a.join(), x[1].join(), b.join(), y[1].join(), c.join(), z[1].join());`,
+	'0.1,2,0.7 0.3,0.7 a,b,z c,z true,false,true false,true'],
+	['collected', `const p: [i32, i32] = [1, 2], m = new Map<string, i32[]>([['a', p]]), d: Record<string, i32[]> = { a: p }; m.set('b', [3]); d['b'] = [4];
+		for (const l of m.values()) l.push(9); for (const k in d) d[k].push(8); console.log(p.join(), m.get('b')!.join(), d.b.join());`,
+	'1,2,9,8 3,9 4,8'],
+	['script', { main: `import { grow } from './lib.js'; const p: [f64, f64] = [1, 2], g: f64[][] = [p, [3]]; for (const l of g) { grow(l); l.push(1); } console.log(p.join(), g[1].join());`,
+		lib: `/** @param {number[]} l */ export function grow(l) { l.push(l.length); }` },
+	'1,2,2,1 3,1,1'],
+]));
+
 test('a dictionary keeps the direct fields of its records', () => {
 	// The other accesses find a record under its key and the keys of the loop.
 	direct(`const d: Record<string, P> = {}; d['a' + s] = { x: 1, y: 2 }; for (const k in d) { const p = d[k]; s += p.x * p.y; p.x++; }`, 4);

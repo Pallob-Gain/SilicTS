@@ -1992,12 +1992,19 @@ measured them.
   properties and up to four missing optional fields share one layout
   (`compiler/literal-records.mjs`). If the program lists the keys, each record keeps its own
   ones. A loop with 5 reads, 1 write and 3 checks of such a field has no general operation
-  left (1,358 to 1,231 bytes).
+  left (1,358 to 1,231 bytes). An empty literal lacks every field. A function with
+  `(o: Options = {})` and three optional fields goes from 12 general reads and 1 write to
+  none (2,327 to 1,995 bytes).
+- **Other values behind the type of a record.** A class with static members fits
+  `interface Shape { size: i32 }`, and a text fits an `interface Empty {}`. A direct read of
+  such a value stopped the program. An access whose type fits a class object, a tuple or a
+  text of the same place now stays general.
 - **Map and Set.** Records keep their direct fields as values and as keys. A loop over a
   `Map` with 7 reads and 1 write has none left (1,986 to 1,796 bytes).
 - **Tuples and cursors.** Each slot of a tuple is a member of its own. `new Map(pairs)`,
   `map.entries()` in a loop and `[...map.values()]` hand on their records. A cursor in a
-  variable still opens them.
+  variable still opens them, and so does a tuple that is also a list, as in
+  `const l: i32[] = pair`.
 - **Dictionaries.** A computed key joins all members of its object, because it can name each
   of them. The table still finds a member by name. Its records are direct.
 - **Promises.** `then`, `catch`, `finally`, `Promise.resolve`, `all`, `race`, `any` and the

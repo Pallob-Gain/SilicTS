@@ -91,10 +91,11 @@ its own proof.
 
 One other use keeps ordinary storage for the whole set. Such uses include
 `JSON.stringify` and `JSON.parse`, `join`, `slice`, array destructuring, storage
-in a `Map` or `Set`, a call whose target is not known, and native or worker
-calls. Records keep their direct fields there, see below. A literal that spreads
-a `Set` or another iterable also makes an ordinary array. Typed arrays,
-`PackedArray` and `Buffer` have their own representations.
+in a `Map` or `Set`, a tuple such as `[i32, i32]` that is also used as a list, a
+call whose target is not known, and native or worker calls. Records keep their
+direct fields in a `Map` or `Set`, see below. A literal that spreads a `Set` or
+another iterable also makes an ordinary array. Typed arrays, `PackedArray` and
+`Buffer` have their own representations.
 
 Lists of records use the same analysis. If only object literals can reach the
 set, `list[i].x` in another function reads the field directly. The literals can
@@ -107,7 +108,8 @@ differ:
   computed in the order of the source.
 - A record gets up to four more slots for optional fields such as `y?: i32` that
   another record has or that the program stores later. Each slot takes the memory
-  of one value.
+  of one value. An empty literal, such as the default in `(options: Options = {})`,
+  is a record without any of the fields.
 - In a union such as `{ kind: 'a'; x: i32 } | { kind: 'b'; y: f64 }` a number that
   the program only reads behind its test takes no slot in the other records.
 
