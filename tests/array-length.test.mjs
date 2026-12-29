@@ -41,7 +41,13 @@ test('every form of list.length = n is refused if it can make the list longer', 
 		'function grow<T extends i32[]>(list: T) { list.length = 9; } grow([1]);',
 		'class Box { list: i32[] = [1]; grow() { this.list.length = 9; } } new Box().grow();',
 		"function grow(list: i32[], key: 0 | 'length') { if (key === 'length') list[key] = 9; } grow([1], 'length');",
+		'interface Row extends Array<i32> { tag?: string } function grow(row: Row) { row.length = 9; }',
 	]) refuse(source, SHRINK);
+	// The result of a regular expression is a list too.
+	for (const store of ['m.length = 9;', "m['length'] = 9;", 'm.length += 7;', '[m.length] = [9];', 'Object.assign(m, { length: 20000 });'])
+		for (const found of ["'xab'.match(/a(b)/)!", "/a(b)/.exec('xab')!"]) refuse(`const m = ${found}; ${store} console.log(m.length);`, SHRINK);
+	refuse('function grow(m: RegExpMatchArray | { length: i32 }) { m.length = 9; }', SHRINK);
+	refuse('function grow<T extends RegExpMatchArray>(m: T) { m.length = 9; }', SHRINK);
 });
 
 test("a key that can be 'length' follows the same rule", () => {
@@ -53,6 +59,7 @@ test("a key that can be 'length' follows the same rule", () => {
 	refuse("const list = [1, 2]; for (const key of [0, 'length'] as const) list[key] = 9;", MIXED);
 	refuse("function put(list: string[] | i32[], key: 0 | 'length') { list[key] = 9 as never; } put([1], 'length');", MIXED);
 	refuse("function put(list: u8[], key: 0 | 'length') { list[key]--; } put([1, 2], 0);", NARROW);
+	refuse("function put(m: RegExpMatchArray, key: 'index' | 'length') { m[key] = 9; }", MIXED);
 	// A script has no rule of its own.
 	refuseScript("export function run() { const list = [1, 2]; list['length'] = 9; }", SHRINK);
 	refuseScript('export function run() { const list = [1, 2]; list.length++; }', SHRINK);
@@ -71,6 +78,8 @@ const shrink = [
 	['two lists in one pattern', 'const a = [1], b = [2, 3]; [a.length, b.length] = [0, 0]; console.log(a.length, b.length);', '0 0'],
 	['a list or a record', `interface Bag { length: i32 } function clear(x: i32[] | Bag) { x.length = 0; }
 		const list = [1, 2], bag: Bag = { length: 4 }; clear(list); clear(bag); console.log(list.length, bag.length);`, '0 0'],
+	['the result of a regular expression', `const m = 'xab'.match(/a(b)/)!; m.length--; console.log(m.length, m.join()); m.length = m.length; m.length -= 1; console.log(m.length);
+		const n = /a(b)/.exec('ab')!; [n.length] = [n.length - 1]; console.log(n.length, n[0]); Object.assign(n, { length: 0 }); console.log(n.length);`, '1 ab', '0', '1 ab', '0'],
 	['a generic list', 'function clear<T extends i32[]>(list: T) { list.length--; list.length = 0; } const list = [1, 2]; clear(list); console.log(list.length);', '0'],
 	['records with a field named length', `class Rope { length: i32 = 2; cut(by: i32) { this.length += by; } }
 		const rope = new Rope(); rope.cut(9); rope.length++; const pipe = { length: 1, width: 2 }; pipe.length = 12; for (pipe.length of [7, 8]) console.log(pipe.length);

@@ -1591,6 +1591,9 @@ general form.
   size (`Effect::Resize`). The same holds for a copy of all fields, a joined list, the keys of
   a `for-in` loop and the plan of a text replacement. The collector decision of the 29
   examples that were compared did not change.
+- The rule did not know that the result of `match` or `exec` is an array, so
+  `Object.assign(m, { length: 20000 })` made it longer without elements. Now `isList` in
+  `compiler/length-keys.mjs` finds each type that extends an array.
 - The compiler no longer fails with an internal error for a test of a value that can be a
   number or a record of a class.
 

@@ -373,6 +373,7 @@ A key of a type such as `0 | 'length'` can name the length too, so
 `u16` cannot hold every length, so a list of these numbers accepts only
 `list[key] = 0` without a test. Records, classes and dictionaries can use the
 name `length` freely.
+The result of a regular expression is an array and follows the same rule.
 With [UVM40](spec/package-v40.md), a direct `list[i]` outside the array traps.
 Use `list.at(i)` for an optional result. A write at exactly `list.length`
 appends one element. A write beyond it traps. Fixed-size views cannot append.

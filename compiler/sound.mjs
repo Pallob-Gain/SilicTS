@@ -12,6 +12,7 @@ import { checkNumericBindings } from './numeric-inference.mjs';
 import { fixedMember, mayWriteMethod } from './sound-methods.mjs';
 import { NarrowingCheck, declaredRead } from './narrowing.mjs';
 import { isProjectedCatchBinding } from './exception-types.mjs';
+import { isList, keyTypes } from './length-keys.mjs';
 import { presentType } from './optional-types.mjs';
 import { isCreatedField } from './script-numbers.mjs';
 
@@ -688,16 +689,15 @@ class SoundValidator {
 			if (value) this.checkWriteTarget(child, value, context, element.objectAssignmentInitializer, own, part ?? null);
 		}
 	}
-	/** The arrays that a value can be, also as a member of a union or as the constraint of a T. */
+	/** The arrays that a value can be, also as a member of a union or as the constraint of a T. The result of a match is one too. */
 	arraysOf(node) {
 		const arms = item => item.kind === 'union' ? item.items.flatMap(arms) : item.kind === 'parameter' ? item.constraint ? arms(item.constraint) : [] : [item];
-		return arms(this.types.expression(node)).filter(item => ['array', 'tuple'].includes(item.kind));
+		return arms(this.types.expression(node)).filter(item => ['array', 'tuple'].includes(item.kind) || item.type && isList(this.checker, item.type));
 	}
 	// The names that a.b, a['b'] and a[key] can reach.
 	keysOf(access) {
 		if (ts.isPropertyAccessExpression(access)) return [access.name.text];
-		const type = this.checker.getTypeAtLocation(access.argumentExpression), key = this.checker.getBaseConstraintOfType(type) ?? type;
-		return [...new Set((key.isUnion() ? key.types : [key]).map(literalKey))];
+		return [...new Set(keyTypes(this.checker, this.checker.getTypeAtLocation(access.argumentExpression)).map(literalKey))];
 	}
 	// What list.length = value does if value cannot be larger than the length: 'clear' for 0, 'less' for list.length - 2.
 	lengthChange(target, value, owner = ts.skipOuterExpressions(target).expression) {
