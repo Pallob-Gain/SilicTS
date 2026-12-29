@@ -124,6 +124,28 @@ impl Source {
     }
 }
 
+/// Copy the text in the slot `from`, which something other than the register
+/// keeps alive. The caller has made the charge and stored the position. A
+/// `mixed` register can own another value, which goes first.
+pub(super) fn copy(out: &mut String, p: &str, from: &str, (register, mixed): (usize, bool), target: Layout10, next: &str) {
+    let xtensa = target.pointer_bytes == 4;
+    let dst = strings::slot(out, &format!("{p}_dst"), register, xtensa);
+    if mixed {
+        writeln!(out, "  %{p}_old = load i8, ptr {dst}, align 4
+  %{p}_owner = add i8 %{p}_old, -{first}
+  %{p}_owns = icmp ult i8 %{p}_owner, {count}
+  br i1 %{p}_owns, label %{p}_drop, label %{p}_copy
+{p}_drop:
+  call void @uvm_aot_release(ptr %ctx, i32 {register}, i32 1)
+  br label %{p}_copy
+{p}_copy:", first = target.tag_buffer, count = target.tag_primitive_list - target.tag_buffer + 1).unwrap();
+    }
+    let src = strings::sref(out, &format!("{p}_src"), from, xtensa);
+    writeln!(out, "  %{p}_charge = getelementptr %uvm_invocation, ptr %position, i32 0, i32 5
+  %{p}_status = call i32 @uvm_str_store(ptr %ctx, ptr %{p}_charge, ptr {dst}, ptr {src}, i32 -1, i32 0)").unwrap();
+    fast_status(out, &format!("{p}_status"), p, next);
+}
+
 impl Store {
     fn emit(&self, out: &mut String, p: &str, target: Layout10, next: &str) {
         let src = self.source.reference(out, &format!("{p}_src"), target);

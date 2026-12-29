@@ -6,13 +6,13 @@ use super::{refs::Staged, Analysis, Kind};
 
 use crate::ir::{Function, Operation, Program};
 use crate::values::writes;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
 use uvm_runtime::aot::{TRANSFORM_BYTE, TRANSFORM_MACHINE, TRANSFORM_NUMERIC};
 
 #[path = "seq/shared.rs"]
 mod shared;
-pub(super) use shared::keeps_lists;
+pub(super) use shared::{keeps_lists, load_index, Loan, Owners};
 
 /// The element kind of each view kind that a typed array store names. A
 /// DataView has none.
@@ -1829,10 +1829,10 @@ impl Loops {
         !self.indexed.is_empty() || !self.fixed.is_empty() || !self.shared.is_empty()
     }
     /// The access at `pc` through its window, before the checked operation.
-    pub(super) fn emit(&self, out: &mut String, pc: usize) {
+    pub(super) fn emit(&self, out: &mut String, pc: usize, borrows: &super::borrows::Borrows) {
         match self.read(pc) {
             Some(read) => read.emit(out),
-            None => { self.shared.emit(out, pc); }
+            None => { self.shared.emit(out, pc, borrows); }
         }
     }
     /// A success of the checked operation at `pc` continues in `pin`.
@@ -1851,12 +1851,26 @@ impl Loops {
     pub(super) fn records(&self) -> BTreeMap<usize, usize> {
         self.shared.records()
     }
-    pub(super) fn read_element(&self, out: &mut String, pc: usize, layout: Option<usize>) -> bool {
-        self.shared.read_element(out, pc, layout)
+    pub(super) fn read_element(&self, out: &mut String, pc: usize, layout: Option<usize>, after: &str) -> bool {
+        self.shared.read_element(out, pc, layout, after)
+    }
+    pub(super) fn loans(&self) -> BTreeMap<usize, Loan> {
+        self.shared.loans()
+    }
+    pub(super) fn list_stores(&self) -> BTreeSet<usize> {
+        self.shared.list_stores()
     }
     /// The next access through this copy of a view makes it only if it misses.
     pub(super) fn copies(&self, pc: usize) -> bool {
         self.shared.copies(pc)
+    }
+    /// Open the window on the borrowed element at `pc`.
+    pub(super) fn lend(&self, out: &mut String, pc: usize, place: &str) {
+        self.shared.lend(out, pc, place);
+    }
+    /// The register that a miss at `pc` copies before its checked operation.
+    pub(super) fn source(&self, pc: usize) -> Option<usize> {
+        self.shared.source(pc)
     }
     /// The operation at `pc` has its own native form before this one.
     pub(super) fn casts(&self, pc: usize) -> bool {

@@ -2001,6 +2001,34 @@ repository) shows the causes:
 removes the copies that D7 lends. The compiler option `keepCopies` keeps them for this tool
 only. With it the tool passes again, and normal packages do not change.
 
+### Elements of a list without a call (2026-12-29)
+
+`for (const item of list) if (item.on) sum += item.id` took about 320 cycles for each element.
+The fields were read in place, but `uvm_aot_seq_get_open` ran each time, counted a reference and
+stored it in the register.
+
+- Native code now reads the slot of the list in place (`aot/src/scalar/borrows.rs`). The frame
+  slot of the register stays empty, and a native local has the address of the element. The
+  loan ends before each operation that can change a list, and before each one that reads the
+  register from the frame. If something still needs the element there, the register gets its
+  own reference first.
+- Fields, tests for null, checks of a number and copies read the element in place. A loop
+  without any other call runs in strips.
+- A text has a charge in the frame, so nothing lends it. The new form copies it straight from
+  the list. A `FIELD_GET` of a text does the same, because the references of a record now
+  follow its scalar words at a fixed distance (`RECORD_VIEW_ROOTS`).
+- `m[x][y]`, where each step reads another row, opens the window on the row in the outer list.
+- The first read of a list still uses `uvm_aot_seq_get_open`. So do a frozen list, a hole, a
+  Buffer, a generator and a function with more than 256 registers.
+- A loop that replaces a record and makes a call was refused ("verified exception edge"). The
+  release of the old record stood behind an edge to a handler (`replaced.rs`).
+
+Not taken: a text without a charge would reach the quota later than in the interpreter. A
+field such as `p.next` is not borrowed, because each store into any record can replace it.
+
+`tests/borrowed-elements-aot.test.mjs` compares more than 50 functions in Node, the interpreter and native
+code. Most of them change the list, the element or the register while the element is in use.
+
 ### Captured variables of direct calls (2026-12-28)
 
 A direct call of a function, method or accessor passes the captured variables of its

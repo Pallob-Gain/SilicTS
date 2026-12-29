@@ -1,6 +1,7 @@
 // SilicTS fixed-package v10 string reads. Project license not selected.
-use super::{fast_status, Function, Kind, Operation};
+use super::{borrows::Borrows, fast_status, spills, Function, Kind, Operation};
 use std::fmt::Write;
+use uvm_runtime::kernel::layout::Layout10;
 
 // The invocation lives for the entire function. Its registers may be rebound
 // or reallocated at a helper boundary. Load both fields on the use side of
@@ -37,6 +38,9 @@ pub(super) enum Read {
     /// Test the live tag of a slot. Bit n of the mask accepts representation
     /// n, and bit 0 every value without a scalar representation.
     Kind { input: usize, mask: usize },
+    /// Test whether a value counts as true. An object, null and undefined
+    /// show it in their tag. The helper decides for any other value.
+    Truthy { input: usize, c: usize },
     /// Test whether a slot holds a closure of one function.
     Function { input: usize, function: usize },
     /// The helper decides. Its verified scalar is read back from the slot.
@@ -85,7 +89,8 @@ pub(super) fn read(function: &Function, op: Operation) -> Option<Read> {
         // TRUTHY of an exact numeric or Boolean input has a native form.
         Operation::Value { opcode: 55, a, b: 32, c } if machine && c >> 16 == 1
             && tag(a) == Some(2) && matches!(tag(c & 0xffff), None | Some(3..=5)) =>
-            Some(Read::Checked { name: "value_op", b: 32, c }),
+            Some(if tag(c & 0xffff).is_none() { Read::Truthy { input: c & 0xffff, c } }
+                else { Read::Checked { name: "value_op", b: 32, c } }),
         Operation::Value { opcode: 68, a, b, c } if machine && tag(a) == Some(2) && tag(b).is_none() =>
             Some(Read::Kind { input: b, mask: c }),
         Operation::Value { opcode: 85, a, b, c } if machine && tag(a) == Some(2) =>
@@ -209,7 +214,61 @@ unit_slow_{pc}:").unwrap();
     }
 }
 
+/// Test the tag of an object, null or undefined at `truthy_read`. Leaves the
+/// builder in the code for any other value.
+fn truthy(out: &mut String, pc: usize, input: usize, xtensa: bool, borrows: &Borrows) {
+    let slot = borrows.slot(out, pc, &format!("truthy_{pc}"), input, xtensa);
+    // 4 and 5 are null and undefined, 7 to 14 are objects.
+    writeln!(out, "  %truthy_tag_{pc} = load i8, ptr {slot}, align 1
+  %truthy_from_{pc} = sub i8 %truthy_tag_{pc}, 4
+  %truthy_near_{pc} = icmp ult i8 %truthy_from_{pc}, 11
+  %truthy_scalar_{pc} = icmp eq i8 %truthy_tag_{pc}, 6
+  %truthy_other_{pc} = xor i1 %truthy_scalar_{pc}, true
+  %truthy_plain_{pc} = and i1 %truthy_near_{pc}, %truthy_other_{pc}
+  br i1 %truthy_plain_{pc}, label %truthy_read_{pc}, label %truthy_call_{pc}, !prof !3
+truthy_call_{pc}:").unwrap();
+}
+
+/// The length of a list element, most often a text. Leaves the builder in the
+/// checked form for any other value. That form writes the frame, so this one
+/// does too.
+pub(super) fn element_length(
+    out: &mut String, function: &Function, (kinds, arrivals): (&[Kind], &[usize]), pc: usize, (dst, input): (usize, usize),
+    layout: Layout10, next: &str, borrows: &Borrows,
+) {
+    if !spills::permanent(function, kinds, arrivals, dst) { return; }
+    let xtensa = layout.pointer_bytes == 4;
+    let slot = slot(out, &format!("length_{pc}"), input, xtensa);
+    writeln!(out, "  %length_tag_{pc} = load i8, ptr {slot}, align 1
+  %length_text_{pc} = icmp eq i8 %length_tag_{pc}, 3
+  br i1 %length_text_{pc}, label %length_fast_{pc}, label %length_other_{pc}
+length_fast_{pc}:").unwrap();
+    let read = Read::Length { input, poll: false, machine: function.bindings.machine_numbers, bytes: false };
+    read.emit(out, pc, dst, kinds[dst], 0, xtensa, &format!("length_done_{pc}"), borrows);
+    writeln!(out, "length_done_{pc}:").unwrap();
+    let written = spills::write_frame(out, function, kinds, arrivals, &[dst], format_args!("length_{pc}"), layout);
+    debug_assert!(written);
+    writeln!(out, "  store i1 false, ptr %dirty_{dst}\n  br label %{next}\nlength_other_{pc}:").unwrap();
+}
+
 impl Read {
+    /// A test that needs no helper in the ordinary case.
+    pub(super) fn repeats(self) -> bool {
+        matches!(self, Self::Kind { .. } | Self::Truthy { .. })
+    }
+
+    /// The same test in a strip. A value that needs the helper continues at `miss`.
+    pub(super) fn strip(self, out: &mut String, pc: usize, dst: usize, xtensa: bool, borrows: &Borrows, miss: &str, next: &str) {
+        let Self::Truthy { input, .. } = self else { return self.emit(out, pc, dst, Kind::Bool, 1, xtensa, next, borrows) };
+        truthy(out, pc, input, xtensa, borrows);
+        writeln!(out, "  br label %{miss}
+truthy_read_{pc}:
+  %truthy_test_{pc} = icmp uge i8 %truthy_tag_{pc}, 7
+  store i1 %truthy_test_{pc}, ptr %r{dst}
+  store i1 true, ptr %dirty_{dst}
+  br label %{next}").unwrap();
+    }
+
     /// The native result still has to reach the frame before a managed reader.
     pub(super) fn defers(self) -> bool {
         !matches!(self, Self::Checked { .. })
@@ -221,7 +280,7 @@ impl Read {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn emit(
         self, out: &mut String, pc: usize, dst: usize, kind: Kind, gc_hint: usize,
-        xtensa: bool, next: &str,
+        xtensa: bool, next: &str, borrows: &Borrows,
     ) {
         match self {
             Self::Equal { left, right, guard } => {
@@ -276,7 +335,7 @@ eq_other_{pc}:
                 }
             }
             Self::Kind { input, mask } => {
-                let input = slot(out, &format!("kind_{pc}"), input, xtensa);
+                let input = borrows.slot(out, pc, &format!("kind_{pc}"), input, xtensa);
                 writeln!(out, "  %kind_tag_{pc} = load i8, ptr {input}, align 1").unwrap();
                 if mask.is_power_of_two() && (1..=5).contains(&mask.trailing_zeros()) {
                     writeln!(out, "  %kind_test_{pc} = icmp eq i8 %kind_tag_{pc}, {}", mask.trailing_zeros()).unwrap();
@@ -305,6 +364,30 @@ eq_other_{pc}:
                     return;
                 }
                 writeln!(out, "  store i1 %kind_test_{pc}, ptr %r{dst}").unwrap();
+            }
+            Self::Truthy { input, c } => {
+                truthy(out, pc, input, xtensa, borrows);
+                borrows.settle(out, pc);
+                let status = format!("truthy_slow_{pc}");
+                writeln!(out, "  %{status} = call i32 @uvm_aot_value_op(ptr %ctx, i32 {dst}, i32 32, i32 {c})").unwrap();
+                if kind.native() {
+                    let done = format!("truthy_reload_{pc}");
+                    fast_status(out, &status, &status, &done);
+                    writeln!(out, "{done}:").unwrap();
+                    reload(out, dst, kind, &done, xtensa, next);
+                } else {
+                    fast_status(out, &status, &status, next);
+                }
+                writeln!(out, "truthy_read_{pc}:\n  %truthy_test_{pc} = icmp uge i8 %truthy_tag_{pc}, 7").unwrap();
+                if kind != Kind::Bool {
+                    debug_assert!(!kind.native());
+                    let status = format!("truthy_result_{pc}");
+                    writeln!(out, "  %truthy_value_{pc} = zext i1 %truthy_test_{pc} to i32
+  %{status} = call i32 @uvm_aot_set_bool(ptr %ctx, i32 {dst}, i32 %truthy_value_{pc})").unwrap();
+                    fast_status(out, &status, &status, next);
+                    return;
+                }
+                writeln!(out, "  store i1 %truthy_test_{pc}, ptr %r{dst}").unwrap();
             }
             Self::Function { input, function } => {
                 writeln!(out, "  %closure_{pc} = call i32 @uvm_aot_is_closure(ptr %ctx, i32 {input}, i32 {function})").unwrap();
@@ -559,10 +642,12 @@ mod tests {
         for fast_only in [false, true] {
             for (tag, helper) in [(4, false), (5, false), (8, true)] {
                 let ir = linked(&build(Some(tag), Some(2)), 4, 0, fast_only);
-                let fast = ir.split("define").find(|body| body.contains("checked_reload_4:")).unwrap();
+                let fast = ir.split("define").find(|body| body.contains("truthy_reload_4:")).unwrap();
                 assert_eq!(fast.contains(&format!("%kind_test_0 = icmp eq i8 %kind_tag_0, {tag}")), !helper);
                 assert_eq!(fast.contains("%checked_0 = call i32 @uvm_aot_eq("), helper);
-                assert!(fast.contains("%checked_4 = call i32 @uvm_aot_value_op(ptr %ctx, i32 4, i32 32, i32 65536)"));
+                // An object, null and undefined show the answer in their tag.
+                assert!(fast.contains("%truthy_test_4 = icmp uge i8 %truthy_tag_4, 7"));
+                assert!(fast.contains("%truthy_slow_4 = call i32 @uvm_aot_value_op(ptr %ctx, i32 4, i32 32, i32 65536)"));
                 for helper in ["condition(", "move("] {
                     assert!(!fast.contains(&format!("call i32 @uvm_aot_{helper}")), "{helper}");
                 }

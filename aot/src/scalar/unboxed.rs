@@ -2,7 +2,7 @@
 //!
 //! An UNBOX compares the tag that the slot already holds. Fixed code does that
 //! in place and calls the runtime only to report a value of another kind.
-use super::{spills, store_bits, strings, Analysis, Function, Kind, NativeUses};
+use super::{borrows::Borrows, spills, store_bits, Analysis, Function, Kind, NativeUses};
 use crate::ir::Operation;
 use std::fmt::Write;
 use uvm_runtime::kernel::layout::Layout10;
@@ -25,6 +25,7 @@ pub(super) fn direct(f: &Function, a: &Analysis, source: usize, destination: usi
 /// to the other. Returns false if the general helper has to do it.
 pub(super) fn copy(
     out: &mut String, f: &Function, a: &Analysis, pc: usize, (to, from): (usize, usize), layout: Layout10, next: &str,
+    borrows: &Borrows,
 ) -> bool {
     if a.kinds[from].native() { return false; }
     let Some(tag) = spills::frame_scalar(f, &a.kinds, to).filter(|tag| matches!(tag, 1 | 2 | 6..)) else { return false };
@@ -33,7 +34,7 @@ pub(super) fn copy(
         2 => (layout.tag_bool, None),
         _ => (layout.tag_primitive, Some(tag - 5)),
     };
-    let slot = strings::slot(out, &format!("unbox_{pc}"), from, layout.pointer_bytes == 4);
+    let slot = borrows.slot(out, pc, &format!("unbox_{pc}"), from, layout.pointer_bytes == 4);
     compare(out, pc, &slot, stored, primitive, layout);
     spills::copy_scalar(out, (to, from), tag, pc, layout);
     writeln!(out, "  br label %{next}\nunbox_call_{pc}:").unwrap();
@@ -58,7 +59,7 @@ fn compare(out: &mut String, pc: usize, slot: &str, tag: u32, primitive: Option<
 #[allow(clippy::too_many_arguments)]
 pub(super) fn emit(
     out: &mut String, f: &Function, a: &Analysis, pc: usize, source: usize, destination: usize, needed: bool,
-    layout: Layout10, next: &str,
+    layout: Layout10, next: &str, borrows: &Borrows,
 ) {
     let kind = a.kinds[destination];
     let (tag, offset) = match kind {
@@ -66,7 +67,7 @@ pub(super) fn emit(
         Kind::Bool => (layout.tag_bool, layout.bool_offset),
         _ => (layout.tag_primitive, layout.primitive_bits),
     };
-    let slot = strings::slot(out, &format!("unbox_{pc}"), source, layout.pointer_bytes == 4);
+    let slot = borrows.slot(out, pc, &format!("unbox_{pc}"), source, layout.pointer_bytes == 4);
     let primitive = if let Kind::Primitive(primitive) = kind { Some(primitive) } else { None };
     compare(out, pc, &slot, tag, primitive, layout);
     writeln!(out, "  %unbox_payload_{pc} = getelementptr i8, ptr {slot}, i32 {offset}").unwrap();

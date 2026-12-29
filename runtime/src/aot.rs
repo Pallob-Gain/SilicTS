@@ -56,6 +56,9 @@ pub const FEATURE_STRINGS: u32 = 1 << 2;
 /// The caller of `uvm_aot_record_view` drops the address before any operation
 /// that can replace the body of an ordinary object.
 pub const RECORD_VIEW_OPEN: u32 = 1 << 24;
+/// Generated code also reads the references of the record behind its scalar
+/// words. Bit 0 of the address is set if they have another place there.
+pub const RECORD_VIEW_ROOTS: u32 = 1 << 25;
 const TYPED_STRINGS: u32 = FEATURE_TYPED | FEATURE_STRINGS;
 const TYPED_HEAP: u32 = TYPED_STRINGS | FEATURE_HEAP;
 pub const PANIC_UNWRAP: u8 = super::typed::panic::UNWRAP;
@@ -409,6 +412,18 @@ impl FixedLayout {
     pub fn offsets(fields: &[(String, u8)]) -> Result<Vec<u16>, String> {
         let checked = super::record_layout::Layout::new(fields.to_vec())?;
         Ok(checked.fields().iter().map(|field| field.offset).collect())
+    }
+
+    /// The distance of each field from the address of a record view. A
+    /// reference has `stride` bytes.
+    #[cfg(not(target_os = "espidf"))]
+    pub fn places(fields: &[(String, u8)], stride: u16) -> Result<Vec<u16>, String> {
+        let checked = super::record_layout::Layout::new(fields.to_vec())?;
+        let words = checked.byte_len() as u16;
+        Ok(checked.fields().iter().map(|field| match field.kind {
+            13 => words + field.offset * stride,
+            _ => field.offset,
+        }).collect())
     }
 
     /// The host readback probe needs the same 'static lifetime as firmware.
@@ -1572,7 +1587,9 @@ pub unsafe extern "C" fn uvm_aot_try_scalar_field(
 /// eight bits count its leading fields the caller may access. A record with
 /// this very layout matches, and so does one with the same leading fields.
 /// Only `RECORD_VIEW_OPEN` also admits an ordinary object, whose fields must
-/// still be in their packed body.
+/// still be in their packed body. `RECORD_VIEW_ROOTS` sets bit 0 of an address
+/// that is not null, unless the record has every field of the constant in its
+/// place, with the same number of scalar words.
 ///
 /// # Safety
 /// Access only the scalar fields among those, at the offsets and widths of
@@ -1588,6 +1605,57 @@ pub unsafe extern "C" fn uvm_aot_record_view(
     ctx: *mut Context, receiver: u32, layout: u32,
 ) -> *mut u8 {
     machine(ctx).record_view(receiver as usize, layout).unwrap_or(std::ptr::null_mut())
+}
+
+/// Return the elements of a list that stores values, or null and zero for
+/// any other representation. Each one has the layout of a register slot.
+///
+/// # Safety
+/// The output must point to an aligned u32. Generated code may only read the
+/// elements, and only until any operation that can store, remove or move an
+/// element of any list, and while the receiver register keeps this list. An
+/// element with a public scalar tag or one of the object tags of the layout
+/// can stand for its own copy in a register until then.
+#[no_mangle]
+pub unsafe extern "C" fn uvm_aot_value_window(ctx: *mut Context, receiver: u32, length: *mut u32) -> *const u8 {
+    let (slots, count) = machine(ctx).value_window(receiver as usize).unwrap_or((std::ptr::null(), 0));
+    length.write(count);
+    slots
+}
+
+/// What `uvm_aot_record_view` returns for the record in an element of a value
+/// window. This call has no effect.
+///
+/// # Safety
+/// `element` must name an element of an open window. The rules of
+/// `uvm_aot_record_view` apply, with that element as the owner.
+#[cfg(any(not(target_os = "espidf"), feature = "packed-records"))]
+#[no_mangle]
+pub unsafe extern "C" fn uvm_aot_slot_view(ctx: *mut Context, element: *const u8, want: u32) -> *mut u8 {
+    machine(ctx).slot_view(&*element.cast::<Option<super::Value>>(), want).unwrap_or(std::ptr::null_mut())
+}
+
+/// Open what `want` asks for in an element of a value window, as
+/// `uvm_aot_seq_get_open` does for the element that it stores.
+///
+/// # Safety
+/// The rules of `uvm_aot_seq_get_open` apply. Something must keep the element
+/// alive for as long as generated code uses the contents of `out`.
+#[no_mangle]
+pub unsafe extern "C" fn uvm_aot_slot_open(ctx: *mut Context, element: *const u8, want: u32, out: *mut OpenElement) {
+    out.write(machine(ctx).slot_open(&*element.cast::<Option<super::Value>>(), want));
+}
+
+/// Give a register its own reference to an element of a value window. The old
+/// value of the register is dropped. This cannot fail, because text has no
+/// place in a borrowed element.
+///
+/// # Safety
+/// `element` must name an element of an open window with a tag that generated
+/// code can borrow.
+#[no_mangle]
+pub unsafe extern "C" fn uvm_aot_hold(ctx: *mut Context, destination: u32, element: *const u8) {
+    machine(ctx).hold(destination as usize, &*element.cast::<Option<super::Value>>());
 }
 
 /// Return dense, writable number slots or a null, empty window for all

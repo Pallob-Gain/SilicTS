@@ -14,11 +14,14 @@
 //! whose layout is also built with a prototype therefore uses an open view,
 //! which ends at every operation that is not known to leave all objects in
 //! their present form.
-use super::{field_kind, keeps, refs::Staged, spills, verified_kind, Analysis, Constant, Function, Kind, NativeUses, Operation, Program};
+//!
+//! The references of such an object follow its scalar words. A text field is
+//! copied from there to its register without a look for the field.
+use super::{borrows::{objects, Borrows}, field_kind, keeps, refs::Staged, spills, string_writes, verified_kind, Analysis, Constant, Function, Kind, NativeUses, Operation, Program};
 use crate::values::{reads, successors, writes};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt::Write;
-use uvm_runtime::aot::{FixedLayout, RECORD_VIEW_OPEN};
+use uvm_runtime::aot::{FixedLayout, RECORD_VIEW_OPEN, RECORD_VIEW_ROOTS};
 use uvm_runtime::kernel::layout::Layout10;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -51,6 +54,8 @@ struct Access {
 pub(super) struct Views {
     sites: BTreeMap<usize, Access>,
     receivers: Vec<usize>,
+    /// Receivers whose text fields are read in place.
+    texts: BTreeSet<usize>,
     resets: BTreeMap<usize, Vec<usize>>,
     /// The layout to ask for at an element read.
     opens: BTreeMap<usize, usize>,
@@ -65,12 +70,17 @@ pub(super) struct Context<'a> {
     /// Another lowering can step over the labels which clear a pointer.
     pub fused: bool,
     pub layout: Option<Layout10>,
+    /// The native text operations are linked.
+    pub texts: bool,
     /// Element reads which can return the view of the record they store, and
     /// the register that receives it.
     pub opens: BTreeMap<usize, usize>,
     /// Loads which leave their register alone while it has the same record.
     pub staged: &'a Staged,
 }
+
+/// The kind of a field that holds a reference.
+const REFERENCE: usize = 13;
 
 fn access(f: &Function, a: &Analysis, pc: usize) -> Option<(usize, usize, usize, bool)> {
     let Operation::Value { opcode: opcode @ (73 | 74), a: value, b: receiver, c } = f.blocks.get(pc)?.operation else {
@@ -80,6 +90,14 @@ fn access(f: &Function, a: &Analysis, pc: usize) -> Option<(usize, usize, usize,
     let (kind, field) = (a.kinds[value], field_kind(c));
     let same = kind == field || opcode == 74 && kind == Kind::UInt32 && field == Kind::Number;
     same.then_some((value, receiver, c, opcode == 74))
+}
+
+/// The read of a field that can hold a text. The type of most fields is not
+/// proven, so the tag of the value decides.
+fn text_access(f: &Function, objects: &BTreeSet<usize>, pc: usize) -> Option<Site> {
+    let Operation::Value { opcode: 73, a: value, b: receiver, c } = f.blocks[pc].operation else { return None };
+    (c >> 16 & 255 == REFERENCE && value != receiver && matches!(f.verified_tags[value], None | Some(3))
+        && !objects.contains(&value)).then_some((value, receiver, c, false))
 }
 
 /// Stores which may consume the native local. Its producers must keep one.
@@ -127,7 +145,7 @@ pub(super) fn keeps_bodies(p: &Program, operation: Operation) -> bool {
 }
 
 /// Registers whose slot can stop owning its record at this instruction.
-/// Field accesses and plain copies only borrow the slot. A staged load clears
+/// Field accesses, plain copies and tests only borrow the slot. A staged load clears
 /// the pointer itself, if it does replace the record.
 fn kills(p: &Program, f: &Function, a: &Analysis, staged: &Staged, open: &BTreeSet<usize>, pc: usize, mut visit: impl FnMut(usize)) {
     for row in f.releases_at(pc) {
@@ -139,7 +157,8 @@ fn kills(p: &Program, f: &Function, a: &Analysis, staged: &Staged, open: &BTreeS
     }
     let operation = f.blocks[pc].operation;
     let borrows = a.pure[pc] || matches!(operation,
-        Operation::Value { opcode: 73 | 74, .. } | Operation::Value { opcode: 3, c: 0, .. });
+        Operation::Value { opcode: 73 | 74, .. } | Operation::Value { opcode: 3, c: 0, .. }
+        | Operation::Value { opcode: 9..=12 | 68 | 85, .. } | Operation::Value { opcode: 55, b: 32, .. });
     if !borrows { reads(operation, &mut visit); }
     if staged.load(pc).is_none() {
         for r in writes(operation).into_iter().flatten() { visit(r); }
@@ -159,9 +178,13 @@ fn open_receivers(p: &Program, f: &Function, sites: &BTreeMap<usize, Site>) -> B
         Some(&Some(layout)) => open.contains(&layout),
         // An unknown record, such as the result of an await, keeps the longer
         // view if a sealed one can match. An open view admits both forms.
-        _ => witness(p, sites, members, |id, fields| scalar_only(fields) && !open.contains(&id)).is_none()
-            && witness(p, sites, members, |id, _| open.contains(&id)).is_some(),
+        _ => witness(p, sites, members.clone(), 0, |id, fields| scalar_only(fields) && !open.contains(&id)).is_none()
+            && witness(p, sites, members.clone(), 0, |id, _| open.contains(&id)).is_some(),
     }).map(|(receiver, _)| receiver).collect()
+}
+
+fn text(site: &Site) -> bool {
+    site.2 >> 16 & 255 == REFERENCE
 }
 
 fn scalar_only(fields: &[(String, u8)]) -> bool {
@@ -199,30 +222,41 @@ impl Views {
         let managed: Vec<_> = (0..n).map(|pc| !stores[pc] && (!a.pure[pc] || matches!(f.blocks[pc].operation,
             Operation::Call { .. } | Operation::Value { opcode: 70, .. }))).collect();
         let mut sites = BTreeMap::new();
+        let objects = objects(f);
         for pc in 0..n {
-            if let Some(site) = access(f, a, pc).filter(|_| !(context.taken)(pc)) { sites.insert(pc, site); }
+            let site = access(f, a, pc).or_else(|| text_access(f, &objects, pc).filter(|_| context.texts && context.layout.is_some()));
+            if let Some(site) = site.filter(|_| !(context.taken)(pc)) { sites.insert(pc, site); }
         }
         if sites.is_empty() { return None; }
         let (managed, boxed) = (NativeUses::new(f, &managed)?, NativeUses::new(f, stores)?);
         let publish = |pc: usize, value: usize| managed.needs(pc + 1, value) || a.suspends && (context.restored)(value);
-        sites.retain(|&pc, &mut (value, _, _, store)| store || value >= f.arity
-            && verified_kind(f, value) == Some(a.kinds[value])
-            && (!publish(pc, value) || context.layout.is_some()));
+        sites.retain(|&pc, site| {
+            let &mut (value, _, _, store) = site;
+            store || value >= f.arity && (text(site) || verified_kind(f, value) == Some(a.kinds[value])
+                && (!publish(pc, value) || context.layout.is_some()))
+        });
 
         let open = open_receivers(p, f, &sites);
-        // One layout for all accesses which can share a pointer.
+        // One layout for all accesses which can share a pointer. A record
+        // without the texts can still give its scalar fields.
+        let stride = context.layout.map_or(0, |layout| layout.stride as u16);
         let find = |members: &[usize]| {
-            let accesses: Vec<_> = members.iter().copied().filter(|pc| sites.contains_key(pc)).collect();
-            let receiver = sites[accesses.first()?].1;
-            if !open.contains(&receiver) {
-                return witness(p, &sites, &accesses, |_, fields| scalar_only(fields));
-            }
-            let known = f.bindings.record_layouts.get(receiver).copied().flatten();
-            witness(p, &sites, &accesses, |id, _| known.map_or(f.bindings.open_layouts.contains(&id), |own| own == id))
-                .map(|(layout, offsets)| (layout | RECORD_VIEW_OPEN as usize, offsets))
+            let search = |texts: bool| {
+                let accesses: Vec<_> = members.iter().copied()
+                    .filter(|pc| sites.get(pc).is_some_and(|site| texts || !text(site))).collect();
+                let receiver = sites[accesses.first()?].1;
+                if !open.contains(&receiver) {
+                    return witness(p, &sites, accesses, stride, |_, fields| scalar_only(fields));
+                }
+                let known = f.bindings.record_layouts.get(receiver).copied().flatten();
+                witness(p, &sites, accesses, stride, |id, _| known.map_or(f.bindings.open_layouts.contains(&id), |own| own == id))
+                    .map(|(layout, offsets)| (layout | RECORD_VIEW_OPEN as usize, offsets))
+            };
+            search(true).or_else(|| search(false))
         };
         // An element read serves all accesses it reaches, or none.
         let mut opens = context.opens.clone();
+        opens.retain(|pc, _| !sites.contains_key(pc));
         let (incoming, webs) = loop {
             let incoming = flow(p, f, a, context.staged, &open, &sites, &opens)?;
             let webs = webs(f, context.staged, &sites, &opens, &incoming)?;
@@ -238,8 +272,9 @@ impl Views {
             let Some((layout, offsets)) = find(&members) else { continue };
             debug_assert!(members.contains(&leader));
             for &pc in members.iter().filter(|pc| opens.contains_key(pc)) { result.opens.insert(pc, layout); }
-            for (&pc, offset) in members.iter().filter(|pc| sites.contains_key(pc)).zip(offsets) {
+            for (pc, offset) in offsets {
                 let (value, receiver, c, store) = sites[&pc];
+                if text(&sites[&pc]) { result.texts.insert(receiver); }
                 let held = match incoming[pc].unwrap_or_default().held(receiver) {
                     Held::Maybe if context.fused => Held::No,
                     held => held,
@@ -275,11 +310,22 @@ impl Views {
         for r in &self.receivers {
             writeln!(out, "  %view_{r} = alloca ptr\n  store ptr null, ptr %view_{r}").unwrap();
         }
+        for r in &self.texts { writeln!(out, "  %texts_{r} = alloca ptr").unwrap(); }
+    }
+
+    /// The access at `pc` copies a text. A strip has no place for that.
+    pub(super) fn text(&self, pc: usize) -> bool {
+        self.sites.get(&pc).is_some_and(|site| usize::from(site.kind) == REFERENCE)
     }
 
     /// The layout which the element read at `pc` looks for.
     pub(super) fn opens(&self, pc: usize) -> Option<usize> {
         self.opens.get(&pc).copied()
+    }
+
+    /// The record of the direct access at `pc`.
+    pub(super) fn receiver(&self, pc: usize) -> Option<usize> {
+        self.sites.get(&pc).map(|site| site.receiver)
     }
 
     pub(super) fn reset(&self, out: &mut String, start: usize) {
@@ -302,12 +348,20 @@ impl Views {
     }
 
     /// Emit the direct access and leave the builder in the checked fallback.
-    pub(super) fn emit(&self, out: &mut String, f: &Function, a: &Analysis, pc: usize, native: Option<Layout10>) {
+    pub(super) fn emit(
+        &self, out: &mut String, f: &Function, a: &Analysis, pc: usize, native: Option<Layout10>, borrows: &Borrows, next: &str,
+    ) {
         let Some(site) = self.sites.get(&pc) else { return };
         let Access { receiver, value, layout, .. } = *site;
-        let open = |out: &mut String| writeln!(out,
-            "  %view_new_{pc} = call ptr @uvm_aot_record_view(ptr %ctx, i32 {receiver}, i32 {layout})
-  store ptr %view_new_{pc}, ptr %view_{receiver}").unwrap();
+        let open = |out: &mut String| {
+            if borrows.lends(pc, receiver) {
+                let slot = borrows.slot(out, pc, &format!("view_{pc}"), receiver, native.is_some_and(|native| native.pointer_bytes == 4));
+                writeln!(out, "  %view_new_{pc} = call ptr @uvm_aot_slot_view(ptr %ctx, ptr {slot}, i32 {layout})").unwrap();
+            } else {
+                writeln!(out, "  %view_new_{pc} = call ptr @uvm_aot_record_view(ptr %ctx, i32 {receiver}, i32 {layout})").unwrap();
+            }
+            keep(out, &format!("view_{pc}"), receiver, layout as u32, &format!("%view_new_{pc}"));
+        };
         match site.held {
             Held::No => open(out),
             Held::Yes => {}
@@ -320,11 +374,23 @@ view_open_{pc}:").unwrap();
                 writeln!(out, "  br label %view_ready_{pc}\nview_ready_{pc}:").unwrap();
             }
         }
-        writeln!(out, "  %view_base_{pc} = load ptr, ptr %view_{receiver}
+        let from = if usize::from(site.kind) == REFERENCE { "texts" } else { "view" };
+        writeln!(out, "  %view_base_{pc} = load ptr, ptr %{from}_{receiver}
   %view_ok_{pc} = icmp ne ptr %view_base_{pc}, null
   br i1 %view_ok_{pc}, label %view_fast_{pc}, label %view_checked_{pc}, !prof !3
 view_fast_{pc}:
   %view_field_{pc} = getelementptr i8, ptr %view_base_{pc}, i32 {}", site.offset).unwrap();
+        if usize::from(site.kind) == REFERENCE {
+            let native = native.expect("a layout for the references");
+            writeln!(out, "  %view_tag_{pc} = load i8, ptr %view_field_{pc}, align 4
+  %view_is_text_{pc} = icmp eq i8 %view_tag_{pc}, {}
+  br i1 %view_is_text_{pc}, label %view_copy_{pc}, label %view_checked_{pc}, !prof !3
+view_copy_{pc}:", native.tag_string).unwrap();
+            let mixed = f.verified_tags[value].is_none();
+            string_writes::copy(out, &format!("view_text_{pc}"), &format!("%view_field_{pc}"), (value, mixed), native, next);
+            writeln!(out, "view_checked_{pc}:").unwrap();
+            return;
+        }
         let (ty, align) = crate::heap::storage(site.kind);
         if site.store {
             let stored = match a.kinds[value] {
@@ -360,11 +426,25 @@ view_fast_{pc}:
                 debug_assert!(written);
             }
         }
-        writeln!(out, "  br label %pc_{}\nview_checked_{pc}:", pc + 1).unwrap();
-        if let Some(value) = self.input(pc) {
-            super::flush(out, &a.kinds, &[value], pc);
-        }
+        writeln!(out, "  br label %{next}\nview_checked_{pc}:").unwrap();
     }
+}
+
+/// Keep the view of the record in `register` that a helper returned for
+/// `want`. Bit 0 says that its texts have another place.
+pub(crate) fn keep(out: &mut String, name: &str, register: usize, want: u32, view: &str) {
+    let mut words = view.to_owned();
+    if want & RECORD_VIEW_ROOTS != 0 {
+        words = format!("%{name}_words");
+        writeln!(out, "  %{name}_address = ptrtoint ptr {view} to i32
+  %{name}_bit = and i32 %{name}_address, 1
+  %{name}_back = sub i32 0, %{name}_bit
+  {words} = getelementptr i8, ptr {view}, i32 %{name}_back
+  %{name}_moved = icmp ne i32 %{name}_bit, 0
+  %{name}_texts = select i1 %{name}_moved, ptr null, ptr {view}
+  store ptr %{name}_texts, ptr %texts_{register}").unwrap();
+    }
+    writeln!(out, "  store ptr {words}, ptr %view_{register}").unwrap();
 }
 
 type Site = (usize, usize, usize, bool);
@@ -462,8 +542,9 @@ fn webs(
 /// runtime compares the whole layout first, then just the fields up to the
 /// last one used here, so another class with the same prefix also matches.
 fn witness(
-    p: &Program, sites: &BTreeMap<usize, Site>, accesses: &[usize], admits: impl Fn(usize, &[(String, u8)]) -> bool,
-) -> Option<(usize, Vec<u16>)> {
+    p: &Program, sites: &BTreeMap<usize, Site>, accesses: Vec<usize>, stride: u16, admits: impl Fn(usize, &[(String, u8)]) -> bool,
+) -> Option<(usize, Vec<(usize, u16)>)> {
+    let texts = if accesses.iter().any(|pc| text(&sites[pc])) { RECORD_VIEW_ROOTS as usize } else { 0 };
     let mut best: Option<(usize, usize, Vec<u16>)> = None;
     for (id, constant) in p.constants.iter().enumerate().take(1 << 16) {
         let Constant::RecordLayout(fields, _) = constant else { continue };
@@ -476,11 +557,12 @@ fn witness(
             (c >> 24 == 0 || c >> 24 == i + 1).then_some(i)
         };
         let Some(used) = accesses.iter().map(index).collect::<Option<Vec<_>>>() else { continue };
-        let Ok(offsets) = FixedLayout::offsets(fields) else { continue };
-        let count = used.iter().max()? + 1;
-        best = Some((fields.len(), id | count << 16, used.iter().map(|&i| offsets[i]).collect()));
+        let Ok(offsets) = FixedLayout::places(fields, stride) else { continue };
+        // The view itself only needs the scalar fields.
+        let count = accesses.iter().zip(&used).filter(|(pc, _)| !text(&sites[pc])).map(|(_, &i)| i + 1).max().unwrap_or(0);
+        best = Some((fields.len(), id | count << 16 | texts, used.iter().map(|&i| offsets[i]).collect()));
     }
-    best.map(|(_, layout, offsets)| (layout, offsets))
+    best.map(|(_, layout, offsets)| (layout, accesses.into_iter().zip(offsets).collect()))
 }
 
 #[cfg(test)]

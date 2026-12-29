@@ -2054,6 +2054,33 @@ impl Machine<'_> {
         Self::record_body(self.constants, self.registers.get(receiver)?.as_ref()?, want)
     }
 
+    /// The slots of a list that stores values. See `uvm_aot_value_window`.
+    pub(super) fn value_window(&self, receiver: usize) -> Option<(*const u8, u32)> {
+        let Value::Array(array) = self.registers.get(receiver)?.as_ref()? else { return None };
+        let array = array.try_borrow().ok()?;
+        Some((array.items.as_ptr().cast(), u32::try_from(array.items.len()).ok()?))
+    }
+
+    /// See `uvm_aot_hold`.
+    pub(super) fn hold(&mut self, destination: usize, element: &Option<Value>) {
+        debug_assert!(element.as_ref().is_some_and(|value| value.string_bytes() == 0), "a borrowed value has no charge");
+        let element = element.clone();
+        if let Some(old) = std::mem::replace(&mut self.registers[destination], element) {
+            self.invocation.register_strings -= old.string_bytes();
+        }
+    }
+
+    /// See `uvm_aot_slot_view`.
+    #[cfg(any(not(target_os = "espidf"), feature = "packed-records"))]
+    pub(super) fn slot_view(&self, element: &Option<Value>, want: u32) -> Option<*mut u8> {
+        Self::record_body(self.constants, element.as_ref()?, want)
+    }
+
+    /// See `uvm_aot_slot_open`.
+    pub(super) fn slot_open(&self, element: &Option<Value>, want: u32) -> aot::OpenElement {
+        element.as_ref().map_or(aot::OpenElement::NONE, |value| Self::opened(self.constants, value, want))
+    }
+
     /// The fields of a record with the layout that `want` names. Its bits are
     /// the layout constant, the number of fields to compare and RECORD_VIEW_OPEN.
     #[cfg(any(not(target_os = "espidf"), feature = "packed-records"))]
@@ -2062,11 +2089,16 @@ impl Machine<'_> {
         use crate::object_shapes::Properties;
         let Value::RecordLayout(layout) = constants.get(want as usize & 0xffff)? else { return None };
         let fields = (want >> 16 & 0xff) as usize;
+        // Words are aligned, so the bit is free. See RECORD_VIEW_ROOTS.
+        let elsewhere = usize::from(want & aot::RECORD_VIEW_ROOTS != 0);
         match record {
-            Value::Heap(record) => record.view(layout, fields),
+            Value::Heap(record) => record.view(layout, fields).map(|words| words.wrapping_add(elsewhere)),
             Value::Object(object) if want & aot::RECORD_VIEW_OPEN != 0 => match &mut object.try_borrow_mut().ok()?.properties {
-                Properties::Packed(body) => body.view(layout, fields),
-                Properties::Mixed(body) => body.view(layout, fields),
+                Properties::Packed(body) => body.view(layout, fields).map(|words| words.wrapping_add(elsewhere)),
+                Properties::Mixed(body) => {
+                    let moved = elsewhere != 0 && !body.has_places(layout);
+                    body.view(layout, fields).map(|words| words.wrapping_add(usize::from(moved)))
+                }
                 _ => None,
             },
             _ => None,
