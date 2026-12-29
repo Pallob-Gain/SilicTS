@@ -30,6 +30,8 @@ first async rounds because parallel builds delayed the port open on
 the host. Keep the host responsive while a session runs.
 
 **Landed**
+- A caught error in a field or list of an interface type stopped the program, and so did a
+  class value beside an instance. Neither of them has direct fields now.
 - NG5. Owned strings request the alignment of their header, 4 bytes on
   the MCU, instead of 8. ESP-IDF then uses plain `malloc` and `realloc`.
   Host kernel tests passed. No board timing yet.

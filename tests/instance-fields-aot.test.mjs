@@ -207,6 +207,28 @@ const escapes = {
 		function make(): App { return new App(); }
 		const app = make(); app.m1.l2.v += 5;
 		console.log(app.s(), [1, 2].map(n => make().m2.l1.v + n).join());`,
+	'a caught error in a field': `
+		interface Said { readonly message: string; }
+		class A implements Said { pad: i32 = 1; message: string = 'a'; }
+		class Host { said: Said = new A(); go(): string { return this.said.message; } }
+		const host = new Host(); console.log(host.go());
+		try { throw new Error('q'); } catch (error) { host.said = error; }
+		console.log(host.go());`,
+	'a caught error as an argument and in a list': `
+		interface Said { readonly message: string; readonly name: string; }
+		class A implements Said { pad: i32 = 1; name: string = 'A'; message: string = 'a'; }
+		function show(said: Said): string { return said.name + said.message; }
+		const list: Said[] = [new A()];
+		let text = show(list[0]);
+		try { throw new Error('q'); } catch (error) { text += show(error); list.push(error); }
+		for (const said of list) text += said.message;
+		console.log(text);`,
+	'a class in the same field': `
+		interface Maker { make(k: i32): i32; }
+		class A { static make(k: i32): i32 { return k + 1; } }
+		class B implements Maker { b: i32 = 3; make(k: i32): i32 { return this.b * k; } }
+		class Host { constructor(readonly maker: Maker) {} go(): i32 { let t: i32 = 0; for (let i: i32 = 0; i < 5; i++) t += this.maker.make(i); return t; } }
+		console.log(new Host(A).go(), new Host(new B()).go());`,
 };
 // Node logs these after the program has returned.
 const later = { 'an async result': ['10 true'] };

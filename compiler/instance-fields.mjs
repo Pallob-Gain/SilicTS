@@ -52,7 +52,7 @@ export function instanceFields(compiler, sites, state) {
 	}
 
 	function prove(site) {
-		if (!site.instances || site.open || site.records || site.literals || site.results || site.typed) return;
+		if (!site.instances || site.open || site.isMixed || site.records || site.literals || site.results || site.typed) return;
 		const plans = new Map(), shapes = new Map();
 		for (const node of site.instances) {
 			if (plans.has(node)) continue;

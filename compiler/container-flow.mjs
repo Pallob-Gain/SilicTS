@@ -2,6 +2,7 @@
 import ts from 'typescript';
 import { compiledNode } from './reachability.mjs';
 import { callbackMethods } from './array-callbacks.mjs';
+import { isProjectedCatchBinding } from './exception-types.mjs';
 
 const K = ts.SyntaxKind;
 const scalarFlags = ts.TypeFlags.StringLike | ts.TypeFlags.NumberLike | ts.TypeFlags.BooleanLike | ts.TypeFlags.BigIntLike |
@@ -50,6 +51,8 @@ const literalName = name => ts.isIdentifier(name) || ts.isPrivateIdentifier(name
  * one. Everything reachable from it is open too.
  * `general`: some use needs an ordinary Array or a property table.
  * `stored`: a Map or a Set can hold the value.
+ * `isMixed`: a function, a class or a collection of its own is among the
+ * values. No other list of producers names one.
  */
 class Site {
 	find() {
@@ -107,6 +110,7 @@ function join(first, second) {
 		b.link = a;
 		a.general ||= b.general;
 		a.stored ||= b.stored;
+		a.isMixed ||= b.isMixed;
 		for (const name of lists) if (b[name]) a[name] = a[name] ? a[name].concat(b[name]) : b[name];
 		for (const [key, child] of b.children ?? []) {
 			const own = (a.children ??= new Map()).get(key);
@@ -159,6 +163,11 @@ export function containerFlow(compiler) {
 		roots.add(site);
 		return site;
 	}
+	function mixed() {
+		const site = fresh();
+		site.isMixed = true;
+		return site;
+	}
 	function opened() {
 		const site = fresh();
 		site.setOpen();
@@ -169,7 +178,7 @@ export function containerFlow(compiler) {
 
 	function functionSite(decl) {
 		let site = functions.get(decl);
-		if (!site) functions.set(decl, site = fresh());
+		if (!site) functions.set(decl, site = mixed());
 		return site;
 	}
 	const implementation = symbol => symbol.declarations.find(d => ts.isFunctionLike(d) && d.body);
@@ -177,7 +186,7 @@ export function containerFlow(compiler) {
 	function classSite(decl) {
 		let site = classes.get(decl);
 		if (site) return site;
-		classes.set(decl, site = fresh());
+		classes.set(decl, site = mixed());
 		const heritage = decl.heritageClauses?.find(c => c.token === K.ExtendsKeyword)?.types[0];
 		if (heritage) {
 			const base = baseClass(decl);
@@ -214,8 +223,9 @@ export function containerFlow(compiler) {
 		if (ts.isClassLike(decl)) return classSite(decl);
 		let site = names.get(symbol);
 		if (!site) {
+			// A caught value comes from any throw, also from one of the runtime.
 			const known = (ts.isVariableDeclaration(decl) || ts.isParameter(decl) || ts.isBindingElement(decl)) &&
-				symbol.declarations.length === 1 && !ts.isCatchClause(decl.parent);
+				symbol.declarations.length === 1 && !ts.isCatchClause(decl.parent) && !isProjectedCatchBinding(decl);
 			names.set(symbol, site = known ? fresh() : opened());
 			if (known) typed(site, decl.name);
 		}
@@ -295,7 +305,7 @@ export function containerFlow(compiler) {
 		}
 		if (ts.isNewExpression(node)) {
 			if (!node.arguments?.length && ts.isIdentifier(node.expression) && collection(node) &&
-				compiler.builtins.isGlobal(node.expression, collection(node) === 'map' ? 'Map' : 'Set')) return fresh();
+				compiler.builtins.isGlobal(node.expression, collection(node) === 'map' ? 'Map' : 'Set')) return mixed();
 			const target = value(node.expression) ?? opened();
 			const site = target.member('prototype');
 			site.add('instances', node);
