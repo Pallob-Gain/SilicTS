@@ -12,7 +12,7 @@ import { alternatives, assigns, eachValue, elementOf, fits, isFresh, isLiteral, 
 import { freshWidths, isMixed, isProjected, isWidened, joinWidths, projectedArgument } from './numeric-constructors.mjs';
 import { commonType, constantType, defaultType, holds, isFloat, resultType, sharedType, underlyingType } from './numeric-rules.mjs';
 import { chosenMember, contextualType, recordPlace, targetType } from './contextual-types.mjs';
-import { isLengthKey, keyTypes, readsLength } from './length-keys.mjs';
+import { isLengthKey, isList, keyTypes, readsLength } from './length-keys.mjs';
 import { presentType } from './optional-types.mjs';
 import { elementType, indexedType, isInferredField, patternTypes } from './pattern-members.mjs';
 import { isCounting, isScriptRead, isTarget, scriptProblems } from './script-numbers.mjs';
@@ -5072,6 +5072,25 @@ export function machineExpressions(validator, declarations, options) {
 	}
 	const ownFiles = validator.files.filter(file => !file.isDeclarationFile && !builtins?.isOwnedSource(file));
 	if (!isOpen && ownFiles.some(js)) for (const file of ownFiles) guarded(file, () => acceptBoth(file));
+	// An interface View { readonly [index: i32]: string; readonly length: i32 } can hold a list and a { length: i32 } the
+	// result of match(). The length is an f64 behind such a type.
+	const matches = !isOpen && ownFiles.some(file => /\b(match|exec)\b/.test(file.text)) ? ['RegExpMatchArray', 'RegExpExecArray'].map(name => checker.resolveName(name, undefined, ts.SymbolFlags.Type, false)).filter(Boolean).map(symbol => checker.getDeclaredTypeOfSymbol(symbol)) : [];
+	function holdsList(type) {
+		const isBuiltin = type.flags & ts.TypeFlags.StringLike || type.isClass() || isList(checker, type) || type.symbol?.declarations?.some(item => ts.isInterfaceDeclaration(item) && builtins?.isOwnedSource(item.getSourceFile()));
+		const field = !isBuiltin && checker.getPropertyOfType(type, 'length');
+		return !!field && annotated(checker.getNonNullableType(checker.getTypeOfSymbol(field))) === 'i32' &&
+			(checker.getIndexInfosOfType(type).some(info => !(info.keyType.flags & ts.TypeFlags.String)) || matches.some(item => checker.isTypeAssignableTo(item, type)));
+	}
+	function acceptLength(node) {
+		const isAccess = ts.isPropertyAccessExpression(node) || ts.isElementAccessExpression(node);
+		const isPattern = ts.isBindingElement(node) ? ts.isObjectBindingPattern(node.parent) : (ts.isPropertyAssignment(node) || ts.isShorthandPropertyAssignment(node)) && isPatternTarget(node);
+		const name = isPattern ? node.propertyName ?? node.name : node.name, key = ts.isElementAccessExpression(node) ? node.argumentExpression : name && ts.isComputedPropertyName(name) ? name.expression : undefined;
+		const isLength = (isAccess && isValueRead(node) || isPattern) && (key ? keyTypes(checker, typeAt(key)).some(isLengthKey) : name.text === 'length');
+		const owners = !isLength || js(node) ? [] : isPattern ? patternTypes(checker, node.parent) ?? [] : keyTypes(checker, checker.getNonNullableType(typeAt(node.expression)));
+		if (owners.some(holdsList)) either.set(node, 'i32');
+		ts.forEachChild(node, acceptLength);
+	}
+	if (!isOpen) for (const file of ownFiles) guarded(file, () => acceptLength(file));
 	const outdated = isOpen ? [] : outdatedValues();
 	return { outdated, either, lengthReads, shares: !isOpen && isSharing(), literalKind, searches, delegated, exactCalls, structuredCalls, inferredCallbackResults, appliedLists, indirectArguments, scriptValues, scriptUpdates, scriptCalls, scriptCopies, bindings, kinds, conversions, casts, operations, adapters, patternStores, patternLiterals, projected, callbacks, callbackReceivers, inferredSets, scalarIntrinsics, facts, constant, enumWidth, elementWidth: storedElement, mixed: [...conflicts.values()].flat().map(item => item.node), diagnostics: validator.diagnostics };
 }

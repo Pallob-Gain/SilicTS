@@ -7,7 +7,7 @@ import { isProjected, namesHidden } from './numeric-constructors.mjs';
 import { NewValues } from './new-values.mjs';
 import { InferredUnions } from './inferred-unions.mjs';
 import { fixedMember, mayWriteMethod } from './sound-methods.mjs';
-import { readsLength } from './length-keys.mjs';
+import { isList, readsLength } from './length-keys.mjs';
 import { isChainReceiver } from './optional-types.mjs';
 import { isScriptRead } from './script-numbers.mjs';
 import { resolve } from 'node:path';
@@ -1667,6 +1667,9 @@ export class SoundTypes {
 			}
 			if (a.optional && !b.optional) return path + 'optional property ' + property.name + ' cannot become required';
 			if (a.readonly && !b.readonly) return path + 'readonly property ' + property.name + ' cannot become mutable';
+			// An array length may only shrink. A match result is a list, and a { length: int } can take any length.
+			if (property.name === 'length' && !b.readonly && source.type && isList(this.checker, source.type) && !isList(this.checker, target.type) && this.newValues.stores.any('length'))
+				return path + 'this program stores into the length of a record, and an array length may only shrink. Declare the field as readonly length';
 			// The spread { ...record } copies the numbers as they are.
 			const issue = this.assignable(a.value, b.value, new Set(a.copied ? [...state, 'copied field'] : state), path + property.name + ': ', a.value.fresh ?? false);
 			if (issue) return issue;

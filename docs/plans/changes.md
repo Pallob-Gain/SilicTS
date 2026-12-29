@@ -1602,7 +1602,24 @@ general form.
   could give a wrong result. `const { [key]: v } = list` follows the same rule.
 - `if (list[key] !== null)` now ends at a store that can change the list, also with such a
   key. The compiler no longer fails with an internal error for a test of a value that can be
-  a number or a record of a class.
+  a number or a record of a class. Nothing can change a text, so a test of `text[key]` stays
+  valid after a store into a list.
+- The type of such a read counts every number that it can deliver. The default of
+  `const { [key]: v = 0.5 } = list` became a 0 on an `i32[]`, and a read from a tuple
+  `[i32, u32]` stopped the program. Both now take the type that holds all of them. If no type
+  does, as for `[i64, u64]`, the compiler asks for a test of the key.
+- `list[key] = 0` was an error for an `f64[]`, because TypeScript shows only the `i32` of the
+  length for such a store. A store now compares with the elements (`mixedElement` in
+  `compiler/sound.mjs`).
+- A new function takes the number type that its place writes for the result (`writtenResult` in
+  `compiler/numeric-expressions.mjs`). `v => v` for a `(v: string | i32) => string | f64`
+  returned an `i32` and was an error. The rule covers fields, lists, dictionaries, arguments,
+  places that can be `null` and async functions. The values of a new list in a call such as
+  `f(...[count, 'x'])` take the types of their parameters.
+- A match result fits a `{ length: i32 }`. The program could make it longer there and then
+  stopped at `m[3]`. This is an error now. The length of a match result or a list behind a
+  record type is stored as an `f64`, so `x.length + 1` stopped the program. Such a read
+  now converts it (`acceptLength` in `compiler/numeric-expressions.mjs`).
 
 ## Timing coverage and compiler follow-up (2026-12-21 UTC)
 

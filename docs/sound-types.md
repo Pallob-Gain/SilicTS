@@ -374,7 +374,9 @@ A key of a type such as `0 | 'length'` can name the length too, so
 `u16` cannot hold every length, so a list of these numbers accepts only
 `list[key] = 0` without a test. Records, classes and dictionaries can use the
 name `length` freely.
-The result of a regular expression is an array and follows the same rule.
+The result of a regular expression is an array and follows the same rule. It
+fits a record type such as `{ readonly length: i32 }`. A `{ length: i32 }` takes
+it only if the program never stores into the `length` of a record.
 A read through such a key has one number type: the usual type of an element and
 an `i32`. For a `u8[]` or a `string[]` it is `i32`, and for an `f64[]` it is
 `f64`. A tuple counts all its numbers, so a `[i32, u32]` gives an `i64`. If no

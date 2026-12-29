@@ -125,7 +125,8 @@ export function patternMember(library, fn, pattern, name, value, key, node) {
 	const sequence = [...kinds].every(kind => kind === 'string' || kind === 'array');
 	const special = [...kinds].some(kind => kind !== undefined && kind !== 'string' && kind !== 'array');
 	const mixed = kinds.size > 1 && library.mixesLength(node, named, kinds);
-	const plain = () => library.get(fn, value, key(), node);
+	const given = compiler.machine?.report.either.get(node);
+	const plain = () => given ? compiler.machine.accept(fn, node, library.get(fn, value, key(), node), given) : library.get(fn, value, key(), node);
 	// const { [key]: v } = list with a key of the type 0 | 'length' reads like list[key].
 	if (sequence && ts.isComputedPropertyName(name) && compiler.machine && types.every(type => readsLength(checker, type, checker.getTypeAtLocation(name.expression))))
 		return mixedRead(library, fn, node, value, key(), plain);

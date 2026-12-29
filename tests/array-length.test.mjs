@@ -222,6 +222,30 @@ const texts = [
 
 test('a store into a list keeps a test of text[key]', { timeout: 300000 }, t => compareAll(t, texts));
 
+const views = [
+	['a match result as a record', `const m = 'xab'.match(/a(b)/)!; function size(x: { length: i32 }) { return x.length + 1; } function both(x: { readonly length: i32; readonly index?: i32 }) { return x.length + (x.index ?? 0); } function some<T extends { length: i32 }>(x: T) { return x.length === 1; }
+		function maybe(x: { length: i32 } | null) { return (x?.length ?? 5) + 1; } function named(x: { length: i32; index: i32 }, key: 'length' | 'index') { return x[key] + 1; } class Size { constructor(readonly x: { length: i32 }) {} get twice() { return this.x.length * 2; } }
+		const list = [1, 2]; list.length = 0; m.length--; console.log(size(m), both(m), some(m), size({ length: 9 }), maybe(m), maybe(null), new Size(m).twice); const e = /b/.exec('abc')!; console.log(named(e, 'length'), named(e, 'index'), \`\${size(e)}\`);`, '2 2 true 10 2 6 2', '2 2 2'],
+	['a pattern of a match result', `const m = 'xab'.match(/a(b)/)!; function size({ length }: { length: i32 }) { return length + 1; } function some<T extends { length: i32 }>({ length: n = 5 }: T) { return n + 1; } function key(x: { length: i32 }, k: 'length') { const { [k]: n } = x; return n + 1; } const x: { length: i32; index?: i32 } = m, { length, index = 4 } = x;
+		let n: i32 = 0; const o = { n: 1 }; ({ length: n } = x); ({ length: o.n = 7 } = x); const rows: { length: i32 }[] = [m, { length: 6 }], sums: i32[] = []; for (const { length } of rows) sums.push(length + 1); for (const row of rows) sums.push(row.length * 2);
+		console.log(size(m), some(m), key(m, 'length'), length + 1, index + 1, n + 1, o.n + 1, sums.join(), rows.map(x => x.length + 1).join(), rows.reduce((sum, x) => sum + x.length, 0));`, '3 3 3 3 2 3 3 3,7,4,12 3,7 8'],
+	['a list as a view', `interface View<T> { readonly [index: i32]: T; readonly length: i32 } function last<T>(x: View<T>) { return x[x.length - 1]; } function size({ length }: View<string>) { return length + 1; } function sum(x: View<i32>) { let sum: i32 = 0; for (let i = 0; i < x.length; i++) sum += x[i]; return sum; }
+		console.log(last(['a', 'b']), last([1, 2]) + 1, size(['a']), sum([1, 2, 3]));`, 'b 3 2 6'],
+	['a record with a length of its own', `class Size { length: i32 = 4; get more() { return this.length + 1; } } const s = new Size(), b = new Uint8Array(4), r: { length: f64 } = { length: 3 }; s.length++; const { length } = b; console.log(s.more, r.length / 2, length + 1, 'abc'.match(/b/)!.length + 1);`, '6 1.5 5 2'],
+];
+
+test('a match result and a list keep their length behind a record type', { timeout: 300000 }, t => compareAll(t, views));
+
+test('a program with a store into a record reads the length of a match result through a readonly field', { timeout: 300000 }, t => compareAll(t, [['a readonly length beside a store', `const m = 'xab'.match(/a(b)/)!; function size(x: { readonly length: i32 }) { return x.length + 1; } const bag: { length: i32 } = { length: 1 }; bag.length += 6; bag.length++; async function late(x: { readonly length: i32 }) { await Promise.resolve(); return x.length + 1; } console.log(size(m), size(bag), bag.length); late(m).then(v => console.log(v));`, '3 9 8', '3']]));
+
+// An m[3] would find no element after x.length = 5.
+test('no store into a record can make a match result longer', () => {
+	const grow = 'function grow(x: { length: i32 }) { x.length = 5; } ', m = "const m = 'xab'.match(/a(b)/)!; ";
+	for (const source of [`${grow}${m}grow(m);`, `${grow}const m = /a(b)/.exec('xab')!; grow(m);`, `${m}const x: { length: i32 } = m; x.length++;`, `${m}const o: { m: { length: i32 } } = { m }; o.m.length = 5;`, `${m}const o: { length: i32 }[] = [m]; o[0].length = 5;`,
+		`function grow<T extends { length: i32 }>(x: T) { x.length = 5; } ${m}grow(m);`, `${m}function grow(x: { length: i32 } | string) { if (typeof x !== 'string') x['length'] = 5; } grow(m);`, `function grow(x: { length: i32; index?: i32 }) { Object.assign(x, { length: 5 }); } ${m}grow(m);`,
+		`function each(f: (x: RegExpMatchArray) => void) { ${m}f(m); } each((x: { length: i32 }) => { x.length = 5; });`]) refuse(source, /this program stores into the length of a record, and an array length may only shrink\. Declare the field as readonly length/);
+});
+
 test('a typed array needs a test of such a key', () => refuse("function show(bytes: Uint8Array, key: 0 | 'length') { console.log(bytes[key]); } show(new Uint8Array(2), 0);",
 	/This key can be 'length', and a typed array has no common read for its elements and its length\. Test the key first/));
 
