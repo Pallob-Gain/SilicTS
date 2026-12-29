@@ -115,7 +115,8 @@ The records keep their direct fields in a `Map`, a `Set`, a tuple or a dictionar
 `Record<string, P>`. `map.get(key)`, `dictionary[key]`,
 `for (const [key, record] of map)`, `new Map(pairs)` and `[...map.values()]` hand them on.
 A cursor such as `map.entries()` has to stand directly in the loop or the spread. In a
-variable it can go anywhere, so its records use general reads.
+variable it can go anywhere, so its records use general reads. A `Promise` hands on its record
+through `await`, `then`, `catch`, `finally`, `resolve`, `all`, `race` and `any`.
 
 If the program lists the keys of the records, for example with
 `JSON.stringify`, each record keeps exactly its own keys and order. Fields that

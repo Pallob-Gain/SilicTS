@@ -47,8 +47,9 @@ const isHeld = key => key.startsWith('.') || key === '[]';
  * site also holds everything that a value of it can be stored to or read
  * from. The analysis ignores order, contexts and the instances of a class.
  * The slots of a tuple are members, with their numbers as names.
- * A promise shares the site of the value that it delivers. An await reads
- * it, and every other use of the promise itself opens both.
+ * A promise shares the site of the value that it delivers. An await,
+ * a handler and the methods in promiseMethod hand it on. Every other use of the
+ * promise itself opens both.
  *
  * `open`: code outside this analysis can hold the value or supply another
  * one. Everything reachable from it is open too.
@@ -60,7 +61,8 @@ const isHeld = key => key.startsWith('.') || key === '[]';
  * order and a missing key count. Nothing can change the value that way.
  * `isMixed`: a function, a class or a collection of its own is among the
  * values. No other list of producers names one. `hasOthers` leaves out the
- * functions, which a test of the type tells from an object.
+ * functions, which a test of the type tells from an object. `isBuiltin` leaves
+ * out the tuples. `isForeign`: the runtime makes one of the functions.
  */
 class Site {
 	find() {
@@ -153,6 +155,7 @@ function join(first, second) {
 		a.isMixed ||= b.isMixed;
 		a.hasOthers ||= b.hasOthers;
 		a.isBuiltin ||= b.isBuiltin;
+		a.isForeign ||= b.isForeign;
 		for (const name of lists) if (b[name]) a[name] = a[name] ? a[name].concat(b[name]) : b[name];
 		for (const [key, child] of b.children ?? []) {
 			const own = (a.children ??= new Map()).get(key);
@@ -382,6 +385,7 @@ export function containerFlow(compiler) {
 		}
 		if (ts.isNewExpression(node)) {
 			if (isCollection(node)) return mixed();
+			if (isPromise(node)) return fresh();
 			const target = value(node.expression) ?? opened();
 			const site = target.member('prototype');
 			site.add('instances', node);
@@ -390,6 +394,7 @@ export function containerFlow(compiler) {
 		if (ts.isCallExpression(node)) {
 			const method = arrayMethod(node);
 			if (method) return methodResult(node, method);
+			if (promiseMethod(node)) return isTuple(delivered(node)) ? mixed({ isSlotted: true }) : fresh();
 			const stored = collectionMethod(node);
 			if (stored) {
 				const source = value(unwrap(node.expression).expression);
@@ -656,8 +661,61 @@ export function containerFlow(compiler) {
 		join(site.collected('key'), slot(item, '0'));
 		join(site.collected('value'), slot(item, '1'));
 	}
+	const isPromise = node => ts.isNewExpression(node) && compiler.builtins.isGlobal(unwrap(node.expression), 'Promise') && node.arguments?.length === 1 && !ts.isSpreadElement(node.arguments[0]);
+	/** The type of the value that a new Promise delivers. */
+	const delivered = node => checker.getTypeArguments(checker.getNonNullableType(typeOf(node)))[0] ?? typeOf(node);
+	/** The name of the method that a call runs on a Promise or on its class, if it hands on the delivered values. */
+	function promiseMethod(call) {
+		const access = ts.isCallExpression(call) && unwrap(call.expression);
+		if (!access || !ts.isPropertyAccessExpression(access) || ts.isOptionalChain(call) || call.arguments.some(ts.isSpreadElement)) return;
+		const name = access.name.text;
+		return compiler.builtins.isGlobal(unwrap(access.expression), 'Promise') ? name === 'resolve' || isJoined(call, name) ? name : undefined :
+			['then', 'catch', 'finally'].includes(name) && compiler.builtins.isType(checker.getNonNullableType(typeOf(access.expression)), 'Promise') ? name : undefined;
+	}
+	/** Whether the elements of a list of Promises are arrays, records or functions. */
+	function isJoined(call, name) {
+		if (!['all', 'race', 'any'].includes(name) || call.arguments.length !== 1) return false;
+		const array = arrayType(typeOf(call.arguments[0]));
+		return array ? !scalarType(checker.getAwaitedType(checker.getTypeArguments(array)[0]) ?? array) : isTuple(typeOf(call.arguments[0]));
+	}
+	/** A Promise shares the site of the value that it delivers, so each step joins two sites. */
+	function visitPromise(node) {
+		const site = value(node), args = node.arguments, inputs = args.map(arg => value(arg));
+		const give = input => { if (input) join(site, input); };
+		if (ts.isNewExpression(node)) {
+			// The runtime makes both functions. The code can keep them and call them later.
+			const settle = mixed({ isFunction: true });
+			settle.isForeign = true;
+			join(settle.argument(0), site);
+			join(inputs[0].argument(0), settle);
+			return inputs[0].argument(1).setOpen();
+		}
+		const name = unwrap(node.expression).name.text;
+		if (name === 'resolve') return give(inputs[0]);
+		if (['all', 'race', 'any'].includes(name)) {
+			const array = arrayType(typeOf(args[0]));
+			inputs[0].setGeneral();
+			if (name !== 'all') return give(array ? inputs[0].element : keyed(inputs[0]));
+			site.setGeneral();
+			if (array) return join(site.element, inputs[0].element);
+			for (const index of checker.getTypeArguments(checker.getNonNullableType(typeOf(args[0]))).keys()) join(slot(site, String(index)), slot(inputs[0], String(index)));
+			return;
+		}
+		const source = value(unwrap(unwrap(node.expression).expression)), [done, failed] = name === 'then' ? inputs : [undefined, name === 'catch' ? inputs[0] : undefined];
+		if (done) {
+			join(done.argument(0), source);
+			give(done.result);
+		}
+		// A missing handler hands on the value.
+		if (!done || checker.getNonNullableType(typeOf(args[0])) !== typeOf(args[0])) give(source);
+		if (failed) {
+			failed.argument(0).setOpen();
+			give(failed.result);
+		}
+	}
 	function visitCall(node) {
 		const args = node.arguments ?? [];
+		if (isPromise(node) || promiseMethod(node)) return visitPromise(node);
 		if (isCollection(node)) return args.length ? visitSeed(node, args[0]) : void value(node);
 		const method = ts.isCallExpression(node) && arrayMethod(node);
 		if (method) return visitMethod(node, method);
@@ -764,7 +822,7 @@ export function containerFlow(compiler) {
 			return;
 		}
 		if (isTuple(typeOf(node.expression)) && ts.isPropertyAccessExpression(node) && node.name.text === 'length' && !ts.isAssignmentTarget(target)) return;
-		if (tupleSlot(node)) return;
+		if (tupleSlot(node) || ts.isCallExpression(parent) && unwrap(parent.expression) === node && promiseMethod(parent)) return;
 		const key = ts.isPropertyAccessExpression(node) ? node.name.text :
 			ts.isStringLiteralLike(unwrap(node.argumentExpression)) ? unwrap(node.argumentExpression).text : undefined;
 		if (key === undefined || !member(node, key)) return keyedMember(node) ? undefined : receiver.setOpen();
@@ -889,7 +947,7 @@ export function containerFlow(compiler) {
 	for (const file of graph.files) visit(file);
 	if (failed) return;
 	// { pos, get: function () { return this.pos; } } reads the record of the call, also in a copy of the function.
-	// A function that a tuple or a Promise hands on can run on the record of each unknown call.
+	// A function that leaves the program can run on the record of each unknown call.
 	for (let isDone = false; !isDone;) {
 		isDone = true;
 		// A list that meets a tuple or a table can store into each of its members.
@@ -924,7 +982,7 @@ export function containerFlow(compiler) {
 		sites.add(site);
 		pending.push(...site.children?.values() ?? []);
 	}
-	const known = new Set([...functions.values()].map(site => site.find()).filter(site => !site.open));
+	const known = new Set([...functions.values()].map(site => site.find()).filter(site => !site.open && !site.isForeign));
 	// A list in a Map or a Set is an ordinary one. Its records keep their proof.
 	for (const site of sites) if (site.stored && (site.literals || site.results || site.typed)) site.general = true;
 	// Its values keep their proof, but the table itself has no known fields.

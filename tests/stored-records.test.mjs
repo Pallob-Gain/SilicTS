@@ -384,3 +384,96 @@ test('dictionaries in classes, lists and other dictionaries behave as before', t
 		void run();`,
 	'5 true true'],
 ]));
+
+test('a Promise keeps the direct fields of the record that it delivers', () => {
+	const later = (body, count) => direct(`const load = async (n: i32): Promise<P> => ({ x: n, y: n }); const run = async (): Promise<void> => { ${body} console.log(s); }; void run();`, count);
+	later('const p = await Promise.resolve<P>({ x: 1, y: 2 }); s += p.x; p.x = p.y;');
+	later('const p = await new Promise<P>(resolve => { resolve({ x: 1, y: 2 }); }); s += p.x; p.x = p.y;');
+	// The callback of map sets the length of its result.
+	later('const l = await Promise.all([1, 2].map(n => load(n))); for (const p of l) { s += p.x; p.x = p.y; }', 1);
+	later('const p = await Promise.race([load(1), load(2)]); s += p.x; p.x = p.y;');
+	later('const n = await load(1).then(p => { p.x++; return p; }).catch(() => ({ x: 0, y: 0 })).finally(() => { s++; }); s += n.x * n.y;');
+});
+
+test('records that a Promise delivers behave as before', t => compareAll(t, [
+	['resolve-record', `interface P { x: i32; v: i32 | null }
+		const f = async (n: i32): Promise<i32> => { const p = await Promise.resolve<P>({ x: n, v: n }); p.x += 2; p.v = null; return p.x + (p.v ?? 100); };
+		const run = async (): Promise<void> => { const q: P = { x: 5, v: 6 }; const r = await Promise.resolve(q); r.v = null; console.log(await f(3), q.v === null, r === q); };
+		void run();`],
+	['new-promise', `interface P { x: i32; v: i32 | null } const make = (n: i32): Promise<P> => new Promise<P>(resolve => { const p: P = { x: n, v: n }; resolve(p); p.x++; });
+		const run = async (): Promise<void> => { const p = await make(4); p.v = null; console.log(p.x, p.v ?? 'none'); const l = [await make(1), await make(2)]; let s: i32 = 0; for (const q of l) s += q.x * (q.v ?? 0); console.log(s); };
+		void run();`],
+	['resolver-kept', `interface P { x: i32; v: i32 | null } const waiting: ((p: P) => void)[] = []; const next = (): Promise<P> => new Promise<P>(resolve => { waiting.push(resolve); });
+		const run = async (): Promise<void> => { const p = await next(); p.v = null; p.x++; console.log(p.x, p.v === null); }; void run(); void run();
+		const q: P = { x: 1, v: 1 }; for (const w of waiting) w(q); waiting.length = 0;
+		const chk = async (): Promise<void> => { await Promise.resolve(); await Promise.resolve(); console.log(q.x, q.v ?? 'none'); }; void chk();`],
+	['resolver-or-own', `interface P { x: i32; v: i32 | null } let give: (p: P) => void = p => { p.x = 100; }; const a: P = { x: 1, v: 1 }; give(a);
+		const w = new Promise<P>(resolve => { give = resolve; });
+		const run = async (): Promise<void> => { const p = await w; p.v = null; console.log(p.x, a.x, a.v === null, p === a); }; void run(); give(a); a.x++;`],
+	['reject-record', `interface P { x: i32; v: i32 | null }
+		const f = (n: i32): Promise<P> => new Promise<P>((resolve, reject) => { if (n > 2) reject(new Error('big')); else resolve({ x: n, v: 1 }); });
+		const run = async (): Promise<void> => { for (const n of [1, 5]) try { const p = await f(n); p.v = null; console.log(p.x, p.v === null); } catch (e) { console.log(e.message); } };
+		void run();`],
+	['all-list', `interface P { x: i32; v: i32 | null } const f = async (n: i32): Promise<P> => ({ x: n, v: n });
+		const run = async (): Promise<void> => { const l = await Promise.all([1, 2, 3].map(n => f(n))); let s: i32 = 0; for (const p of l) { s += p.x; p.v = null; } for (const p of l) s += p.v ?? 10; l.push({ x: 9, v: null }); l[0].x = 50; console.log(s, l.length, l.map(p => p.x).join()); };
+		void run();`],
+	['all-tuple', `interface P { x: i32; v: i32 | null } interface Q { t: string } const f = async (n: i32): Promise<P> => ({ x: n, v: n }), g = async (): Promise<Q> => ({ t: 'q' });
+		const run = async (): Promise<void> => { const [a, b, c] = await Promise.all([f(1), g(), Promise.resolve(5)]); a.v = null; b.t += '!'; console.log(a.x + c, a.v === null, b.t); const r = await Promise.all([f(2), f(3)]); r[0].x += r[1].x; console.log(r[0].x, r.length); };
+		void run();`],
+	['all-numbers', `const f = async (n: i32): Promise<i32> => n * 2;
+		const run = async (): Promise<void> => { const l = await Promise.all([1, 2, 3].map(n => f(n))); let s: i32 = 0; for (const v of l) s += v; l.push(4); console.log(s, l.map(v => v + 1).join(), l.length); };
+		void run();`],
+	['all-lists', `interface P { x: i32 } const f = async (n: i32): Promise<P[]> => [{ x: n }, { x: n + 1 }], h = async (n: i32): Promise<i32[]> => [n, n];
+		const run = async (): Promise<void> => { const l = await Promise.all([f(1), f(5)]); let s: i32 = 0; for (const r of l) for (const p of r) { s += p.x; p.x = 0; } console.log(s, l[1][1].x); const m = await Promise.all([h(3), h(4)]); m[0].push(7); console.log(m.map(r => r.join('+')).join()); };
+		void run();`],
+	['all-settled', `interface P { x: i32; v: i32 | null } const f = async (n: i32): Promise<P> => ({ x: n, v: 1 });
+		const run = async (): Promise<void> => { const l = await Promise.allSettled([f(1), f(2)]); let s: i32 = 0; for (const r of l) if (r.status === 'fulfilled') { r.value.v = null; s += r.value.x; } console.log(s, l.length); };
+		void run();`],
+], ['5 none', '2 true', '3 true', '101 101 true true', '1 true', '3 none', 'big', '36 4 50,2,3,9', '6 true q!',
+	'12 3,5,7,5 4', '14 0', '3 2', '105 true true', '8', '5 2', '3+3+7,4+4']));
+
+test('records behind the handlers of a Promise behave as before', t => compareAll(t, [
+	['then-chain', `interface P { x: i32; v: i32 | null } const f = async (n: i32): Promise<P> => ({ x: n, v: 1 });
+		f(3).then(p => { p.v = null; p.x++; return p; }).then(p => ({ a: p, n: p.x })).then(r => { r.a.x += r.n; console.log(r.a.x, r.a.v === null); }).finally(() => { console.log('end'); });`],
+	['then-returns-promise', `interface P { x: i32; v: i32 | null } const f = async (n: i32): Promise<P> => ({ x: n, v: 1 }); const r = f(1).then(p => f(p.x + 1));
+		const run = async (): Promise<void> => { const p = await r; p.v = null; console.log(p.x, (await r).v === null); const q = await r.then(null); q.x = 7; console.log(p.x); };
+		void run();`],
+	['then-optional-handler', `interface P { x: i32; v: i32 | null } const f = async (n: i32): Promise<P> => ({ x: n, v: 1 });
+		const pick = (b: boolean): ((p: P) => P) | undefined => b ? p => ({ x: p.x * 10, v: 5 }) : undefined;
+		const run = async (): Promise<void> => { for (const b of [true, false]) { const p = await f(2).then(pick(b)); p.v = null; console.log(p.x, p.v === null); } };
+		void run();`],
+	['catch-record', `interface P { x: i32; v: i32 | null } const f = async (n: i32): Promise<P> => { if (n > 1) throw new Error('n' + n); return { x: n, v: 1 }; };
+		const run = async (): Promise<void> => { for (const n of [1, 2]) { const p = await f(n).catch(e => ({ x: e.message.length, v: null } as P)); p.v = 3; console.log(p.x, p.v); const q = await f(n).then(p => p, () => ({ x: 9, v: 9 })); q.v = null; console.log(q.x, q.v === null); } };
+		void run();`],
+	['finally-record', `interface P { x: i32; v: i32 | null } const l: P[] = [];
+		const run = async (): Promise<void> => { const p = await Promise.resolve<P>({ x: 1, v: 2 }).finally(() => { l.push({ x: 7, v: 7 }); }); l.push(p); for (const q of l) q.v = null; console.log(l.map(q => q.x).join(), p.v === null); };
+		void run();`],
+	['promise-in-containers', `interface P { x: i32; v: i32 | null } const m = new Map<string, Promise<P>>(); m.set('a', Promise.resolve<P>({ x: 1, v: 1 }));
+		m.set('b', new Promise<P>(r => { r({ x: 2, v: 2 }); }));
+		const run = async (): Promise<void> => { let s: i32 = 0; for (const [k, p] of m) { const q = await p; q.x += k.length; q.v = null; s += q.x; } const all = await Promise.all([...m.values()]); for (const q of all) s += q.x * 10 + (q.v ?? 100); console.log(s); };
+		void run();`],
+	['promise-class', `class A { x: i32 = 1; inc(): void { this.x++; } } class B extends A { override inc(): void { this.x += 10; } }
+		const f = (b: boolean): Promise<A> => new Promise<A>(r => { r(b ? new B() : new A()); });
+		const run = async (): Promise<void> => { for (const b of [true, false]) { const a = await f(b); a.inc(); console.log(a.x, a instanceof B); } const l = await Promise.all([f(true), f(false)]); for (const a of l) a.inc(); console.log(l.map(a => a.x).join()); };
+		void run();`],
+	['promise', { main: `import { load, both } from './lib.js'; interface P { x: f64; v: f64 | null }
+		const run = async (): Promise<void> => { const p: P = await load(3); p.v = null; p.x += 0.5; const l = await both([load(1), load(2)]); for (const q of l) { q.v = null; q.x++; } console.log(p.x, p.v === null, l.map(q => q.x).join()); };
+		void run();`,
+		lib: `/** @param {number} n @returns {Promise<{ x: number, v: number | null }>} */
+			export function load(n) { return new Promise(resolve => { resolve({ x: n, v: 1 }); }); }
+			/** @param {Promise<{ x: number, v: number | null }>[]} l */
+			export function both(l) { return Promise.all(l).then(r => { for (const p of r) p.x *= 2; return r; }); }` }],
+	['resolve-twice', `interface P { x: i32; v: i32 | null }
+		const run = async (): Promise<void> => { const p = await new Promise<P>(r => { r({ x: 1, v: 1 }); r({ x: 2, v: null }); }); console.log(p.x, p.v); const f = new Promise<void>(r => { r(); }); await f; const o = await new Promise<P | null>(r => { r(null); }); console.log(o === null, o?.x ?? 7); };
+		void run();`],
+	['executor-named', `interface P { x: i32; v: i32 | null } function start(resolve: (p: P) => void, reject: (e: Error) => void): void { resolve({ x: 6, v: 6 }); }
+		const run = async (): Promise<void> => { const p = await new Promise<P>(start); p.v = null; console.log(p.x, p.v === null); start(q => { q.v = null; console.log(q.x); }, () => {}); };
+		void run();`],
+	['race-now', `interface P { x: i32; v: i32 | null }
+		const f = (n: i32): Promise<P> => new Promise<P>((resolve, reject) => { if (n) resolve({ x: n, v: 1 }); else reject(new Error('none')); });
+		const run = async (): Promise<void> => { const p = await Promise.race([f(1), f(2)]); p.v = null; const q = await Promise.any([f(0), f(3)]); q.x += p.x; console.log(p.x, p.v === null, q.x, q.v); };
+		void run();`],
+	['resolve-later', `interface P { x: i32; v: i32 | null } const later = (p: P): Promise<P> => new Promise(resolve => { void Promise.resolve().then(() => { p.x *= 2; resolve(p); }); });
+		const run = async (): Promise<void> => { const a: P = { x: 3, v: 1 }; const b = await later(a); b.v = null; console.log(a.x, a.v === null); }; void run();`],
+], ['11 true', '1 1', '6 true', '6', '20 true', '1 3', '2 false', '6 true', '8 true', 'true 7', 'end', '2 true', '1 true', '7,1 true', '255', '11,2',
+	'3.5 true 3,5', '1 true 4 1', '2 true', '2 3', '7', '9 true']));
