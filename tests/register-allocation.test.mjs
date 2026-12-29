@@ -8,6 +8,7 @@ import { dirname, join, resolve } from 'node:path';
 import { compileSource, compileFileArtifact } from '../compiler/index.mjs';
 import { CALL_DISCARD, OP, REP, writes } from '../compiler/opcodes.mjs';
 import { MACHINE_OP } from '../compiler/numeric-bytecode.mjs';
+import { inLoops } from './helpers/function-code.mjs';
 import { packageSections } from './package-sections.mjs';
 import { execute, runtime, root } from './thread-fixtures.mjs';
 import { compareTyped } from './typed-executors.mjs';
@@ -300,7 +301,8 @@ function bodies(file, counts) {
 			if (op === OP.CALL && (c & CALL_DISCARD)) discarded++;
 		}
 		types += 2 + binary.readUInt16LE(types) * 2;
-		return { name: counts[id].name, ops, instructions, primitive, discarded, joins, copies, strict, loaded, opaque };
+		const inside = inLoops(instructions), looped = ops.filter((op, pc) => op === OP.FIELD_GET && inside[pc]).length;
+		return { name: counts[id].name, ops, instructions, primitive, discarded, joins, copies, strict, loaded, opaque, looped };
 	});
 }
 
@@ -540,6 +542,12 @@ test('register allocation preserves native code shape and may eliminate moves', 
 						code.body.ops.map((_, pc) => [Number(budgeted[1]), pc]), label);
 				}
 				const a = allocated.body, v = virtual.body;
+				// A field that its loop does not change is loaded once before the loop.
+				if (a.looped < v.looped) {
+					assert.ok(a.ops.length <= v.ops.length && allocated.calls.length <= virtual.calls.length, label);
+					if (!budgeted) retyped++;
+					continue;
+				}
 				assert.deepEqual(a.primitive, v.primitive, label);
 				assert.ok(a.ops.length + v.joins.size <= v.ops.length, label);
 				// A parameter local that its check has typed needs no BOX when a scalar
