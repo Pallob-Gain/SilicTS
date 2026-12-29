@@ -103,6 +103,38 @@ async function main(): Promise<void> {
 main();`, '1 2', '2,1', '1', '2'],
 ]));
 
+// TypeScript also accepts a store through the joined type.
+const Animals = `abstract class Animal { abstract id(): string; }
+class Cat extends Animal { override id(): string { return 'cat'; } purr(): i32 { return 1; } }
+class Dog extends Animal { override id(): string { return 'dog'; } bark(): i32 { return 2; } }`;
+test('a store through a joined type can give a value another class', t => compareAll(t, [
+	['the parameter of a function', `${Animals}
+const a: { f: (x: Cat) => string } = { f: (x: Cat): string => x.id() }, b: { f: (x: Animal) => string } = { f: (x: Animal): string => x.id() + '!' };
+const rows = [a, b]; rows[1].f = (x: Cat): string => x.id() + '?';
+console.log(b.f(new Dog()), a.f(new Cat()));`, 'dog? cat'],
+	['the result of a function', `${Animals}
+const a: { make: () => Cat } = { make: (): Cat => new Cat() }, b: { make: () => Animal } = { make: (): Animal => new Dog() };
+const c: { find: (k: i32) => Cat | null } = { find: (k: i32): Cat | null => k > 0 ? new Cat() : null }, d: { find: (k: i32) => Animal | null } = { find: (k: i32): Animal | null => new Dog() };
+function set(k: i32): void { const r = k > 0 ? a : b; r.make = b.make; const s = k > 0 ? c : d; s.find = d.find; }
+console.log(a.make().id(), c.find(0)?.id() ?? 'none'); set(1); console.log(a.make().id(), c.find(0)?.id() ?? 'none');`, 'cat none', 'dog dog'],
+	['a promise and a map', `${Animals}
+async function cat(): Promise<Cat> { return new Cat(); } async function dog(): Promise<Animal> { return new Dog(); }
+const a: { p: Promise<Cat>; m: ReadonlyMap<string, Cat> } = { p: cat(), m: new Map([['c', new Cat()]]) };
+const b: { p: Promise<Animal>; m: ReadonlyMap<string, Animal> } = { p: dog(), m: new Map<string, Animal>([['d', new Dog()]]) };
+const rows = [a, b]; rows[0].p = dog(); rows[0].m = b.m;
+const c = await a.p; console.log(c.id()); for (const x of a.m.values()) console.log(x.id());`, 'dog', 'dog'],
+	['two joins one after the other', `${A} ${B} class C { m(): i32 { return 3; } }
+const as: A[] = []; for (const r of [{ u: new A() }, { u: new B() }]) as.push(r.u);
+const run = (c: C): i32 => c.m();
+for (const a of as) for (const r of [{ w: new C() }, { w: a }]) console.log(run(r.w), r.w.m());`, '3 3', '1 1', '3 3', '2 2'],
+	['this and the type of a class', `${A} ${B} class S { static m(): i32 { return 8; } }
+class P { m(): i32 { return 7; } both() { return [{ u: this }, { u: new B() }]; } }
+for (const r of new P().both()) console.log(r.u.m());
+for (const r of [{ u: new A() }, { u: S }]) console.log(r.u.m());`, '7', '2', '1', '8'],
+	['native values', `class M { get length(): i32 { return 4; } }
+for (const r of [{ u: new M() }, { u: [1, 2] }, { u: 'word' }]) console.log(r.u.length);`, '4', '2', '4'],
+]));
+
 test('a value keeps its class behind a test', t => compareAll(t, [
 	['both ways meet again', `${A} ${B} ${I}
 function f(i: I | null): i32 { if (i === null) return 0; if (i instanceof A) console.log('a'); return i.m(); }
@@ -230,6 +262,27 @@ let v: A | I = new B(), sum: i32 = 0;
 function set(): void { v = ${other}; }
 function f(): i32 { if (v instanceof A || v instanceof B) { sum += v.m(); sum += v.m(); } set(); return sum * 10 + v.m(); }
 console.log(f());`, '49'],
+]));
+
+// The value has changed behind the test, but its type stays.
+test('a value that a call replaces behind its test runs its own method', t => compareAll(t, [
+	['arguments, patterns and calls', `${A} ${B} ${I}
+class H { v: I = new A(); lose(k: i32): void { this.v = k > 0 ? new B() : { m: (): i32 => 9 }; }
+	go(k: i32): i32 { if (this.v instanceof A) { this.lose(k); const { v } = this; return take(this.v) * 100 + this.v.m() * 10 + v.m(); } this.v = new A(); return 0; } }
+const take = (a: A): i32 => a.m();
+const h = new H(); console.log(h.go(1), h.go(1), h.go(0), h.go(0), h.go(1));`, '222 0 999 0 222'],
+	['a result and a store', `${A} ${B} ${I}
+let v: I = new A(); function lose(): void { v = new B(); } const all: A[] = [new A()];
+function get(): A | null { if (v instanceof A) { lose(); all.push(v); return v; } return null; }
+console.log(get()?.m() ?? 0, get()?.m() ?? 0); for (const a of all) console.log(a.m());`, '2 0', '1', '2'],
+	['a new list of numbers', `class A { make(): i32[] { return [1, 2]; } } class B { make(): i32[] { return [3]; } }
+class H { x: A | B = new A(); f(): i32 { if (this.x instanceof A) { const l: (i32 | null)[] = this.x.make(); l[0] = null; return l.length; } return 0; } }
+console.log(new H().f());`, '2'],
+	['an await', `${A} ${B} ${I}
+const wait = async (): Promise<void> => { await Promise.resolve(); };
+class H { v: I = new A(); lose(): void { this.v = new B(); }
+	async go(): Promise<i32> { if (this.v instanceof A) { await wait(); return this.v.m(); } return 0; } }
+const h = new H(); async function main(): Promise<void> { const p = h.go(); h.lose(); console.log(await p, await h.go()); } main();`, '2 0'],
 ]));
 
 test('a value of another class can change what a read or call does', () => {
