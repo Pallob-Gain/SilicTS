@@ -6,6 +6,7 @@ import { inlineCalls } from '../compiler/method-inlining.mjs';
 import { Crowding } from '../compiler/crowded-records.mjs';
 import { OP } from '../compiler/opcodes.mjs';
 import { compareAll } from './compare-programs.mjs';
+import { functionCode } from './helpers/function-code.mjs';
 
 /** Compiles a program and counts the attempts by the reports about one of its functions. */
 function attempts(t) {
@@ -78,6 +79,28 @@ test('an expanded argument keeps its check if another function would know its ty
 		console.log(f0(1), f1(1, 3), f2(1), f3(1, 3), f4(1)); const r = f4(1); console.log(r * 2, 'r' + r, count);`;
 	assert.equal(attempts(t)(source, 'startup').count, 1);
 	return compareAll(t, [['chain', source, '0 3 9 6 13', '26 r13 18']]);
+});
+
+test('a small function in the innermost loop never stays a call because of other loops', t => {
+	// Each of the loops before it wants registers of its own.
+	const source = count => `const data = new Int16Array(256), out = new Int32Array(256);
+		for (let i: i32 = 0; i < 256; i++) data[i] = i % 50;
+		let calls: i32 = 0;
+		function at(cells: Int16Array, x: i32, y: i32): i32 { return cells[y * 16 + x]; }
+		function later(n: i32): i32 { calls++; let r = n; for (let i: i32 = 0; i < 3; i++) r = (r * 5 + i) & 1023; return r; }
+		function run(count: i32): i32 {
+			let all: i32 = 0;
+			${Array.from({ length: count }, (_, i) => `for (let i: i32 = 0; i < data.length; i++) {
+				const a = data[i] + ${i}, b = a * 3; out[i] = (b ^ all) & 1023; all = (all + a) & 0xffff; }`).join('\n')}
+			for (let r: i32 = 0; r < count; r++) for (let y: i32 = 0; y < 16; y++) for (let x: i32 = 0; x < 16; x++) all = (all + at(data, x, y)) & 0xffff;
+			return later(all);
+		}
+		console.log(run(3), run(5), out[9], calls);`;
+	for (const count of [4, 5, 8, 12]) {
+		const functions = functionCode(source(count)), { code } = functions.find(({ name }) => name === 'run');
+		assert.ok(!code.some(([op, , target]) => op === OP.CALL && functions[target].name === 'at'), `${count} loops`);
+	}
+	return compareAll(t, [['helper', source(5), '615 639 543 2']]);
 });
 
 test('expanded calls that a crowded function has given up never come back', () => {

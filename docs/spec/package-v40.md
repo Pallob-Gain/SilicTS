@@ -381,8 +381,10 @@ parameter, generators and calls with a spread argument keep the general call.
 
 The compiler can [expand a small method](../classes-guide.md) at its call. The
 references which the method held then stay in registers of the caller. Bit 3 of
-the signature flags marks a function that contains such a body. It is invalid
-together with the generator bit. The mark changes no type and proves
+the signature flags marks a function that contains such a body. A call that
+selects one of several functions by its class or closure can have an argument window
+for each of them. The bit marks such a function too, because the windows that did not
+run would keep old arguments. It is invalid together with the generator bit. The mark changes no type and proves
 nothing. It asks for [early releases](aot-abi-v10.md#releases-of-expanded-methods),
 which both executors derive from the verified code.
 

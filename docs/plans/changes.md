@@ -1657,7 +1657,9 @@ registers, and three things then took strips away:
   expanded benchmark program had lost the strip of a loop in this way.
 - The registers of the loop itself were shared. The allocation now takes them last. If
   they would not suffice, the compiler keeps the calls (`LOOPED_LIMIT` in
-  `compiler/method-inlining.mjs`).
+  `compiler/method-inlining.mjs`). Only loops that can have a fast form count, and only
+  those that run more often than the call. Otherwise a small helper in the hottest loop
+  would stay a call because of other loops in the same function.
 
 In 129 generated programs no expanded form has fewer strips than the form with calls.
 These desktop times are for functions with one short loop each and one caller. The third

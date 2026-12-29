@@ -150,7 +150,7 @@ export function declaredClassMembers(node, base) {
 // Strict checking seals declared methods. It does not make a Base annotation
 // an exact class, or a callable data field immutable. Derive the actual target
 // from construction, never from an asserted type or a method signature.
-export function directMethodSites(compiler, records, numericKeyProducer, retained) {
+export function directMethodSites(compiler, records, numericKeyProducer, retained, families) {
 	const sites = new Map(), layouts = new Map();
 	if (!records.size) return sites;
 	const inputs = closedInputs(compiler);
@@ -220,7 +220,7 @@ export function directMethodSites(compiler, records, numericKeyProducer, retaine
 	// is static, while (new C()).read may be inherited. Mark a site unknown
 	// before descent so a recursive call edge cannot prove itself.
 	const newFacts = () => ({ origins: new Map(), constructors: new Map(), delivered: new Map(), assignments: new Map() });
-	const held = classSets(compiler, layout, declaration, common);
+	const held = classSets(compiler, layout, declaration, common, families);
 	// A trace back to the constructions also proves that the value exists.
 	// The container flow finds the classes in any other place, but it leaves
 	// out null. `isTraced` keeps such facts out of a proof.

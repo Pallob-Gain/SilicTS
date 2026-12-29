@@ -211,7 +211,7 @@ test('a private member keeps its brand if a base constructor can use it before i
 	for (const base of early) assert.ok(count(program(base)).brands > 0, base);
 	for (const base of late) assert.equal(count(program(base)).brands, 0, base);
 	// This accessor of the derived class uses no private member.
-	assert.equal(count(program(early[0], 'override get p(): i32 { return 6; }')).brands, 0);
+	assert.equal(count(program(refused[0], 'override get p(): i32 { return 6; }')).brands, 0);
 });
 
 test('equal private names of a base and a derived class are different members', async t => {

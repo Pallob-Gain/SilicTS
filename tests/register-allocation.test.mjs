@@ -542,9 +542,10 @@ test('register allocation preserves native code shape and may eliminate moves', 
 				const a = allocated.body, v = virtual.body;
 				assert.deepEqual(a.primitive, v.primitive, label);
 				assert.ok(a.ops.length + v.joins.size <= v.ops.length, label);
-				// A parameter local that its check has typed needs no BOX when a
-				// scalar of the same kind is assigned to it.
-				const kept = op => op !== OP.MOVE && !(a.loaded && op === OP.BOX);
+				// A parameter local that its check has typed needs no BOX when a scalar
+				// of the same kind is assigned to it, and neither does a constant that
+				// goes straight to its variable.
+				const kept = op => op !== OP.MOVE && op !== OP.BOX;
 				assert.deepEqual(a.ops.filter(kept), v.ops.filter((op, pc) => kept(op) && !v.joins.has(pc)), label);
 				assert.ok(a.ops.filter(op => op === OP.BOX).length <= v.ops.filter(op => op === OP.BOX).length, label);
 				// Each fused TEXT removes exactly one text helper. The original

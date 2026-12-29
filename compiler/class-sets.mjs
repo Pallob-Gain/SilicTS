@@ -15,9 +15,10 @@ const EMPTY = ts.TypeFlags.Undefined | ts.TypeFlags.Null | ts.TypeFlags.Void;
  * `layout` knows the members of a class with a fixed set of them, and
  * `common` finds the ones that two classes share.
  *
- * The type of the receiver leaves out no class. TypeScript joins types by their
- * members, so a list of { pet: new Cat() } and { pet: new Dog() } can show a Cat
- * for each pet. Only `this` is an object of its own class for sure.
+ * TypeScript joins types by their members, so a list of { pet: new Cat() } and
+ * { pet: new Dog() } can show a Cat for each pet. The type of the receiver leaves
+ * out only a class that no such type can hide (`families`). An interface leaves
+ * out none. `this` is an object of its own class for sure.
  *
  * The flow leaves out text, numbers and empty values. A type with text or a
  * number, or an interface that a text fits, proves nothing. A hidden null stays
@@ -26,11 +27,11 @@ const EMPTY = ts.TypeFlags.Undefined | ts.TypeFlags.Null | ts.TypeFlags.Void;
  * A call for each class needs more code and registers than a general call. A
  * function or program that exceeds a limit compiles again without these sets.
  */
-export function classSets(compiler, layout, declaration, common) {
+export function classSets(compiler, layout, declaration, common, families) {
 	const { checker } = compiler, flow = compiler.libraryLanguage.machineLists?.flow, { narrowing } = compiler.sourceFacts;
 	const hasScripts = compiler.graph.files.some(file => file.flags & ts.NodeFlags.JavaScriptFile);
 	const scalars = [checker.getStringType(), checker.getNumberType(), checker.getBooleanType(), checker.getBigIntType(), checker.getESSymbolType()];
-	const objects = new Map(), sites = new Map(), followed = compiler.followedClasses = new Set();
+	const objects = new Map(), sites = new Map(), lower = new Map(), followed = compiler.followedClasses = new Set();
 
 	// Whether text and numbers do not fit this type.
 	function isObject(type) {
@@ -39,18 +40,24 @@ export function classSets(compiler, layout, declaration, common) {
 				!scalars.some(scalar => checker.isTypeAssignableTo(scalar, part))));
 		return objects.get(type);
 	}
-	function isInstance(node) {
+	// The types of the value if it is an object.
+	function typesOf(node) {
 		while (isAssertion(node)) node = node.expression;
 		// TypeScript does not show every type of a value that something changes after a test.
 		const types = [...partsOf(checker.getTypeAtLocation(node)), ...narrowing?.hiddenTypes(node) ?? []].filter(type => !(type.flags & EMPTY));
-		return types.length > 0 && types.every(isObject);
+		return types.length && types.every(isObject) ? types : undefined;
 	}
 	function rowsOf(site) {
 		if (!sites.has(site)) {
-			const rows = new Set(site.instances.map(node => layout(declaration(node.expression))));
+			const rows = new Map(site.instances.map(node => [layout(declaration(node.expression)), declaration(node.expression)]));
 			sites.set(site, { rows: rows.has(undefined) ? undefined : [...rows], sets: new Map() });
 		}
 		return sites.get(site);
+	}
+	// The class of an instance type.
+	function classOf(type) {
+		const target = type.objectFlags & ts.ObjectFlags.Reference ? type.target : type, symbol = type.getSymbol();
+		return target.objectFlags & ts.ObjectFlags.Class && symbol.declarations.length === 1 ? symbol.valueDeclaration : undefined;
 	}
 	// The class whose member uses this `this` or `super`.
 	function classAround(value) {
@@ -59,6 +66,15 @@ export function classSets(compiler, layout, declaration, common) {
 		return [holder, holder?.parent].find(node => node && ts.isClassLike(node));
 	}
 	const isBelow = (row, base) => !!row && (row === base || isBelow(row.base, base));
+	// The class and all classes that extend it.
+	function below(node) {
+		if (!lower.has(node)) {
+			const all = new Set([node]);
+			for (const item of all) for (const next of families.derived.get(item) ?? []) all.add(next);
+			lower.set(node, all);
+		}
+		return lower.get(node);
+	}
 
 	/** The members that all objects share which `value` can hold, or undefined for an unknown class. */
 	return function held(value) {
@@ -70,16 +86,17 @@ export function classSets(compiler, layout, declaration, common) {
 		if (keys.some(key => compiler.closedHelpers?.has(key))) return;
 		const site = flow?.value(value);
 		if (!site?.instances || site.open || site.isMixed || site.records || site.literals || site.results || site.typed) return;
-		const owner = classAround(value);
+		const owner = classAround(value), types = owner ? [] : typesOf(value);
 		// A script can call a method on any object.
-		if (owner ? hasScripts : !isInstance(value)) return;
+		if (owner ? hasScripts : !types) return;
 		const { rows, sets } = rowsOf(site), own = owner && layout(owner);
 		if (!rows || owner && !own) return;
-		if (!sets.has(own)) {
-			const found = own ? rows.filter(row => isBelow(row, own)) : rows;
-			sets.set(own, found.length && found.length <= MAX_RECEIVER_TABLES ? found.map(row => row.members).reduce(common) : undefined);
-		}
-		const members = sets.get(own);
+		const shown = families?.derived && !hasScripts ? types.map(classOf) : [];
+		const found = own ? rows.filter(([row]) => isBelow(row, own)) : shown.length && shown.every(node => node) ?
+			rows.filter(([, node]) => shown.some(item => below(item).has(node) || families.looksLike(node, item))) : rows;
+		const key = found.map(item => rows.indexOf(item)).join();
+		if (!sets.has(key)) sets.set(key, found.length && found.length <= MAX_RECEIVER_TABLES ? found.map(([row]) => row.members).reduce(common) : undefined);
+		const members = sets.get(key);
 		if (members) for (const key of keys) followed.add(key);
 		return members;
 	};

@@ -194,14 +194,25 @@ export function registerPeak(code, registers, handlers, types) {
 	return { values: most(all), slots: [...changes.values()].reduce((sum, change) => sum + most(change), 0) };
 }
 
-/** The registers that the code accesses in innermost loops without a call. Only such a loop can have a fast form. */
-export function loopRegisters(code, registers) {
-	const loops = [], used = new Uint8Array(registers);
-	for (const [pc, [op, , , target]] of code.entries()) if ((op === OP.JUMP || op === OP.JUMP_FALSE) && target <= pc) loops.push([target, pc + 1]);
+// A loop with another operation never has a fast form.
+const NUMERIC = new Set([OP.CONST, OP.MOVE, OP.ADD, OP.SUB, OP.MUL, OP.DIV, OP.MOD, OP.EQ, OP.LT, OP.LE, OP.NOT, OP.NEG, OP.JUMP, OP.JUMP_FALSE,
+	OP.RETURN, OP.PRIMITIVE, OP.POLL, OP.TAG_TEST, OP.BOX, OP.UNBOX]);
+const ELEMENTS = new Set([OP.BUFFER_GET, OP.BUFFER_OP, OP.SEQ_GET, OP.SEQ_SET, OP.SEQ_AT]);
+const MEMORY = new Set([...ELEMENTS, OP.VALUE_OP, OP.BUFFER_LENGTH, OP.SEQ_OP, OP.FIELD_GET, OP.FIELD_SET, OP.CELL_GET, OP.CELL_SET,
+	OP.LOAD_STATE, OP.STORE_STATE, OP.UNWRAP, OP.THROW, OP.PANIC]);
+/** The steps of a `for-of` over a Map, a Set or a list of rows. */
+const isStep = ([op, , selector]) => op === OP.VALUE_OP && selector >= 214 && selector <= 217;
+
+/** The registers of the innermost loops that can have a fast form: loops over elements, and those that only calculate. More than `depth` loops contain their code. */
+export function loopRegisters(code, registers, depth = 0) {
+	const ends = new Map(), used = new Uint8Array(registers);
+	for (const [pc, [op, , , target]] of code.entries()) if ((op === OP.JUMP || op === OP.JUMP_FALSE) && target <= pc) ends.set(target, pc + 1);
+	const loops = [...ends];
 	for (const [start, end] of loops) {
 		if (loops.some(([from, to]) => from > start && to <= end)) continue;
-		const body = code.slice(start, end);
-		if (body.some(([op]) => op === OP.CALL)) continue;
+		if (loops.filter(([from, to]) => from <= start && to >= end).length <= depth) continue;
+		const body = code.slice(start, end), isNumeric = body.every(([op]) => NUMERIC.has(op));
+		if (!isNumeric && !(body.every(([op]) => NUMERIC.has(op) || MEMORY.has(op)) && body.some(instruction => ELEMENTS.has(instruction[0]) || isStep(instruction)))) continue;
 		for (const instruction of body) for (const list of [reads(instruction), writes(instruction)]) for (const register of list) used[register] = 1;
 	}
 	return used;

@@ -569,7 +569,7 @@ export function machineRecordSites(compiler, classes) {
 	// Resolve calls independently of the stronger record allocation proof.
 	// A receiver that escapes can still have a closed implementation set.
 	const methodSites = directMethodSites(compiler, classes.records,
-		key => ts.isNumericLiteral(key) || (machineFieldKind(compiler, key, false) || 13) <= 10, retained?.receivers);
+		key => ts.isNumericLiteral(key) || (machineFieldKind(compiler, key, false) || 13) <= 10, retained?.receivers, classes.families);
 	const exported = node => node.modifiers?.some(m => m.kind === K.ExportKeyword || m.kind === K.DefaultKeyword);
 	const specifier = node => ts.isImportSpecifier(node) || ts.isImportClause(node) || ts.isExportSpecifier(node);
 	// Every import of an exported class resolves to its declaration, so its
@@ -1445,7 +1445,7 @@ export function typedHeapSites(compiler, classes) {
 	const retained = constructors.size && retainedClasses(compiler, roots, {
 		constructors, inner, outer, asserted, keyOf, chainRead, kindOf, stableWrite, shape, uses, fields, closed, sealed,
 	});
-	const methodSites = directMethodSites(compiler, classes.records, numericKeyProducer, retained?.receivers);
+	const methodSites = directMethodSites(compiler, classes.records, numericKeyProducer, retained?.receivers, classes.families);
 	const brands = new Map(), markBranded = brandLayouts(compiler, constructors, closed, sealed, brands);
 	for (const root of roots) prove(root);
 	const managedFields = new Map(), moduleReceivers = new Map(), sharedRecords = new Set();
