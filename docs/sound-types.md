@@ -387,8 +387,12 @@ fits a record type such as `{ readonly length: i32 }`. A `{ length: i32 }` takes
 it only if the program never stores into the `length` of a record.
 A read through such a key has one number type: the usual type of an element and
 an `i32`. For a `u8[]` or a `string[]` it is `i32`, and for an `f64[]` it is
-`f64`. A tuple counts all its numbers, so a `[i32, u32]` gives an `i64`. If no
-type holds all numbers, as for an `i64` and a `u64`, test the key first.
+`f64`. A tuple counts all its numbers, so a `[i32, u32]` gives an `i64`. A
+constant tuple counts its values, so `[8, 12.5, 16] as const` gives an `f32`.
+If no type holds all numbers, as for an `i64` and a `u64`, a calculation needs a
+test of the key first. In a generic function such as
+`get<T>(list: T[], key: 0 | 'length')`, `list[key]` returns the element or the
+length without a change.
 `const { [key]: value } = list` has the same type, and a default such as
 `{ [key]: value = 0.5 }` widens it to an `f64`. An assertion can name
 another one for a list without numbers, as in `texts[key] as string | f64`. A

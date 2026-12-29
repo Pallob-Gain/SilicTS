@@ -2187,6 +2187,18 @@ methods of a class with brands keep the general call if they read a private fiel
   returned an `i32` and was an error. The rule covers fields, lists, dictionaries, arguments,
   places that can be `null` and async functions. The values of a new list in a call such as
   `f(...[count, 'x'])` take the types of their parameters.
+- `f(...[a, b])` is the call `f(a, b)` now, also with `as const` and for `new`
+  (`compiler/listed-arguments.mjs`). Many such calls were an error, for example a constructor
+  with fixed parameters and `f(...[{ v: 1 }, { v: 0.5 }])` for a `T[]`. Each argument of a rest
+  parameter such as `...v: [i32, f64]` takes the type of its slot. `f(3, 3)` stopped the
+  program there.
+- The place of a new function can be a union of two record or function types. All its
+  signatures together name the result (`placeCalls` in `compiler/contextual-types.mjs`).
+- `list[key]` with such a key works in a generic function for each `T[]`. The element and the
+  length stay as they are, because the storage of a `T` is not known.
+- Such a key also reads a constant tuple with whole numbers and fractions, such as
+  `[8, 12.5, 16] as const`. The type of the read follows from the values.
+- An error for a read without a common number type now names the key and the test.
 - A match result fits a `{ length: i32 }`. The program could make it longer there and then
   stopped at `m[3]`. This is an error now. The length of a match result or a list behind a
   record type is stored as an `f64`, so `x.length + 1` stopped the program. Such a read
