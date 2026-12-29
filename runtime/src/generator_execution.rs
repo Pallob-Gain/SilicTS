@@ -13,7 +13,8 @@ enum GeneratorStep {
 impl Machine<'_> {
 	fn generator_result(&mut self,value:Value,done:bool)->std::result::Result<Value,ExecutionError>{
 		self.retained_storage=None;
-		let other=*self.live_strings+self.invocation.register_strings+self.suspended_strings+self.native.non_value_storage_bytes()+value.string_bytes();
+		let active=*self.live_strings+self.invocation.register_strings+self.suspended_strings+value.string_bytes();
+		let other=self.native.storage_beside_values(active);
 		let result=self.native.values.new_object(None,other)?;
 		// Fresh ordinary result with own data properties in iteration order.
 		let Value::Object(object) = &result else { unreachable!() };
@@ -44,7 +45,11 @@ impl Machine<'_> {
 		let target=self.functions.get(function).ok_or("invalid generator function")?;
 		if !target.is_generator||target.is_async{return Err("generator call requires a synchronous generator function".into());}
 		if self.native.generators.frames.len()>=generator_state::MAX_GENERATORS{self.native.asynchronous.release_settled_promises();}
-		let other=*self.live_strings+self.invocation.register_strings+self.suspended_strings+self.native.retained_storage_bytes().saturating_sub(self.native.generators.storage_bytes());
+		let active=*self.live_strings+self.invocation.register_strings+self.suspended_strings;
+		let mut other=active+self.native.retained_storage_bound(&mut None);
+		// The bound decides like a scan while it leaves this much room.
+		if other>MAX_STRING_STORAGE_BYTES/2{other=active+self.native.retained_storage_bytes();}
+		let other=other-self.native.generators.storage_bound();
 		let owner=self.native.generators.allocate(function,target.registers,other)?;
 		let mut registers=vec![None;target.registers];
 		// Direct calls borrow a verified register window. Indirect calls
@@ -149,6 +154,7 @@ impl Machine<'_> {
 					let mut registers = self.take_registers().suspend();
 					self.functions[self.function_id].release_at_suspension(self.failure_pc(), &mut registers);
 					generator.registers = async_state::SavedRegisters::suspend(registers, OPCODE == 62, self.invocation.register_strings);
+					self.native.generators.grow(generator.registers.direct_bytes()+generator.yielded.as_ref().map_or(0,Value::string_bytes));
 					self.invocation.register_strings=0;
 					Ok(None)
 				}
@@ -157,7 +163,11 @@ impl Machine<'_> {
 		})();
 		match result{
 			Ok(Some(value))=>match self.assign(a,value){Ok(())=>OK,Err(error)=>self.trap(error)},
-			Ok(None)=>{if *self.live_strings+self.invocation.register_strings+self.suspended_strings+self.native.retained_storage_bytes()>MAX_STRING_STORAGE_BYTES{return self.trap(crate::typed::panic::GENERATOR_LIMIT);}aot::YIELDED},
+			Ok(None)=>{
+				let active=*self.live_strings+self.invocation.register_strings+self.suspended_strings;
+				if active+self.native.retained_storage_bound(&mut None)>MAX_STRING_STORAGE_BYTES&&active+self.native.retained_storage_bytes()>MAX_STRING_STORAGE_BYTES{return self.trap(crate::typed::panic::GENERATOR_LIMIT);}
+				aot::YIELDED
+			},
 			Err(error@ExecutionError::Thrown(_))=>{self.error=Some(error);THROWN},
 			Err(ExecutionError::Trap(message))=>self.trap(message),
 		}

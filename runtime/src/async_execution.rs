@@ -1737,7 +1737,6 @@ impl Machine<'_> {
                 _ => return false,
             })
         } else if matches!(input, Value::Undefined) { None } else { return false };
-        let bound = self.native.asynchronous.await_bound(None);
         let Some((registered_order, ready_order)) =
             self.native.asynchronous.register_dense_pair(completion, child) else { return false };
         let completion = completion.clone();
@@ -1763,7 +1762,7 @@ impl Machine<'_> {
             function: self.function_id, registers,
             pc: pc + 1, await_pc: pc, destination, ready_order, registered_order,
             waiting: None, completion,
-        }, bound);
+        });
         true
     }
 
@@ -1971,7 +1970,6 @@ impl Machine<'_> {
                     || matches!(input, Value::String(_) | Value::Buffer(_)))
                     && self.registers[a].as_ref().is_none_or(scalar);
                 let wrapper = (!in_slot).then_some(input);
-                let bound = self.native.asynchronous.await_bound(wrapper);
                 // The wrapper is a separate owner only for a raw operand.
                 // Existing promises have no direct charge of their own.
                 let wrapper_bytes = wrapper.map_or(0, Value::string_bytes);
@@ -2068,7 +2066,7 @@ impl Machine<'_> {
                     registered_order,
                     waiting,
                     completion,
-                }, bound);
+                });
                 self.invocation.register_strings = 0;
                 return Ok(None);
             }
@@ -3310,7 +3308,7 @@ fn sparse_resumes_share_empty_storage_across_completion_and_throw() {
             function: 0, pc: 1, await_pc: 0, destination: 1, completion,
             registers: async_state::SavedRegisters::suspend(values, true, 7),
             waiting: Some(waiting), registered_order, ready_order,
-        }, None);
+        });
     }
     poll_with_scratch(&package, &mut [], &mut [], 0, &mut Metrics::default(), &mut 0,
         &mut native, Some(&abi), &mut scratch).unwrap();
@@ -3952,7 +3950,7 @@ mod joined_turn {
             function: 0, registers: Default::default(), pc: 1, await_pc: 0, destination: 0,
             ready_order, registered_order: 1, waiting: Some(stranger.clone()), completion: stranger.clone(),
         };
-        s.enqueue_await(task(1), None);
+        s.enqueue_await(task(1));
         assert!(s.take_turn(&parent).is_none());
         s.tasks.clear();
         while s.tasks.len() < async_state::MAX_ASYNC - 2 { s.tasks.push_back(task(0)); }
@@ -4191,7 +4189,14 @@ impl Turn<'_> {
         if let Err(error) = self.native.asynchronous.run_adoption() {
             return Err(self.fail(error.into(), 0, 0));
         }
-        if *self.live_strings + self.native.retained_storage_bytes() > MAX_STRING_STORAGE_BYTES {
+        self.job_storage()
+    }
+
+    // The bound is enough far below the limit.
+    fn job_storage(&mut self) -> JobResult {
+        if *self.live_strings + self.native.retained_storage_bound(&mut None) > MAX_STRING_STORAGE_BYTES
+            && *self.live_strings + self.native.retained_storage_bytes() > MAX_STRING_STORAGE_BYTES
+        {
             return Err(self.fail("live string storage exceeds 4 MiB".into(), 0, 0));
         }
         Ok(())
@@ -4207,28 +4212,19 @@ impl Turn<'_> {
         }) else { unreachable!() };
         if self.native.asynchronous.forward_without_callback(&reaction) {
             drop(reaction);
-            if *self.live_strings + self.native.retained_storage_bound(&mut None) > MAX_STRING_STORAGE_BYTES
-                && *self.live_strings + self.native.retained_storage_bytes() > MAX_STRING_STORAGE_BYTES
-            {
-                return Err(self.fail("live string storage exceeds 4 MiB".into(), 0, 0));
-            }
-            return Ok(());
+            return self.job_storage();
         }
         let mut slots = std::mem::take(&mut self.slots);
         // The reaction only invokes its callee. No startup frame is executed.
         let mut machine = self.machine(0, Registers::default(), 0, 0, None, 0, None);
         let failure = machine.run_reaction(reaction, &mut slots).err()
             .map(|error| (error, machine.failure_function(), machine.failure_pc()));
-        let over = *machine.live_strings + machine.native.retained_storage_bytes() > MAX_STRING_STORAGE_BYTES;
         drop(machine);
         self.slots = slots;
         if let Some((error, function, pc)) = failure {
             return Err(self.fail(error, function, pc));
         }
-        if over {
-            return Err(self.fail("live string storage exceeds 4 MiB".into(), 0, 0));
-        }
-        Ok(())
+        self.job_storage()
     }
 
     // Only a job that follows a suspension directly may reuse its bound. A

@@ -1,6 +1,6 @@
 // SilicTS bounded owner-local pull-driven generator frames. No project license selected.
 use super::{async_state::SavedRegisters, release, weak_list::WeakList, Result, Value, MAX_STRING_STORAGE_BYTES};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::{Rc, Weak};
 
 /// The storage limit ends a program with fewer live generators.
@@ -39,9 +39,21 @@ impl Generator {
 	}
 }
 #[derive(Default)]
-pub(super) struct Registry {pub frames:WeakList<RefCell<Generator>>,pub allocations:u64}
+pub(super) struct Registry {
+	pub frames:WeakList<RefCell<Generator>>,
+	pub allocations:u64,
+	/// At least the storage of all frames. Only a scan notices the end of one.
+	bound:Cell<usize>,
+}
 impl Registry {
-	pub fn storage_bytes(&self)->usize{self.frames.iter().filter_map(Weak::upgrade).map(|frame|frame.borrow().storage_bytes()).sum()}
+	fn scan_storage_bytes(&self)->usize{self.frames.iter().filter_map(Weak::upgrade).map(|frame|frame.borrow().storage_bytes()).sum()}
+	pub fn storage_bytes(&self)->usize{let bytes=self.scan_storage_bytes();self.bound.set(bytes);bytes}
+	pub fn storage_bound(&self)->usize{
+		debug_assert!(self.bound.get()>=self.scan_storage_bytes(),"a generator grew without a charge");
+		self.bound.get()
+	}
+	/// A suspended frame keeps the texts and buffers of its registers.
+	pub fn grow(&self,bytes:usize){self.bound.set(self.bound.get().saturating_add(bytes));}
 	pub fn allocate(&mut self,function:usize,registers:usize,other:usize)->Result<Rc<RefCell<Generator>>>{
 		if !self.frames.reserve(){return Err("out of memory for another generator".into());}
 		if self.frames.len()>=MAX_GENERATORS{
@@ -49,7 +61,11 @@ impl Registry {
 			if self.frames.len()>=MAX_GENERATORS{return Err("live generator limit exceeded (65535)".into());}
 		}
 		let frame=Generator{function,phase:Phase::Executing,registers:SavedRegisters::default(),register_capacity:registers,pc:0,destination:0,kind_destination:0,yielded:None,yielded_raw:false};
-		if other.saturating_add(self.storage_bytes()).saturating_add(frame.storage_bytes())>MAX_STRING_STORAGE_BYTES{return Err("generator storage exceeds 4 MiB".into());}
+		let used=other.saturating_add(frame.storage_bytes());
+		if used.saturating_add(self.bound.get())>MAX_STRING_STORAGE_BYTES&&used.saturating_add(self.storage_bytes())>MAX_STRING_STORAGE_BYTES{
+			return Err("generator storage exceeds 4 MiB".into());
+		}
+		self.grow(frame.storage_bytes());
 		let frame=Rc::new(RefCell::new(frame));self.frames.push(Rc::downgrade(&frame));self.allocations=self.allocations.saturating_add(1);Ok(frame)
 	}
 	pub fn clear(&mut self){for frame in self.frames.take().into_iter().filter_map(|frame|frame.upgrade()){frame.borrow_mut().clear();}}

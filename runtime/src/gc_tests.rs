@@ -741,6 +741,7 @@ fn gc_async_payload_pressure_requires_growth_or_a_new_allocation() {
         unreachable!()
     };
     *cell.borrow_mut() = Value::String("x".repeat(2 * 1024 * 1024).into());
+    native.asynchronous.replace_cell_payload(65536, 2 * 1024 * 1024);
     for _ in 0..2 {
         assert!(native
             .asynchronous

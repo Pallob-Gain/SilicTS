@@ -3245,6 +3245,17 @@ impl NativeState {
             + self.external_retained_storage_bytes()
     }
 
+    /// The payload beside the ordinary values, plus `active`. The bounds decide
+    /// like a scan while they leave more room than one operation can need.
+    fn storage_beside_values(&self, active: usize) -> usize {
+        let bound = active.saturating_add(self.owner_retained_storage_bound());
+        let external = self.external_retained_storage_bytes();
+        if bound.saturating_add(external) <= MAX_STRING_STORAGE_BYTES / 2 {
+            return bound - self.values.storage_bound() + external;
+        }
+        active.saturating_add(self.non_value_storage_bytes())
+    }
+
     // Only owner-local payloads can use a Machine's conservative cached bound.
     // Completion producers and real workers may grow their queues concurrently.
     fn owner_retained_storage_bytes(&self) -> usize {
@@ -3262,7 +3273,7 @@ impl NativeState {
     // prove room with it refresh to the exact figure.
     fn owner_retained_storage_bound(&self) -> usize {
         self.asynchronous.storage_bound()
-            + self.generator_storage_bytes()
+            + self.generator_storage_bound()
             + self.buffers.storage_bytes()
             + self.values.storage_bound()
             + self.io.storage_bytes()
@@ -3274,6 +3285,17 @@ impl NativeState {
         #[cfg(any(not(target_os = "espidf"), feature = "generators"))]
         {
             self.generators.storage_bytes()
+        }
+        #[cfg(not(any(not(target_os = "espidf"), feature = "generators")))]
+        {
+            0
+        }
+    }
+
+    fn generator_storage_bound(&self) -> usize {
+        #[cfg(any(not(target_os = "espidf"), feature = "generators"))]
+        {
+            self.generators.storage_bound()
         }
         #[cfg(not(any(not(target_os = "espidf"), feature = "generators")))]
         {
