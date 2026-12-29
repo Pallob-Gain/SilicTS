@@ -13,6 +13,11 @@ test('literals that differ share direct fields', () => {
 	direct('interface R { x: f64; y: string }', `{ x: 1, y: 'a' }, { y: 'b', x: 2 }`, 's += r.x + r.y.length; r.x *= 2;');
 	direct('interface R { x: i32; y?: i32 }', '{ x: 1 }, { x: 2, y: 5 }', 's += r.x * (r.y ?? 3); r.y = r.x;');
 	direct('interface R { x: i32; y?: i32 }', '{ x: 1 }, { x: 2 }', 's += r.x * (r.y ?? 3); r.y = r.x;');
+	// An empty literal lacks every field.
+	direct('interface R { x?: i32; y?: i32 }', '{ x: 1 }, { y: 2, x: 3 }, {}', 's += (r.x ?? 5) * (r.y ?? 3); r.y = 1;');
+	direct('interface R { x?: i32; y?: string }', '{}, {}', `s += (r.x ?? 5) + (r.y ?? 'ab').length; r.x = 1; r.y = 'c';`);
+	assert.equal(generalAccesses(`interface R { w?: i32; h?: i32; t?: string } const area = (o: R = {}): i32 => (o.w ?? 1) * (o.h ?? 2) + (o.t ?? '').length; let s: i32 = 0;
+		for (let i: i32 = 0; i < 9; i++) s += area() + area({ w: i }) + area({ h: 2, w: 3 }) + area({ t: 'abc' }); console.log(s);`), 0);
 	direct(`type R = { kind: 'a'; x: i32 } | { kind: 'b'; y: f64; z: f64 }`, `{ kind: 'a', x: 5 }, { y: 0.5, kind: 'b', z: 3 }`,
 		`if (r.kind === 'a') { s += r.x; r.x++; } else s += r.y * r.z;`);
 	// The keys stay as they are if the program lists them. The common fields are still direct.
@@ -168,6 +173,47 @@ test('a missing key stays missing', t => compareAll(t, [
 		for (const r of l) { try { if (r.y === undefined) throw new Error('no'); s += r.y; } catch (e) { s += 100 * r.x; r.y = 1; } finally { s += r.y ?? 1000; } }
 		console.log(s);`,
 	'405'],
+]));
+
+test('an empty literal lacks every field', t => compareAll(t, [
+	['options', `interface O { w?: i32; h?: i32; t?: string } function area(o: O = {}): i32 { const s = (o.w ?? 1) * (o.h ?? 2) + (o.t ?? '').length; o.w = 100; return s; } let s: i32 = 0;
+		for (let i: i32 = 0; i < 9; i++) s += area() + area({ w: i }) + area({ h: 2, w: 3 }) + area({ t: 'abc' }) + area({}); console.log(s);`,
+	'207'],
+	['late-fields', `interface P { x: i32 } interface C { p?: P; n?: i32; t?: string } const c: C = {}; function get(): P { return c.p ??= { x: 3 }; } get().x++; get().x++; c.n = (c.n ?? 0) + get().x;
+		c.t = 'a'; c.t += 'b'; c.n++; console.log(c.n, c.t, c.p === get());`,
+	'6 ab true'],
+	['visible', `interface O { a?: i32; b?: string } const l: O[] = [{}, { a: 1 }, { b: 'x', a: 2 }]; for (const o of l) { console.log(JSON.stringify(o), Object.keys(o).length, 'a' in o, o.a ?? -1, o.b ?? '-'); o.b = 'n'; }
+		console.log(JSON.stringify(l)); for (const o of l) for (const k in o) console.log(k);`,
+	'{} 0 false -1 -', '{"a":1} 1 true 1 -', '{"b":"x","a":2} 2 true 2 x', '[{"b":"n"},{"a":1,"b":"n"},{"b":"n","a":2}]', 'b', 'a', 'b', 'b', 'a'],
+	['union', `type U = { k: 'a'; n: i32; m: f64 } | { k: 'b'; t: string } | { k?: undefined }; const l: U[] = [{ k: 'a', n: 1, m: 0.5 }, { k: 'b', t: 'x' }, {}]; let s: f64 = 0;
+		for (let i: i32 = 0; i < 3; i++) for (const u of l) { if (u.k === 'a') { s += u.n * u.m; u.n++; } else if (u.k === 'b') { s += u.t.length; u.t += 'y'; } else s += 100; } console.log(s);`,
+	'309'],
+	['visible-union', `type U = { k: 'a'; n: i32; m: f64 } | { k: 'b'; t: string } | { k?: undefined }; const l: U[] = [{ k: 'a', n: 1, m: 0.5 }, { k: 'b', t: 'x' }, {}]; let s: f64 = 0;
+		for (const u of l) { if (u.k === 'a') { s += u.n * u.m; u.n++; } else if (u.k === 'b') s += u.t.length; else s += 100; } console.log(s, JSON.stringify(l));`,
+	'101.5 [{"k":"a","n":2,"m":0.5},{"k":"b","t":"x"},{}]'],
+	['many-fields', `interface O { a?: i32; b?: i32; c?: i32; d?: i32; e?: i32; f?: string }
+		function f(o: O = {}): i32 { const r = (o.a ?? 1) + (o.b ?? 2) + (o.c ?? 3) + (o.d ?? 4) + (o.e ?? 5) + (o.f ?? '').length; o.e = r; o.f = 'q' + r; o.a = 2; return r + (o.e ?? 0) + (o.a ?? 0) + o.f.length; }
+		console.log(f(), f({ a: 5 }), f({ f: 'abc', b: 1 }), f({}), f({ a: 1, b: 2, c: 3, d: 4, e: 5, f: 'x' }));`,
+	'35 43 39 35 37'],
+	['copy', `interface O { a?: i32; b?: string } const d: O = {}; const e: O = { ...d, a: 1 }; const f: O = { ...e, ...d }; d.b = 'x'; console.log(JSON.stringify(d), JSON.stringify(e), JSON.stringify(f)); Object.assign(d, { a: 4 });
+		console.log(d.a ?? 0, Object.keys(d).join());`,
+	'{"b":"x"} {"a":1} {"a":1}', '4 b,a'],
+	['collections', `interface O { a?: i32; t?: string } const m = new Map<string, O>([['x', {}], ['y', { a: 1 }]]), d: Record<string, O> = {}; for (const [k, o] of m) { o.a = (o.a ?? 5) + 1; o.t = k; d[k] = o; }
+		d['z'] = {}; for (const k in d) console.log(d[k].a ?? 0, d[k].t ?? '-');`,
+	'6 x', '2 y', '0 -'],
+	['nested', `interface I { v?: i32 } interface O { i: I; j?: I } const l: O[] = [{ i: {} }, { i: { v: 1 }, j: {} }, { j: { v: 3 }, i: {} }]; let s: i32 = 0;
+		for (const o of l) { s = s * 3 + (o.i.v ?? 7) + (o.j?.v ?? 5); o.i.v = s; if (o.j) o.j.v = 1; o.j = o.i; } console.log(s, l[0].j!.v ?? 0, l[2].i.v ?? 0);`,
+	'136 12 136'],
+	['functions', `interface O { f?: (x: i32) => i32; a?: i32 } const l: O[] = [{}, { f: x => x + 1 }]; let s: i32 = 0; for (const o of l) { s += o.f?.(4) ?? 100; if (o.f) s += o.f(1); o.f = x => x * 2; s += o.f(7); } console.log(s);`,
+	'135'],
+	['promises', `interface O { a?: i32; t?: string } async function f(o: O = {}): Promise<O> { await Promise.resolve(); o.a = (o.a ?? 1) * 2; return o; }
+		for (const o of await Promise.all([f(), f({ a: 4 }), f({ t: 'x' })])) console.log(o.a ?? 0, o.t ?? '-');`,
+	'2 -', '8 -', '2 x'],
+	['script', { main: `import { draw, state } from './lib.js'; interface O { size?: f64; color?: string } const l: O[] = [{}, { size: 3 }, { color: 'r' }]; for (const o of l) console.log(draw(o), o.size ?? 0); console.log(draw(), state.n, state.last);`,
+		lib: `export const state = {}; state.n = 0; state.last = 'none';
+			/** @param {{ size?: number, color?: string }} [o] */
+			export function draw(o = {}) { state.n += 1; state.last = o.color || 'k'; o.size = (o.size || 0) + 1; return state.last + o.size; }` },
+	'k1 1', 'k4 4', 'r1 1', 'k1 4 k'],
 ]));
 
 test('another value behind the type of a record keeps the ordinary access', async t => {

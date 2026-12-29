@@ -132,8 +132,11 @@ const source = `
 	const variants = [new Varying(), new Varying()];
 	const mixed = variants[0];
 	console.log(readMixed(mixed), mixed.n);
-	console.log(nullableField({}), nullableField({ amount: null }), nullableField({ amount: 0 }), nullableField({ amount: 5, label: 'invalid' }));
-	console.log(nullableFlag({}), nullableFlag({ enabled: false }), nullableAt(list));
+	// Object.assign ends the record proof here as well.
+	const none: { amount?: f64 | null; label?: string; enabled?: boolean } = {};
+	Object.assign(none, {});
+	console.log(nullableField(none), nullableField({ amount: null }), nullableField({ amount: 0 }), nullableField({ amount: 5, label: 'invalid' }));
+	console.log(nullableFlag(none), nullableFlag({ enabled: false }), nullableAt(list));
 	const other = variants[1];
 	console.log(mixedLoop(other), other.n);
 	console.log(scanSpaces());

@@ -108,7 +108,8 @@ differ:
   computed in the order of the source.
 - A record gets up to four more slots for optional fields such as `y?: i32` that
   another record has or that the program stores later. Each slot takes the memory
-  of one value.
+  of one value. An empty literal, such as the default in `(options: Options = {})`,
+  is a record without any of the fields.
 - In a union such as `{ kind: 'a'; x: i32 } | { kind: 'b'; y: f64 }` a number that
   the program only reads behind its test takes no slot in the other records.
 

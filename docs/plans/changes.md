@@ -1968,7 +1968,9 @@ measured them.
   properties and up to four missing optional fields share one layout
   (`compiler/literal-records.mjs`). If the program lists the keys, each record keeps its own
   ones. A loop with 5 reads, 1 write and 3 checks of such a field has no general operation
-  left (1,358 to 1,231 bytes).
+  left (1,358 to 1,231 bytes). An empty literal lacks every field. A function with
+  `(o: Options = {})` and three optional fields goes from 12 general reads and 1 write to
+  none (2,327 to 1,995 bytes).
 - **Other values behind the type of a record.** A class with static members fits
   `interface Shape { size: i32 }`, and a text fits an `interface Empty {}`. A direct read of
   such a value stopped the program. An access whose type fits a class object, a tuple or a

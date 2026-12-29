@@ -47,6 +47,9 @@ const isScript = node => (node.flags & ts.NodeFlags.JavaScriptFile) !== 0;
  * stops the program if the field is missing, with and without a direct
  * access. Such a field needs no slot in the other records.
  *
+ * An empty literal, as in `(options: Options = {})`, is a record that lacks
+ * every field.
+ *
  * `orders` gets each literal of a site. Its value tells for each field of the
  * layout which property of the literal it holds, or -1 for a missing one. It
  * is undefined if the layout has exactly the properties.
@@ -56,7 +59,7 @@ export function literalRecords(compiler, sites, { fields, layouts, orders, seale
 		const { records, accesses = [] } = site;
 		if (!records || site.open || site.instances || site.literals || site.results || site.typed || isTaken(records, accesses) ||
 			records.some(node => compiler.closedHelpers?.has(literalKey(node)))) continue;
-		const shapes = records.map(node => recordFields(compiler, node, true, true));
+		const shapes = records.map(node => node.properties.length ? recordFields(compiler, node, true, true) : []);
 		if (!shapes.every(Boolean)) continue;
 		const uses = new Map(), keys = new Map();
 		for (const access of accesses) uses.set(keyOf(access), [...uses.get(keyOf(access)) ?? [], access]);
@@ -64,6 +67,7 @@ export function literalRecords(compiler, sites, { fields, layouts, orders, seale
 		for (const [key, kind] of shapes.flat()) keys.set(key, [...keys.get(key) ?? [], kind]);
 		// A store can add a key that no literal has.
 		for (const [key, found] of uses) if (!keys.has(key) && found.some(access => isWrite(outer(access)))) keys.set(key, []);
+		if (!keys.size) continue;
 		const others = new Set(accesses.filter(access => !showsRecord(compiler, site, access)));
 		const checkField = (access, ...field) => !others.has(access) && check(access, ...field);
 		const kinds = new Map(), direct = new Map(), wanted = [], missing = new Set(), scripts = records.some(isScript) || accesses.some(isScript);
@@ -96,10 +100,12 @@ export function literalRecords(compiler, sites, { fields, layouts, orders, seale
 			const own = shape.map(([key]) => key), names = site.visible ? own : order.filter(key => own.includes(key) || slots.has(key));
 			return { shape: names.map(key => [key, kinds.get(key)]), order: names.every((key, i) => key === own[i]) ? undefined : names.map(key => own.indexOf(key)) };
 		});
-		if (!plans.every(({ shape }) => fitsRecordBody(shape, 0))) continue;
-		const reserved = plans.map(({ shape }) => reserve(shape));
+		if (!plans.every(({ shape }) => !shape.length || fitsRecordBody(shape, 0))) continue;
+		const reserved = plans.map(({ shape }) => !shape.length || reserve(shape));
 		if (!reserved.every(Boolean)) continue;
 		for (const [i, node] of records.entries()) {
+			// An empty literal without a slot stays an ordinary object.
+			if (!plans[i].shape.length) continue;
 			layouts.set(node, reserved[i]);
 			orders.set(node, plans[i].order);
 		}
