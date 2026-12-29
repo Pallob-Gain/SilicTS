@@ -19,7 +19,7 @@ import { retainedClasses } from './retained-classes.mjs';
 import { machineModuleOwners, moduleFactoryLiteral, moduleOwner, shareConstViews, stableModuleViews, planModuleViews, fixedFieldSources } from './module-owners.mjs';
 import { declaredClassMembers, directMethodSites } from './direct-methods.mjs';
 import { numberCallback } from './number-map.mjs';
-import { containerFlow } from './container-flow.mjs';
+import { containerFlow, patternSlots } from './container-flow.mjs';
 import { instanceFields } from './instance-fields.mjs';
 import { returnedValues } from './array-callbacks.mjs';
 import { LocalRecords } from './crowded-records.mjs';
@@ -425,7 +425,7 @@ export function machineListSites(compiler) {
 		// The callback reads each element with an exact check, so it runs
 		// in the caller for any storage of the receiver.
 		for (const call of site.calls ?? []) if (!listMaps.has(call) && !listPredicates.has(call)) numeric(call, kind);
-		if (!site.open && !site.general && !site.accesses && !site.records && !site.instances &&
+		if (!site.open && !site.general && !site.accesses && !site.patterns && !site.records && !site.instances &&
 			!!(site.literals || site.results) && (site.reads ?? []).every(access => {
 			const read = kinds.get(access);
 			return read ? machine.kind(read) === kind : output(access.argumentExpression) !== undefined;
@@ -605,15 +605,17 @@ export function machineRecordSites(compiler, classes) {
 	/**
 	 * Whether this access can use the field in its place. The function of o.f(v)
 	 * gets o as its this. Only a proof that follows each this asks with
-	 * `called`, and only a managed field can hold a function.
+	 * `called`, and only a managed field can hold a function. That proof has
+	 * every value of the receiver, so a step of an optional chain reads the
+	 * field as well. The chain has tested its receiver before. An o.f! checks
+	 * the value after the read.
 	 */
 	function checkField(access, key, kind, called = false) {
-		if (called && kind === 13 && isCallee(access)) return !ts.isOptionalChain(access);
-		if (!kind || chainRead(access)) return false;
-		const prop = outer(access), parent = prop.parent;
-		if (asserted(parent) || ts.isDeleteExpression(parent) ||
+		if (called && kind === 13 && isCallee(access)) return true;
+		if (!kind || !called && chainRead(access)) return false;
+		const prop = outer(access), parent = prop.parent, write = ts.isAssignmentTarget(prop);
+		if (asserted(parent) && !(called && !write && ts.isNonNullExpression(parent)) || ts.isDeleteExpression(parent) ||
 			ts.isCallExpression(parent) && parent.expression === prop) return false;
-		const write = ts.isAssignmentTarget(prop);
 		if (kind !== 13 && (write ? machineFieldKind(compiler, access, false) : machineReadKind(compiler, access)) !== kind) return false;
 		if (write) {
 			if (ts.isBinaryExpression(parent) && parent.left === prop && parent.operatorToken.kind === K.EqualsToken) {
@@ -1027,6 +1029,8 @@ export function machineRecordSites(compiler, classes) {
 		if (compiler.collectionLanguage?.protocol.inlineSources.has(site)) continue;
 		immediate(site, recordFields(compiler, site, true, true));
 	}
+	// The slots of object patterns that read a direct field.
+	const slots = new Map();
 	// Records that several literals make and that lists, fields and helpers
 	// hold. Every place that can hold one is in its site, so each access
 	// names a data property of the one common shape.
@@ -1046,12 +1050,19 @@ export function machineRecordSites(compiler, classes) {
 		if (!layout) continue;
 		for (const node of literals) layouts.set(node, layout);
 		for (const access of direct) fields.set(access, { key: keyOf(access), kind: own.get(keyOf(access)) });
-		if (!site.general && direct.length === accesses.length && shapes[0].every(([, kind]) => kind !== 13))
+		const taken = (site.patterns ?? []).flatMap(patternSlots);
+		if (!site.isMixed) for (const [slot, key] of taken) if (own.has(key)) slots.set(slot, { key, kind: own.get(key) });
+		if (!site.general && direct.length === accesses.length && taken.every(([slot]) => slots.has(slot)) && shapes[0].every(([, kind]) => kind !== 13))
 			for (const node of literals) sealed.add(node);
 	}
 	const { flow } = compiler.libraryLanguage.machineLists;
-	if (flow) instanceFields(compiler, flow.sites, { classes, planFor, checkField, fields, constructors, inputs, methodSites, erased,
+	if (flow) instanceFields(compiler, flow.sites, { classes, planFor, checkField, fields, slots, constructors, inputs, methodSites, erased,
 		reserve: shape => reserveLayout(compiler, shape), keyOf, outer, unwrap: flow.unwrap, uses });
+	// The record of these patterns cannot be missing, so nothing tests it first.
+	const present = new Set();
+	if (!compiler.graph.files.some(file => file.flags & ts.NodeFlags.JavaScriptFile)) for (const site of flow?.sites ?? [])
+		if (!site.open && !site.late && !site.isMixed) for (const pattern of site.patterns ?? [])
+			if (slots.has(patternSlots(pattern)[0]?.[0])) present.add(pattern);
 	shareConstViews(compiler, candidates, uses, chainRead, outer, modules.share);
 	const heap = { signatures, immediateReads, ...modules.bindings };
 	planModuleViews(compiler, heap, uses, heap.moduleViews);
@@ -1064,8 +1075,8 @@ export function machineRecordSites(compiler, classes) {
 	// Missing optional roots are explicit undefined values. Keep this
 	// fallback separate from projections whose inputs must all be AST nodes.
 	const defaultedConstructor = site => planFor(site, false, true);
-	const common = commonFields(compiler, flow?.sites ?? [], { fields, constructors, layouts, keyOf });
-	return { fields, common, constructors, inputs, layouts, methodSites, localRecords, fieldCalls, erased, copiedCaptures, projections,
+	const common = commonFields(compiler, flow?.sites ?? [], { fields, slots, constructors, layouts, keyOf });
+	return { fields, slots, presentPatterns: present, common, constructors, inputs, layouts, methodSites, localRecords, fieldCalls, erased, copiedCaptures, projections,
 		defaultedConstructor,
 		...heap,
 		sealed, fieldMethods, scalarReceivers: receivers, caches: projected.caches, repeatedOwners: repeatedOwners(compiler, uses),

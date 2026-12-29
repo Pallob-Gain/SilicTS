@@ -14,9 +14,9 @@ fields. So one general access costs at most about 800 cycles.
 | # | Work | Why the device does it today | Where | Effort |
 | --- | --- | --- | --- | --- |
 | 1 | Enum members, typed module constants and `static readonly` literals become constants | Only `const enum` folds, and a constant with a written type is a captured variable behind the first statement | `compiler/enums.mjs`, `module-literals.mjs`, `numeric-constants.mjs` | small |
-| 2 | Object patterns and optional chains read direct fields | `for (const { q, r } of list)` and `a.next?.v` use general reads although the record has direct fields | `bindPattern` in `library.mjs`, `patternMember`, `chainRead` and `checkField` in `typed-heap.mjs` | small |
+| 2 | Done: object patterns and optional chains read direct fields | `for (const { q, r } of list)` and `a.next?.v` use general reads although the record has direct fields | `bindPattern` in `library.mjs`, `patternMember`, `chainRead` and `checkField` in `typed-heap.mjs` | small |
 | 3 | Constructor plans accept ordinary values | One enum member, `i32 \| null`, default parameter, text join, arrow function or seeded Map takes the direct fields from the whole class | `compiler/class-layouts.mjs` | small to medium |
-| 4 | `if (node)` as an inline test, and no check for a `!` that cannot fail | `VALUE.TRUTHY` calls the runtime, and `list[i]!` on numbers loses the window of the loop | `aot/src/scalar/strings.rs`, `checkPresent` in `compiler/index.mjs` | small |
+| 4 | `if (node)` as an inline test. Done: no check for a `!` that cannot fail | `VALUE.TRUTHY` calls the runtime, and `list[i]!` on numbers loses the window of the loop | `aot/src/scalar/strings.rs`, `checkPresent` in `compiler/index.mjs` | small |
 | 5 | `JSON.stringify` and `Object.keys` keep the direct fields | One log line with `JSON.stringify(row)` makes every access to these records general | `compiler/container-flow.mjs` | small |
 | 6 | Measure only changed labels and skip an unchanged layout | One changed node measures every label and lays out the whole screen in `f64` | `platforms/lvgl/src/lib.rs` | small to medium |
 | 7 | Direct fields for records in a Map, Set, dictionary or tuple | `Map<i32, P>` with record literals is general, the same with a class is direct | `compiler/container-flow.mjs`, `collections.mjs` | medium |

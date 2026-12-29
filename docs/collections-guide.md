@@ -98,6 +98,9 @@ array. Typed arrays, `PackedArray` and `Buffer` have their own representations.
 Lists of records use the same analysis. If all object literals that can reach
 the set have the same scalar fields in the same order, the records keep one
 checked layout, and `list[i].x` in another function reads the field directly.
+`const { x } = list[i]`, `list[i]!.x` and `list[i].next?.x` do the same. An
+assertion such as `list[i]!` costs nothing if the read already stops for a
+missing element.
 A record with a string or object field keeps an ordinary object, whose fields
 are found by position.
 

@@ -72,7 +72,7 @@ import { fixedStorage } from './numeric-bytecode.mjs';
 import { MACHINE_PACKAGE_VERSION } from './numeric-bytecode.mjs';
 import { validateSoundTypes } from './sound.mjs';
 import { awaitedOperand } from './sound-types.mjs';
-import { markField, markVariable } from './present-values.mjs';
+import { checksItself, markField, markVariable } from './present-values.mjs';
 
 // Control never continues after these operations.
 const ENDS = new Set([OP.RETURN, OP.THROW, OP.JUMP, OP.PANIC]);
@@ -1888,7 +1888,7 @@ class FunctionCompiler {
 	// reference read (e.g. obj.field!++) must not re-evaluate its receiver.
 	checkPresent(input, value) {
 		const node = unwrapValue(input, true);
-		if (ts.isNonNullExpression(node)) this.emit(OP.UNWRAP, value, 0, 0, node);
+		if (ts.isNonNullExpression(node) && !checksItself(this, node, value)) this.emit(OP.UNWRAP, value, 0, 0, node);
 		return value;
 	}
 	// TypeScript narrowed this variable by a read that can miss.
@@ -2044,7 +2044,7 @@ class FunctionCompiler {
 		this.emit(opcode, result, target, (values.length << 16) | base);
 		return result;
 	}
-	patch(index) { this.instructions[index][3] = this.instructions.length; }
+	patch(index) { this.instructions[index][3] = this.joinedAt = this.instructions.length; }
 	/**
 	 * Evaluate a runtime state index. A compound assignment or update reads and then writes the
 	 * same target, and a plain assignment evaluates the index before its value, so a write reuses

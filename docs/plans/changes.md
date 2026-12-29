@@ -1935,6 +1935,26 @@ No firmware image was built with this change.
   accessor and reads one of its own fields there (`compiler/constructor-overrides.mjs`).
   Before, the program read a field that had no value.
 
+### Direct reads in patterns, optional chains and assertions (2026-12-29)
+
+`o.x` read a direct field, but other ways to write the same read did not.
+
+- `const { q, r } = row`, a loop, parameter or callback with such a pattern and
+  `({ q, r } = row)` read the direct fields of records and class instances. The test for a
+  missing record goes only if every value of that place is a record. Before, one assignment
+  pattern took the layout from all records that it could meet. So did a swap such as
+  `[list[i], list[j]] = [list[j], list[i]]`, which now follows each value to its place.
+- Each step of `a.next?.v`, `this.n?.v`, `list[0].next?.v` and `a.next?.f()` is a direct read,
+  and so is the read before `!` in `this.next!.v`. Only the proof over all values of the
+  program does this. The proofs for single variables still refuse a chain.
+- `list[i]!` has no check of its own if the read already stops for a missing element. So a
+  loop over numbers keeps its window, and `list[i]!.v` opens the record together with the
+  element. `map.get(k)!`, a nullable field, a list with `undefined` and an element that got
+  into the list before its variable had a value keep the check.
+
+A pattern with a rest element or a computed key and a pattern that stores into a field or
+into an element of a list still make the reads general.
+
 ### Lists, views and fields in loops (2026-12-28)
 
 A loop with a call, a captured variable or a typed array in an object often lost its

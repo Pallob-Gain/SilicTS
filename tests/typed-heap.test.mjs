@@ -328,18 +328,18 @@ test('objects needing generic access retain a property table, including aliases 
 		}
 		run();
 	`);
-	// Configuration-only constants fold, also through a mapped type. Populate
-	// ordinary property tables once, retaining dynamic reads and the assignment
-	// helper. The plain read beside the optional one names a field of its only literal.
-	assert.deepEqual(prototypes(result), Array(3).fill(REP.NULL));
-	assert.deepEqual(fields(result.all).map(i => i.op), [OP.FIELD_GET]);
+	// Configuration-only constants fold, also through a mapped type. A pattern and
+	// an optional read name a field of the only literal. The pattern that stores
+	// into a record keeps an ordinary property table and the assignment helper.
+	assert.deepEqual(prototypes(result), [REP.UNDEFINED, REP.NULL, REP.UNDEFINED]);
+	assert.deepEqual(fields(result.all).map(i => i.op), Array(3).fill(OP.FIELD_GET));
 	assert.equal(result.all.filter(i => i.op === OP.VALUE_OP && i.b === 208).length, 0);
 	assert.equal(accesses(result.body('startup'), VALUE.SET).length, 0);
 	assert.equal(accesses(result.body('run'), VALUE.SET).length, 1);
 	await checkOutput(t, result, ['1 2', '3 5 6 6']);
 });
 
-test('optional chains consume every receiver step but leave independent argument reads direct', async t => {
+test('optional chains and independent argument reads use direct fields', async t => {
 	const result = compile(`
 		const left={x:1}, right={y:2}, arg={n:3}, folded={n:4};
 		const alias=arg;
@@ -347,8 +347,9 @@ test('optional chains consume every receiver step but leave independent argument
 		console.log(left?.x, right?.['y'], read?.(alias.n), read?.(folded.n), alias===arg);
 	`);
 	assert.equal(result.all.filter(i => i.op === OP.VALUE_OP && i.b === 208).length, 0);
-	assert.deepEqual(prototypes(result), [REP.NULL, REP.NULL, REP.UNDEFINED]);
-	assert.deepEqual(fields(result.all).map(i => i.op), [OP.FIELD_GET]);
+	// A key in brackets keeps the property table.
+	assert.deepEqual(prototypes(result), [REP.UNDEFINED, REP.NULL, REP.UNDEFINED]);
+	assert.deepEqual(fields(result.all).map(i => i.op), Array(3).fill(OP.FIELD_GET));
 	await checkOutput(t, result, ['1 2 3 4 true']);
 	const text = compile(`
 		const left={x:'abc'}, right={y:'XYZ'}, folded={n:4};
@@ -765,7 +766,7 @@ test('lexical base getters and setters preserve derived compound order across a 
 	await checkOutput(t, result, ['13 12']);
 });
 
-test('closed override forwarders specialize while changed parameters, escapes and decorators retain dynamic dispatch', async t => {
+test('closed override forwarders and receivers of known classes specialize while decorators retain dynamic dispatch', async t => {
 	const result = compile(`
 		class Base { read(){return 1;} }
 		class Child extends Base { override read(){return 2;} }
@@ -784,10 +785,11 @@ test('closed override forwarders specialize while changed parameters, escapes an
 	`);
 	assert.deepEqual(directNames(result).filter(n => n.endsWith('_read')), ['Base_read','Child_read']);
 	assert.ok(!result.names.includes('mixed'));
-	for (const name of ['write','escaped','decorated'])
-		assert.ok(result.body(name).some(i => i.op === OP.INVOKE_METHOD), name);
-	// The question mark tests the receiver. The call behind it has one target.
-	assert.ok(!result.body('optional').some(i => i.op === OP.INVOKE_METHOD));
+	assert.ok(result.body('decorated').some(i => i.op === OP.INVOKE_METHOD));
+	// The pattern hands a known class to its variable, so the classes of each receiver
+	// stay known. The question mark tests the receiver. The call behind it has one target.
+	for (const name of ['write','escaped','optional'])
+		assert.ok(!result.body(name).some(i => i.op === OP.INVOKE_METHOD), name);
 	await checkOutput(t, result, ['1 2 2','1 2 1 13']);
 });
 
@@ -977,7 +979,7 @@ test('destructuring defaults cannot prove compact list or sealed record writes',
 		for ({ n: point.x = 3 } of [{ n: i32(9) }]) {}
 		console.log(first.pop(), second.pop(), point.x);`);
 	assert.ok(!all.some(i => i.op === OP.VALUE_OP && i.b === 212));
-	assert.equal(fields(all).length, 0);
+	assert.deepEqual(fields(all).map(i => i.op), Array(2).fill(OP.FIELD_GET));
 	await checkOutput(t, { binary, app }, ['5 6 9']);
 });
 

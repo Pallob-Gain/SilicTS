@@ -42,9 +42,12 @@ export function machineFieldKind(compiler, node, stored = true) {
 }
 
 // A plain read has the kind of its field. An explicit conversion around it,
-// such as f64(this.sum), runs later on the value that was read.
+// such as f64(this.sum), runs later on the value that was read. The type of
+// a?.sum also shows the undefined of a missing a, which no field holds.
 export function machineReadKind(compiler, node) {
-	const { checker, machine } = compiler, type = checker.getTypeAtLocation(node), input = machine.report.kinds.get(node);
+	const { checker, machine } = compiler, input = machine.report.kinds.get(node);
+	let type = checker.getTypeAtLocation(node);
+	if (ts.isOptionalChain(node)) type = checker.getNonNullableType(type);
 	if (type.flags & ts.TypeFlags.BooleanLike) return 12;
 	const kind = input && checker.isTypeAssignableTo(type, checker.getNumberType()) ? machine.kind(input) : -1;
 	return kind >= 0 ? kind || 10 : 0;

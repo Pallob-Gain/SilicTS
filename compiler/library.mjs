@@ -370,6 +370,16 @@ export class LibraryLanguage {
 			set: value => fn.emit(OP.FIELD_SET, value, object, descriptor, node),
 		};
 	}
+	/** Read the direct field of a pattern slot, or return undefined. */
+	slotField(fn, node, object) {
+		const field = fn.fixedRegisters ? undefined : this.compiler.machineFields?.slots?.get(node);
+		if (!field) return;
+		this.use(fn, node);
+		const result = fn.register(node);
+		fn.emit(OP.FIELD_GET, result, object, (field.kind << 16) | this.compiler.constant(field.key, node), node);
+		markField(this.compiler, fn, node);
+		return result;
+	}
 	readMember(fn, node, type, object, key) {
 		// Projected roots have no accessors and their identity cannot escape.
 		// A nested object is still checked independently by its own read.
@@ -928,6 +938,7 @@ export class LibraryLanguage {
 		return result;
 	}
 	requireObject(fn,value,node) {
+		if (!fn.fixedRegisters && this.compiler.machineFields?.presentPatterns?.has(node)) return;
 		const nullish=this.op(fn,VALUE.NULLISH,[value],node,false),valid=fn.emit(OP.JUMP_FALSE,nullish);
 		// Use the ordinary fatal operand check; do not invent a catchable error.
 		this.op(fn,VALUE.GET,[value,fn.loadConstant('',node)],node);fn.patch(valid);

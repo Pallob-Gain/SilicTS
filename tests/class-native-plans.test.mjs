@@ -629,8 +629,8 @@ test('closed overrides use direct calls after dynamic arguments and local receiv
 	for (const name of ['run','apply','twice']) assert.ok(!body(name).some(i => i.op === OP.INVOKE_METHOD));
 });
 
-test('unknown writes, destructuring and captures cannot leave a stale selector', () => {
-	const { body } = inspect(`
+test('unknown writes, destructuring and captures cannot leave a stale selector', async t => {
+	const source = `
 		class A {run(){return 1;}}
 		class B extends A {override run(){return 2;}}
 		function capture(){let op=new A(); const change=()=>{op=new B();}; change(); return op.run();}
@@ -640,11 +640,14 @@ test('unknown writes, destructuring and captures cannot leave a stale selector',
 		function replacement(op:A){op=new B();return op.run();}
 		function assigned(flag:boolean){let op=new A();[op]=[new B()];if(flag)op=new A();return op.run();}
 		console.log(capture(),escape(new B()),indirect(new A()),replacement(new A()),assigned(false));
-		console.log(storedParam(new A()),storedParam(new B()));`);
-	assert.ok(body('storedParam').some(i => i.op === OP.VALUE_OP && i.b === VALUE.CLASS_TAG));
-	assert.ok(!body('storedParam').some(i => i.op === OP.INVOKE_METHOD));
-	for (const name of ['capture','escape','replacement','assigned'])
-		assert.ok(body(name).some(i => i.op === OP.INVOKE_METHOD), name);
+		console.log(assigned(true),storedParam(new A()),storedParam(new B()));`;
+	const { body } = inspect(source);
+	// Each call reads the class of the object that its variable has at that time.
+	for (const name of ['storedParam','capture','escape','replacement','assigned']) {
+		assert.ok(body(name).some(i => i.op === OP.VALUE_OP && i.b === VALUE.CLASS_TAG), name);
+		assert.ok(!body(name).some(i => i.op === OP.INVOKE_METHOD), name);
+	}
+	await compareTyped(t, source, ['2 2 1 2 2', '1 1 2'], () => {});
 });
 
 const persistent = `
@@ -798,7 +801,8 @@ test('stable aliases share local field registers and inherited calls use their c
 	assert.ok(body('aliasOfArg').some(i => i.op === OP.FIELD_GET));
 	assert.ok(body('aliasOfArg').some(intOp(MACHINE_OP.MUL)));
 	for (const fn of ['stable','aliasOfArg']) assert.ok(!body(fn).some(i => i.op === OP.INVOKE_METHOD));
-	assert.ok(body('replacedTarget').some(i => i.op === OP.INVOKE_METHOD));
+	// A list pattern hands the new object to the alias.
+	assert.ok(!body('replacedTarget').some(i => i.op === OP.INVOKE_METHOD));
 });
 
 test('stable aliases preserve shared mutation, identity, replacement snapshots and captures', async t => {
