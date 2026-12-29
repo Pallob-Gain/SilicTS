@@ -4326,12 +4326,18 @@ pub(super) fn emit(
     // that this function calls.
     let own = bodies.get(id).and_then(Option::as_ref);
     let entered = |pc: usize| native_layout.and_then(|layout| calls::at(function, analysis, bodies, pc).map(|body| (body, layout)));
+    let direct_strings = single && native_layout.is_some();
+    let staged = if single {
+        refs::Staged::plan_native(program, function, analysis, direct_strings)
+    } else {
+        refs::Staged::default()
+    };
     let byte_loops = if single && !mixed_reads && function.blocks.iter().any(|b|
         matches!(b.operation, Operation::Value { opcode: 54, b: 26 | 27 | 36..=55 | 57..=77, .. }
             | Operation::Value { opcode: 73 | 81..=84, .. })
             || !analysis.pure[b.pc] && matches!(b.operation, Operation::Value { opcode: 60, .. }))
     {
-        seq::Loops::analyze(program, function, analysis)
+        seq::Loops::analyze_staged(program, function, analysis, &staged)
     } else {
         seq::Loops::default()
     };
@@ -4424,7 +4430,6 @@ pub(super) fn emit(
     let literal = |reg: usize| matches!(saved_scalars[reg], Some(SavedScalar::Constant(_)));
     writeln!(out, "\n; native lowering: unlimited budget, stored positions, deferred charges\ndefine {} {{\nentry:\n  %pending = alloca i32\n  store i32 0, ptr %pending\n  %exit_status = alloca i32",
         own.map_or_else(|| format!("{definition}(ptr %ctx)"), |body| body.definition(id))).unwrap();
-    let direct_strings = single && native_layout.is_some();
     debug_assert!(!analysis.native_strings || direct_strings);
     let switches = string_switch::Switches::plan(program, function, direct_strings);
     let string_stores = string_writes::Writes::plan(program, function, direct_strings);
@@ -4470,11 +4475,6 @@ pub(super) fn emit(
         for (pc, register) in byte_loops.spills() { spilled[pc].push(register); }
         &spilled
     } else { dirty_at };
-    let staged = if single {
-        refs::Staged::plan_native(program, function, analysis, direct_strings)
-    } else {
-        refs::Staged::default()
-    };
     staged.entry(out);
     constructors.plan_runs(program, function, analysis, &sites, dirty_at, &arithmetic, (&captured, native_layout));
     // Bound expansion across repeated call sites as well as per projection.
@@ -4664,11 +4664,18 @@ pub(super) fn emit(
                 || public_windows.any() || constructors.has_runs(),
             layout: native_layout.filter(|_| dispatch == crate::Dispatch::FastOnly),
             opens: byte_loops.records().into_iter().filter(|&(pc, _)| !constructors.forwards(pc)).collect(),
+            staged: &staged,
         })
     } else {
         views::Views::default()
     };
     views.entry(out);
+    // What a load that another lowering replaces leaves behind.
+    let forget = |out: &mut String, pc: usize| if let Some(register) = staged.load(pc) {
+        staged.forget(out, pc);
+        byte_loops.replace(out, pc);
+        views.replace(out, register);
+    };
     // One word for each await that is reached again both directly and after
     // other work. Every entry of this body starts with a full cleanup.
     let mut work_ends = BTreeMap::<usize, Vec<usize>>::new();
@@ -4998,6 +5005,7 @@ pub(super) fn emit(
                     byte_loops.reset(&mut resets, pc);
                     staged.invalidate(&mut resets, pc, pc + 1);
                     views.reset(&mut resets, pc);
+                    forget(&mut resets, pc);
                 }
                 table.emit(out, id, &analysis.kinds, dirty_at, &resets);
             }
@@ -5190,6 +5198,7 @@ pub(super) fn emit(
         // A pinned access cannot fail. Its hit skips this group, and its miss
         // reaches the position store below before any flush or helper.
         byte_loops.emit(out, pc);
+        staged.missed(out, pc);
         // A cached collection read cannot fail. Its probe emits the PC
         // immediately before entering the checked path. If a frame write
         // might run first it must still have the original diagnostic PC.
@@ -5325,6 +5334,7 @@ pub(super) fn emit(
                 byte_loops.reset(out, start);
                 staged.invalidate(out, start, end);
                 views.reset(out, start);
+                for pc in start..end { forget(out, pc); }
             });
         }
         writeln!(out, "  %count_{pc} = load i32, ptr %pending\n  %counted_{pc} = add i32 %count_{pc}, 1\n  store i32 %counted_{pc}, ptr %pending").unwrap();
@@ -5349,6 +5359,11 @@ pub(super) fn emit(
                 if staged.redundant(pc) || byte_loops.copies(pc) || pc != 0 && merged_move(pc - 1).is_some() || void_return(pc + 1) {
                     writeln!(out, "  br label %{next}").unwrap();
                     continue;
+                }
+                if staged.load(pc).is_some() {
+                    staged.skip_repeat(out, pc, &next, false);
+                    byte_loops.replace(out, pc);
+                    views.replace(out, a);
                 }
                 if matches!(opcode, 0 | 3 | 72) && constructors.emit(out, pc, a, b, &next) {
                     continue;
@@ -5655,7 +5670,7 @@ class_ready_{pc}:
                     let (b, c) = if opcode == 42 && c == 0 {
                         await_releases.get(pc).map_or((b, c), |p| p.spilled_operands(b))
                     } else { (b, c) };
-                    staged.skip_repeat(out, pc, &next, pinned);
+                    if staged.load(pc).is_none() { staged.skip_repeat(out, pc, &next, pinned); }
                     dense_lookups.reuse_receiver(out, pc, &next);
                     if let Some(target) = native_layout {
                         if matches!(opcode, 0 | 3 | 38) && !analysis.kinds[a].native()

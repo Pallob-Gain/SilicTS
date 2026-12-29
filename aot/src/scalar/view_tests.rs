@@ -39,7 +39,7 @@ fn plan_for(p: &Program, fused: bool, taken: &dyn Fn(usize) -> bool, layout: Opt
         Operation::Value { opcode: 81, a, c: 3, .. } => Some((block.pc, a)),
         _ => None,
     }).collect();
-    Views::plan(p, f, &a, Context { taken, restored: &|_| false, fused, layout, opens })
+    Views::plan(p, f, &a, Context { taken, restored: &|_| false, fused, layout, opens, staged: &Default::default() })
 }
 
 fn held(p: &Program, pc: usize) -> Option<Held> {

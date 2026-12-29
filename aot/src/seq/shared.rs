@@ -18,7 +18,7 @@
 //! test, a native result, and the unchanged operation for any other value.
 use super::{eligible, target, Mode, Read, Transform, VIEW_ELEMENTS};
 use crate::ir::{Function, Operation, Program};
-use crate::scalar::{checked::Checked, machine_read_kind, rep_kind, Analysis, Kind};
+use crate::scalar::{checked::Checked, machine_read_kind, refs::Staged, rep_kind, Analysis, Kind};
 use crate::values::{reads, writes};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
@@ -225,6 +225,8 @@ pub(super) struct Windows {
     spills: BTreeSet<(usize, usize)>,
     /// Copies of a view that the access after them makes itself.
     copies: BTreeSet<usize>,
+    /// Windows to close when a staged load really replaces their owner.
+    replaced: BTreeMap<usize, Vec<usize>>,
     /// Windows to close at the start of each group.
     closes: BTreeMap<usize, BTreeSet<usize>>,
 }
@@ -312,6 +314,7 @@ struct Plan<'a> {
     /// consumes it.
     loaded: Vec<bool>,
     taken: Vec<bool>,
+    staged: &'a Staged,
     made: Made,
     /// A native push needs the compact list operations of the runtime. A
     /// fused push and pop pair has its own lowering.
@@ -319,7 +322,9 @@ struct Plan<'a> {
 }
 
 impl<'a> Plan<'a> {
-    fn new(program: &'a Program, function: &'a Function, analysis: &'a Analysis, taken: Vec<bool>) -> Self {
+    fn new(
+        program: &'a Program, function: &'a Function, analysis: &'a Analysis, staged: &'a Staged, taken: Vec<bool>,
+    ) -> Self {
         let mut joins = vec![false; function.blocks.len() + 1];
         let mut managed = vec![Vec::new(); function.registers];
         let mut loaded: Vec<_> = analysis.kinds.iter().map(|kind| kind.native()).collect();
@@ -344,7 +349,7 @@ impl<'a> Plan<'a> {
         for &pc in &analysis.resumes { joins[pc] = true; }
         let pushes = function.bindings.compact_lists
             && !function.blocks.iter().any(|block| matches!(block.operation, Operation::Value { opcode: 55, b: 213, .. }));
-        Self { program, function, analysis, joins, managed, loaded, taken, made: Made::new(function), pushes }
+        Self { program, function, analysis, joins, managed, loaded, taken, staged, made: Made::new(function), pushes }
     }
 
     fn operation(&self, pc: usize) -> Operation {
@@ -707,13 +712,14 @@ impl<'a> Plan<'a> {
     }
 
     /// PCs before which a window on this owner must be closed. An AWAIT can
-    /// drop the owner, and another job can run before the body continues.
+    /// drop the owner, and another job can run before the body continues. A
+    /// staged load closes the window itself, if it does replace the owner.
     fn closing(&self, owner: usize, class: Class, stores: &BTreeSet<usize>) -> BTreeSet<usize> {
         let mut result = BTreeSet::new();
         for block in &self.function.blocks {
             let pc = block.pc;
             if matches!(block.operation, Operation::Value { opcode: 42, .. })
-                || block.changes(owner) || self.moved(pc, owner) || self.released(pc, owner)
+                || block.changes(owner) && self.staged.load(pc).is_none() || self.moved(pc, owner) || self.released(pc, owner)
                 || class.list() && !self.analysis.pure[pc] && !stores.contains(&pc)
                     && !keeps_lists(block.operation) && !self.resizes_another(block.operation, owner)
             {
@@ -728,7 +734,7 @@ impl<'a> Plan<'a> {
 /// a Set, a cell and a record store references to lists, never their elements,
 /// and releasing a value runs no application code. Neither does an operator,
 /// a conversion to text or a property read, whatever the types of its operands.
-fn keeps_lists(operation: Operation) -> bool {
+pub(in crate::scalar) fn keeps_lists(operation: Operation) -> bool {
     use Operation::Value as V;
     matches!(operation,
         V { opcode: 0..=13 | 17 | 37..=39 | 48 | 49 | 60 | 67..=70 | 72..=74 | 81 | 83, .. } | V { opcode: 84, c: 0, .. }
@@ -740,12 +746,12 @@ fn keeps_lists(operation: Operation) -> bool {
 
 impl Windows {
     pub(super) fn plan(
-        program: &Program, function: &Function, analysis: &Analysis, taken: impl Fn(usize) -> bool,
+        program: &Program, function: &Function, analysis: &Analysis, staged: &Staged, taken: impl Fn(usize) -> bool,
     ) -> Self {
         let mut result = Self::default();
         if !function.bindings.machine_numbers || !eligible(function) { return result; }
         let taken = (0..function.blocks.len()).map(taken).collect();
-        let plan = Plan::new(program, function, analysis, taken);
+        let plan = Plan::new(program, function, analysis, staged, taken);
         let mut found: BTreeMap<usize, Candidate> = (0..function.blocks.len())
             .filter(|&pc| !analysis.pure[pc] && !plan.taken[pc])
             .filter_map(|pc| Some((pc, plan.access(pc)?))).collect();
@@ -805,10 +811,13 @@ impl Windows {
             let first = first(owner);
             let opened = Some(class) == first || first.is_some_and(|first| first.length() == class);
             let elements = &result.elements;
-            let opens = |pc: usize| opened && elements.get(&pc).is_some_and(|element| element.opens(owner));
+            // A skipped load leaves the window as it is.
+            let opens = |pc: usize| opened && elements.get(&pc).is_some_and(|element| element.opens(owner))
+                && !closing.iter().any(|&at| staged.survives(pc, at));
             let of = |site: &Candidate| (site.owner, site.class) == (owner, class);
             if opened && elements.values().any(|element| element.opens(owner)) {
-                let open = plan.open(&closing, opens);
+                let replaced = closing.iter().copied().chain(staged.loads_of(owner)).collect();
+                let open = plan.open(&replaced, opens);
                 reached.extend(found.iter().filter(|(&pc, site)| of(site) && open[pc]).map(|(&pc, _)| pc));
             }
             let open = |pc: usize| reached.contains(&pc) || innermost(pc)
@@ -856,6 +865,7 @@ impl Windows {
                 let group = analysis.groups.partition_point(|&(start, _)| start <= pc) - 1;
                 result.closes.entry(analysis.groups[group].0).or_default().insert(index);
             }
+            for pc in staged.loads_of(window.owner) { result.replaced.entry(pc).or_default().push(index); }
         }
         for element in result.elements.values_mut() {
             let of = |window: &&Window| element.opens(window.owner) && window.class.want().is_some();
@@ -1000,6 +1010,11 @@ impl Windows {
         for &window in self.closes.get(&start).into_iter().flatten() {
             self.close(out, window);
         }
+    }
+
+    /// Close the windows of the register that the staged load at `pc` replaces.
+    pub(super) fn replace(&self, out: &mut String, pc: usize) {
+        for &window in self.replaced.get(&pc).into_iter().flatten() { self.close(out, window); }
     }
 
     pub(super) fn closes(&self, start: usize) -> bool {

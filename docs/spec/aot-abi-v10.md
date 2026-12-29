@@ -670,6 +670,35 @@ An access to a view often reads it from an argument slot that only this access
 uses. The copy into this slot then belongs to the checked operation, and a hit
 leaves it out.
 
+### Repeated loads
+
+A body that is no generator can skip a load of a reference in a loop while the
+register still holds the value and the place has not changed. This serves
+`CELL_GET` of a captured variable, `FIELD_GET` of a reference and `SEQ_GET` of a
+managed element, as in `buffer[i]` where the loop also calls a function that can
+replace `buffer`. A native flag tells whether the last run of the load still
+counts. The skipped load charges its instruction, and the windows and record
+views of its register stay open. Texts have a form of their own.
+
+The flag is cleared by
+
+- each write, ownership-taking move, release or catch binding of the result
+  register and of the registers that the load reads. Copies in front of the load
+  count as their source;
+- for a variable, each `CELL_SET` whose variable is not proven to hold scalars only;
+- for a field, each `FIELD_SET` with the same key;
+- for an element, each store or length change of a list. A store of a number
+  counts only if it misses its compact list, because such a list holds no
+  reference;
+- an `AWAIT` and every operation that `keeps_lists` or `keeps_bodies` does not list.
+
+A load that really runs closes the windows of its register first. A failed load
+ends the frame together with the flag, so it reports its trap at the first use.
+`load` and `Place` in `aot/src/scalar/refs.rs` hold these rules. One function has
+at most 12 such loads. `compiler/held-loads.mjs` gives the first 8 of them
+registers of their own, since two loads in one register would replace each
+other.
+
 ### Pushes of native values
 
 ```c

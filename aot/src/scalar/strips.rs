@@ -576,6 +576,11 @@ impl Strip {
             }
             _ => {}
         }
+        // A skipped element read does not need its native index in the frame.
+        if ctx.staged.load(start).is_some() && clean(ctx.windows.argument(start)) {
+            self.flags.insert(format!("staged_{start}"));
+            return Some(Work::Skip);
+        }
         if !clean(None) {
             return None;
         }

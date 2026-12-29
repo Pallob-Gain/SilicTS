@@ -24,6 +24,7 @@ import { CALL_DISCARD, OP, writes, writesA } from './opcodes.mjs';
 import { KNOWN, WINDOWS, awaitedOnce, catchable, reads, rename, window } from './operands.mjs';
 import { discardableResult, indirectEntries, markBoundaries, markBoxes, promisedResults, registerRepresentations, programTypes, stateRepresentations, REP } from './types.mjs';
 import { MACHINE_OP, MACHINE_PACKAGE_VERSION, RECORD_REP, checkMachineOperands, unaryMachineOp } from './numeric-bytecode.mjs';
+import { heldLoads } from './held-loads.mjs';
 import { fieldWriters, holdLoopFields } from './loop-fields.mjs';
 import { insertPolls } from './polls.mjs';
 import { fuseStringJoins } from './string-joins.mjs';
@@ -47,10 +48,10 @@ const TRACED_FIELD = 13;
 // The sharing classes of `managedArguments` and `storeSinks`, of results without
 // a reader and of values in the copy of a `finally` block for an error. Each
 // needs a number of its own: `shareArgumentWindows` takes 64 to 191, and the
-// other classes of `allocateFunction` are below 48.
+// other classes of `allocateFunction` are below 56.
 const ARGUMENTS = 255, SINK = 254, AWAITED = 253, UNREAD = 63, ERRORS = 62;
-// The first of the 16 classes for `scalarRoles`.
-const ROLES = 32;
+// The first of the 16 classes for `scalarRoles` and of those for `heldLoads`.
+const ROLES = 32, HELD = 48;
 // Results the AOT always types as dynamic (`_ => Kind::Dynamic` in infer) and
 // ranges as unknown. CONST, MOVE, arithmetic, PRIMITIVE, CALL and indexed
 // buffer reads depend on their operands or callee and are handled separately.
@@ -498,6 +499,8 @@ export function allocateFunction(fn, compiler, info = information(compiler), pro
 	if (reps && code.some(([op, , selector]) => op === OP.VALUE_OP && (selector === 212 || selector === 219)))
 		for (const [op, a, b] of code) if (op === OP.AWAIT)
 			for (const register of [a, b]) if (shared[register]) shared[register] = AWAITED;
+	// Native code skips a repeated load only if its slot keeps the value.
+	if (reps) for (const [register, load] of heldLoads(code, registers, reps)) if (shared[register]) shared[register] = HELD + load;
 	const any = new Uint8Array(registers).fill(1);
 	for (const handler of handlers) for (const classes of [shared, joined, any]) classes[handler.catchRegister] = 0;
 	// Before that, scalars of one kind share only if native code treats them

@@ -551,6 +551,88 @@ test('an index past the end of an opened view stops at its own access', { timeou
 	console.log(sum);`, ir => assert.match(ir, /call i32 @uvm_aot_field_get_open\(/), 'panic: index 3 outside sequence of length 3',
 	['0', '0', '1', '1', '2', '2', '3', '3']));
 
+test('a load of a buffer that changes only sometimes is repeated only then', { timeout: 600000 }, t => run(t, `
+	function blend(k: i32): i32 {
+		let front = new Int32Array(16), back = new Int32Array(16), sum: i32 = 0;
+		const swap = (): void => { const other = front; front = back; back = other; };
+		for (let round: i32 = 0; round < 4; round++) {
+			for (let i: i32 = 0; i < k; i++) { front[i & 15] = i + sum % 1000; sum += back[i & 7]; }
+			swap();
+		}
+		for (let i: i32 = 0; i < k; i++) {
+			front[i & 15] = i;
+			if (i % 7 === 3) swap();
+			sum += front[(i + 1) & 15] - back[i & 3];
+		}
+		return sum;
+	}
+	let page = new Uint8Array(4), used: i32 = 0;
+	function put(value: u8): void {
+		if (used === page.length) { const next = new Uint8Array(page.length * 2); next.set(page); page = next; }
+		page[used++] = value;
+	}
+	function checksum(k: i32): i32 {
+		let sum: i32 = 0;
+		for (let i: i32 = 0; i < k; i++) { put(i * 7 & 255); sum = (sum * 31 + page[used >> 1] + page[i % page.length]) % 65521; }
+		return sum;
+	}
+	class Node { cells: Int32Array; next: Node | null = null; constructor(size: i32) { this.cells = new Int32Array(size); } }
+	class Chain {
+		head: Node = new Node(4);
+		moved: i32 = 0;
+		turn(k: i32): i32 {
+			let sum: i32 = 0;
+			for (let i: i32 = 0; i < k; i++) {
+				this.head.cells[i & 3] = i;
+				sum += this.head.cells[(i + 3) & 3];
+				if (i % 5 === 4) { const next = new Node(4 + i % 2); next.next = this.head; this.head = next; this.moved++; }
+			}
+			return sum;
+		}
+	}
+	function rows(table: Int32Array[], k: i32): i32 {
+		let sum: i32 = 0;
+		for (let i: i32 = 0; i < k; i++) {
+			table[1][i & 3] = i;
+			sum += table[1][(i + 1) & 3] * 3 + table[0][i & 3];
+			if (i % 6 === 5) { const first = table[0]; table[0] = table[1]; table[1] = first; }
+			if (i === 20) table.unshift(new Int32Array([9, 8, 7, 6]));
+		}
+		return sum;
+	}
+	async function turn(): Promise<void> {}
+	async function waits(k: i32): Promise<i32> {
+		let buffer = new Int32Array(8), sum: i32 = 0;
+		const renew = async (): Promise<void> => { await turn(); buffer = new Int32Array([5, 5, 5, 5, 5, 5, 5, 5]); };
+		for (let i: i32 = 0; i < k; i++) {
+			try {
+				buffer[i & 7] = i;
+				if (i % 9 === 8) { const done = renew(); buffer[2] += 100; await done; }
+				if (i % 11 === 10) throw new Error('late');
+				sum += buffer[(i + 2) & 7];
+			} catch (error) { sum -= buffer[0]; await renew(); }
+		}
+		return sum;
+	}
+	console.log(blend(50), checksum(40), used, page.length);
+	const chain = new Chain();
+	console.log(chain.turn(33), chain.moved, chain.head.cells.length);
+	console.log(rows([new Int32Array([1, 2, 3, 4]), new Int32Array(4)], 40));
+	waits(40).then(sum => console.log(sum));`, ir => {
+	// The load that a flag guards calls the helper only behind the test of the flag.
+	for (const helper of ['cell_get', 'field_get', 'seq_get'])
+		assert.match(ir, new RegExp(`br i1 %already_(\\d+), label %pc_\\d+, label %stage_\\1[^\\n]*\\nstage_\\1:\\n(?:(?!pc_|br ).*\\n)*?[^\\n]*@uvm_aot_${helper}`), helper);
+}));
+
+test('a variable without a value stops at its first use in a loop', { timeout: 600000 }, t => run(t, `
+	function fill(k: i32): void { for (let i: i32 = 0; i < k; i++) { console.log(i); late[i] = i; console.log(late[i]); } }
+	const jobs = new Map<string, () => void>([['fill', () => fill(2)]]);
+	const start = (name: string): void => { const job = jobs.get(name); if (job) job(); };
+	start('none');
+	start('fill');
+	let late = new Int32Array(4);
+	console.log(late[0]);`, () => {}, 'Cannot access lexical variable before initialization', ['0']));
+
 test('checked conversions in range stay native and any other value traps in place', { timeout: 600000 }, async t => {
 	const source = last => `
 		function narrow(input: Int32Array, out: Uint8Array): i32 {

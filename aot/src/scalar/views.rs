@@ -14,7 +14,7 @@
 //! whose layout is also built with a prototype therefore uses an open view,
 //! which ends at every operation that is not known to leave all objects in
 //! their present form.
-use super::{field_kind, spills, verified_kind, Analysis, Constant, Function, Kind, NativeUses, Operation, Program};
+use super::{field_kind, refs::Staged, spills, verified_kind, Analysis, Constant, Function, Kind, NativeUses, Operation, Program};
 use crate::values::{reads, successors, writes};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt::Write;
@@ -68,6 +68,8 @@ pub(super) struct Context<'a> {
     /// Element reads which can return the view of the record they store, and
     /// the register that receives it.
     pub opens: BTreeMap<usize, usize>,
+    /// Loads which leave their register alone while it has the same record.
+    pub staged: &'a Staged,
 }
 
 fn access(f: &Function, a: &Analysis, pc: usize) -> Option<(usize, usize, usize, bool)> {
@@ -114,7 +116,7 @@ impl State {
 
 /// Operations which neither run application code nor add, remove or redefine
 /// a property of an object that already exists.
-fn keeps_bodies(a: &Analysis, operation: Operation, pc: usize) -> bool {
+pub(super) fn keeps_bodies(a: &Analysis, operation: Operation, pc: usize) -> bool {
     match operation {
         Operation::Value { opcode: 55, b: selector, .. } =>
             matches!(selector, 1 | 3 | 5..=7 | 32..=44 | 160..=172) || a.pure[pc],
@@ -126,8 +128,9 @@ fn keeps_bodies(a: &Analysis, operation: Operation, pc: usize) -> bool {
 }
 
 /// Registers whose slot can stop owning its record at this instruction.
-/// Field accesses and plain copies only borrow the slot.
-fn kills(f: &Function, a: &Analysis, open: &BTreeSet<usize>, pc: usize, mut visit: impl FnMut(usize)) {
+/// Field accesses and plain copies only borrow the slot. A staged load clears
+/// the pointer itself, if it does replace the record.
+fn kills(f: &Function, a: &Analysis, staged: &Staged, open: &BTreeSet<usize>, pc: usize, mut visit: impl FnMut(usize)) {
     for row in f.releases_at(pc) {
         let mut bits = row.dead;
         while bits != 0 {
@@ -139,7 +142,9 @@ fn kills(f: &Function, a: &Analysis, open: &BTreeSet<usize>, pc: usize, mut visi
     let borrows = a.pure[pc] || matches!(operation,
         Operation::Value { opcode: 73 | 74, .. } | Operation::Value { opcode: 3, c: 0, .. });
     if !borrows { reads(operation, &mut visit); }
-    for r in writes(operation).into_iter().flatten() { visit(r); }
+    if staged.load(pc).is_none() {
+        for r in writes(operation).into_iter().flatten() { visit(r); }
+    }
     if let Some(catch) = f.blocks[pc].catch { visit(catch.register); }
     if !open.is_empty() && !keeps_bodies(a, operation, pc) { open.iter().copied().for_each(visit); }
 }
@@ -220,8 +225,8 @@ impl Views {
         // An element read serves all accesses it reaches, or none.
         let mut opens = context.opens.clone();
         let (incoming, webs) = loop {
-            let incoming = flow(f, a, &open, &sites, &opens)?;
-            let webs = webs(f, &sites, &opens, &incoming)?;
+            let incoming = flow(f, a, context.staged, &open, &sites, &opens)?;
+            let webs = webs(f, context.staged, &sites, &opens, &incoming)?;
             let before = opens.len();
             for members in webs.values() {
                 if members.iter().any(|pc| opens.contains_key(pc)) && find(members).is_none() {
@@ -258,7 +263,7 @@ impl Views {
         conditional.dedup();
         for &(start, end) in &a.groups {
             let mut killed = Slots::default();
-            for pc in start..end { kills(f, a, &open, pc, |r| if r < f.registers { add(&mut killed, r) }); }
+            for pc in start..end { kills(f, a, context.staged, &open, pc, |r| if r < f.registers { add(&mut killed, r) }); }
             let state = incoming[start].unwrap_or_default();
             let row: Vec<_> = conditional.iter().copied()
                 .filter(|&r| has(&killed, r) || state.held(r) == Held::No).collect();
@@ -280,6 +285,13 @@ impl Views {
 
     pub(super) fn reset(&self, out: &mut String, start: usize) {
         for r in self.resets.get(&start).into_iter().flatten() {
+            writeln!(out, "  store ptr null, ptr %view_{r}").unwrap();
+        }
+    }
+
+    /// The staged load of register `r` really runs.
+    pub(super) fn replace(&self, out: &mut String, r: usize) {
+        if self.receivers.binary_search(&r).is_ok() {
             writeln!(out, "  store ptr null, ptr %view_{r}").unwrap();
         }
     }
@@ -359,9 +371,16 @@ view_fast_{pc}:
 type Site = (usize, usize, usize, bool);
 
 fn flow(
-    f: &Function, a: &Analysis, open: &BTreeSet<usize>, sites: &BTreeMap<usize, Site>, opens: &BTreeMap<usize, usize>,
+    f: &Function, a: &Analysis, staged: &Staged, open: &BTreeSet<usize>, sites: &BTreeMap<usize, Site>,
+    opens: &BTreeMap<usize, usize>,
 ) -> Option<Vec<Option<State>>> {
     let n = f.blocks.len();
+    // A skipped load has the view of its last run, unless that ended since.
+    let ended: BTreeSet<_> = opens.iter().filter(|&(&pc, &r)| staged.load(pc).is_some() && (0..n).any(|at| {
+        let mut killed = false;
+        if staged.survives(pc, at) { kills(f, a, staged, open, at, |other| killed |= other == r); }
+        killed
+    })).map(|(&pc, _)| pc).collect();
     let mut incoming: Vec<Option<State>> = vec![None; n];
     let mut queue = VecDeque::new();
     let mut queued = vec![false; n];
@@ -375,15 +394,16 @@ fn flow(
         queued[pc] = false;
         budget = budget.checked_sub(1)?;
         let mut state = incoming[pc].unwrap();
-        kills(f, a, open, pc, |r| if r < f.registers { state.kill(r) });
+        kills(f, a, staged, open, pc, |r| if r < f.registers { state.kill(r) });
         // A resumed invocation starts with empty native locals.
         if matches!(f.blocks[pc].operation, Operation::Value { opcode: 42 | 62..=64, .. }) {
             state = State::default();
         }
         let before = state;
+        if let Some(r) = staged.load(pc).filter(|_| !opens.contains_key(&pc)) { remove(&mut state.all, r); }
         if let Some(receiver) = sites.get(&pc).map(|site| site.1).or_else(|| opens.get(&pc).copied()) {
             add(&mut state.any, receiver);
-            add(&mut state.all, receiver);
+            if !ended.contains(&pc) { add(&mut state.all, receiver); }
         }
         let mut join = |next: usize, state: State| {
             let merged = incoming[next].map_or(state, |old| State {
@@ -404,7 +424,7 @@ fn flow(
 /// Accesses which can share a pointer must agree on one expected layout. So
 /// must the element read that supplies it.
 fn webs(
-    f: &Function, sites: &BTreeMap<usize, Site>, opens: &BTreeMap<usize, usize>, incoming: &[Option<State>],
+    f: &Function, staged: &Staged, sites: &BTreeMap<usize, Site>, opens: &BTreeMap<usize, usize>, incoming: &[Option<State>],
 ) -> Option<BTreeMap<usize, Vec<usize>>> {
     let mut parent: BTreeMap<usize, usize> = sites.keys().chain(opens.keys()).map(|&pc| (pc, pc)).collect();
     fn root(parent: &BTreeMap<usize, usize>, mut pc: usize) -> usize {
@@ -420,14 +440,15 @@ fn webs(
             let mut visit = |next: usize| {
                 if seen[next] == site || !incoming[next].is_some_and(|state| has(&state.any, receiver)) { return; }
                 seen[next] = site;
-                // This read replaces the record.
-                if opens.get(&next) == Some(&receiver) { return; }
-                if sites.get(&next).is_some_and(|&(_, r, ..)| r == receiver) {
+                // This read replaces the record, unless it is skipped.
+                let opened = opens.get(&next) == Some(&receiver);
+                if opened && staged.load(next).is_none() { return; }
+                let access = sites.get(&next).is_some_and(|&(_, r, ..)| r == receiver);
+                if opened || access {
                     let (from, to) = (root(&parent, site), root(&parent, next));
                     parent.insert(from.max(to), from.min(to));
-                } else {
-                    work.push(next);
                 }
+                if !access { work.push(next); }
             };
             successors(f, pc, &mut visit);
             if let Some(catch) = f.blocks[pc].catch { visit(catch.block); }

@@ -153,6 +153,69 @@ fn candidate(p: &Program, f: &Function, analysis: &Analysis, pc: usize) -> Optio
     (slot >= f.arity && !analysis.kinds[slot].native()).then_some((slot, owner))
 }
 
+/// What a repeated load reads apart from its registers.
+#[derive(Clone, Copy)]
+enum Place {
+    /// The captured variable of CELL_GET.
+    Variable,
+    /// The field with this key of FIELD_GET.
+    Field(usize),
+    /// The list element of SEQ_GET.
+    Element,
+}
+
+/// When an instruction ends what a staged copy or load holds.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Clear {
+    Always,
+    /// Only if this staged writer really writes.
+    OnWrite,
+    /// Only if this indexed store has no compact list to write to.
+    OnMiss,
+}
+
+/// A load of a reference that repeats in a loop leaves its register alone
+/// while nothing can have changed the place that it reads. It cannot enter a
+/// handler, so a failed load ends the frame together with its flag. A text has
+/// its own native form.
+fn load(f: &Function, analysis: &Analysis, pc: usize) -> Option<(usize, Place, [Option<usize>; 2])> {
+    if cfg!(feature = "ownership-elision") || analysis.pure[pc] || f.blocks[pc].catch.is_some() { return None; }
+    let Operation::Value { opcode, a, b, c } = f.blocks[pc].operation else { return None };
+    let (place, index) = match opcode {
+        38 => (Place::Variable, None),
+        73 if c >> 16 & 255 == 13 => (Place::Field(c & 0xffff), None),
+        81 => (Place::Element, Some(c)),
+        _ => return None,
+    };
+    let managed = |r: usize| !analysis.kinds[r].native() && f.verified_tags[r] != Some(3);
+    (a >= f.arity && managed(a) && managed(b)).then_some((a, place, [Some(b), index]))
+}
+
+impl Place {
+    /// Whether this instruction can store another value in the place. Every
+    /// operation that is not known to leave it alone counts.
+    fn cleared(self, p: &Program, f: &Function, analysis: &Analysis, pc: usize) -> Option<Clear> {
+        use super::{seq::keeps_lists, views::keeps_bodies};
+        use Operation::Value as V;
+        let op = f.blocks[pc].operation;
+        if analysis.pure[pc] { return None; }
+        let key = |id: usize| p.constants.get(id);
+        let other = match (self, op) {
+            (_, V { opcode: 42 | 62..=64, .. }) => false,
+            // A variable whose values are all scalars is another one.
+            (Self::Variable, V { opcode: 39, a, .. }) =>
+                matches!(f.bindings.cell_tags.get(a), Some(Some(1 | 2 | 6..=14))),
+            (Self::Variable, _) => keeps_lists(op) || keeps_bodies(analysis, op, pc),
+            (Self::Field(own), V { opcode: 74, c, .. }) => key(c & 0xffff) != key(own),
+            (Self::Field(_), _) => keeps_bodies(analysis, op, pc),
+            // A compact list has no reference that a scalar could replace.
+            (Self::Element, V { opcode: 82, c, .. }) if analysis.kinds[c].native() => return Some(Clear::OnMiss),
+            (Self::Element, _) => keeps_lists(op),
+        };
+        (!other).then_some(Clear::Always)
+    }
+}
+
 /// Each slot's label names one live representative of an equivalence
 /// class, or an immutable pool item above the register range. Labels
 /// are local to one edge. They do not encode a type or an address.
@@ -338,6 +401,17 @@ fn available_copies(
     redundant
 }
 
+/// PCs that more than the previous instruction can reach.
+fn joins(f: &Function, analysis: &Analysis) -> Vec<bool> {
+    let mut result = vec![false; f.blocks.len() + 1];
+    for &pc in &analysis.resumes { result[pc] = true; }
+    for block in &f.blocks {
+        if let Operation::Jump { target } | Operation::Branch { when_false: target, .. } = block.operation { result[target] = true; }
+        if let Some(catch) = block.catch { result[catch.block] = true; }
+    }
+    result
+}
+
 /// Track unchanged owners, never cached addresses. A copy still sees
 /// mutations through aliases. A string sum also needs both immutable inputs
 /// and its own result to survive, and does not alias either input by proof.
@@ -348,6 +422,97 @@ pub(super) struct Staged {
     slots: BTreeSet<usize>,
     invalidate: std::collections::BTreeMap<usize, Vec<usize>>,
     on_write: std::collections::BTreeMap<usize, Vec<usize>>,
+    on_miss: std::collections::BTreeMap<usize, Vec<usize>>,
+    /// The staged loads, each with its register and every instruction that
+    /// can follow it while its flag is set.
+    loads: std::collections::BTreeMap<usize, (usize, BTreeSet<usize>)>,
+}
+
+/// Limits on the loads of one function and on the work to find them.
+const MAX_LOADS: usize = 12;
+const LOAD_BUDGET: usize = 64 * 1024;
+
+/// Where a staged copy or load loses its value.
+struct Walk {
+    /// The instruction can run again before that.
+    repeat: bool,
+    clears: Vec<(usize, Clear)>,
+}
+
+/// The facts about registers that staging needs.
+struct Roots<'a> {
+    f: &'a Function,
+    writes_at: &'a [BTreeSet<usize>],
+    /// Releases and catch bindings, which take effect before the instruction.
+    incoming: &'a [BTreeSet<usize>],
+    /// More than the instruction in front of it can reach this one.
+    joins: Vec<bool>,
+}
+
+impl Roots<'_> {
+    fn dropped(&self, pc: usize, roots: &[usize]) -> bool {
+        roots.iter().any(|&r| self.incoming[r].contains(&pc))
+    }
+
+    /// The register whose value `reg` holds at `pc`, through copies in the few
+    /// instructions in front of it that always run. None for a constant.
+    fn origin(&self, pc: usize, mut reg: usize) -> Option<usize> {
+        let changes = |at: usize, r: usize| self.writes_at[r].contains(&at)
+            || writes(self.f.blocks[at].operation).contains(&Some(r));
+        let (mut at, first) = (pc, pc.saturating_sub(64));
+        while at > first && !self.joins[at] && !self.incoming[reg].contains(&at) {
+            at -= 1;
+            let op = self.f.blocks[at].operation;
+            if matches!(op, Operation::Jump { .. } | Operation::Return { .. } | Operation::Throw { .. } | Operation::Panic { .. }) { break; }
+            if !changes(at, reg) { continue; }
+            match op {
+                Operation::Value { opcode: 0, a, .. } if a == reg => return None,
+                Operation::Value { opcode: 3, a, b, c: 0 } if a == reg && b != reg
+                    && (at + 1..pc).all(|between| !changes(between, b))
+                    && (at + 1..=pc).all(|between| !self.incoming[b].contains(&between)) => reg = b,
+                _ => break,
+            }
+        }
+        Some(reg)
+    }
+
+    /// Follow every path from `pc` to the first instruction that ends the fact.
+    /// None if the budget is used up.
+    fn walk(
+        &self, pc: usize, roots: &[usize], staged: &BTreeSet<usize>, place: impl Fn(usize) -> Option<Clear>,
+        budget: &mut usize, seen: &mut [usize],
+    ) -> Option<Walk> {
+        use crate::values::successors;
+        let mut result = Walk { repeat: false, clears: Vec::new() };
+        let mut work = Vec::new();
+        successors(self.f, pc, |next| work.push(next));
+        while let Some(at) = work.pop() {
+            if seen[at] == pc { continue; }
+            *budget = budget.checked_sub(1)?;
+            seen[at] = pc;
+            if at == pc {
+                result.repeat = true;
+                continue;
+            }
+            // A staged writer may skip its copy entirely. In that case the
+            // consumer still owns the correct value. A release or catch
+            // binding always runs before the skip.
+            let written = roots.iter().any(|&r| self.writes_at[r].contains(&at));
+            let clear = if self.dropped(at, roots) || written && !staged.contains(&at) {
+                Some(Clear::Always)
+            } else {
+                place(at).or(written.then_some(Clear::OnWrite))
+            };
+            if let Some(clear) = clear {
+                result.clears.push((at, clear));
+                if result.clears.len() > 16 { break; }
+                if clear == Clear::Always { continue; }
+            }
+            successors(self.f, at, |next| work.push(next));
+            if let Some(catch) = self.f.blocks[at].catch { work.push(catch.block); }
+        }
+        Some(result)
+    }
 }
 
 impl Staged {
@@ -357,7 +522,6 @@ impl Staged {
     }
 
     pub(super) fn plan_native(p: &Program, f: &Function, analysis: &Analysis, direct_strings: bool) -> Self {
-        use crate::values::successors;
         use Operation::{Branch, Jump, Value};
 
         let mut staged = Self::default();
@@ -427,6 +591,10 @@ impl Staged {
             }
         }
 
+        let roots_of = Roots { f, writes_at: &writes_at, incoming: &incoming, joins: joins(f, analysis) };
+        let mut seen = vec![usize::MAX; n];
+        staged.plan_loads(p, analysis, &roots_of, &until, &mut seen);
+
         // Stage only if there is a clean path from the first copy back
         // to itself. Stop at the first invalidation on every other path.
         // Each of those writes clears the bit in that block, so a join
@@ -434,7 +602,7 @@ impl Staged {
         // Cap optional proof work and emitted flags, never correctness.
         let mut end = 0;
         let mut budget = 256 * 1024;
-        let mut seen = vec![usize::MAX; n];
+        let loads = staged.slots.len();
         for block in &f.blocks {
             let pc = block.pc;
             end = end.max(until[pc]);
@@ -452,57 +620,81 @@ impl Staged {
                     [Some(slot), owner, None]
                 }
             };
-            let roots = || tracked.into_iter().flatten();
-            if roots().any(|r| incoming[r].contains(&pc)) {
-                continue;
-            }
-            let mut repeat = false;
-            let mut invalidations = Vec::new();
-            let mut work = Vec::new();
-            successors(f, pc, |next| work.push(next));
-            while let Some(at) = work.pop() {
-                if seen[at] == pc {
-                    continue;
-                }
-                if budget == 0 {
-                    return staged;
-                }
-                budget -= 1;
-                seen[at] = pc;
-                if at == pc {
-                    repeat = true;
-                    continue;
-                }
-                if roots().any(|r| writes_at[r].contains(&at) || incoming[r].contains(&at)) {
-                    // A staged writer may skip its copy entirely. In that
-                    // case the consumer still owns the correct value. A
-                    // release or catch binding always runs before the skip.
-                    let on_write = staged.slots.contains(&at) && !roots().any(|r| incoming[r].contains(&at));
-                    invalidations.push((at, on_write));
-                    if invalidations.len() > 16 {
-                        break;
-                    }
-                    if !on_write {
-                        continue;
-                    }
-                }
-                successors(f, at, |next| work.push(next));
-                if let Some(catch) = f.blocks[at].catch {
-                    work.push(catch.block);
-                }
-            }
-            if repeat && invalidations.len() <= 16 {
-                staged.slots.insert(pc);
-                for (at, on_write) in invalidations {
-                    let map = if on_write { &mut staged.on_write } else { &mut staged.invalidate };
-                    map.entry(at).or_default().push(pc);
-                }
-                if staged.slots.len() == 24 {
-                    break;
-                }
-            }
+            let roots: Vec<_> = tracked.into_iter().flatten().collect();
+            if roots_of.dropped(pc, &roots) { continue; }
+            let Some(walk) = roots_of.walk(pc, &roots, &staged.slots, |_| None, &mut budget, &mut seen) else { return staged };
+            if staged.keep(pc, walk) && staged.slots.len() - loads == 24 { break; }
         }
         staged
+    }
+
+    fn plan_loads(&mut self, p: &Program, analysis: &Analysis, roots_of: &Roots, until: &[usize], seen: &mut [usize]) {
+        let f = roots_of.f;
+        let mut end = 0;
+        let mut budget = LOAD_BUDGET;
+        for pc in 0..f.blocks.len() {
+            end = end.max(until[pc]);
+            if pc >= end { continue; }
+            let Some((destination, place, operands)) = load(f, analysis, pc) else { continue };
+            // Copies in front of the load repeat too, but they hold the same value.
+            let mut roots: Vec<_> = operands.into_iter().flatten().filter_map(|r| roots_of.origin(pc, r)).collect();
+            if roots.contains(&destination) { continue; }
+            roots.push(destination);
+            if roots_of.dropped(pc, &roots) { continue; }
+            let cleared = |at| place.cleared(p, f, analysis, at);
+            let Some(walk) = roots_of.walk(pc, &roots, &self.slots, cleared, &mut budget, seen) else { return };
+            if self.keep(pc, walk) {
+                let after = (0..f.blocks.len()).filter(|&at| seen[at] == pc).collect();
+                self.loads.insert(pc, (destination, after));
+                if self.loads.len() == MAX_LOADS { return; }
+            }
+        }
+    }
+
+    fn keep(&mut self, pc: usize, walk: Walk) -> bool {
+        if !walk.repeat || walk.clears.len() > 16 { return false; }
+        self.slots.insert(pc);
+        for (at, clear) in walk.clears {
+            let map = match clear {
+                Clear::Always => &mut self.invalidate,
+                Clear::OnWrite => &mut self.on_write,
+                Clear::OnMiss => &mut self.on_miss,
+            };
+            map.entry(at).or_default().push(pc);
+        }
+        true
+    }
+
+    /// The register of the staged load at `pc`.
+    pub(super) fn load(&self, pc: usize) -> Option<usize> {
+        self.loads.get(&pc).map(|&(destination, _)| destination)
+    }
+
+    /// The staged loads that write this register.
+    pub(super) fn loads_of(&self, register: usize) -> impl Iterator<Item = usize> + '_ {
+        self.loads.iter().filter(move |(_, load)| load.0 == register).map(|(&pc, _)| pc)
+    }
+
+    /// The load at `pc` may still be skipped after the instruction `at` ran.
+    pub(super) fn survives(&self, pc: usize, at: usize) -> bool {
+        let clears = |map: &std::collections::BTreeMap<usize, Vec<usize>>| map.get(&at).is_some_and(|loads| loads.contains(&pc));
+        self.loads.get(&pc).is_some_and(|(_, after)| after.contains(&at))
+            && !clears(&self.invalidate) && !clears(&self.on_write)
+    }
+
+    /// The indexed store at `pc` leaves its compact list.
+    pub(super) fn missed(&self, out: &mut String, pc: usize) {
+        for consumer in self.on_miss.get(&pc).into_iter().flatten() {
+            writeln!(out, "  store i1 false, ptr %staged_{consumer}").unwrap();
+        }
+    }
+
+    /// Another lowering ran the load at `pc` in its own way.
+    pub(super) fn forget(&self, out: &mut String, pc: usize) {
+        if !self.loads.contains_key(&pc) { return; }
+        for consumer in std::iter::once(&pc).chain(self.on_write.get(&pc).into_iter().flatten()) {
+            writeln!(out, "  store i1 false, ptr %staged_{consumer}").unwrap();
+        }
     }
 
     pub(super) fn insertion_slot(&self, pc: usize, slot: usize) -> usize {
@@ -551,3 +743,7 @@ impl Staged {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "tests/staged_loads.rs"]
+mod tests;
