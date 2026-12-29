@@ -148,50 +148,127 @@ Ideas for the open groups, from the measurement of 2026-12-29:
 - **Hardware loops.** They save 4 to 5 cycles in each round of a short loop and stay off by default
   (`tools/firmware-hardware-loops.mjs`). Measure them on the board, then decide.
 
+Some suites have their C++ ports only in session 84. Scaled to today, these cases are above the rule as well:
+`map-int-update` (9.1 µs, 5.7 times C++), `map-string-update` (15.3 µs, 5.3 times), `array-push-pop-vary`
+(3.2 µs, 7.4 times), `record-create-nested`, `record-read-nested`, `interface-dispatch` and `message-dispatch`.
+
 The other old cycle limits need no more work under the rule. The files `ng-check/limits-*.json` keep the
 ideas for them.
 
 ## Missing parts of NG1 to NG10
 
 On 2026-12-29 each promised part of the [final plan](native-gap-analysis.md#5-the-final-plan) was
-compared with the code. This is the first result, and `ng-check/audit-*.json` has the evidence for each
-line. The control of these results by a second reader had not finished when this page was written.
-Check a claim in the code before you work on it.
+compared with the code, and a second reader checked the results. `ng-check/verify.json` has that
+control, and `ng-check/audit-*.json` the evidence for each line. Counts are rough, because the
+readers split the plan in different ways.
 
-### Parts that gain something on the device
+| Stage | Done | Partly | Not done | Dropped |
+|---|---:|---:|---:|---:|
+| NG1 integer loops | 11 | 3 | 0 | 0 |
+| NG2 memory | 7 | 2 | 1 | 1 |
+| NG3 numbers | 14 | 3 | 1 | 0 |
+| NG4 calls | 10 | 2 | 0 | 0 |
+| NG5 texts | 12 | 9 | 0 | 0 |
+| NG6 objects and classes | 22 | 20 | 3 | 1 |
+| NG7 lists, Maps and Sets | 17 | 10 | 0 | 0 |
+| NG8 async | 11 | 12 | 1 | 0 |
+| NG9 JSON | 10 | 8 | 7 | 0 |
+| NG10 clean-up, with S2d and the traceability table | 30 | 28 | 14 | 2 |
 
-| Stage | Missing part | Gain | Effort |
-|---|---|---|---|
-| NG5, NG6 | One documented layout for records with texts, references or optional fields, with a pointer at a fixed offset and an inline reference count | A pair of nested records costs 11,400 cycles, and C needs 2,400. About 350 cycles for each nested field | large |
-| NG5 | Numbers instead of texts for closed unions such as `'idle' \| 'run'` | `state-string` 700 cycles to an estimated 10–20 | large |
-| NG7 | Native `push` and `pop` | Up to 350 cycles for each `push` | medium |
-| NG7 | Table rows of their own for text keys and for values that are objects | `map-string` 1,118 cycles, and 40 bytes for each entry | medium |
-| NG9 | Results of `JSON.parse<S>` as direct records. One typed parse makes all records of that type general today | Up to 800 cycles for each field read | large |
-| NG9 | Typed `JSON.stringify` within 1.5 times the C port | 10–26 µs for each message | medium |
-| NG8 | Saved frames that hold only live values, with a layout fixed at compile time | About 420 instructions for an `await` that really waits in a function with 30 registers (estimated) | large |
-| NG8 | `sleep(ms)` and `const p = f(); await p` without a public Promise, typed `then` callbacks, direct iterators | 800–4,000 cycles for each use (estimated) | medium to large |
-| NG10 | Tables made by the compiler instead of parsing the fixed image at start | 0.3–2.7 ms of a start of about 600 ms, and up to 18 KB of RAM. The widget rows alone take 10 KB of internal RAM in Widgets | large |
-| NG10 | Smaller runtime code. `CONFIG_LIBC_NEWLIB_NANO_FORMAT=y` uses the `printf` in ROM | 29–40 KB of flash | small |
+The work falls into six lines. The order follows their effect. Gains without a source are
+estimates from the instruction count.
 
-### Parts that need a decision of the user
+### 1. JSON records with direct fields (NG9)
+
+**This is the largest gap.** One `JSON.parse<Row>` or `decode<Row>` anywhere makes every read of a
+`Row` in the whole program general, up to 800 cycles for each access.
+
+- The generated reader fills the layout of the record type. Validation, key order, the priority of
+  duplicate keys and the logical charges stay.
+- Readers for nested records that the program keeps, lists, a list as the root, nullable and
+  union fields, dictionaries and another order of the keys (`runtime/src/typed/ordered.rs`).
+- Encoders for rows from lists, fields and parameters, for instances and for lists. The goal is
+  twice the C++ time, and it is 2.3 to 2.7 times now.
+- Parse into the old record in place, and a shorter entry for flat records.
+- `const all = await Promise.all([a(), b()])` keeps direct fields when it goes on as a list.
+
+Needs `more-visible`, `more-reads` and `more-plans`. Agree on the record layout with line 2 first.
+
+### 2. Records with texts and references in one block (NG5, NG6)
+
+- One documented block instead of `Rc<RefCell<Object>>` with a second one. It needs its branch in
+  `runtime/src/release.rs`, the thread transfer, the collector and the stack limits.
+- Native reads and stores of text and reference fields (`p.next`, `item.name`), and inline
+  counts for records, lists and closures.
+- Numbers for closed unions of texts, such as `'idle' | 'run'`. Look first at what `claude/texts` covers.
+- Calls with a record or text as an argument without `open_call`, `close_call` and `finish_call`.
+- Records on the stack that a large helper only reads, or that have more than eight fields.
+- `instanceof` through class sets in code behind callbacks.
+
+Cases: `record-create-nested` 47 µs (4 times C++), `record-read-nested` 6 µs, `interface-dispatch`
+5.6 µs. This is the largest and riskiest line. Merge `rows`, `texts` and `forms` before it.
+
+### 3. Lists, Maps, Sets, bytes and constant tables (NG3, NG5, NG7)
+
+- `Array.map`, `push`, `pop`, `pop()!` and `shift`: see the ideas [above](#cases-above-the-limit).
+- `map.set(k, (map.get(k) ?? 0) + v)` with one lookup. It makes two today.
+- Table rows of their own for text keys and record values. An entry takes 40 bytes now.
+- A `Uint8Array` parameter keeps its window across an inner loop (`crc-byte`), and `b.set(a)` copies directly.
+- Constant tables of texts, records and bytes in flash. Measure `--flash-lists` on the board, then
+  decide the default.
+- `list.concat` keeps both lists compact.
+
+### 4. Generators, iterators and stored Promises (NG4, NG8)
+
+- A generator as a parameter, in `yield*`, as the iterator of a class, in a spread or a chain resumes
+  directly. One item costs 2,000 to 4,000 cycles today.
+- Own iterators without a result object and with a direct call of `next()`.
+- `const p = f(i); s += await p` takes the path of `s += await f(i)`. `new Promise(r => setTimeout(r, n))`
+  becomes one timer instead of four objects.
+- A called async function that ends before its first `await` runs as a direct call.
+- Suspension frames with a layout from the compiler, only if a measurement still shows a cost.
+
+No pinned case covers these forms. Add the workloads first. Merge `limits` before this line.
+
+### 5. Tables from the compiler instead of the parse at start (NG10)
+
+The proof for the collector, the audit of the linked code and the inline UI states are done. **The
+generated tables are missing: the device still parses the fixed image at every start.**
+
+- The builder emits constants, states, functions, widget rows, bindings, hardware, imports, assets
+  and fonts as constant tables, and the fixed loader only links them.
+- Labels and styles stay in flash until the first write, without a second copy of the widget rows
+  (112 bytes each).
+- Codes instead of texts for panics of the host.
+
+The gain is RAM, not time: about 18 KB more free internal RAM in Widgets, 17 KB and 32 KB of PSRAM in
+Smart Hub, 10 to 40 KB of flash. The start gets 0.3 to 2.7 ms shorter, of about 600 ms.
+
+### 6. Options, measurements and the end of the plan (S2d, NG10)
+
+- `tools/firmware-xtensa-transfers.mjs` leaves transfers unresolved again (378 in `main`), although
+  the log says 0. Repair the tool.
+- Hardware loops: measure them on the board, then turn them on only if no case gets slower.
+- `CONFIG_LIBC_NEWLIB_NANO_FORMAT` could save flash (29 to 40 KB, not verified). Replace `%zu` and the
+  64-bit formats first.
+- Measurements that never took place: Music with a count of audio gaps, an offline Wi-Fi program,
+  the PSRAM run with networking and threads ([gate rule 13](roadmap.md#gate-rules)), a run of one hour, and one
+  paired session of the workloads against `4908aadab`.
+- Close the check boxes of S2a to S5 and the [traceability table](roadmap.md#where-the-s2a-to-s5-work-now-lives) with a
+  proof for each row.
+
+### Questions for the user
 
 - `WeakRef` and its rules.
-- A release profile: no source locations in Rust panics (8–15 KB of flash), silent C assertions,
-  and no `console` calls.
-- The speed profile (32 KB of instruction cache and `-O2`) as the default when enough RAM is free.
-- Network tables in PSRAM: 4.9 KB more free internal RAM against slower scans.
+- A release profile without source locations in panics, with silent C assertions and without `console`.
+- The speed profile (32 KB instruction cache, `-O2`) as the default.
+- More than 4 KiB of async code in internal RAM.
 
-### Parts that only need a measurement or a record
+### Not worth the work
 
-- Silent Music with a count of audio gaps, and its lowest free internal RAM, on the final version.
-- A Wi-Fi Server run without credentials (loopback), and a station connection without SoftAP.
-- One paired session of timers, Widgets, Smart Hub, Buffer and Music against `4908aadab`.
-- A run of one hour or more with page switches and silent Music, to see whether the heap fragments.
-- The C and C++ references for `main` and `extended` in the last report, and a reason for each
-  case above C++.
-- The cause of the slower `JSON.parse` (110–180 cycles) and short `await` (38 cycles) in claude-89.
-- The rows of the [traceability table](roadmap.md#where-the-s2a-to-s5-work-now-lives), each closed with
-  its result.
+`verify.json` gives the reasons: ownership elision in production, an own allocator, inline repeats of ready
+awaits (they skip checks that the ABI requires), a longer rest interval for async loops, larger pages
+for new records, tables for virtual calls, and the old cycle limits of cases that meet the rule.
 
 ## How to test
 
