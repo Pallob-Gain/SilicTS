@@ -30,17 +30,6 @@ first async rounds because parallel builds delayed the port open on
 the host. Keep the host responsive while a session runs.
 
 **Landed**
-- Calls of overridden methods. A method, getter or setter of a receiver in a parameter,
-  field, list, collection or `this` is a direct call for each class that can arrive there
-  (`compiler/class-sets.mjs`). The methods can use captured variables and leave out optional
-  parameters, and `x?.run()` works as well. A receiver in a local needs no copy.
-  A function or program without room for these calls keeps the general ones.
-- A program did not compile if a class had a setter with a captured variable that nothing used.
-- A caught error in a field or list of an interface type stopped the program, and so did a
-  class value beside an instance. Neither of them has direct fields now.
-- A constructor that uses an accessor of its class is an error if a subclass overrides that
-  accessor and reads one of its own fields there (`compiler/constructor-overrides.mjs`).
-  Before, the program read a field that had no value.
 - NG5. Owned strings request the alignment of their header, 4 bytes on
   the MCU, instead of 8. ESP-IDF then uses plain `malloc` and `realloc`.
   Host kernel tests passed. No board timing yet.
@@ -1712,7 +1701,8 @@ registers, and three things then took strips away:
   those that run more often than the call. Otherwise a small helper in the hottest loop
   would stay a call because of other loops in the same function.
 
-In 129 generated programs no expanded form has fewer strips than the form with calls.
+In 129 generated programs no expanded form had fewer strips than the form with calls. In the
+combined version one of 49 has one strip less.
 These desktop times are for functions with one short loop each and one caller. The third
 column has the same bytecode, but the native compiler from before this change:
 
@@ -1736,8 +1726,6 @@ such as `if (i === 3) return 'at ' + i`. The copy adds `.i` to each name, and
 `aot/src/countdown.rs` did not know the name of the returned status. The audit of the
 native code had the same gap for the checked labels in such a copy
 (`tools/firmware-gap-reasons.mjs`).
-
-**Checks.** The full test run of the last commit is still open.
 
 **Limits.** A called function that contains an `await` always gets a frame of its own,
 also on a path that does not reach it. A method whose result has no proven type is
@@ -1904,6 +1892,61 @@ the new helpers.
 
 **Limits.** A function with a written `this` parameter keeps the slow read of its field.
 No firmware image was built with this change.
+
+### Methods of several classes (2026-12-28)
+
+- A method, getter or setter of a receiver in a parameter, field, list, collection or
+  `this` is a direct call for each class that can arrive there (`compiler/class-sets.mjs`).
+  The methods can use captured variables and leave out optional parameters, and `x?.run()`
+  works as well. A receiver in a local needs no copy. A function or program without room
+  for these calls keeps the general ones.
+- A program did not compile if a class had a setter with a captured variable that nothing used.
+- A caught error in a field or list of an interface type stopped the program, and so did a
+  class value beside an instance. Neither of them has direct fields now.
+- A constructor that uses an accessor of its class is an error if a subclass overrides that
+  accessor and reads one of its own fields there (`compiler/constructor-overrides.mjs`).
+  Before, the program read a field that had no value.
+
+### Lists, views and fields in loops (2026-12-28)
+
+A loop with a call, a captured variable or a typed array in an object often lost its
+direct reads.
+
+- A typed array opens its window together with the read of the field or element that holds
+  it, with one call instead of three.
+- A repeated load of a captured variable, field or element is skipped while nothing can have
+  changed its place ([rules](../spec/aot-abi-v10.md#repeated-loads)). At most 8 of these
+  loads get a register of their own (`compiler/held-loads.mjs`).
+- Numbers of 8 and 16 bits, scalar fields and results of direct calls are native indexes.
+- The native compiler knows for each function which lists, objects, variables and fields it
+  leaves alone ([rules](../spec/aot-abi-v10.md#effects-of-direct-calls)). Such a call closes
+  no window. A push or a call of an unknown function still closes them.
+
+`this.seen[n & 15] = n` in a loop has no slow operation left. A generated program of 80 KB
+needs the same time in the native compiler as before.
+
+### Corrections of the combined version (2026-12-29)
+
+Fourteen lines of work were merged. A review with about 1,000 programs and the full test run
+then found these points:
+
+- A run of record stores released an element load of the same loop but left its flag set. The
+  native code could then read the record that a store had replaced. Only this version had the
+  fault. The reset now stands behind the run as well, and a check of the native code runs in
+  every comparison of the test suite.
+- The result of a call in a `try` block passed one more copy than outside of it. Now the
+  operation writes the variable directly (`LEAVES` in `compiler/aimed-results.mjs`).
+- `for (const x of bytes)` over a typed array used an iterator with two calls for each
+  element. It now reads by index like a loop with a counter. The loop still sees a later
+  store into the array, and it keeps the array if the variable gets another one.
+- One generator anywhere in a program changed every loop, spread, list pattern and
+  `new Map(list)` to the general iterator. The compiler refuses each way to give a list
+  another iterator, so these forms now stay direct. In two test programs the general
+  operations fell from 51 to 3 and from 132 to 8.
+- A copied receiver kept a loop from its block operation (`uvm_aot_packed_mix`). The copy now
+  stays beside its use.
+- `x.length` gets the number conversion of a list only if the type of `x` has no other
+  member. A match result behind a record type keeps the conversion.
 
 ### Captured variables of direct calls (2026-12-28)
 

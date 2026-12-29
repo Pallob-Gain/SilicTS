@@ -10,10 +10,10 @@ Since 2026-12-14 the remaining work follows stages NG1 to NG10 of the [native-ga
 
 ## Start here on dev_claude
 
-`dev_claude` continues from `a4177d444`, the last commit on `dev_pending`. The
-user approved a push of `8d2c3ce01`, a backup push of `bdb23d574` and the push at the
-end of the work on async functions. Ask again before every later push. The
-branch completes the remaining NG and N1 work.
+`dev_claude` continues from `a4177d444`, the last commit on `dev_pending`. On
+2026-12-28 the user approved a push of `dev_claude` after each finished and tested
+milestone, never forced. Every other branch still needs a yes. The branch completes the
+remaining NG and N1 work.
 [changes.md](changes.md#completion-of-the-ng-stages-on-dev_claude-from-2026-12-22-utc)
 records what landed. `node tools/board-kit.mjs analyze` prints all 60 cycle limits
 for a sealed session. The baseline meets 32 of them, the tree of 2026-12-23 meets 44
@@ -48,6 +48,7 @@ a fix pass before it merges into `dev_claude`.
 | `claude/ng-constructors` | NG4, NG6 | Merged: direct fields for constructed objects across the program |
 | `claude/ng-rules` | N1 | Merged: one stored number type for joined containers, scripts, setters and generic results |
 | `claude/async-bodies`, `claude/try-parity` | after NG10 | Merged: async functions run like ordinary functions between two awaits, also inside `try` blocks ([log](changes.md#async-functions-at-the-speed-of-ordinary-functions-2026-12-23)) |
+| `claude/direct-calls`, `claude/calls-*` | after NG10 | Merged: calls of functions, methods and callbacks without a managed frame, new records without memory ([log](changes.md#calls-of-ordinary-functions-2026-12-28)) |
 | `claude/growth-candidate`, `claude/growth-control` | NG2 | Measurement only: table growth on and off. Never merge them |
 
 **Ordinary code was slow.** The pinned suites keep every list and object inside one
@@ -68,11 +69,13 @@ What is left:
 1. The untyped mode of the Rust crates (`machine_numbers`) serves only unit tests and
    the raw IR API. Release code treats it as always true.
 2. D7 is evaluated and stays off. Almost no copies are left for it to remove.
-3. Calls of ordinary functions. A call that writes a variable of its module or a field
-   of an object without direct fields costs 1,250 to 1,520 cycles, because it makes a
-   managed frame. On the board one such call takes 1,357 cycles, and one that returns a
-   record 4,109. This is now the largest distance to C in ordinary code, so it is the
-   proposed next topic.
+3. Direct fields for more classes, the proposed next topic. A constructor with one
+   statement beside `this.x = value`, such as a test of an argument, a local or a loop,
+   takes the direct fields from all instances. So does a field of the type `T` of a
+   generic class. In one example 200,000 pushes then take 1,401 ms instead of 3 ms on the
+   desktop. `compiler/class-layouts.mjs` refuses these classes. One way is to build the
+   record from the plan and to run the other statements as an expanded method on the new
+   instance.
 4. The fixed limit of 256 live Promises, reactions, callbacks, captured variables,
    suspended tasks and timers. The user wants memory to be the only limit. Nothing is
    reserved for the 256 places, but the runtime reads these lists from start to end:
@@ -84,7 +87,10 @@ What is left:
 5. The [missed cycle limits](changes.md#final-es3c28p-session-2026-12-23). Most are first
    uses that read cold code from flash. The user accepts them when the case is faster
    than before.
-6. The known gaps below.
+6. `list.concat(other)` gives both lists the general form in the whole program. The
+   container flow can treat it like a spread (`visitMethod` in
+   `compiler/container-flow.mjs`).
+7. The known gaps below.
 
 ## Known gaps
 
@@ -99,13 +105,20 @@ None of these blocks a stage. Each is a task of its own.
   after a call that can change `value`; text of an object with its own
   `toString`, which needs a direct call of the method. An accumulator that takes
   an `f64` from a nested list needs a written type.
+- **Class forms that are errors.** `let n = 0; n += rows.reduce((a, r) => a + r.k, 0)`
+  needs a written type for `n`. A generic class cannot extend another generic class with
+  its own `T` where the base is expected. A subclass cannot use a private name of its base
+  again with another type. An interface of the program with a method `next` counts as an
+  iterator.
 - **Slower paths.** A class with a constructor that does more than set fields uses the
   ordinary property access. So does a class whose `#private` members keep their
   [brands](../classes-guide.md#classes), for example because `Promise.all`
   delivers its objects. Each `new` with direct fields repeats the construction
-  inline, about 1 KB of package per site for a large class. A call of a function
-  that writes a variable of its module costs about 1,500 cycles. An optional getter
-  read with a default inside a `try` block can take the slower path.
+  inline, about 1 KB of package per site for a large class. An optional getter read with a default inside a `try` block can take
+  the slower path. A function value with a written `this` parameter keeps the slow read of
+  its field. A push, or a call of a function that the compiler does not know, closes the
+  windows of the lists in a loop. A record with a text, list or object in it always gets
+  new memory, and so does one that replaces an element of a list.
 - **Limit.** A program can hold at most 1,024 ordinary containers and 256 pending
   Promises at a time.
 - **Async.** Containers that pass through `Promise.all`, `.then` or a list of
@@ -133,7 +146,8 @@ None of these blocks a stage. Each is a task of its own.
 - **Missing keys.** `record[key] ?? 7` stops the program if the record type does not
   allow a missing key. Declare the values as `i32 | undefined`, test with `in`, or use a
   Map. A hint of the compiler for this form would help.
-- **Compile time.** A long chain of records or functions needs more rounds of the inference than
+- **Compile time.** The expansion of calls makes a compilation 1.2 to 1.9 times as long as
+  before. A function near the limit of 256 registers compiles several times. A long chain of records or functions needs more rounds of the inference than
   other programs of the same size. The number of rounds has a limit (`ROUNDS`), which some
   chains reach after about 64 links. Give one record in the middle a written type.
 - **Copied functions.** A record that gets its function out of a list, Map, tuple or generic
@@ -259,7 +273,7 @@ None of these blocks a stage. Each is a task of its own.
 ## Rules that are easy to miss
 
 - Local commits are approved for this work, always without an attribution line.
-  Never push without the user's explicit approval.
+  Push only `dev_claude`, and only at a finished and tested milestone.
 - Never read or print the `config.ts` of `wifi-server`, `music` or `voice-assistant`.
   Never run the Voice Assistant simulator, and never flash Voice Assistant or Echo Bot.
 - The branches `claude/modest-dhawan-85cc00` and `claude/nice-lamarr-536cca` carry

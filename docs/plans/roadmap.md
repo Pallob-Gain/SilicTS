@@ -105,8 +105,21 @@ label on a loop costs nothing (`tests/loop-labels.test.mjs`). A `typeof` test wh
 name or value stands in a variable that nothing changes reads one byte
 (`tests/type-tests.test.mjs`).
 
-The next largest cost in ordinary code is the call of a function that changes a
-variable of its module or an object without direct fields, 1,250 to 1,520 cycles.
+### Calls cost no managed frame (user, 2026-12-27 and 2026-12-28)
+
+The user asked for fast calls of every ordinary function, then for four forms that were
+still slow. All of them are implemented
+([record](changes.md#calls-of-ordinary-functions-2026-12-28)):
+
+1. Functions and methods that change a variable of their module or an object.
+2. New objects that a function returns.
+3. Private `#` methods, and calls where the receiver can have two or more classes.
+4. Callbacks out of a list, a field or a parameter.
+5. Typed arrays in objects and in loops with calls.
+
+A small function is copied into its caller, and a larger one has a native call without a
+managed frame. The next largest cost in ordinary code is a class whose constructor does
+more than set fields ([next topic](NEXT.md#start-here-on-dev_claude)).
 
 ### Measured status after session 81 (2026-12-21 UTC)
 

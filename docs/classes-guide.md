@@ -64,9 +64,10 @@ The compiler checks all uses before removing a definition. An observable prototy
 
 When the compiler can trace a receiver to a concrete construction, it can call its method, getter or setter directly. A `const` alias or an interface view can preserve that evidence. Lookup follows the actual class hierarchy, including overrides. A derived getter shadows the complete base descriptor, even if the derived class has no setter. A compound update evaluates the receiver, getter, right-hand side and setter in order.
 
-The compiler expands a small method at a direct call in a loop. The method must
-capture nothing. It can contain `try` blocks. An async method must also contain no
-`await`, and the caller must await its result at once. Scalar arguments and
+The compiler expands a small method at a direct call. The method can use variables
+of its module or function and can contain `try` blocks. An async method must contain no
+`await`, and the caller must await its result at once. A larger method has a native call
+that passes numbers in CPU registers. Scalar arguments and
 the result then stay native, and all accesses to one receiver share one check. A
 failure keeps the source position of the method and reaches the nearest handler,
 in the method or in the caller. A field that holds a reference is loaded once before a loop when the
@@ -79,7 +80,6 @@ Inside a method, `this.other()` is a direct call if every class derived from
 this one has the same `other`. The program must also never read the calling
 method without a call, use a key that is not known or use reflection, because
 the method could then receive another object. In other programs it is an
-ordinary lookup. A method that captures a module variable also keeps the
 ordinary lookup.
 
 An `instanceof` check is optional. Calling `meter.read()` through a base type

@@ -181,7 +181,7 @@ The [numeric adapter rules](../plans/design/numeric/spec.md#54-where-types-must-
 
 A spread into a fresh array or numeric rest parameter converts each copied element at the destination width. For example, `const bytes: u8[] = [...words]` copies the low bytes of an `i32[]` and leaves `words` unchanged. Assigning `words` directly to a `u8[]` would share incompatible storage and remains an error.
 
-The compiler uses an `i32` counter for numeric array and view copies. A typed view load supplies the element kind. A dynamic slot needs a matching unbox before a width change. Eligible short literal spreads emit their elements in order without an intermediate list. Code using the custom iterator protocol keeps that protocol and converts each yielded item.
+The compiler uses an `i32` counter for numeric array and view copies. A typed view load supplies the element kind. A dynamic slot needs a matching unbox before a width change. Eligible short literal spreads emit their elements in order without an intermediate list. A source with an iterator of its own keeps it, and the compiler converts each yielded item.
 
 ## Numeric bindings and collections
 
@@ -194,14 +194,14 @@ A required scalar parameter without a proven type is checked once, before the
 body. The `UNBOX` loads it into its local, which has that exact type if every
 other write agrees. The argument slot itself stays opaque.
 
-A private synchronous module function with only direct calls receives its
-captures as the leading arguments of `CALL`. A variable that can change is
+A direct call of a function, method or accessor passes the captures of its
+callee as the leading arguments of `CALL`. A variable that can change is
 passed as its cell, so argument evaluation and the callee see one storage.
-Captures and parameters share the limit of 32 slots. A function that is
-exported, stored or compared, or that has an optional, default or rest
-parameter, keeps its closure and its opaque signature. So does every such
-function that is called from a function which would otherwise need more than
-256 registers.
+Captures, the receiver and the parameters share the limit of 32 slots. A
+function that is also stored, compared or handed on has a closure too, and
+other calls use this closure. Then the types of its parameters stay opaque.
+A call without room for the captures uses the closure as well, and so do the
+calls in a function which would otherwise need more than 256 registers.
 
 Eligible records and class instances use a fixed field layout. The stored
 width includes conversions at the assignment site, including shorthand
