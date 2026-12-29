@@ -424,6 +424,28 @@ function callHelperPaths(llvm, runtimeFrames, mode, indirect) {
 	return paths;
 }
 
+// The last owner of a container releases what the container holds. The runtime
+// goes this many containers deep and then uses a work list, so the length of a
+// list never counts (LEVELS in runtime/src/release.rs).
+const RELEASE_LEVELS = 4;
+
+// `release_container` always has a frame of its own. `hand_over` shows it the
+// values of one container and can call the same method of one of its parts.
+function releaseBytes(runtimeFrames) {
+	const parts = new Map(), part = /^(?:Properties|Property|Mixed|SavedRegisters)$/;
+	let container;
+	for (const [symbol, bytes] of runtimeFrames) {
+		if (symbol.includes('7Release17release_container')) container = Math.max(container ?? 0, bytes);
+		const owner = symbol.match(/\d([A-Z][A-Za-z]*)9hand_over/)?.[1];
+		if (owner) parts.set(owner, Math.max(parts.get(owner) ?? 0, bytes));
+	}
+	if (container === undefined) throw new Error('Rust target stack metadata has no frame of release_container');
+	const owners = [...parts].filter(([name]) => !part.test(name)).map(([, bytes]) => bytes);
+	const nested = [...parts].filter(([name]) => part.test(name)).reduce((sum, [, bytes]) => sum + bytes, 0);
+	// The first container goes through its own drop, and the last call only fills the list.
+	return (RELEASE_LEVELS + 1) * (container + Math.max(0, ...owners) + nested);
+}
+
 /**
  * Automatic allocation policy, not a proof for arbitrary third-party C code.
  * Worker imports are restricted to the audited thread/clock runtime. The
@@ -475,7 +497,9 @@ export function firmwareThreadStacks({ llvm, object, runtimeArchive, startup, mo
 	const transitionReserveBytes = align(Math.max(known ? 1024 : 2048, measuredTransition + 128), 16);
 	const indirect = functions.some(fn => fn.indirect);
 	const callPaths = callHelperPaths(llvm, runtimeFrames, mode, indirect);
-	const runtimeReserveBytes = align(24576 + Math.max(runtimeFrameMaximum, ...Object.values(callPaths)));
+	// Any helper and any frame that ends can drop the last owner of a value.
+	const releasePathBytes = releaseBytes(runtimeFrames);
+	const runtimeReserveBytes = align(24576 + releasePathBytes + Math.max(runtimeFrameMaximum, ...Object.values(callPaths)));
 	const callDepth = MAX_CALL_DEPTH + Number(mode === 'aot' && joinsChild(llvm));
 	let applicationBytes;
 	if (mode === 'vm') {
@@ -498,7 +522,7 @@ export function firmwareThreadStacks({ llvm, object, runtimeArchive, startup, mo
 	if (allocationBytes > MAX_STACK_BYTES) throw new Error(`Automatically calculated thread stack ${allocationBytes} exceeds the ${MAX_STACK_BYTES}-byte per-thread limit`);
 	return {
 		format: 'silicts-thread-stacks-v1', mode, analysis: 'target-frames-with-bounded-calls-and-runtime-reserve',
-		startup, startupCallable, maxCallDepth: callDepth, transitionReserveBytes, transitionFrames, abiFrame, runtimeReserveBytes, runtimeFrameMaximum, callPaths,
+		startup, startupCallable, maxCallDepth: callDepth, transitionReserveBytes, transitionFrames, abiFrame, runtimeReserveBytes, runtimeFrameMaximum, releasePathBytes, callPaths,
 		runtimeMetadataFunctions: runtimeFrames.size, maximumPathBytes, scalarPathBytes, marginPercent: 12.5,
 		allocationBytes, maxStackBytes: MAX_STACK_BYTES, memory: 'internal',
 		functions: functions.map(fn => ({ id: fn.id, frameBytes: fn.frameBytes, indirect: fn.indirect, stackBytes: allocationBytes })),

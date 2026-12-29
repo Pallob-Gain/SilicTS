@@ -641,6 +641,9 @@ impl Mixed {
             .or_else(|| fields.iter().find(|f| &*f.key == key))?;
         (field.kind == 13).then_some(usize::from(field.offset))
     }
+    pub(super) fn hand_over(&mut self, release: &mut crate::release::Release) {
+        for root in self.data.parts_mut().1 { release.slot(root); }
+    }
     #[cfg(any(not(target_os = "espidf"), feature = "rooted-fields"))]
     #[inline]
     pub(super) fn root_mut(&mut self, index: usize) -> Option<&mut Value> {

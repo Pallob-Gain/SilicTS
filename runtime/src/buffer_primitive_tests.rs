@@ -158,13 +158,9 @@ fn packed_different_width_alias_set_snapshots_original_bytes() {
 #[test]
 fn packed_sources_accept_managed_arrays_without_float_staging() {
     let mut registry = Registry::default();
-    let source = Value::Array(Rc::new(RefCell::new(crate::values::Array {
-        items: vec![
-            Some(primitive(7, u64::MAX)),
-            Some(primitive(7, u64::MAX - 1)),
-        ],
-        ..Default::default()
-    })));
+    let source = Value::Array(Rc::new(RefCell::new(
+        vec![Some(primitive(7, u64::MAX)), Some(primitive(7, u64::MAX - 1))].into(),
+    )));
     let data = call(
         &mut registry,
         31,
@@ -178,10 +174,7 @@ fn packed_sources_accept_managed_arrays_without_float_staging() {
     );
     call(&mut registry, 12, &[data.clone(), source.clone(), n(0)]).unwrap();
     assert!(call(&mut registry, 2, &[n(1), source, Value::Null, Value::Null]).is_err());
-    let holes = Value::Array(Rc::new(RefCell::new(crate::values::Array {
-        items: vec![None],
-        ..Default::default()
-    })));
+    let holes = Value::Array(Rc::new(RefCell::new(vec![None].into())));
     assert!(call(&mut registry, 31, &[n(7), holes, Value::Null, Value::Null]).is_err());
     let copy = call(&mut registry, 31, &[n(7), data, Value::Null, Value::Null]).unwrap();
     assert_primitive(call(&mut registry, 7, &[copy, n(0)]).unwrap(), 7, u64::MAX);

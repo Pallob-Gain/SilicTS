@@ -1625,6 +1625,30 @@ counts again. The worker with recursive direct calls falls from 100,096 to 47,10
 the program of `tests/threads-aot.test.mjs` from 109,568 to 106,496 B. The Thread example
 stays at 104,192 B, because another function has the longest chain there.
 
+**Release of long lists.** The drop glue of Rust calls itself for every container that
+only its parent owns. A list of 500 records needed 144 B per record on the ESP32-S3,
+72,000 B in total. No planner counted this. A worker had room for about 600 records only
+because startup was in its figure, and the owner thread with 65,536 B had the same limit.
+
+- `runtime/src/release.rs` releases four containers on the stack and keeps the values
+  below them in a work list. It covers objects, arrays, Map, Set, iterators, generators,
+  closures, captured variables and Errors. The release of a Promise was never nested,
+  because the scheduler owns each one.
+- The planner adds five levels of `release_container` and the largest `hand_over` to the
+  reserve of every thread (`releasePathBytes`, 800 B, or 880 B with generators). It
+  stops if the runtime has no such frame, and a test compares its number of levels with
+  that of the runtime.
+- On the desktop the lists of 900 and 1,000 containers in `tests/long-lists.test.mjs`
+  overflowed a stack of 320 KB. They now run with 64 KB in the interpreter. The test uses
+  128 KB for the interpreter and for native code.
+- Bytes per thread before and after, with a runtime of this version and without
+  generators: a worker that builds a list 40,192 and 40,960, recursive direct calls 47,104
+  and 47,872, the Thread example 104,704 and 105,472, `tests/threads-aot.test.mjs`
+  107,008 and 108,032.
+- The machine code of the runtime grows by 2.8 KB. Native desktop loops that only create
+  and drop small records take up to 5 % longer (four runs), and loops with closures 4 to
+  13 %. Long lists and arrays of texts take the same time. The board was not measured.
+
 **Open.** Functions that only the host calls, such as UI events, still count as callbacks
 of a worker. The planner matches the frames of the runtime by a part of their name, so
 the chain of a callback also contains iterators that have `perform` in their type. No

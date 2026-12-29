@@ -344,5 +344,12 @@ cells and callbacks; unique Error chains and callback chains release iteratively
 Regression tests retain weak probes across 64 resets of graphs larger than the
 collector limit, and also cover disposal, fatal cleanup and runtime drop.
 
+Ordinary values need no collector. The last owner of a container releases what the
+container holds. `runtime/src/release.rs` follows at most four containers on the
+native stack and puts the values below them in a work list. This holds for objects,
+arrays, Map, Set, iterators, generators, closures, captured variables and Errors. A
+list of 1,000 records therefore needs no more stack than one of five. Only if the
+heap has no room for the work list does the release continue on the stack.
+
 No weak-reference, finalization-registry, moving-GC or unrestricted JavaScript
 heap behavior is implied by this implementation.

@@ -30,6 +30,7 @@ mod record_dict;
 mod record_layout;
 #[cfg(any(not(target_os = "espidf"), feature = "regexp-strings"))]
 mod regexp_strings;
+mod release;
 
 pub mod protocol;
 mod typed;

@@ -1,5 +1,5 @@
 // SilicTS bounded owner-local pull-driven generator frames. No project license selected.
-use super::{async_state::SavedRegisters, Result, Value, MAX_STRING_STORAGE_BYTES};
+use super::{async_state::SavedRegisters, release, Result, Value, MAX_STRING_STORAGE_BYTES};
 use std::cell::RefCell;
 use std::rc::{Rc, Weak};
 
@@ -18,7 +18,14 @@ pub(super) struct Generator {
 	pub yielded: Option<Value>,
     pub yielded_raw: bool,
 }
+impl Drop for Generator {
+	fn drop(&mut self){release::contents(|release|self.hand_over(release));}
+}
 impl Generator {
+	pub fn hand_over(&mut self,release:&mut release::Release){
+		self.registers.hand_over(release);
+		if let Some(value)=&mut self.yielded{release.slot(value);}
+	}
 	pub fn storage_bytes(&self)->usize {
 		std::mem::size_of::<Self>()+self.register_capacity*std::mem::size_of::<Option<Value>>()
 			+self.registers.direct_bytes()

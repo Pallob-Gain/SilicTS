@@ -316,6 +316,10 @@ The `callPaths` entries report the largest temporary stack costs in bytes
 for argument setup, projected reads, return, callback setup and release.
 In native builds, `callPaths.value_op` covers the ABI entry and the
 larger of the JSON and value-operation paths, including the dispatcher.
+The last owner of a list releases every record in it. The runtime goes four
+containers deep on the stack and keeps the others in a work list on the heap, so
+the length of a list or the depth of a tree does not count. `releasePathBytes` is
+the stack for these levels and belongs to the reserve of every thread.
 Opcode 55 finishes before the application can call a getter or a callback.
 The compiler charges that temporary path once. Indirect invocation uses
 its own instruction and retains its full depth allowance.

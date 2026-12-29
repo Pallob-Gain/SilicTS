@@ -97,6 +97,10 @@ impl Dict {
         self.0.get_mut(slot).map(|entry| &mut entry.value)
     }
 
+    pub(super) fn values_mut(&mut self) -> impl Iterator<Item = &mut Value> {
+        self.0.iter_mut().map(|entry| &mut entry.value)
+    }
+
     pub(super) fn descriptors(self) -> Vec<Property> {
         self.0.into_iter().map(|e| Property::data(e.key.into(), e.value)).collect()
     }

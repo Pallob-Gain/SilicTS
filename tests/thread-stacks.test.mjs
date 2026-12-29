@@ -60,6 +60,8 @@ function archive(object) {
 	assert.equal(header.length, 60);
 	return Buffer.concat([Buffer.from('!<arch>\n'), header, object, ...(object.length % 2 ? [Buffer.from('\n')] : [])]);
 }
+// Every runtime has this function. A frame of 0 keeps the other figures simple.
+const releases = (frames, bytes = 0) => archive(elf([...frames, ['_RNvMNtCs1_11uvm_runtime7releaseNtB2_7Release17release_container', bytes]]));
 // A worker never runs the startup function, so the functions of these programs
 // are not startup. It follows them with the next number and a small frame.
 function program(functions, llvm) {
@@ -69,7 +71,7 @@ function program(functions, llvm) {
 }
 
 function plan(functions, llvm) {
-	return firmwareThreadStacks({ ...program(functions, llvm), runtimeArchive: archive(elf([['runtime_fixture', 384]])) });
+	return firmwareThreadStacks({ ...program(functions, llvm), runtimeArchive: releases([['runtime_fixture', 384]]) });
 }
 
 function runtimePlan(calls, frames, mode = 'aot') {
@@ -78,7 +80,7 @@ ${calls.map(name => ` call ${name === 'release' ? 'void' : 'i32'} @uvm_aot_${nam
  ret i32 0
 }
 `;
-	return firmwareThreadStacks({ ...program([['uvm_aot_fn_0', 32]], llvm), mode, runtimeArchive: archive(elf(frames)) });
+	return firmwareThreadStacks({ ...program([['uvm_aot_fn_0', 32]], llvm), mode, runtimeArchive: releases(frames) });
 }
 
 function machine(name, size) {
@@ -168,7 +170,7 @@ ${code.map(line => ' ' + line).join('\n')}
 	assert.throws(() => measure(start, body(1, ['store ptr @uvm_aot_fn_1_body, ptr %callback, align 8'])), /Unsupported use of uvm_aot_fn_1_body/);
 	assert.throws(() => measure(start, body(1, []), 'define internal i64 @uvm_aot_intloop_1_4(ptr %ctx) {\n ret i64 0\n}\n'), /Unsupported generated application definition uvm_aot_intloop_1_4/);
 	assert.throws(() => firmwareThreadStacks({ llvm: body(0, []) + body(1, [enter(0)]), startup: 0, object: elf([['uvm_aot_fn_0_body', 32], ['uvm_aot_fn_1_body', 32]]),
-		runtimeArchive: archive(elf([['runtime_fixture', 384]])) }), /Invalid generated application call graph/);
+		runtimeArchive: releases([['runtime_fixture', 384]]) }), /Invalid generated application call graph/);
 	assert.throws(() => plan([['uvm_aot_fn_0', 32], ['uvm_aot_fn_1_body.cold', 16]], start + body(1, [])), /Unknown generated application function uvm_aot_fn_1_body.cold/);
 	// A comment and a debug name are no calls.
 	assert.equal(measure(entry(0, ['; @uvm_aot_fn_7 is gone'])).maximumPathBytes, 32);
@@ -211,6 +213,24 @@ test('borrowed call preparation, unwind and returned owner publication charge on
 	const inlined = runtimePlan(calls, [['uvm_aot_finish_call_scalar', 944]]);
 	assert.equal(inlined.allocationBytes, result.allocationBytes);
 	assert.equal(runtimePlan([], frames).runtimeReserveBytes, 24576 + 512, 'unused helper chains are not called');
+});
+
+test('every thread has room for the bounded release of nested values', () => {
+	// The runtime follows this many containers and keeps the others in a list.
+	const levels = Number(/^const LEVELS: usize = (\d+);/m.exec(readFileSync(resolve('runtime/src/release.rs'), 'utf8'))[1]);
+	const measure = frames => firmwareThreadStacks({ ...program([['uvm_aot_fn_0', 32]], 'define i32 @uvm_aot_fn_0(ptr %ctx) {\n ret i32 0\n}\n'),
+		runtimeArchive: releases(frames, 64) });
+	const v0 = (module, owner, bytes) => [`_RNvMs0_NtCs1_11uvm_runtime${module}NtB5_${owner.length}${owner}9hand_over`, bytes];
+	const alone = measure([]);
+	assert.equal(alone.releasePathBytes, (levels + 1) * 64);
+	// An object holds properties, which can be a mixed record. An array is an alternative.
+	const all = measure([v0('6values', 'Object', 112), v0('6values', 'Array', 96), v0('13object_shapes', 'Properties', 48), v0('13record_layout', 'Mixed', 32),
+		['_ZN11uvm_runtime11collections5Table9hand_over17hdeadbeefE', 80], machine('release_slots', 2048)]);
+	assert.equal(all.releasePathBytes, (levels + 1) * (64 + 112 + 48 + 32));
+	assert.equal(all.runtimeReserveBytes, 24576 + Math.ceil(((levels + 1) * 256 + 2048) / 256) * 256, 'the release can happen below the largest frame');
+	assert.deepEqual(all.callPaths, {});
+	assert.throws(() => firmwareThreadStacks({ ...program([['uvm_aot_fn_0', 32]], 'define i32 @uvm_aot_fn_0(ptr %ctx) {\n ret i32 0\n}\n'),
+		runtimeArchive: archive(elf([['runtime_fixture', 384]])) }), /no frame of release_container/);
 });
 
 test('forwarded references and selected field reads use a temporary stack path without entering a child', () => {
@@ -261,7 +281,7 @@ define i32 @uvm_aot_fn_1(ptr %ctx) {
 		['_ZN11uvm_runtime5typed4list6Totals5words17hdeadbeefE', 512],
 		['_ZN11uvm_runtime6values8Registry10room_extra17hdeadbeefE', 512],
 	];
-	const measure = (ir, entries) => firmwareThreadStacks({ ...program([['uvm_aot_fn_0', 64], ['uvm_aot_fn_1', 96]], ir), runtimeArchive: archive(elf(entries)) });
+	const measure = (ir, entries) => firmwareThreadStacks({ ...program([['uvm_aot_fn_0', 64], ['uvm_aot_fn_1', 96]], ir), runtimeArchive: releases(entries) });
 	const measured = measure(llvm, frames);
 	assert.deepEqual(measured.callPaths, { alloc_scalar: 64 + 112 + 128 + 144 + 80 + 128 + 64 + 48 });
 	assert.equal(measured.maximumPathBytes, 160, 'the emitted frame already includes surviving addressable locals');
@@ -341,7 +361,7 @@ define internal i32 @uvm_aot_fn_1_body(ptr %ctx, ptr %position) {
 	const runtime = [['uvm_aot_await', 48, '.uvm_async_hot.await'], ['uvm_aot_invoke', 304, '.text.another_function'], ['another_function', 304, '.text.another_function'],
 		['uvm_aot_alloc_scalar', 64, '.text.unlikely.uvm_aot_alloc_scalar'], [...machine('alloc_scalar', 112), '.text.unlikely.' + machine('alloc_scalar')[0]], [...machine('assign', 96), '.text..Lanon.7']];
 	const calls = 'define i32 @uvm_aot_fn_0(ptr %ctx) {\n %p = call ptr @uvm_aot_alloc_scalar(ptr %ctx, i32 4, i32 0)\n %a = call i32 @uvm_aot_await(ptr %ctx)\n %b = call i32 @uvm_aot_invoke(ptr %ctx)\n ret i32 0\n}\n';
-	const measure = frames => firmwareThreadStacks({ ...program([['uvm_aot_fn_0', 32]], calls), runtimeArchive: archive(elf(frames)) });
+	const measure = frames => firmwareThreadStacks({ ...program([['uvm_aot_fn_0', 32]], calls), runtimeArchive: releases(frames) });
 	const result = measure(runtime);
 	assert.deepEqual(result.callPaths, { alloc_scalar: 64 + 112 + 96, await: 48, callback: 0 });
 	assert.equal(result.abiFrame, 304);
@@ -379,7 +399,7 @@ done:
 		assert.ok(input.includes('.text.unlikely.'), 'LLVM treats the body as cold');
 		assert.deepEqual([...frames.keys()].sort(), ['uvm_aot_fn_0', 'uvm_aot_fn_1_body', 'uvm_aot_fn_2']);
 		assert.ok(frames.get('uvm_aot_fn_1_body') >= 160 && frames.get('uvm_aot_fn_0') < 160);
-		const stack = firmwareThreadStacks({ llvm, startup, object: input, runtimeArchive: archive(elf([['runtime_fixture', 384]])) });
+		const stack = firmwareThreadStacks({ llvm, startup, object: input, runtimeArchive: releases([['runtime_fixture', 384]]) });
 		assert.equal(stack.maximumPathBytes, frames.get('uvm_aot_fn_0') + frames.get('uvm_aot_fn_1_body'));
 	}
 });
@@ -396,7 +416,7 @@ test('a worker never enters the startup function', () => {
 		const number = id => order.indexOf(id), rename = line => line.replace(/uvm_aot_fn_(\d)/g, (_, id) => 'uvm_aot_fn_' + number(Number(id)));
 		const llvm = bodies(extra).map((code, id) => id === 2
 			? `define internal i32 @uvm_aot_fn_${number(2)}_body(ptr %ctx, ptr %position) {\n ret i32 0\n}\n` : entry(number(id), ...code.map(rename))).join('');
-		return firmwareThreadStacks({ llvm, startup, mode, runtimeArchive: archive(elf([['runtime_fixture', 384]])),
+		return firmwareThreadStacks({ llvm, startup, mode, runtimeArchive: releases([['runtime_fixture', 384]]),
 			object: elf(frames.map((bytes, id) => [`uvm_aot_fn_${number(id)}${id === 2 ? '_body' : ''}`, bytes])) });
 	};
 	const worker = measure(), { transitionReserveBytes } = worker;
@@ -417,7 +437,7 @@ test('a worker never enters the startup function', () => {
 	for (const mode of ['aot', 'vm']) for (const startup of [undefined, null, '0', -1, 0.5, 4, 2])
 		assert.throws(() => measure([], { startup: startup === undefined ? NaN : startup, mode }), /requires the startup function of the verified package/, String(startup));
 	const { startup, ...unnamed } = program([['uvm_aot_fn_0', 32]], entry(0));
-	assert.throws(() => firmwareThreadStacks({ ...unnamed, runtimeArchive: archive(elf([['runtime_fixture', 384]])) }), /requires the startup function/);
+	assert.throws(() => firmwareThreadStacks({ ...unnamed, runtimeArchive: releases([['runtime_fixture', 384]]) }), /requires the startup function/);
 });
 
 test('the startup function of a compiled program is known and no callback', { timeout: 240000 }, t => {
@@ -458,7 +478,7 @@ console.log(steps.length, await worker.join(), await plain(3));
 	run(['--emit-llvm', file('app.ll'), '--emit-registration', file('app.rs'), '--emit-layout', file('app.h'), '--fixed-firmware', '--target-triple', 'xtensa-esp-elf']);
 	const llvm = readFileSync(file('app.ll'), 'utf8'), defined = [...llvm.matchAll(/^define .*@(uvm_aot_(?:fn|scalar)_\w+)\(/gm)].map(match => match[1]);
 	for (const operation of ['closure', 'async_call', 'generator_call']) assert.match(llvm, new RegExp(`call i32 @uvm_aot_${operation}\\(`));
-	const measure = (code, bytes) => firmwareThreadStacks({ llvm: code, startup, runtimeArchive: archive(elf([['runtime_fixture', 384]])),
+	const measure = (code, bytes) => firmwareThreadStacks({ llvm: code, startup, runtimeArchive: releases([['runtime_fixture', 384]]),
 		object: elf(defined.map(name => [name, name === 'uvm_aot_fn_' + startup ? bytes : 64])) });
 	const small = measure(llvm, 64), large = measure(llvm, 512);
 	assert.equal(large.startupCallable, false);
@@ -495,7 +515,7 @@ test('a joined async child adds its caller frame below the bounded depth', () =>
 
 test('an async callee without an await uses the frame of a direct call', () => {
 	const frames = [machine('prepare_call', 4096), machine('push_frame', 8192), machine('async_call', 160)];
-	const calls = operand => firmwareThreadStacks({ runtimeArchive: archive(elf(frames)), ...program([['uvm_aot_fn_0', 32]],
+	const calls = operand => firmwareThreadStacks({ runtimeArchive: releases(frames), ...program([['uvm_aot_fn_0', 32]],
 		`define i32 @uvm_aot_fn_0(ptr %ctx) {\n %x = call i32 @uvm_aot_async_call(ptr %ctx, i32 4, i32 ${operand}, i32 0)\n ret i32 %x\n}\n`) });
 	const general = calls(0), plain = calls(1073741824);
 	assert.equal(general.callPaths.async_call, undefined);
@@ -566,13 +586,13 @@ define internal i32 @uvm_aot_fn_0_strict(ptr %ctx) {
 });
 
 test('managed transitions use target runtime frames while audited native calls stay leaves', () => {
-	const runtimeArchive = archive(elf([
+	const runtimeArchive = releases([
 		['uvm_aot_invoke', 32],
 		['_ZN11uvm_runtime9execution7Machine7perform17one', 304],
 		['_ZN11uvm_runtime9execution7Machine7perform17two', 256],
 		['_ZN11uvm_runtime9execution7Machine11call_values17one', 544],
 		['_ZN11uvm_runtime9execution7Machine15invoke_receiver17one', 160],
-	]));
+	]);
 	const make = call => firmwareThreadStacks({ runtimeArchive, ...program([['uvm_aot_fn_0', 32]],
 		`define i32 @uvm_aot_fn_0(ptr %ctx) {\n %x = call i32 @uvm_aot_${call}(ptr %ctx)\n ret i32 %x\n}\n`) });
 	const native = make('native_call');

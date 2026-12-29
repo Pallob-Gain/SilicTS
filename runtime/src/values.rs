@@ -1,6 +1,6 @@
 // SilicTS bounded ordinary values and shared library operations. No project license selected.
 use super::object_shapes::{Properties, PropertyRef, Shapes};
-use super::{Result, Value, MAX_STRING_BYTES, MAX_STRING_STORAGE_BYTES};
+use super::{release, Result, Value, MAX_STRING_BYTES, MAX_STRING_STORAGE_BYTES};
 use std::cell::RefCell;
 use std::rc::{Rc, Weak};
 
@@ -88,6 +88,12 @@ impl Property {
             configurable: true,
         }
     }
+    #[inline(always)]
+    pub(super) fn hand_over(&mut self, release: &mut release::Release) {
+        release.slot(&mut self.value);
+        release.slot(&mut self.getter);
+        release.slot(&mut self.setter);
+    }
     fn bytes(&self) -> usize {
         self.key.len()
             + 3 * VALUE_BYTES
@@ -131,7 +137,34 @@ pub(super) struct Object {
     #[cfg(any(not(target_os = "espidf"), feature = "iterator-protocols"))]
     pub symbols: Option<Box<Vec<(u8, Property)>>>,
 }
+impl Drop for Object {
+    fn drop(&mut self) { release::contents(|release| self.hand_over(release)); }
+}
 impl Object {
+    fn new(properties: Properties, prototype: Option<Rc<RefCell<Object>>>) -> Self {
+        Self {
+            properties,
+            prototype,
+            constructor: None,
+            private: PrivateSlots::default(),
+            #[cfg(any(not(target_os = "espidf"), feature = "iterator-protocols"))]
+            symbols: None,
+        }
+    }
+    pub(super) fn hand_over(&mut self, release: &mut release::Release) {
+        self.properties.hand_over(release);
+        if let Some(prototype) = self.prototype.take() { release.value(Value::Object(prototype)); }
+        if let Some(constructor) = &mut self.constructor { release.slot(constructor); }
+        #[cfg(not(all(target_os = "espidf", feature = "fixed-no-private-slots", not(feature = "threading"))))]
+        while let Some((brand, value)) = self.private.pop() {
+            release.value(Value::Object(brand));
+            release.value(value);
+        }
+        #[cfg(any(not(target_os = "espidf"), feature = "iterator-protocols"))]
+        if let Some(symbols) = &mut self.symbols {
+            for (_, property) in symbols.iter_mut() { property.hand_over(release); }
+        }
+    }
     // Packed words cannot own managed values. The hidden metadata still can.
     #[cfg(any(not(target_os = "espidf"), feature = "packed-records"))]
     pub(super) fn scalar_leaf(&self) -> bool {
@@ -194,6 +227,25 @@ pub(super) struct Array {
     pub items: Vec<Option<Value>>,
     #[cfg(any(not(target_os = "espidf"), feature = "regexp", feature = "iterator-protocols"))]
     pub named_properties: Option<Rc<RefCell<Object>>>,
+}
+impl From<Vec<Option<Value>>> for Array {
+    fn from(items: Vec<Option<Value>>) -> Self {
+        Self {
+            items,
+            #[cfg(any(not(target_os = "espidf"), feature = "regexp", feature = "iterator-protocols"))]
+            named_properties: None,
+        }
+    }
+}
+impl Drop for Array {
+    fn drop(&mut self) { release::contents(|release| self.hand_over(release)); }
+}
+impl Array {
+    pub(super) fn hand_over(&mut self, release: &mut release::Release) {
+        for item in self.items.iter_mut().flatten() { release.slot(item); }
+        #[cfg(any(not(target_os = "espidf"), feature = "regexp", feature = "iterator-protocols"))]
+        if let Some(properties) = self.named_properties.take() { release.value(Value::Object(properties)); }
+    }
 }
 // Flat shapes that recent untyped JSON produced, most recent first. Every key
 // is literal text without an escape. Weak entries extend no shape's lifetime.
@@ -1223,14 +1275,7 @@ impl Registry {
     }
 
     fn publish_object(&mut self, properties: Properties, prototype: Option<Rc<RefCell<Object>>>) -> Value {
-        let o = Rc::new(RefCell::new(Object {
-            properties,
-            prototype,
-            constructor: None,
-            private: PrivateSlots::default(),
-            #[cfg(any(not(target_os="espidf"),feature="iterator-protocols"))]
-            symbols: None,
-        }));
+        let o = Rc::new(RefCell::new(Object::new(properties, prototype)));
         self.register_object(&o);
         Value::Object(o)
     }
@@ -1288,8 +1333,8 @@ impl Registry {
         self.objects.swap(index, last);
         self.objects.swap_remove(last);
         let Some(header) = Rc::get_mut(&mut object) else { return };
-        let data = std::mem::take(header.get_mut());
-        if let Properties::Shaped { mut slots, .. } = data.properties {
+        let mut data = std::mem::take(header.get_mut());
+        if let Properties::Shaped { mut slots, .. } = std::mem::take(&mut data.properties) {
             slots.clear();
             self.json_spare = Some((object, slots));
         }
@@ -1581,11 +1626,7 @@ impl Registry {
         other: usize,
     ) -> Result<Value> {
         self.room(OBJECT_BYTES + properties.storage_bytes(), other)?;
-        let object = Rc::new(RefCell::new(Object {
-            properties,
-            prototype,
-            ..Object::default()
-        }));
+        let object = Rc::new(RefCell::new(Object::new(properties, prototype)));
         if object.borrow().scalar_leaf() {
             self.objects.push(Rc::downgrade(&object));
             self.scalar_tail += 1;
@@ -1606,10 +1647,7 @@ impl Registry {
                 .map(Value::string_bytes)
                 .sum::<usize>();
         self.room(bytes, other)?;
-        let a = Rc::new(RefCell::new(Array {
-            items,
-            ..Array::default()
-        }));
+        let a = Rc::new(RefCell::new(Array::from(items)));
         self.arrays.push(Rc::downgrade(&a));
         self.allocations = self.allocations.saturating_add(1);
         Ok(Value::Array(a))

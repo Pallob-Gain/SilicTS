@@ -1,6 +1,6 @@
 // uVM managed async jobs and timers. Project license not selected.
 use super::variable::{CellRef, Variable};
-use super::{Result, Value};
+use super::{release, Result, Value};
 #[cfg(feature = "profiling")]
 use super::profiling::awaits::{AwaitProfile, Outcome, Phase, Stamp};
 use std::cell::RefCell;
@@ -62,7 +62,23 @@ pub(super) fn restore_scalar(kind: u8, bits: u64) -> Value {
     }
 }
 
+impl Drop for Callable {
+    fn drop(&mut self) { release::contents(|release| self.hand_over(release)); }
+}
+
 impl Callable {
+    pub fn hand_over(&mut self, release: &mut release::Release) {
+        match self {
+            Self::Function { captures, .. } => for value in captures.iter_mut() { release.slot(value); },
+            Self::Cells { first, second, .. } => {
+                // Both can be the same variable.
+                if let Some(cell) = second.take() { release.value(Value::Cell(cell)); }
+                release.variable(first);
+            }
+            _ => {}
+        }
+    }
+
     /// Text and buffer payload of the captures. Scalars and cells hold none.
     fn captured_bytes(&self) -> usize {
         match self {
@@ -861,6 +877,32 @@ impl SavedRegisters {
             }
         }
         Ok(())
+    }
+
+    #[cfg(any(not(target_os = "espidf"), feature = "generators"))]
+    pub fn hand_over(&mut self, release: &mut release::Release) {
+        macro_rules! release_refs {
+            ($lane:ident, $variant:ident) => {
+                for owner in $lane.iter_mut().filter_map(Option::take) { release.value(Value::$variant(owner)); }
+            };
+        }
+        match self {
+            Self::Inline { .. } | Self::Single { .. } | Self::Words { .. } => {}
+            Self::Dense(slots, _) => for value in slots.iter_mut().flatten() { release.slot(value); },
+            Self::Sparse { slots, .. } => {
+                for slot in slots {
+                    match slot {
+                        SavedSlot::Value(_, _, value) => release.slot(value),
+                        SavedSlot::Cell(_, data) => release_refs!(data, Cell),
+                        SavedSlot::Object(_, data) => release_refs!(data, Object),
+                        SavedSlot::Array(_, data) => release_refs!(data, Array),
+                        SavedSlot::Callable(_, data) => release_refs!(data, Callable),
+                        SavedSlot::Promise(..) | SavedSlot::U8(..) | SavedSlot::U16(..)
+                        | SavedSlot::U32(..) | SavedSlot::U64(..) => {}
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -2675,7 +2717,7 @@ mod tests {
         let wide = [Some(restore_scalar(8, u64::MAX)), Some(Value::Bool(false))];
         assert!(matches!(Callable::closure(1, &wide), Callable::Function { .. }));
         let empty = Callable::closure(2, &[]);
-        assert!(matches!(empty, Callable::Function { captures, .. } if captures.capacity() == 0));
+        assert!(matches!(&empty, Callable::Function { captures, .. } if captures.capacity() == 0));
         let cell = CellRef::new(Value::Bool(false));
         let shared = Callable::closure(2, &[Some(Value::Cell(cell.clone()))]);
         assert!(matches!(&shared, Callable::Cells { first, second: None, .. } if CellRef::ptr_eq(first, &cell)));

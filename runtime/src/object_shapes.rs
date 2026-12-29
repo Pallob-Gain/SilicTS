@@ -191,6 +191,18 @@ impl<'a> IntoIterator for &'a Properties {
     }
 }
 impl Properties {
+    pub(super) fn hand_over(&mut self, release: &mut super::release::Release) {
+        match self {
+            Self::Shaped { slots, .. } => for value in slots { release.slot(value); },
+            Self::Dictionary(properties) => for property in properties { property.hand_over(release); },
+            #[cfg(any(not(target_os = "espidf"), feature = "json-record"))]
+            Self::Record(fields) => for value in fields.values_mut() { release.slot(value); },
+            #[cfg(any(not(target_os = "espidf"), feature = "packed-records"))]
+            Self::Packed(_) => {}
+            #[cfg(any(not(target_os = "espidf"), feature = "packed-records"))]
+            Self::Mixed(fields) => fields.hand_over(release),
+        }
+    }
     pub fn len(&self) -> usize {
         match self {
             Self::Shaped { slots, .. } => slots.len(),

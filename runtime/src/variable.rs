@@ -4,7 +4,7 @@
 //! value comes first in it, so native code can read and write a variable of a
 //! proven type in place (see `kernel/layout.rs`). A borrow never spans native
 //! code, because every runtime call returns its guards.
-use crate::Value;
+use crate::{release, Value};
 use std::cell::{BorrowError, BorrowMutError, Ref, RefCell, RefMut, UnsafeCell};
 use std::mem::{offset_of, size_of, ManuallyDrop};
 use std::ptr::NonNull;
@@ -20,6 +20,11 @@ pub(crate) struct Variable {
 /// Where the handle of a slot finds the tagged value.
 pub(crate) const VALUE_OFFSET: usize = offset_of!(Variable, value);
 const _: () = assert!(size_of::<CellRef>() == size_of::<usize>());
+
+impl Drop for Variable {
+    #[inline]
+    fn drop(&mut self) { release::contents(|release| release.slot(self.value.get_mut())); }
+}
 
 impl Variable {
     pub fn new(value: Value) -> Self {

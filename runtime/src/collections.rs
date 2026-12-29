@@ -1,5 +1,5 @@
 // SilicTS bounded Map, Set, and built-in iteration. No project license selected.
-use super::{buffers, values, Result, Str, Value};
+use super::{buffers, release, values, Result, Str, Value};
 use std::cell::RefCell;
 use std::collections::BTreeSet;
 use std::rc::Rc;
@@ -60,6 +60,10 @@ const _: () = {
     assert!(std::mem::size_of::<Table>() == std::mem::size_of::<PreviousTable>());
     assert!(super::MAX_STRING_STORAGE_BYTES < u32::MAX as usize);
 };
+
+impl Drop for Table {
+    fn drop(&mut self) { release::contents(|release| self.hand_over(release)); }
+}
 
 #[inline]
 fn index_key(key: &Value, position: usize) -> bool {
@@ -277,6 +281,14 @@ impl Table {
             }
         }
         Ok(())
+    }
+    pub(super) fn hand_over(&mut self, release: &mut release::Release) {
+        if let Entries::General(rows) = &mut self.entries {
+            for entry in rows {
+                release.slot(&mut entry.key);
+                release.slot(&mut entry.value);
+            }
+        }
     }
     #[cfg(test)]
     pub(super) fn rows(&self) -> impl std::iter::Iterator<Item = (Value, Value)> + '_ {
@@ -764,7 +776,13 @@ const _: () = {
     }
     assert!(std::mem::size_of::<Iterator>() == std::mem::size_of::<PreviousIterator>());
 };
+impl Drop for Iterator {
+    fn drop(&mut self) { release::contents(|release| self.hand_over(release)); }
+}
 impl Iterator {
+    pub(super) fn hand_over(&mut self, release: &mut release::Release) {
+        if let Some(source) = &mut self.source { release.slot(source); }
+    }
     // The source is released at exhaustion. Its tiny kind tag survives without
     // retaining that source or enlarging the iterator's existing padded layout.
     #[cfg(any(not(target_os = "espidf"), feature = "loose-coercion"))]

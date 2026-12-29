@@ -390,13 +390,8 @@ fn descriptor_storage_and_native_value_limits_are_bounded() {
         .contains("configuration storage limit"));
     let chart = widgets::parse(11, &chart()).unwrap();
     let array = |numbers: Vec<f64>| {
-        Value::Array(Rc::new(std::cell::RefCell::new(values::Array {
-            items: numbers
-                .into_iter()
-                .map(|v| Some(Value::Number(v)))
-                .collect(),
-            ..Default::default()
-        })))
+        let items: Vec<_> = numbers.into_iter().map(|v| Some(Value::Number(v))).collect();
+        Value::Array(Rc::new(std::cell::RefCell::new(items.into())))
     };
     assert!(chart.value(11, &array(vec![1.0; 256])).is_ok());
     assert!(chart.value(11, &array(vec![1.0; 257])).is_err());
@@ -418,19 +413,12 @@ fn canvas_descriptor_validates_capacity_and_bounded_command_rows() {
     assert!(widgets::parse(16, &[control::canvas(4), vec![0]].concat()).is_err());
     let canvas = widgets::parse(16, &control::canvas(2)).unwrap();
     let numbers = |numbers: Vec<f64>| {
-        Value::Array(Rc::new(std::cell::RefCell::new(values::Array {
-            items: numbers
-                .into_iter()
-                .map(|v| Some(Value::Number(v)))
-                .collect(),
-            ..Default::default()
-        })))
+        let items: Vec<_> = numbers.into_iter().map(|v| Some(Value::Number(v))).collect();
+        Value::Array(Rc::new(std::cell::RefCell::new(items.into())))
     };
     let rows = |rows: Vec<Vec<f64>>| {
-        Value::Array(Rc::new(std::cell::RefCell::new(values::Array {
-            items: rows.into_iter().map(|row| Some(numbers(row))).collect(),
-            ..Default::default()
-        })))
+        let items: Vec<_> = rows.into_iter().map(|row| Some(numbers(row))).collect();
+        Value::Array(Rc::new(std::cell::RefCell::new(items.into())))
     };
     let line = vec![1.0, 4.0, 4.0, 90.0, 90.0, 0.0, 65535.0, 2.0];
     assert!(canvas.value(16, &rows(vec![line.clone()])).is_ok());

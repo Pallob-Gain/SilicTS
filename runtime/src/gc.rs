@@ -1077,24 +1077,6 @@ fn quiet_window_stays_open_until_a_managed_allocation_or_pressure() {
 #[path = "gc_tests.rs"]
 mod tests;
 
-// AggregateError links are immutable, so an oversized chain can outlive a
-// deferred collection pass. Release unique Error-to-Error links iteratively even
-// during reset/fatal cleanup, where the regular graph scratch limits do not apply.
-impl Drop for ErrorValue {
-    fn drop(&mut self) {
-        let mut next = self.errors.take();
-        while let Some(Value::Error(error)) = next {
-            match Rc::try_unwrap(error) {
-                Ok(mut error) => next = error.errors.take(),
-                Err(shared) => {
-                    drop(shared);
-                    return;
-                }
-            }
-        }
-    }
-}
-
 impl NativeState {
     pub(super) fn release_managed_values(&mut self) {
         // Teardown invalidates this entire owner, unlike ordinary collection.
