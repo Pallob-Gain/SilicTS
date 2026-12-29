@@ -1,5 +1,6 @@
 import { scriptProgram, sourceErrors } from './script-numbers.mjs';
 import { defaultExports } from './default-exports.mjs';
+import { installListedArguments } from './listed-arguments.mjs';
 import { installExceptionTypeProjection, projectedCatchBinding, isProjectedCatchStatement } from './exception-types.mjs';
 import { GeneratorLanguage } from './generators.mjs';
 // uVM prototype compiler. A project license has not yet been selected.
@@ -190,6 +191,7 @@ function compileProgram(source, { fileName = 'app.tsx', files = {}, target, asse
 			: originalGetSourceFile(name, languageVersion, onError, shouldCreateNewSourceFile);
 	installExceptionTypeProjection(host);
 	installMachineDeclarations(host, sdkDirectory);
+	installListedArguments(host);
 	// The machine SDK imports implementation files from native declaration
 	// modules. Root the globals and resolve each dependency through its import.
 	const sdkFiles = ts.sys.readDirectory(sdkDirectory, ['.d.ts']).filter(file =>

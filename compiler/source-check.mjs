@@ -7,6 +7,7 @@ import { inSdkDirectory, selectSdk } from './sdk-selection.mjs';
 import { installExceptionTypeProjection } from './exception-types.mjs';
 import { scriptProgram, sourceErrors } from './script-numbers.mjs';
 import { defaultExports } from './default-exports.mjs';
+import { installListedArguments } from './listed-arguments.mjs';
 import { createBuiltinRegistry, rejectTrustedOverrides } from './builtins.mjs';
 import { BindingRegistry } from './bindings.mjs';
 import { installedLibraries, machineLibraryFiles, projectDirectory } from './libraries.mjs';
@@ -65,6 +66,7 @@ function checkFiles(configFile, { sdkOnly = false, virtualFiles = new Map(), num
 	};
 	installExceptionTypeProjection(host);
 	installMachineDeclarations(host, sdk);
+	installListedArguments(host);
 	// A named entry is checked with its transitive imports and ambient
 	// declarations only. Other project entries can select different targets.
 	const roots = sdkOnly ? parsed.fileNames.filter(name => inSdkDirectory(sdk, name)) :

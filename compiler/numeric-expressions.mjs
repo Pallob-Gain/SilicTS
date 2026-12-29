@@ -42,7 +42,7 @@ export function machineExpressions(validator, declarations, options) {
 	const patternStores = new Map(), patternLiterals = new Set(), patternTargets = new Set();
 	const callbacks = new Set(), callbackReceivers = new Map(), scalarIntrinsics = new WeakSet(), inferredSets = new Map();
 	const appliedLists = new Set(), delegated = new Map(), indirectArguments = new Map(), scriptValues = new Set(), scriptUpdates = new Map();
-	const scriptCalls = new Map(), scriptCopies = new Map(), searches = new Set(), spreadLists = new Set();
+	const scriptCalls = new Map(), scriptCopies = new Map(), searches = new Set();
 	const inferredCallbackResults = new WeakMap(), exactCalls = new Map(), structuredCalls = new Set();
 	// The write solver asks for widths before the declarations below run.
 	// Keep every value that a width rule can read above the solver.
@@ -1668,11 +1668,6 @@ export function machineExpressions(validator, declarations, options) {
 	const placeKind = value => literalSlot(value) ?? literalKind(contextOf(value));
 	function mixes(type) { return type.isUnion() && type.types.some(t => !numeric(t) && !types.nativeKind(t)); }
 	// Another member of the element type is copied unchanged.
-	// A new list literal without a spread, also as const.
-	function newList(node) {
-		while (ts.isParenthesizedExpression(node) || ts.isAsExpression(node) && ts.isConstTypeReference(node.type)) node = node.expression;
-		return ts.isArrayLiteralExpression(node) && node.elements.every(item => !ts.isSpreadElement(item) && !ts.isOmittedExpression(item)) ? node : undefined;
-	}
 	function copyElements(item, list, from, to) {
 		const type = checker.getNonNullableType(typeAt(list)), element = indexType(type) ?? (isCollection(type) || isProtocol(type) || builtins?.isType(type, 'ArrayIterator') ? typeArguments(type)[0] : undefined);
 		conversions.set(item, { mode: 'copy', from, to, ...(element && mixes(element) && { mixed: true }) });
@@ -3202,7 +3197,9 @@ export function machineExpressions(validator, declarations, options) {
 			const formal = decl?.parameters?.[j + (first && ts.isIdentifier(first) && first.text === 'this' ? 1 : 0)];
 			// At the x of half(x) inside of half() itself, TypeScript would show the type of x after a test.
 			let type = resolved.storage.get(arg) ?? checker.getTypeOfSymbol(p);
-			if (formal?.dotDotDotToken) type = indexType(type) ?? type;
+			// Each argument of (...v: [i32, f64]) has a type of its own.
+			const single = formal?.dotDotDotToken && !ts.isSpreadElement(arg) && checker.isTupleType(type) && typeArguments(type)[argumentPosition(args, i, checker) - params.length + 1];
+			if (formal?.dotDotDotToken) type = single || (indexType(type) ?? type);
 			const dateValue = i === 0 && ts.isNewExpression(node) && owned && decl.parent?.name?.text === 'DateConstructor'
 				&& (numeric(typeAt(arg)) || types.nativeKind(typeAt(arg)));
 			const store = name === 'fill' ? i === 0 : name !== 'splice' || i >= 2;
@@ -3237,14 +3234,7 @@ export function machineExpressions(validator, declarations, options) {
 			// To add it stops the program.
 			const keyed = js(arg) && owned && prop && i === 0 && ['Map', 'ReadonlyMap', 'Set', 'ReadonlySet'].includes(holder) && to && !isFloat(to)
 				? ['get', 'has', 'delete'].includes(name) ? { key: true } : ['set', 'add'].includes(name) && { exact: true } : undefined;
-			// Each value of the new list in f(...[text, count]) belongs to the parameter at its place.
-			const listed = ts.isSpreadElement(arg) && !js(arg) && !arrayElement(arg.expression) && newList(arg.expression);
-			if (listed) spreadLists.add(listed);
-			if (listed) for (const [k, item] of listed.elements.entries()) {
-				const position = Math.min(j + k, params.length - 1), slot = checker.getTypeOfSymbol(params[position]);
-				const width = annotated(position === params.length - 1 && decl?.parameters?.at(-1)?.dotDotDotToken ? indexType(slot) ?? slot : slot);
-				if (width) convert(item, width);
-			} else if (to && formal?.dotDotDotToken && ts.isSpreadElement(arg)) {
+			if (to && formal?.dotDotDotToken && ts.isSpreadElement(arg)) {
 				const from = arrayElement(arg.expression);
 				if (from) copyElements(arg, arg.expression, from, to);
 			} else if (to && ts.isSpreadElement(arg) && !expression(arg)) {
@@ -4054,7 +4044,7 @@ export function machineExpressions(validator, declarations, options) {
 		if (ts.isShorthandPropertyAssignment(node) && !patternTargets.has(node.parent) && !patternLiterals.has(node.parent)) {
 			convert(node.name, (js(node) ? undefined : joinedSlot(node)) ?? placedSlot(node));
 		}
-		if (ts.isArrayLiteralExpression(node) && !spreadLists.has(node)) arrayElement(node);
+		if (ts.isArrayLiteralExpression(node)) arrayElement(node);
 		// A case compares like ===. A literal takes the width of the other side.
 		if (ts.isSwitchStatement(node)) {
 			const cases = node.caseBlock.clauses.filter(ts.isCaseClause).map(clause => clause.expression);
@@ -4752,9 +4742,9 @@ export function machineExpressions(validator, declarations, options) {
 	// for (const [x, y] of [[count, 0.5], [3, 4]]) and [[1, 2]].map(...) read
 	// rows that no declaration holds. Every row has the same storage.
 	function assertLiteral(node) {
-		if (!options.constructorProjections || js(node) || contextOf(node) || spreadLists.has(node)) return;
+		if (!options.constructorProjections || js(node) || contextOf(node)) return;
 		// (ready ? [1, 2] : undefined)?.at(0) can still receive undefined.
-		// h(3, ...[4] as const) shows a 4, which names no storage in a program that also writes 4.0.
+		// ([4] as const).map(f) shows a 4, which names no storage in a program that also writes 4.0.
 		const own = ts.skipParentheses(node), isConstant = ts.isAsExpression(own) && ts.isConstTypeReference(own.type);
 		if (!isConstant && alternatives(node).some(isFresh)) {
 			// The type of [{ step: 0.5 }, {}] shows a step in both records only after this step.

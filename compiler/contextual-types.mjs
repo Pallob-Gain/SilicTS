@@ -27,7 +27,7 @@ export function contextualType(checker, node) {
 	// Nor does the 9 of const [{ c = 1 } = { c: 9 }] = on ? [{ c: 0.75 }] : [], but TypeScript shows it as the place of the 0.75.
 	if (type && holder && isPatternSource(checker, holder)) return;
 	if (type && !(type.flags & ts.TypeFlags.Any)) return type;
-	if (ts.isParenthesizedExpression(parent) || ts.isConditionalExpression(parent) && parent.condition !== node)
+	if (ts.isParenthesizedExpression(parent) || ts.isConditionalExpression(parent) && parent.condition !== node || ts.isAsExpression(parent) && ts.isConstTypeReference(parent.type))
 		return contextualType(checker, parent);
 	if (ts.isArrayLiteralExpression(parent)) return slot(checker, contextualType(checker, parent), parent.elements.indexOf(node)) ?? type;
 	if (ts.isPropertyAssignment(parent) || ts.isShorthandPropertyAssignment(parent) && parent.name === node) {

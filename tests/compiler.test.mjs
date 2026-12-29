@@ -349,7 +349,7 @@ test('console rejects unsupported methods and native call syntax', () => {
 		`console?.log('optional');`,
 		`console.log?.('optional');`,
 		`console.log<number>(1);`,
-		`console.log(...[1, 2]);`,
+		`const list = [1, 2]; console.log(...list);`,
 	]) assert.throws(() => compileSource(source, { fileName: 'main.ts' }), /main\.ts:\d+:\d+:/);
 });
 
