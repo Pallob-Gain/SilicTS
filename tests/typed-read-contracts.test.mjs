@@ -125,9 +125,10 @@ const source = `
 	console.log(sumLoop(list), wide(new PackedArray<u64>([u64('9007199254740993')])));
 	console.log(optional({ mixed: null, caption: '*' }, list, bytes, 'ab'));
 	console.log(countEnabled({ enabled: true }), countEnabled({ enabled: false }), apply(multiply));
-	// JSON.stringify ends the record proof, which would make this read a field.
+	// Object.assign ends the record proof, which would make this read a field.
 	const flags = [{ enabled: false }];
-	if (JSON.stringify(flags) === undefined || checkedEnabled(flags[0]) !== 0) throw new Error('wrong flag');
+	Object.assign(flags[0], {});
+	if (checkedEnabled(flags[0]) !== 0) throw new Error('wrong flag');
 	const variants = [new Varying(), new Varying()];
 	const mixed = variants[0];
 	console.log(readMixed(mixed), mixed.n);
