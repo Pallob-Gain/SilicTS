@@ -2125,6 +2125,9 @@ call of a private helper, took the direct fields from all instances of the class
   is the same.
 - A setter counts for each form of a store: `=`, `+=`, `??=`, `++`, a pattern and a loop
   variable. A setter that reads a field of a subclass finds undefined there, as in Node.
+- `this.onTick = this.onStop = () => ...` stores one function in two fields. A call through
+  either field before the constructor has set the other fields finds undefined there. So does a
+  setter that gets the function of the inner store.
 - A function that computes the fields of a new object does not capture the parameters of its
   constructor. Otherwise a method with such a `new` would lose its direct calls, and a class
   that creates one in its constructor would lose its direct fields.
