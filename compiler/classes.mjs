@@ -1258,8 +1258,15 @@ export class ClassLanguage {
 		}
 		const guard = this.compiler.classGuards?.get(node);
 		if (guard) {
-			const receiver = this.taggedReceiver(fn, node.left);
-			return classTest(fn, node, guard, () => this.classTag(fn, node.left, receiver, node));
+			const receiver = this.taggedReceiver(fn, node.left), test = () => classTest(fn, node, guard, () => this.classTag(fn, node.left, receiver, node));
+			if (!guard.mayBeEmpty) return test();
+			// Only an object has a class to read.
+			const result = fn.register(node);
+			fn.emit(OP.TAG_TEST, result, receiver, 1 << REP.DYN, node);
+			const skip = fn.emit(OP.JUMP_FALSE, result);
+			fn.emit(OP.MOVE, result, test(), 0, node);
+			fn.patch(skip);
+			return result;
 		}
 		const instance = fn.expression(node.left), constructor = fn.expression(node.right);
 		this.op(fn, 27, [constructor], node); // Validate constructor identity before walking the prototype chain.

@@ -93,6 +93,19 @@ const groups = {
 		['text and records as results', `interface S { name(): string; at(): { x: i32; y: i32 } } class A implements S { n = 'a'; name(): string { return this.n + '!'; } at(): { x: i32; y: i32 } { return { x: 1, y: 2 }; } } class B implements S { n = 'b'; name(): string { return this.n; } at(): { x: i32; y: i32 } { return { x: 3, y: 4 }; } }
 			class H { l: S[] = [new A(), new B()]; go(): string { let t = ''; for (let i: i32 = 0; i < 4; i++) { const p = this.l[i & 1].at(); t += this.l[i & 1].name() + p.x + p.y; } return t; } } console.log(new H().go());`],
 	],
+	// TypeScript joins types by their members, so these types name another class or no null.
+	'types that hide the class or an empty value': [
+		['a list of records', `class S { v(): i32 { return 0; } get w(): i32 { return 5; } } class A extends S { override v(): i32 { return 1; } } class B extends S { override v(): i32 { return 2; } override get w(): i32 { return 6; } }
+			function go(a: A): string { return a.v() + ',' + a.w + ',' + (a instanceof A) + ',' + (a instanceof B); } const rows = [{ x: new A() }, { x: new B() }]; let t = ''; for (const r of rows) t += r.x.v() + ',' + r.x.w + ',' + (r.x instanceof A) + ',' + (r.x instanceof B) + ',' + go(r.x) + ';'; console.log(t);`],
+		['a list that two names show', `class Animal { v(): i32 { return 0; } } class Cat extends Animal { c: i32 = 4; override v(): i32 { return this.c; } } class Dog extends Animal { d: i32 = 5; override v(): i32 { return this.d + 10; } }
+			const cats = [new Cat()], animals: Animal[] = [new Dog()], both = [cats, animals]; both[0].push(new Dog()); let t = ''; for (const x of cats) t += x.v() + ',' + (x instanceof Cat) + ';'; console.log(t);`],
+		['a field that two names show', `class Animal { v(): i32 { return 0; } } class Cat extends Animal { c: i32 = 1; override v(): i32 { return 3; } } class Dog extends Animal { d: i32 = 5; override v(): i32 { return this.d + 10; } }
+			const a = { p: new Cat() }, b: { p: Animal } = { p: new Dog() }, both = [a, b]; both[0].p = new Dog(); function f(x: Cat): i32 { return x.v(); } console.log(f(a.p), a.p.v(), a.p instanceof Cat);`],
+		['a null and a text in a list', `class Animal { v(): i32 { return 0; } } class Cat extends Animal { override v(): i32 { return 3; } } const cats: Animal[] = [new Cat(), new Animal()], more: (Animal | null)[] = [new Cat()], texts: (Animal | string)[] = [new Cat()];
+			const one = [cats, more], two = [cats, texts]; one[0].push(null); two[0].push('abc'); let t = ''; for (const x of cats) t += (x instanceof Cat) + ',' + (x instanceof Animal) + ';'; console.log(t, more[0]?.v(), more.length);`],
+		['a null in a field', `class Animal { v(): i32 { return 0; } } class Cat extends Animal { override v(): i32 { return 3; } } const a: { p: Animal } = { p: new Cat() }, b: { p: Animal | null } = { p: new Animal() }; const both = [a, b];
+			function f(x: Animal): boolean { return x instanceof Cat; } console.log(f(a.p), a.p.v()); both[0].p = null; console.log(f(a.p), a.p instanceof Cat, a.p instanceof Animal, b.p?.v());`],
+	],
 };
 for (const [title, programs] of Object.entries(groups)) {
 	for (const [name, source] of programs) test(`${name}: no general method call`, () => assert.equal(count(source, OP.INVOKE_METHOD), 0));
@@ -136,9 +149,9 @@ test('a program without room for these calls keeps the general ones', () => {
 });
 
 test('one read of the class serves all tests and calls of one step', () => {
-	const steps = body => `${pair} class H { l: S[] = [new A(), new B()]; go(): i32 { let t: i32 = 0; for (const x of this.l) { ${body} } return t; } } console.log(new H().go());`;
-	for (const [body, reads] of [['t += x.m(1);', 1], ['t += x.m(1) * x.m(2);', 1], ['if (x instanceof A) t++; for (let i: i32 = 0; i < 3; i++) t += x.m(i);', 1], ['const y = x; t += y.m(1) + x.m(2);', 1]])
-		assert.equal(count(steps(body), OP.VALUE_OP, VALUE.CLASS_TAG, 'H_go'), reads, body);
+	const steps = body => `${pair} function pick(k: i32): S { return k > 0 ? new A() : new B(); } function go(k: i32): i32 { let t: i32 = 0; const x = pick(k); ${body} return t; } console.log(go(0), go(1));`;
+	for (const body of ['t += x.m(1);', 't += x.m(1) * x.m(2);', 'if (x instanceof A) t++; for (let i: i32 = 0; i < 3; i++) t += x.m(i);', 'const y = x; t += y.m(1) + x.m(2);'])
+		assert.equal(count(steps(body), OP.VALUE_OP, VALUE.CLASS_TAG, 'go'), 1, body);
 	// A receiver in a local needs no copy.
 	const moves = source => count(source, OP.MOVE, undefined, 'go');
 	const call = receiver => `${pair} function go(x: S, l: S[]): i32 { return ${receiver}.m(1); } console.log(go(new A(), [new B()]), go(new B(), [new A()]));`;

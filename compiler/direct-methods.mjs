@@ -215,14 +215,13 @@ export function directMethodSites(compiler, records, numericKeyProducer, retaine
 	// is static, while (new C()).read may be inherited. Mark a site unknown
 	// before descent so a recursive call edge cannot prove itself.
 	const newFacts = () => ({ origins: new Map(), constructors: new Map(), delivered: new Map(), assignments: new Map() });
-	const { held, isPresent } = classSets(compiler, layout, declaration, common);
+	const held = classSets(compiler, layout, declaration, common);
 	// A trace back to the constructions also proves that the value exists.
 	// The container flow finds the classes in any other place, but it leaves
 	// out null. `isTraced` keeps such facts out of a proof.
 	let facts = newFacts(), isTraced = false;
 	const strictFacts = newFacts();
-	function isObject(value, read) {
-		if (isPresent(value, read)) return true;
+	function isObject(value) {
 		const previous = facts;
 		facts = strictFacts;
 		isTraced = true;

@@ -610,7 +610,7 @@ export class ControlFlowLanguage {
 						fn.bind(declaration.name, { register: value, cell: false, mutable: false });
 						if (reduce?.()) return;
 					} else this.compiler.libraryLanguage.bindPattern(fn,declaration.name,value,constant,declaration);
-					if (!fn.fixedRegisters && (retained && records.taggedItems.has(declaration) || this.compiler.localClassTags?.has(declaration))) {
+					if (retained && !fn.fixedRegisters && records.taggedItems.has(declaration)) {
 						// The element can change on every trip. Within one trip
 						// its ID is immutable across setters and field writes.
 						const item = fn.local(declaration.name);
