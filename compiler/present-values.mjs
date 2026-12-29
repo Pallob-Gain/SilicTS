@@ -1,6 +1,7 @@
 // SilicTS values that are always objects. Project license not selected.
 import ts from 'typescript';
-import { OP, writes } from './opcodes.mjs';
+import { machineResult } from './numeric-bytecode.mjs';
+import { OP, REP, writes } from './opcodes.mjs';
 
 const REFERENCE = 13;
 const classOf = type => type.getSymbol()?.declarations?.find(ts.isClassDeclaration);
@@ -42,6 +43,34 @@ export function commonFields(compiler, sites, { fields, constructors, layouts, k
 	return common;
 }
 
+/** Whether every value of a type is an object or a function. */
+const isObject = type => type.isUnionOrIntersection() ? type.types.every(isObject) : (type.flags & ts.TypeFlags.Object) !== 0;
+
+/**
+ * Whether the value that was just read cannot be missing, so `value!` needs no
+ * check of its own. The read of a number checks the type of its result, and the
+ * read of an element stops for a missing one. An element that is there can
+ * still be undefined. So its list has to be one that only this program fills,
+ * with values that no type and no early read shows as undefined.
+ */
+export function checksItself(fn, node, value) {
+	const { compiler } = fn, last = fn.instructions.at(-1), read = fn.scalarReads?.at(-1);
+	// Another path can bring its own value to this place.
+	if (last?.[1] !== value || fn.joinedAt === fn.instructions.length) return false;
+	if (last[0] === OP.UNBOX) return last[3] !== REP.DYN;
+	if (last[0] === OP.FIELD_GET) return last[3] >>> 16 !== REFERENCE;
+	if (machineResult(last) !== undefined) return true;
+	if (read?.op === last && read.value === value) {
+		fn.emit(OP.UNBOX, value, value, read.rep, node);
+		return true;
+	}
+	const access = ts.skipParentheses(node.expression), { flow } = compiler.libraryLanguage?.machineLists ?? {};
+	if (last[0] !== OP.SEQ_GET || !flow || hasScripts(compiler) || !ts.isElementAccessExpression(access) || !flow.array(access.expression)) return false;
+	const list = flow.value(access.expression), element = list?.children?.get('[]')?.find();
+	return !!element && !list.open && !element.open && !element.late && isObject(compiler.checker.getTypeArguments(
+		compiler.checker.getNonNullableType(compiler.checker.getTypeAtLocation(access.expression)))[0]);
+}
+
 /** Whether every value of the type is a record or an instance of the program. */
 function isRecord(compiler, type) {
 	if (type.isUnionOrIntersection()) return type.types.every(part => isRecord(compiler, part));
@@ -49,10 +78,12 @@ function isRecord(compiler, type) {
 		!!type.symbol?.declarations?.length && type.symbol.declarations.every(node => compiler.graph.files.includes(node.getSourceFile()));
 }
 
-/** The type of a variable or field that never holds null or undefined. Scripts do not follow the rules for types. */
+/** Whether the program has a script. Scripts do not follow the rules for types. */
+const hasScripts = compiler => compiler.hasScripts ??= compiler.graph?.files.some(file => file.flags & ts.NodeFlags.JavaScriptFile) ?? true;
+
+/** The type of a variable or field that never holds null or undefined. */
 function presentType(compiler, name) {
-	compiler.hasScripts ??= compiler.graph?.files.some(file => file.flags & ts.NodeFlags.JavaScriptFile) ?? true;
-	const symbol = compiler.hasScripts ? undefined : compiler.resolveSymbol(name);
+	const symbol = hasScripts(compiler) ? undefined : compiler.resolveSymbol(name);
 	const type = symbol?.valueDeclaration && compiler.checker.getTypeOfSymbol(symbol);
 	return type && isRecord(compiler, type) ? type : undefined;
 }

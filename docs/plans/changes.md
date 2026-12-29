@@ -1935,6 +1935,13 @@ No firmware image was built with this change.
   accessor and reads one of its own fields there (`compiler/constructor-overrides.mjs`).
   Before, the program read a field that had no value.
 
+### Direct reads in assertions (2026-12-29)
+
+- `list[i]!` has no check of its own if the read already stops for a missing element. So a
+  loop over numbers keeps its window, and `list[i]!.v` opens the record together with the
+  element. `map.get(k)!`, a nullable field, a list with `undefined` and an element that got
+  into the list before its variable had a value keep the check.
+
 ### Lists, views and fields in loops (2026-12-28)
 
 A loop with a call, a captured variable or a typed array in an object often lost its
