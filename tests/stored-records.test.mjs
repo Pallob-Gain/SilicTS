@@ -117,3 +117,165 @@ test('a Map in records, classes and scripts behaves as before', t => compareAll(
 		void f();`,
 	'6 6'],
 ]));
+
+test('a tuple and a cursor keep the direct fields of their records', () => {
+	// The other accesses read a slot by its number.
+	direct(`const l: [string, P][] = [['a', { x: 1, y: 2 }]]; for (const [k, p] of l) { s += p.x * p.y + k.length; p.x++; }`, 2);
+	direct(`const m = new Map<string, P>([['a', { x: 1, y: 2 }]]), n = new Map(m), st = new Set(n.values()); for (const p of st) { s += p.x; p.x = p.y; } for (const [, p] of [...m]) s += p.x;`, 3);
+	direct(`const l: P[] = [{ x: 1, y: 2 }]; for (const [i, p] of l.entries()) { s += p.x * i; p.x = p.y; } for (const p of l.values()) s += p.x; for (const p of [...l.values()]) s += p.y;`, 2);
+});
+
+test('records in a tuple behave as before', t => compareAll(t, [
+	['tuple-basic', `interface P { x: i32; y: i32 } const t: [P, i32] = [{ x: 1, y: 2 }, 5]; t[0].x += 1; let s: i32 = 0; for (let i: i32 = 0; i < 3; i++) s += t[0].x * t[0].y + t[1];
+		console.log(s); t[0] = { y: 7, x: 3 }; t[1] = 9; const [p, n] = t; p.x++; console.log(t[0].x, n, p.y);`,
+	'27', '4 9 7'],
+	['tuple-list', `interface P { x: i32 } const l: [string, P][] = [['a', { x: 1 }], ['b', { x: 2 }]]; l.push(['c', { x: 3 }]); let s: i32 = 0;
+		for (const [k, p] of l) { s += k.length + p.x; p.x *= 2; } for (const e of l) s += e[1].x; for (let i: i32 = 0; i < l.length; i++) s += l[i][1].x;
+		console.log(s, l.map(e => e[0] + e[1].x).join());`,
+	'33 a2,b4,c6'],
+	['tuple-two-types', `interface P { x: i32 } interface Q { x: f64; t: string } const t: [P, Q] = [{ x: 1 }, { x: 2.5, t: 'a' }]; let s: f64 = 0;
+		for (let i: i32 = 0; i < 2; i++) { s += t[0].x + t[1].x + t[1].t.length; t[1].x += 1; } console.log(s, t[0].x, t[1].x);`,
+	'10 1 4.5'],
+	['tuple-as-list', `interface P { x: i32; v: i32 | null } const t: [P, P] = [{ x: 1, v: 3 }, { v: 4, x: 2 }]; const l: readonly P[] = t; let s: i32 = 0;
+		for (const p of l) { s += p.x; p.v = null; } console.log(s, t[0].v ?? -1, t[1].v ?? -1, l.length);`,
+	'3 -1 -1 2'],
+	['tuple-dynamic', `interface P { x: i32 } const t: [P, P] = [{ x: 1 }, { x: 2 }]; let s: i32 = 0; for (let i: i32 = 0; i < 2; i++) { s = s * 10 + t[i].x; t[i].x += 5; }
+		console.log(s, t[0].x, t[1].x, t.length);`,
+	'12 6 7 2'],
+	['tuple-return', `interface P { x: i32 } const two = (n: i32): [P, P | null] => n > 1 ? [{ x: n }, { x: n * 2 }] : [{ x: n }, null]; let s: i32 = 0;
+		for (let i: i32 = 0; i < 4; i++) { const [a, b] = two(i); s += a.x + (b ? b.x : 100); } console.log(s); const r = two(3); r[0].x = 50; console.log(r[0].x + r[1]!.x);`,
+	'216', '56'],
+	['tuple-swap', `interface P { x: i32; v: i32 | null } let a: P = { x: 1, v: 1 }, b: P = { x: 2, v: 2 }; [a, b] = [b, a]; a.v = null; console.log(a.x, b.x, a.v ?? 0, b.v ?? 0);`,
+	'2 1 0 1'],
+	['tuple-function', `interface S { n: i32 } const use = (n: i32): [S, (d: i32) => void] => { const s = { n }; return [s, d => { s.n += d; }]; }; const [st, add] = use(5); add(3); add(4);
+		console.log(st.n); const pair = use(1); pair[1](9); console.log(pair[0].n);`,
+	'12', '10'],
+	['tuple-json', `interface P { y: i32; x: i32 } const l: [string, P][] = [['a', { y: 1, x: 2 }], ['b', { x: 3, y: 4 }]]; for (const [, p] of l) p.x++;
+		console.log(JSON.stringify(l), JSON.stringify(l[1]));`,
+	'[["a",{"y":1,"x":3}],["b",{"x":4,"y":4}]] ["b",{"x":4,"y":4}]'],
+	['tuple-nested', `interface P { x: i32 } const g: [[P, P], P[]] = [[{ x: 1 }, { x: 2 }], [{ x: 3 }]]; g[1].push(g[0][1]); g[0][1].x = 10; let s: i32 = 0;
+		for (const p of g[1]) s += p.x; const [[a], [b]] = g; console.log(s, a.x, b.x);`,
+	'13 1 3'],
+	['tuple-generic', `const pair = <A, B>(a: A, b: B): [A, B] => [a, b]; const first = <A, B>(t: [A, B]): A => t[0]; const t = pair({ x: 1 }, { s: 'q' }); t[0].x += 4;
+		console.log(first(t).x, t[1].s, first(pair('z', 1)));`,
+	'5 q z'],
+	['tuple-length', `interface P { x: i32 } const t: [P, P] = [{ x: 1 }, { x: 2 }]; console.log(t.length, t[0].x); const m = t.map(p => p.x * 2); console.log(m.join());
+		t.forEach(p => { p.x = 0; }); console.log(t[1].x);`,
+	'2 1', '2,4', '0'],
+	['tuple-union', `type U = ['p', { x: i32 }] | ['t', string]; const l: U[] = [['p', { x: 4 }], ['t', 'abc']]; let s: i32 = 0;
+		for (const u of l) s += u[0] === 'p' ? u[1].x : u[1].length; console.log(s);`,
+	'7'],
+	['tuple', { main: `import { pairs, use } from './lib.js'; let s: f64 = 0; for (const [k, p] of pairs()) { s += p.x + k.length; p.x = 4; } console.log(s, use(['z', { x: 1 }]));`,
+		lib: `/** @returns {[string, { x: number }][]} */
+			export function pairs() { return [['a', { x: 1 }], ['b', { x: 2.5 }]]; }
+			/** @param {[string, { x: number }]} t */
+			export function use(t) { t[1].x += 0.5; return t[0] + t[1].x; }` },
+	'5.5 z1.5'],
+]));
+
+test('records behind a cursor or a pattern behave as before', t => compareAll(t, [
+	['map-entry-var', `interface P { x: i32 } const m = new Map<string, P>(); m.set('a', { x: 1 }); m.set('b', { x: 2 }); let s: i32 = 0;
+		for (const e of m) { s += e[1].x + e[0].length; e[1].x += 10; } for (const e of m.entries()) { const [k, p] = e; s += p.x; e[1] = { x: 100 }; }
+		console.log(s, m.get('a')!.x);`,
+	'28 11'],
+	['map-from-pairs', `interface P { x: i32; y: i32 } const m = new Map([['a', { x: 1, y: 2 }], ['b', { x: 3, y: 4 }]]); let s: i32 = 0;
+		for (const p of m.values()) { s += p.x * p.y; p.x = 0; } const l: P[] = [{ x: 5, y: 6 }, { y: 8, x: 7 }]; const byX = new Map(l.map(p => [p.x, p] as [i32, P]));
+		byX.get(5)!.y = 60; console.log(s, m.get('a')!.x, l[0].y, byX.get(7)!.y);`,
+	'14 0 60 8'],
+	['map-from-map', `interface P { x: i32 } const m = new Map<i32, P>(); m.set(1, { x: 1 }); m.set(2, { x: 2 });
+		const f = new Map([...m].filter(([, p]) => p.x > 1)), g = new Map(m.entries()), h = new Set(m.values()), k = new Set(m.keys()); f.get(2)!.x = 20; let s: i32 = 0;
+		for (const p of g.values()) s += p.x; for (const p of h) s += p.x * 100; for (const n of k) s += n * 10000; console.log(s, f.size);`,
+	'32121 1'],
+	['list-entries', `interface P { x: i32; y: i32 } const l: P[] = [{ x: 1, y: 2 }, { y: 4, x: 3 }]; let s: i32 = 0;
+		for (const [i, p] of l.entries()) { s += i * 100 + p.x * p.y; p.x += i; } for (const p of l.values()) s += p.x; for (const i of l.keys()) s += i;
+		for (const e of l.entries()) s += e[0] + e[1].x; console.log(s, [...l.entries()].length, [...l.values()][1].x);`,
+	'126 2 4'],
+	['numbers-entries', `const l: i32[] = [5, 6, 7]; let s: i32 = 0; for (const [i, v] of l.entries()) s += i * v; const m = new Map(l.entries()); for (const [k, v] of m) s += k * v;
+		console.log(s, [...l.entries()].map(e => e[1]).join());`,
+	'40 5,6,7'],
+	['loop-assign', `interface P { x: i32; v: i32 | null } const m = new Map<i32, P>(); m.set(1, { x: 1, v: 2 }); m.set(2, { x: 3, v: 4 }); let p: P | undefined;
+		for (p of m.values()) p.v = null; let s: i32 = 0; for (const q of m.values()) s += q.x + (q.v ?? 50); console.log(s);`,
+	'104'],
+	['loop-assign-pattern', `interface P { x: i32; v: i32 | null } const m = new Map<i32, P>(); m.set(1, { x: 1, v: 2 }); let k: i32 = 0, p: P = { x: 0, v: 0 }; for ([k, p] of m) p.v = null;
+		console.log(k, p.x, m.get(1)!.v ?? 'none');`,
+	'1 1 none'],
+	['map-of-tuples', `interface P { x: i32; v: i32 | null } const m = new Map<string, [P, i32]>(); m.set('a', [{ x: 1, v: 1 }, 5]); m.set('b', [{ x: 2, v: 2 }, 6]);
+		for (const [k, [p, n]] of m) { p.x += n + k.length; p.v = null; } const e = m.get('b')!; e[1]++; let s: i32 = 0;
+		for (const t of m.values()) s += t[0].x * t[1] + (t[0].v ?? 1000); console.log(s);`,
+	'2098'],
+	['set-of-tuples', `interface P { x: i32 } const st = new Set<[P, P]>(); st.add([{ x: 1 }, { x: 2 }]); st.add([{ x: 3 }, { x: 4 }]); let s: i32 = 0;
+		for (const [a, b] of st) { s = s * 10 + a.x * b.x; b.x = 0; } st.forEach(t => { s += t[0].x + t[1].x; }); console.log(s);`,
+	'36'],
+	['map-foreach-entry', `interface P { x: i32; v: i32 | null } const m = new Map<P, P>(); const a: P = { x: 1, v: 1 }, b: P = { x: 2, v: 2 }; m.set(a, b);
+		m.forEach((v, k, all) => { v.v = null; k.x = all.size + 5; for (const [q] of all) q.v = 77; }); console.log(a.x, a.v, b.v === null);`,
+	'6 77 true'],
+	['iterator-kept', `interface P { x: i32; v: i32 | null } const m = new Map<i32, P>(); m.set(1, { x: 1, v: 1 }); const it = m.entries(); const r = it.next();
+		if (!r.done) { r.value[1].v = null; r.value[1].x = 7; } console.log(m.get(1)!.x, m.get(1)!.v === null);`,
+	'7 true'],
+	['iterator-kept-list', `interface P { x: i32; v: i32 | null } const l: P[] = [{ x: 1, v: 1 }]; const it = l.entries(); for (const [, p] of it) p.v = null; const w = l.values();
+		const r = w.next(); if (!r.done) r.value.x = 9; console.log(l[0].v === null, l[0].x);`,
+	'true 9'],
+	['iterable-param', `interface P { x: i32; v: i32 | null } const clear = (l: Iterable<P>): void => { for (const p of l) p.v = null; }; const m = new Map<i32, P>();
+		m.set(1, { x: 1, v: 1 }); clear(m.values()); const l: P[] = [{ x: 2, v: 2 }]; clear(l); const s2 = new Set<P>(l); clear(s2);
+		console.log(m.get(1)!.v === null, l[0].v === null);`,
+	'true true'],
+]));
+
+test('a tuple behind other types behaves as before', t => compareAll(t, [
+	['method-null', `interface P { x: i32; v: i32 | null } const t: [P, P] = [{ x: 1, v: 3 }, { x: 2, v: 4 }]; t.forEach(p => { p.v = null; }); let s: i32 = 0;
+		for (let i: i32 = 0; i < 2; i++) s += t[0].x + (t[1].v ?? 50); console.log(s, t[0].v === null);`,
+	'102 true'],
+	['method-find', `interface P { x: i32; v: i32 | string } const t: [P, P] = [{ x: 1, v: 3 }, { x: 2, v: 4 }]; const f = t.find(p => p.x === 2); if (f) f.v = 'abc'; const v = t[1].v;
+		console.log(typeof v === 'string' ? v + '!' : v + 1);`,
+	'abc!'],
+	['tuple-in-union', `interface P { x: i32; } type U = P | [P, P]; const l: U[] = [{ x: 1 }, [{ x: 2 }, { x: 3 }]]; let s: i32 = 0;
+		for (const u of l) { if (Array.isArray(u)) s += u[0].x * 10 + u[1].x; else s += u.x; } console.log(s);`,
+	'24'],
+	['params-tuple', `interface P { x: i32; v: i32 | null } const f = (...a: [P, i32]): i32 => { a[0].v = null; return a[0].x + a[1]; }; const p: P = { x: 4, v: 1 };
+		console.log(f(p, 3), p.v === null);`,
+	'7 true'],
+	['spread-into-params', `interface P { x: i32; v: i32 | null } const g = (p: P, n: i32): void => { p.v = null; p.x += n; }; const t: [P, i32] = [{ x: 4, v: 1 }, 5]; g(...t);
+		console.log(t[0].x, t[0].v === null);`,
+	'9 true'],
+	['generator-tuple', `interface P { x: i32; v: i32 | null } const l: P[] = [{ x: 1, v: 1 }, { x: 2, v: 2 }];
+		function* g(): Generator<[i32, P], void, void> { for (const p of l) yield [p.x, p]; } for (const [n, p] of g()) { p.v = null; p.x = n * 3; }
+		console.log(l[0].x, l[1].x, l[0].v === null);`,
+	'3 6 true'],
+	['default-slot', `interface P { x: i32; v: i32 | null } const t: [P | undefined, i32] = [undefined, 2]; const [p = { x: 3, v: null }, n] = t; p.x += n; console.log(p.x, p.v === null);`,
+	'5 true'],
+	['nested-destructure', `interface P { x: i32; v: i32 | null } const l: { t: [P, [P, i32]] } [] = [{ t: [{ x: 1, v: 1 }, [{ x: 2, v: 2 }, 3]] }];
+		for (const { t: [a, [b, n]] } of l) { a.v = null; b.x += n; } console.log(l[0].t[0].v === null, l[0].t[1][0].x);`,
+	'true 5'],
+	['class-in-tuple', `class C { x: i32 = 1; v: i32 | null = 2; add(n: i32): void { this.x += n; } } const l: [C, i32][] = [[new C(), 4], [new C(), 5]];
+		for (const [c, n] of l) { c.add(n); c.v = null; } let s: i32 = 0; for (const e of l) s += e[0].x + (e[0].v ?? 100); console.log(s);`,
+	'211'],
+	['class-in-tuple-interface', `class A { x: i32 = 1; } class B { y: i32 = 0; x: i32 = 2; } interface X { x: i32 } const t: [X, X] = [new A(), new B()]; let s: i32 = 0;
+		for (let i: i32 = 0; i < 3; i++) { s += t[0].x * 10 + t[1].x; t[0].x += 1; } console.log(s); const l: X[] = [t[0], t[1], { x: 5 }]; for (const e of l) s += e.x;
+		console.log(s);`,
+	'66', '77'],
+	['tuple-of-lists', `const t: [i32[], string[]] = [[1, 2], ['a']]; t[0].push(3); t[1].push('b'); let s: i32 = 0; for (const n of t[0]) s += n;
+		for (let i: i32 = 0; i < t[0].length; i++) s += t[0][i] * 10; const [n, w] = t; n.push(4); console.log(s, w.join(), t[0].join(), t[0].length);`,
+	'66 a,b 1,2,3,4 4'],
+	['pairs', { main: `import { index } from './lib.js'; interface P { x: f64; v: f64 | null } const l: P[] = [{ x: 1, v: 2 }, { x: 3, v: 4 }]; const m = index(l); m.get(3)!.v = null;
+		console.log(l[1].v === null, m.size, l[0].x);`,
+		lib: `/** @param {{ x: number, v: number | null }[]} l */
+			export function index(l) { const m = new Map(l.map(p => [p.x, p])); for (const [k, p] of m) p.x = k + 1; return m; }` },
+	'true 2 2'],
+	['entries', { main: `import { walk } from './lib.js'; interface P { x: f64; v: f64 | null } const l: P[] = [{ x: 1, v: 2 }, { x: 3, v: 4 }];
+		console.log(walk(l), l[0].v ?? 'none', l[1].x);`,
+		lib: `/** @param {{ x: number, v: number | null }[]} l */
+			export function walk(l) { let s = 0; for (const [i, p] of l.entries()) { s += i * p.x; p.v = null; p.x = 'ab'.length; } return s; }` },
+	'3 none 2'],
+	['dynamic-slot', { main: `import { put } from './lib.js'; const t: [{ x: f64 | string }, { x: f64 | string }] = [{ x: 1 }, { x: 2 }]; put(t, 1); const v = t[1].x;
+		console.log(typeof v === 'string' ? v + '?' : v, t[0].x === 1);`,
+		lib: `/** @param {[{ x: number | string }, { x: number | string }]} t @param {0 | 1} i */
+			export function put(t, i) { t[i] = { x: 'new' }; }` },
+	'new? true'],
+	['const-key-slot', `interface P { x: i32 | string } const t: [P, P] = [{ x: 1 }, { x: 2 }]; const ONE = 1; t[ONE] = { x: 'new' }; const v = t[1].x;
+		console.log(typeof v === 'string' ? v + '?' : v, t[0].x === 1); const { 0: a, 1: b } = t; b.x = 5; console.log(t[1].x === 5, a.x === 1);`,
+	'new? true', 'true true'],
+	['tuple-with-callback', `interface P { x: i32; v: i32 | null } const handlers: [string, (p: P) => void][] = [['null', p => { p.v = null; }], ['inc', p => { p.x++; }]];
+		const p: P = { x: 1, v: 2 }; for (const [n, h] of handlers) { h(p); console.log(n, p.x, p.v ?? 'none'); } const m = new Map(handlers); m.get('inc')!(p);
+		handlers[1][1](p); console.log(p.x);`,
+	'null 1 none', 'inc 2 none', '4'],
+]));

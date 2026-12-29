@@ -46,6 +46,7 @@ const isHeld = key => key.startsWith('.') || key === '[]';
  * Each assignment, argument, result and field store joins two sites, so a
  * site also holds everything that a value of it can be stored to or read
  * from. The analysis ignores order, contexts and the instances of a class.
+ * The slots of a tuple are members, with their numbers as names.
  * A promise shares the site of the value that it delivers. An await reads
  * it, and every other use of the promise itself opens both.
  *
@@ -172,6 +173,7 @@ export function containerFlow(compiler) {
 		type = checker.getNonNullableType(type);
 		return checker.isArrayType(type) ? type : undefined;
 	};
+	const isTuple = type => checker.isTupleType(checker.getNonNullableType(type));
 	const external = decl => decl.getSourceFile().isDeclarationFile;
 	const collection = node => {
 		const type = checker.getNonNullableType(typeOf(node)), is = name => compiler.builtins.isType(type, name);
@@ -194,6 +196,19 @@ export function containerFlow(compiler) {
 		site.isMixed = true;
 		site.hasOthers = !isFunction;
 		return site;
+	}
+	/** Whether a literal lists the slots of a tuple one by one. */
+	const isSlots = node => isTuple(typeOf(node)) && node.elements.every(item => !ts.isSpreadElement(item) && !ts.isOmittedExpression(item));
+	const tuples = [];
+	/** One slot of a tuple. */
+	function slot(site, index) {
+		tuples.push(site);
+		return site.member(index);
+	}
+	/** The slot that an access with a constant index names. */
+	function tupleSlot(node) {
+		const key = ts.isElementAccessExpression(node) && unwrap(node.argumentExpression), type = key && ts.isNumericLiteral(key) && typeOf(node.expression);
+		return type && isTuple(type) && checker.getPropertyOfType(checker.getNonNullableType(type), key.text) ? slot(value(node.expression), key.text) : undefined;
 	}
 	function opened() {
 		const site = fresh();
@@ -309,7 +324,7 @@ export function containerFlow(compiler) {
 		if (ts.isElementAccessExpression(node)) {
 			if (arrayType(typeOf(node.expression))) return value(node.expression).element;
 			const key = unwrap(node.argumentExpression);
-			return ts.isStringLiteralLike(key) && member(node, key.text) || opened();
+			return tupleSlot(node) ?? (ts.isStringLiteralLike(key) && member(node, key.text) || opened());
 		}
 		if (ts.isObjectLiteralExpression(node)) {
 			const site = fresh();
@@ -317,11 +332,9 @@ export function containerFlow(compiler) {
 			return site;
 		}
 		if (ts.isArrayLiteralExpression(node)) {
+			if (!arrayType(typeOf(node))) return isSlots(node) ? mixed() : opened();
 			const site = fresh();
-			if (arrayType(typeOf(node))) site.add('literals', node);
-			// The slots of a tuple have no common element. A list that meets
-			// the literal must not claim a layout for them.
-			else site.setOpen();
+			site.add('literals', node);
 			return site;
 		}
 		if (ts.isArrowFunction(node) || ts.isFunctionExpression(node)) return functionSite(node);
@@ -422,8 +435,8 @@ export function containerFlow(compiler) {
 			source.element.setOpen();
 			source.setGeneral();
 		} else if (cursors.has(name)) {
-			// A cursor keeps the array itself. Its items are not followed.
-			source.element.setOpen();
+			// Other cursors keep the array itself. Their items are not followed.
+			if (!isReadAtOnce(call)) source.element.setOpen();
 			if (!plain || args.length) source.setGeneral();
 			else if (ts.isForOfStatement(call.parent) && !call.parent.awaitModifier && call.parent.expression === call)
 				source.add('cursors', call);
@@ -446,8 +459,12 @@ export function containerFlow(compiler) {
 	}
 	// Numeric elements copy into the target. Other arrays share elements.
 	function spread(site, node) {
-		const source = value(node.expression);
+		const item = items(node.expression), source = item ? undefined : value(node.expression);
 		site.add('stores', node);
+		if (item) {
+			site.setGeneral();
+			return join(site.element, item);
+		}
 		if (!source) return;
 		if (arrayType(typeOf(node.expression))) {
 			join(site.element, source.element);
@@ -481,16 +498,16 @@ export function containerFlow(compiler) {
 			if (!scalarType(typeOf(name))) join(nameSite(compiler.resolveSymbol(name)), site ?? opened());
 			return;
 		}
-		const type = typeOf(name), items = ts.isArrayBindingPattern(name) && arrayType(type);
+		const type = typeOf(name), isList = ts.isArrayBindingPattern(name), array = isList && arrayType(type), tuple = isList && isTuple(type);
 		site?.setGeneral();
-		for (const item of name.elements) {
+		for (const [index, item] of name.elements.entries()) {
 			if (ts.isOmittedExpression(item)) continue;
-			const key = item.propertyName ?? item.name, text = literalName(key);
+			const key = item.propertyName ?? item.name, text = tuple ? String(index) : literalName(key);
 			let child;
-			if (!site || item.dotDotDotToken || !items && (ts.isArrayBindingPattern(name) || arrayType(type) || text === undefined)) site?.setOpen();
-			else child = items ? site.element : site.member(text);
+			if (!site || item.dotDotDotToken || !array && !tuple && (isList || arrayType(type) || text === undefined)) site?.setOpen();
+			else child = array ? site.element : tuple ? slot(site, text) : site.member(text);
 			// A list can be too short, and a table can lack the key.
-			if (items || text === undefined || !checker.getPropertyOfType(type, text)) child?.setLate();
+			if (array || text === undefined || !checker.getPropertyOfType(type, text)) child?.setLate();
 			if (item.initializer) {
 				const initial = value(item.initializer);
 				if (initial) child ? join(child, initial) : initial.setOpen();
@@ -577,20 +594,22 @@ export function containerFlow(compiler) {
 		// A log line shows [object Object] for each object.
 		if (is('console') && (name === 'log' || name === 'error')) return 'none';
 	}
-	/** Whether `new Map` or `new Set` makes the object from nothing or from a source that visitSeed follows. */
+	/** Whether `new Map` or `new Set` makes the object from nothing or from a source that seed follows. */
 	function isCollection(node) {
 		const kind = ts.isNewExpression(node) && ts.isIdentifier(node.expression) && collection(node), [seed, ...others] = node.arguments ?? [];
 		return !!kind && compiler.builtins.isGlobal(node.expression, kind === 'map' ? 'Map' : 'Set') && !others.length &&
-			(!seed || seed.kind === K.NullKeyword || collection(seed) === kind || kind === 'set' && !ts.isSpreadElement(seed) && !!arrayType(typeOf(seed)));
+			(!seed || seed.kind === K.NullKeyword || !ts.isSpreadElement(seed) && (!!arrayType(typeOf(seed)) || !!items(seed)));
 	}
 	/** The new Map or Set holds the same values as its source. */
 	function visitSeed(node, seed) {
-		const site = value(node), source = value(seed), isCopy = !!collection(seed);
-		if (!source) return;
-		if (compiler.machine.report.conversions.get(seed)?.mode === 'copy') return source.add('copies', seed);
-		if (!isCopy) source.setGeneral();
-		join(site.collected('key'), isCopy ? source.collected('key') : source.element);
-		if (collection(node) === 'map') join(site.collected('value'), source.collected('value'));
+		const site = value(node), array = arrayType(typeOf(seed)), source = array ? value(seed) : undefined;
+		if (compiler.machine.report.conversions.get(seed)?.mode === 'copy') return source?.add('copies', seed);
+		source?.setGeneral();
+		const item = array ? source.element : items(seed);
+		if (!item) return;
+		if (collection(node) === 'set') return join(site.collected('key'), item);
+		join(site.collected('key'), slot(item, '0'));
+		join(site.collected('value'), slot(item, '1'));
 	}
 	function visitCall(node) {
 		const args = node.arguments ?? [];
@@ -653,23 +672,26 @@ export function containerFlow(compiler) {
 			if (args[1]) open(args[1]);
 		}
 	}
-	/** Bind one item of a loop over a Map, a Set or one of their cursors. */
-	function visitItems(node) {
-		const list = node.initializer, input = unwrap(node.expression), call = ts.isCallExpression(input) && unwrap(input.expression);
-		const cursor = call && ts.isPropertyAccessExpression(call) && !input.arguments.length && cursors.has(call.name.text);
-		const source = cursor ? call.expression : input, kind = collection(source);
-		if (!kind || node.awaitModifier || ts.isOptionalChain(input) || !ts.isVariableDeclarationList(list)) return false;
-		const { name } = list.declarations[0], part = cursor ? call.name.text : kind === 'map' ? 'entries' : 'values', site = value(source);
-		if (part !== 'entries') {
-			bind(name, site.collected(kind === 'map' && part === 'values' ? 'value' : 'key'));
-			return true;
-		}
-		// An entry exists only as the source of its two names.
-		if (!ts.isArrayBindingPattern(name) || name.elements.length > 2 ||
-			name.elements.some(item => !ts.isOmittedExpression(item) && (item.initializer || item.dotDotDotToken))) return false;
-		for (const [index, item] of name.elements.entries())
-			if (!ts.isOmittedExpression(item)) bind(item.name, site.collected(index && kind === 'map' ? 'value' : 'key'));
-		return true;
+	/** Whether a loop, a list or a new Map or Set reads all items of a cursor at once. */
+	function isReadAtOnce(call) {
+		const input = outermost(call), place = input.parent;
+		return ts.isForOfStatement(place) ? place.expression === input && !place.awaitModifier :
+			ts.isSpreadElement(place) ? ts.isArrayLiteralExpression(place.parent) && !!arrayType(typeOf(place.parent)) :
+			ts.isNewExpression(place) && place.expression !== input && isCollection(place);
+	}
+	/** An item of a Map, a Set or a cursor, also of a list. An entry is a tuple. */
+	function items(node) {
+		const input = unwrap(node), call = ts.isCallExpression(input) && unwrap(input.expression);
+		const isCursor = call && ts.isPropertyAccessExpression(call) && !input.arguments.length && cursors.has(call.name.text) && !ts.isOptionalChain(input);
+		const source = isCursor ? call.expression : input, kind = collection(source), isList = isCursor && !!arrayType(typeOf(source));
+		if (!kind && !isList) return;
+		const site = value(source), part = isCursor ? call.name.text : kind === 'map' ? 'entries' : 'values';
+		const key = isList ? fresh() : site.collected('key'), item = isList ? site.element : kind === 'map' ? site.collected('value') : key;
+		if (part !== 'entries') return part === 'keys' ? key : item;
+		const entry = mixed();
+		join(slot(entry, '0'), key);
+		join(slot(entry, '1'), item);
+		return entry;
 	}
 	function visitAccess(node) {
 		if (moduleName(node.expression)) return;
@@ -678,10 +700,9 @@ export function containerFlow(compiler) {
 		const target = outermost(node), parent = target.parent, chain = ts.isOptionalChain(node);
 		if (ts.isDeleteExpression(parent)) return receiver.setOpen();
 		if (collection(node.expression) && ts.isPropertyAccessExpression(node)) {
-			const loop = ts.isCallExpression(parent) && outermost(parent).parent;
 			if (node.name.text === 'size' && !ts.isAssignmentTarget(target) || ts.isCallExpression(parent) &&
 				unwrap(parent.expression) === node && (collectionMethod(parent) ||
-					loop && ts.isForOfStatement(loop) && unwrap(loop.expression) === parent && cursors.has(node.name.text))) return;
+					!chain && !parent.arguments.length && cursors.has(node.name.text) && isReadAtOnce(parent))) return;
 			return receiver.setOpen();
 		}
 		if (arrayType(typeOf(node.expression))) {
@@ -697,6 +718,7 @@ export function containerFlow(compiler) {
 			receiver.add('reads', node);
 			return;
 		}
+		if (tupleSlot(node)) return;
 		const key = ts.isPropertyAccessExpression(node) ? node.name.text :
 			ts.isStringLiteralLike(unwrap(node.argumentExpression)) ? unwrap(node.argumentExpression).text : undefined;
 		if (key === undefined || !member(node, key)) return receiver.setOpen();
@@ -736,9 +758,8 @@ export function containerFlow(compiler) {
 		else if (to || from) (to ?? from).setGeneral();
 	}
 	function visitLoop(node) {
-		if (ts.isForOfStatement(node) && visitItems(node)) return;
-		const source = value(node.expression), array = arrayType(typeOf(node.expression));
-		let item;
+		let item = ts.isForOfStatement(node) && !node.awaitModifier ? items(node.expression) : undefined;
+		const source = item ? undefined : value(node.expression), array = arrayType(typeOf(node.expression));
 		if (ts.isForInStatement(node)) source?.setVisible();
 		else if (array && !node.awaitModifier) {
 			item = source.element;
@@ -787,9 +808,13 @@ export function containerFlow(compiler) {
 			}
 		} else if (ts.isArrayLiteralExpression(node)) {
 			const site = value(node), array = arrayType(typeOf(node));
-			for (const item of node.elements) {
+			for (const [index, item] of node.elements.entries()) {
 				if (ts.isOmittedExpression(item)) site.setGeneral();
-				else if (!array) open(ts.isSpreadElement(item) ? item.expression : item);
+				else if (!array && !isSlots(node)) open(ts.isSpreadElement(item) ? item.expression : item);
+				else if (!array) {
+					const input = value(item);
+					if (input) join(slot(site, String(index)), input);
+				}
 				else if (ts.isSpreadElement(item)) spread(site, item);
 				else store(site, item);
 			}
@@ -820,6 +845,11 @@ export function containerFlow(compiler) {
 	// A function that a tuple or a Promise hands on can run on the record of each unknown call.
 	for (let isDone = false; !isDone;) {
 		isDone = true;
+		// The slots of a tuple have no common element. A list that meets one can store into each of them.
+		for (const site of tuples) {
+			const { open, literals, results, typed, children } = site.find();
+			if (!open && (literals || results || typed || children?.has('[]'))) site.setOpen(), isDone = false;
+		}
 		const isLost = [...functions.values()].some(site => site.find().open && site.find().children?.has('(this'));
 		for (const [target, node] of calls) {
 			const receiver = target.find().children?.get('(this');
