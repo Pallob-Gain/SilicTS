@@ -2,6 +2,7 @@
 import ts from 'typescript';
 import { fitsRecordBody, machineReadKind } from './records.mjs';
 import { constructorFieldKey, privateDataField } from './private-slots.mjs';
+import { runsConstructor } from './crowded-records.mjs';
 
 const K = ts.SyntaxKind;
 const has = (node, kind) => node.modifiers?.some(modifier => modifier.kind === kind);
@@ -407,6 +408,10 @@ export function constructorPlans(compiler, classes, classUses, kindOf, scalar, v
 	return (node, projection = false, allowMissing = false, compute = false) => {
 		const args = node.arguments ?? [];
 		if (args.length > 31 || args.some(ts.isSpreadElement)) return;
+		if (!projection && ts.isIdentifier(node.expression)) {
+			const declaration = compiler.resolveSymbol(node.expression)?.valueDeclaration;
+			if (declaration && runsConstructor(compiler, declaration)) return;
+		}
 		const plan = describe(node.expression);
 		if (!plan && compute) return computed(node, args);
 		if (!plan || plan.params.length < args.length || plan.required > args.length ||

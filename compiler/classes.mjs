@@ -12,7 +12,7 @@ import { emitReceiver } from './scalar-dispatch.mjs';
 import { selectorArms } from './field-dispatch.mjs';
 import { machineRecordSites } from './typed-heap.mjs';
 import { machineFieldKind, reserveLayout } from './records.mjs';
-import { refusedRecord } from './crowded-records.mjs';
+import { noteLayout, refusedRecord } from './crowded-records.mjs';
 import { helperKey } from './module-owners.mjs';
 import { CALL_SLOTS, fitCaptures, isSingle } from './direct-calls.mjs';
 import { classCalls } from './class-calls.mjs';
@@ -1188,8 +1188,9 @@ export class ClassLanguage {
 			if (closed) {
 				const sealed = proven.sealed.has(node);
 				const prototype = fn.loadConstant(sealed ? undefined : null, node);
-				const inputs = proven.inputs.get(node) ?? node.arguments;
-				return this.lib.struct(fn, node, closed, prototype, inputValues(fn, inputs, arg => fn.expression(arg)));
+				const values = inputValues(fn, proven.inputs.get(node) ?? node.arguments, arg => fn.expression(arg));
+				noteLayout(this.compiler, node, closed);
+				return this.lib.struct(fn, node, closed, prototype, values);
 			}
 			// Operation 27 accepts only a class, whose own prototype property is a
 			// non-configurable, non-writable data property (operation 26), so it is
@@ -1211,8 +1212,9 @@ export class ClassLanguage {
 				// The body only copies the arguments in source order.
 				const prototype = this.windowOp(fn, VALUE.GET, [constructor, { constant: 'prototype' }], node);
 				const inputs = defaults?.inputs ?? heap.inputs.get(node);
-				return this.lib.struct(fn, node, layout, prototype, inputValues(fn, inputs, arg =>
-					arg === undefined ? this.undef(fn, node) : fn.expression(arg)));
+				const values = inputValues(fn, inputs, arg => arg === undefined ? this.undef(fn, node) : fn.expression(arg));
+				noteLayout(this.compiler, node, layout);
+				return this.lib.struct(fn, node, layout, prototype, values);
 			}
 			const copies = record?.inlineCopies;
 			const inline = copies && node.arguments?.length === copies.length && !node.arguments.some(ts.isSpreadElement);

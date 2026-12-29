@@ -1594,8 +1594,16 @@ operations, if no code can tell the difference.
   calls. The method of the base class then seemed unused, and the program stopped with
   "typed violation".
 
+- A class with direct fields needs one register for each field at its construction, and
+  each class has a type of its own. A function near the limit of 256 registers now
+  shares slots between records of different layouts. If that is not enough, the
+  classes with the most fields run their constructors again, and their fields are
+  ordinary properties. This also helps classes with public names, which were refused.
+
 105 random programs with up to three related classes and all kinds of private members
-print the same as Node in the interpreter. 30 of them also ran as native code.
+print the same as Node in the interpreter. 30 of them also ran as native code. Of 80
+random programs with up to 45 classes near the register limit, all 65 that compiled
+before still compile and print the same as Node.
 
 **Limits.** An object that `Promise.all`, `Promise.resolve`, `.then` or a generator
 hands on keeps its brands, because the container flow does not follow it there. So
