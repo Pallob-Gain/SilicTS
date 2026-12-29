@@ -2024,6 +2024,20 @@ means of the times, new to old:
 - The four workloads use the same memory: at most 72 bytes less free internal RAM and 112
   bytes more of the main stack. Their application code grows by 1.6 to 3.6 KB (0.2 to 0.6 %).
 
+**A build error found by the full run.** The new release in front of a loop
+(`runtime/src/typed/replaced.rs`) asked for the writes of an error edge that does not exist.
+A loop that replaces an object of numbers in a variable or field and calls a function without
+a handler stopped the native compiler and the simulator while they read the package. No
+program ran with it, and the fault was never pushed. The new test is in
+`tests/reused-records-aot.test.mjs`. The IR of the measured suites did not change.
+
+**Checks of this version.** The full run of 2026-12-29 at `645b3e5be` passed 580 of 590 parts
+at first. Seven failed on the loaded PC (`clang` without memory, time limits, a 1 ms timer)
+and passed alone. Two named instruction counts that are lower now, because the compiler no
+longer loads the same text twice: `main` needs 98,503 instead of 98,593 instructions.
+`numeric-editor` passes in the main checkout. All tests of
+`cargo test --workspace --release` passed.
+
 **Ownership audit.** `node tools/check-ownership-asan.mjs` stopped, because the compiler now
 removes the copies that D7 lends. The compiler option `keepCopies` keeps them for this tool
 only. With it the tool passes again, and normal packages do not change.

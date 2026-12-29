@@ -166,3 +166,20 @@ fill(900);
 fill(2000);
 `, [...lines, `${last} ${last + 1}`], ir => assert.ok(places(ir).length > 0), 'ordinary object/array/collection/iterator limit exceeded (1024)');
 });
+
+test('a call without a handler in the loop needs no error edge', { timeout: 300000 }, t => compareTyped(t, POINT + `
+const steps: ((n: i32) => i32)[] = [n => n + 1, n => n * 2];
+function walk(): i32 {
+	for (const step of steps) last = { x: step(last.x), y: last.y + 0.5 };
+	return last.x;
+}
+class Ball {
+	at: Point = point(0);
+	walk(): i32 {
+		for (const step of steps) { const old = this.at; this.at = { x: step(old.x), y: old.y }; }
+		return this.at.x;
+	}
+}
+const ball = new Ball();
+console.log(walk(), walk(), last.y, ball.walk(), ball.walk());
+`, ['2 6 2 2 6'], ir => assert.ok(variables(ir) > 0)));
