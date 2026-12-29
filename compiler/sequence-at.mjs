@@ -5,6 +5,11 @@ import { OP } from './bytecode.mjs';
 import { REP } from './types.mjs';
 import { optionalIndex } from './optional-chains.mjs';
 import { optionalRead } from './optional-types.mjs';
+import { isLengthKey, keyTypes, readsLength } from './length-keys.mjs';
+
+// A key that names one element: a number or a text such as '0'.
+const isIndex = (library, type) => numericRepresentation(type).like || library.compiler.primitiveLanguage.typeKind(type) ||
+	type.isStringLiteral() && /^(0|[1-9][0-9]*)$/.test(type.value);
 
 const sequences = (library, type) => {
 	const owner = library.compiler.checker.getNonNullableType(type);
@@ -18,7 +23,9 @@ export function sequenceReference(library, fn, node, type) {
 	const argument = ts.isElementAccessExpression(node) ? node.argumentExpression : undefined;
 	const key = argument && compiler.checker.getTypeAtLocation(argument);
 	const optional = optionalRead(node);
-	const length = key ? key.isStringLiteral() && key.value === 'length'
+	if (key && compiler.machine && readsLength(compiler.checker, type, key)) return mixedReference(library, fn, node, type, optional);
+	const keys = key && keyTypes(compiler.checker, key);
+	const length = keys ? keys.every(isLengthKey)
 		: ts.isPropertyAccessExpression(node) && node.name.text === 'length';
 	// T extends i32[] has the length operation of its constraint.
 	if (length) type = compiler.checker.getBaseConstraintOfType(type) ?? type;
@@ -27,10 +34,7 @@ export function sequenceReference(library, fn, node, type) {
 	if (!length) {
 		// Array elements can be absent inside the length as well.
 		if (!key || optional && !(string && compiler.machine?.integerIndex(argument))) return;
-		const numeric = (key.isUnion() ? key.types : [key]).every(item =>
-			numericRepresentation(item).like || compiler.primitiveLanguage.typeKind(item) ||
-			(item.isStringLiteral() && /^(0|[1-9][0-9]*)$/.test(item.value)));
-		if (!numeric) return;
+		if (!keys.every(item => isIndex(library, item))) return;
 	}
 	library.use(fn, node, !string);
 	// Capture the receiver and index only once, before a right-hand side
@@ -70,6 +74,57 @@ export function sequenceReference(library, fn, node, type) {
 			if (string) fn.fail(node, 'Strings are read-only');
 			if (length) fn.emit(OP.SEQ_OP, fn.register(node), object, value + 1);
 			else fn.emit(OP.SEQ_SET, object, index, value);
+		},
+	};
+}
+
+// Run one of two parts, depending on whether the key is 'length'.
+function chooseLength(fn, key, node, atLength, atIndex) {
+	const named = fn.register(node);
+	fn.emit(OP.EQ, named, key, fn.loadConstant('length', node), node);
+	const other = fn.emit(OP.JUMP_FALSE, named);
+	atLength();
+	const done = fn.emit(OP.JUMP);
+	fn.patch(other);
+	atIndex();
+	fn.patch(done);
+}
+
+/**
+ * Read list[key] with a key of a type such as 0 | 'length'. The element and
+ * the length can have two number types. The read gives both the type that the
+ * numeric rules found for it. `node` is the access or the slot of a pattern.
+ */
+export function mixedRead(library, fn, node, object, key, element) {
+	const { machine } = fn.compiler, kind = machine.report.lengthReads.get(node), result = fn.register(node);
+	chooseLength(fn, key, node, () => {
+		const count = fn.register(node);
+		fn.emit(OP.SEQ_OP, count, object, 0);
+		fn.emit(OP.MOVE, result, count);
+	}, () => fn.emit(OP.MOVE, result, element()));
+	return kind ? machine.accept(fn, node, result, kind) : result;
+}
+
+// An ordinary property store would add holes in front of a far index, or grow
+// the list to any length.
+function mixedReference(library, fn, node, type, optional) {
+	const { checker } = fn.compiler, argument = node.argumentExpression;
+	library.use(fn, node, !library.string(type));
+	const object = fn.expression(node.expression), key = fn.expression(argument);
+	const isElement = keyTypes(checker, checker.getTypeAtLocation(argument)).every(item => isLengthKey(item) || isIndex(library, item));
+	return {
+		object, key,
+		get: () => mixedRead(library, fn, node, object, key, () => {
+			if (optional || !isElement) return library.readMember(fn, node, type, object, key);
+			const value = fn.register(node);
+			fn.emit(OP.SEQ_GET, value, object, key);
+			return value;
+		}),
+		set(value) {
+			chooseLength(fn, key, argument, () => fn.emit(OP.SEQ_OP, fn.register(node), object, value + 1), () => {
+				if (isElement) fn.emit(OP.SEQ_SET, object, key, value);
+				else library.set(fn, object, key, value, node);
+			});
 		},
 	};
 }

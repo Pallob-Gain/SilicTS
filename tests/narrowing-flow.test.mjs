@@ -367,6 +367,8 @@ const accepted = {
 			['w: i32 = 0;', 'this.w = 4; console.log(JSON.stringify({ x: 1, y: this.w }));']]
 			.map(([field, action]) => run(START + action + ' return this.v + 1;', { members: `v: i32 | undefined = 1; ${field}` })),
 	],
+	'a record of a class or a number': [`class Row { n: i32 = 4; } const rows: (Row | i32 | null)[] = [new Row(), 5, null];
+		function show(i: i32): i32 { const v = rows[i]; if (v === null) return -1; return typeof v === 'number' ? v + 1 : v.n; }\nconsole.log(show(0), show(1), show(2));`],
 	'a member of the base class': [`class Base { run(): i32 { return 1; } } class Menu extends Base { override run(): i32 { return 2; } } class Game extends Base { override run(): i32 { return 3; } }
 		const stack: Base[] = [new Menu()]; if (stack[0] instanceof Menu) { stack.pop(); stack.push(new Game()); console.log(stack[0].run()); }`],
 };

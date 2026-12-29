@@ -12,6 +12,7 @@ import { checkNumericBindings } from './numeric-inference.mjs';
 import { fixedMember, mayWriteMethod } from './sound-methods.mjs';
 import { NarrowingCheck, declaredRead } from './narrowing.mjs';
 import { isProjectedCatchBinding } from './exception-types.mjs';
+import { isList, keyTypes, readsLength } from './length-keys.mjs';
 import { presentType } from './optional-types.mjs';
 import { isCreatedField } from './script-numbers.mjs';
 import { ConstructorOverrides } from './constructor-overrides.mjs';
@@ -31,9 +32,14 @@ const isFunction = node => ts.isFunctionLike(node) && !ts.isCallSignatureDeclara
 const OUTDATED = 'This narrowing is invalid after a call, await, yield or store; bind it to a const first';
 const ZERO = 'This value can also be the number on the left of &&, which is 0 or NaN; test the number first, or use a type that includes it';
 const functionOwner = node => { for (let parent = node.parent; parent; parent = parent.parent) if (isFunction(parent)) return parent; };
+// The 2 of list.length - 2.
+const isCount = node => { node = ts.skipOuterExpressions(node); return ts.isNumericLiteral(node) && Number.isInteger(Number(node.text)); };
 const nameOf = node => node && (ts.isIdentifier(node) || ts.isStringLiteral(node) || ts.isNumericLiteral(node) || ts.isPrivateIdentifier(node)) ? node.text : undefined;
 const literalKey = type => type.flags & (ts.TypeFlags.StringLiteral | ts.TypeFlags.NumberLiteral) ? String(type.value) :
 	type.flags & ts.TypeFlags.UniqueESSymbol ? type.escapedName : undefined;
+// The v of { n: v }.
+const fieldValue = (node, name) => node && ts.isObjectLiteralExpression(node) && node.properties.every(field => ts.isPropertyAssignment(field) && !ts.isComputedPropertyName(field.name)) ?
+	node.properties.findLast(field => nameOf(field.name) === name)?.initializer : undefined;
 const walk = (node, callback) => { callback(node); ts.forEachChild(node, child => walk(child, callback)); };
 
 /**
@@ -442,8 +448,10 @@ class SoundValidator {
 			this.checkIterationTarget(node);
 		}
 		if (ts.isForInStatement(node) && !ts.isVariableDeclarationList(node.initializer)) this.checkWriteTarget(node.initializer, { kind: 'string' }, 'For-in assignment');
-		if ((ts.isPrefixUnaryExpression(node) || ts.isPostfixUnaryExpression(node)) && [ts.SyntaxKind.PlusPlusToken, ts.SyntaxKind.MinusMinusToken].includes(node.operator))
+		if ((ts.isPrefixUnaryExpression(node) || ts.isPostfixUnaryExpression(node)) && [ts.SyntaxKind.PlusPlusToken, ts.SyntaxKind.MinusMinusToken].includes(node.operator)) {
 			this.checkUnionStore(node.operand, { kind: this.typeAt(node.operand).kind === 'bigint' ? 'bigint' : 'number' });
+			this.checkLengthStore(node.operand, () => node.operator === ts.SyntaxKind.MinusMinusToken ? 'less' : undefined);
+		}
 		if(ts.isSpreadElement(node) && !(ts.isArrayLiteralExpression(node.parent)&&isWrite(node.parent.parent)&&node.parent.parent.left===node.parent))this.checkIteration(node.expression,false);
 		if(ts.isVariableDeclaration(node)&&ts.isArrayBindingPattern(node.name)&&node.initializer)this.checkIteration(node.initializer,false);
 		if(ts.isYieldExpression(node)&&node.asteriskToken&&node.expression)this.checkIteration(node.expression,hasModifier(functionOwner(node),ts.SyntaxKind.AsyncKeyword),node);
@@ -623,9 +631,11 @@ class SoundValidator {
 		const issue = this.types.assignable(value, this.types.type(this.checker.getTypeFromTypeNode(declaration.type)));
 		if (issue) this.error(declaration, SOUND_CODES.assignment, 'For-of declaration: ' + issue);
 	}
-	checkWriteTarget(target, source, context, fallback, given) {
+	// written is the expression of the value, if the source shows one.
+	checkWriteTarget(target, source, context, fallback, given, written = given) {
 		target = unparen(target);
 		given &&= unparen(given);
+		written &&= unparen(written);
 		if (ts.isBinaryExpression(target) && target.operatorToken.kind === ts.SyntaxKind.EqualsToken) {
 			fallback = target.right;
 			target = unparen(target.left);
@@ -651,6 +661,10 @@ class SoundValidator {
 			const isHidden = issue && given && this.options.machineReport?.shares && !this.types.assignable(this.types.expression(given), place);
 			if (issue && !isHidden) this.error(target, SOUND_CODES.assignment, context + ': ' + issue);
 			else this.checkUnionStore(target, source);
+			this.checkLengthStore(target, () => {
+				const changes = (fallback ? [written, fallback] : [written]).map(value => this.lengthChange(target, value));
+				return changes.every(Boolean) ? changes.find(change => change === 'less') ?? 'clear' : undefined;
+			});
 			return;
 		}
 		// [[key]] = map throws if the map is empty, before it writes key.
@@ -672,8 +686,51 @@ class SoundValidator {
 			}
 			const value = array ? this.types.element(source, index) : this.types.property(source, key, element)?.value;
 			const own = array && given && ts.isArrayLiteralExpression(given) && !given.elements.some(ts.isSpreadElement) ? given.elements[index] : undefined;
-			if (value) this.checkWriteTarget(child, value, context, element.objectAssignmentInitializer, own);
+			const part = array ? written && ts.isArrayLiteralExpression(written) && !written.elements.some(ts.isSpreadElement) ? written.elements[index] : undefined : fieldValue(written, key);
+			if (value) this.checkWriteTarget(child, value, context, element.objectAssignmentInitializer, own, part ?? null);
 		}
+	}
+	/** The arrays that a value can be, also as a member of a union or as the constraint of a T. The result of a match is one too. */
+	arraysOf(node) {
+		const arms = item => item.kind === 'union' ? item.items.flatMap(arms) : item.kind === 'parameter' ? item.constraint ? arms(item.constraint) : [] : [item];
+		return arms(this.types.expression(node)).filter(item => ['array', 'tuple'].includes(item.kind) || item.type && isList(this.checker, item.type));
+	}
+	// The names that a.b, a['b'] and a[key] can reach.
+	keysOf(access) {
+		if (ts.isPropertyAccessExpression(access)) return [access.name.text];
+		return [...new Set(keyTypes(this.checker, this.checker.getTypeAtLocation(access.argumentExpression)).map(literalKey))];
+	}
+	// What list.length = value does if value cannot be larger than the length: 'clear' for 0, 'less' for list.length - 2.
+	lengthChange(target, value, owner = ts.skipOuterExpressions(target).expression) {
+		const slot = access => {
+			access = ts.skipOuterExpressions(access);
+			if (!ts.isPropertyAccessExpression(access) && !ts.isElementAccessExpression(access)) return;
+			const keys = this.keysOf(access);
+			return access.expression.getText() + (keys.length === 1 && keys[0] ? '.' + keys[0] : '[' + access.argumentExpression.getText());
+		};
+		value &&= ts.skipOuterExpressions(value);
+		if (!value || !owner) return;
+		if (ts.isNumericLiteral(value)) return Number(value.text) === 0 ? 'clear' : undefined;
+		const own = target ? slot(target) : owner.getText() + '.length', isOwn = node => slot(node) === own;
+		return isOwn(value) || ts.isBinaryExpression(value) && value.operatorToken.kind === ts.SyntaxKind.MinusToken && isOwn(value.left) && isCount(value.right) ? 'less' : undefined;
+	}
+	// A longer array would have holes. This holds for every store that can reach its length: list.length,
+	// list['length'], and list[key] with a key of the type 0 | 'length'.
+	checkLengthStore(target, change) {
+		target = ts.skipOuterExpressions(target);
+		if (!ts.isPropertyAccessExpression(target) && !ts.isElementAccessExpression(target)) return;
+		const keys = this.keysOf(target), lists = keys.includes('length') ? this.arraysOf(target.expression) : [];
+		if (!lists.length) return;
+		change = change();
+		if (keys.length === 1) {
+			if (!change) this.error(target, SOUND_CODES.holes, 'Array length may only shrink; use push, splice or append at array.length');
+			return;
+		}
+		// The elements and the length share one expression, and 300 does not fit a u8.
+		const parts = lists.flatMap(list => { const element = this.types.element(list); return element?.kind === 'union' ? element.items : [element]; });
+		const narrow = change !== 'clear' && parts.find(part => part?.kind === 'native' && ['i8', 'u8', 'i16', 'u16'].includes(part.name));
+		const issue = !change ? 'an array length may only shrink' : narrow ? 'the length of an array does not fit ' + narrow.name : undefined;
+		if (issue) this.error(target, SOUND_CODES.holes, "This key can be 'length', and " + issue + ". Test the key first, for example with key !== 'length'");
 	}
 	// TypeScript shows i32 | string for the v of an x: { v: i32 } | { v: string } and accepts x.v = 'q'.
 	// Another name can know this record as a { v: i32 }, so the value has to fit each record that x can be.
@@ -799,8 +856,16 @@ class SoundValidator {
 		for (const { node, parameter, items } of uses) if (this.delivered.has(parameter) && items.some(item => this.types.isPromise(item)))
 			this.error(node, SOUND_CODES.assignment, `${parameter.symbol.name} is a Promise here, but the called code awaits a Promise<${parameter.symbol.name}>, and no Promise delivers another Promise. Await the value first`);
 	}
+	// A store through 0 | 'length' takes the type of the elements. TypeScript shows only the i32 of the length for an f64[].
+	mixedElement(node) {
+		node = unparen(node);
+		const type = item => this.checker.getTypeAtLocation(item);
+		return ts.isElementAccessExpression(node) && readsLength(this.checker, type(node.expression), type(node.argumentExpression)) ? this.types.element(this.types.expression(node.expression)) : undefined;
+	}
 	writableType(node) {
 		node=unparen(node);
+		const element = this.mixedElement(node);
+		if (element) return element;
 		node=this.assertedWrites.get(node) ?? node;
 		if(ts.isIdentifier(node)){const symbol=this.types.symbol(node),declaration=symbol?.valueDeclaration;if(declaration){if(declaration.type)return this.types.type(this.checker.getTypeFromTypeNode(declaration.type));const value=this.types.expression(node);if(this.types.containsNative(value))return value;return this.types.type(this.checker.getTypeOfSymbolAtLocation(symbol,declaration));}}
 		if(ts.isPropertyAccessExpression(node)||ts.isElementAccessExpression(node)){const symbol=this.memberSymbol(node),name=symbol?.name;const field=name && this.types.property(this.types.expression(node.expression),name,node);if(field)return field.write ?? field.value;}
@@ -857,7 +922,7 @@ class SoundValidator {
 				this.checkWriteTarget(node.left, this.types.expression(node.right), 'Destructuring assignment', undefined, node.right);
 			} else if (!target) {
 				const effective = this.types.expression(node.left);
-				this.compare(node.right, this.types.containsNative(effective) ? effective : this.typeAt(node.left), node, 'Assignment');
+				this.compare(node.right, this.mixedElement(node.left) ?? (this.types.containsNative(effective) ? effective : this.typeAt(node.left)), node, 'Assignment');
 			}
 		} else {
 			const left = this.types.expression(node.left), right = this.types.expression(node.right);
@@ -869,15 +934,8 @@ class SoundValidator {
 			if (!concat && !this.options.machineReport?.operations?.has(node) && !this.options.machineReport?.scriptUpdates.has(node) && (left.kind === 'native' || right.kind === 'native') && (left.kind !== right.kind || left.name !== right.name) && !(left.kind === 'native' && this.types.nativeLiteral(node.right, left.name)))
 				this.error(node, SOUND_CODES.assignment, 'Compound arithmetic requires the same native numeric kind; convert explicitly');
 		}
-		if (ts.isPropertyAccessExpression(node.left) && node.left.name.text === 'length' && this.isArray(node.left.expression)) {
-			const right = unparen(node.right), owner = node.left.expression.getText();
-			const same = ts.isPropertyAccessExpression(right) && right.name.text === 'length' && right.expression.getText() === owner;
-			const shrink = ts.isBinaryExpression(right) && right.operatorToken.kind === ts.SyntaxKind.MinusToken &&
-				ts.isPropertyAccessExpression(right.left) && right.left.name.text === 'length' && right.left.expression.getText() === owner &&
-				ts.isNumericLiteral(right.right) && Number(right.right.text) >= 0;
-			if (node.operatorToken.kind !== ts.SyntaxKind.EqualsToken || !(ts.isNumericLiteral(right) && Number(right.text) === 0 || same || shrink))
-				this.error(node, SOUND_CODES.holes, 'Array length may only shrink; use push, splice or append at array.length');
-		}
+		if (!ts.isObjectLiteralExpression(node.left) && !ts.isArrayLiteralExpression(node.left)) this.checkLengthStore(node.left, () =>
+			op === ts.SyntaxKind.EqualsToken ? this.lengthChange(node.left, node.right) : op === ts.SyntaxKind.MinusEqualsToken && isCount(node.right) ? 'less' : undefined);
 		if (ts.isElementAccessExpression(node.left) && this.isArray(node.left.expression) && ts.isNumericLiteral(node.left.argumentExpression)) {
 			const declaration = this.types.symbol(node.left.expression)?.valueDeclaration, initializer = declaration?.initializer;
 			if (initializer && ts.isArrayLiteralExpression(initializer) && Number(node.left.argumentExpression.text) > initializer.elements.length)
@@ -997,13 +1055,16 @@ class SoundValidator {
 		const signature = this.checker.getSignatureFromDeclaration(owner);
 		if (!signature) return;
 		let type = this.checker.getReturnTypeOfSignature(signature);
-		// TypeScript shows only number for the 5 of const f: () => i32 | null = () => 5.
+		// TypeScript shows only number for the 5 of const f: () => i32 | null = () => 5,
+		// and the result of v => v for a (v: string | i32) => string | f64 converts to f64.
 		const place = !owner.type && !owner.asteriskToken && (ts.isArrowFunction(owner) || ts.isFunctionExpression(owner)) && !ts.isInJSFile(owner) && this.checker.getContextualType(owner);
-		const calls = place ? this.checker.getNonNullableType(place).getCallSignatures() : [];
-		const holdsNumbers = (type, depth = 0) => depth < 4 && this.types.parts(type).some(part => this.types.nativeKind(part) || this.checker.isArrayType(part) && holdsNumbers(this.checker.getTypeArguments(part)[0], depth + 1) ||
+		const calls = place ? this.types.parts(place).flatMap(part => part.getCallSignatures()) : [];
+		const delivered = type => hasModifier(owner, ts.SyntaxKind.AsyncKeyword) ? this.checker.getPromisedTypeOfPromise(type) ?? type : type;
+		const holdsNumbers = (type, depth = 0) => depth < 4 && this.types.parts(type).some(part => this.types.nativeKind(part) || part.flags & ts.TypeFlags.Number || this.checker.isArrayType(part) && holdsNumbers(this.checker.getTypeArguments(part)[0], depth + 1) ||
+			part.getCallSignatures().some(call => holdsNumbers(this.checker.getReturnTypeOfSignature(call), depth + 1)) ||
 			!part.isClassOrInterface() && !!(part.objectFlags & ts.ObjectFlags.Anonymous) && part.getProperties().some(field => holdsNumbers(this.checker.getTypeOfSymbol(field), depth + 1)));
-		if (calls.length === 1 && !calls[0].typeParameters && holdsNumbers(this.checker.getReturnTypeOfSignature(calls[0]))) type = this.checker.getReturnTypeOfSignature(calls[0]);
-		if (hasModifier(owner, ts.SyntaxKind.AsyncKeyword)) type = this.checker.getPromisedTypeOfPromise(type) ?? type;
+		if (calls.length === 1 && !calls[0].typeParameters && holdsNumbers(delivered(this.checker.getReturnTypeOfSignature(calls[0])))) type = this.checker.getReturnTypeOfSignature(calls[0]);
+		type = delivered(type);
 		if (owner.asteriskToken && type.objectFlags & ts.ObjectFlags.Reference) type = this.checker.getTypeArguments(type)[1] ?? type;
 		return this.types.type(type);
 	}
@@ -1156,7 +1217,9 @@ class SoundValidator {
 				if (source.type && this.checker.getIndexInfosOfType(source.type).length && !target.fresh) this.error(argument, SOUND_CODES.assignment, 'Object.assign cannot prove indexed source keys safe for an aliased target');
 				for (const property of source.type?.getProperties() ?? []) {
 					const destination = this.types.property(target, property.name, argument), value = this.types.property(source, property.name, argument);
-					if (!destination && !target.fresh) this.error(argument, SOUND_CODES.assignment, 'Object.assign may not change an aliased object shape; construct a fresh object');
+					if (property.name === 'length' && this.arraysOf(copies[0]).length && !this.lengthChange(undefined, fieldValue(unparen(argument), 'length'), copies[0]))
+						this.error(argument, SOUND_CODES.holes, 'Array length may only shrink; use push, splice or append at array.length');
+					else if (!destination && !target.fresh) this.error(argument, SOUND_CODES.assignment, 'Object.assign may not change an aliased object shape; construct a fresh object');
 					else if (destination?.readonly) this.error(argument, SOUND_CODES.assignment, 'Object.assign cannot write readonly field ' + property.name);
 					else if (destination && value) { const issue = this.types.assignable(value.value, destination.value) ?? this.unionStoreIssue(target, property.name, value.value, argument, copies[0]); if (issue) this.error(argument, SOUND_CODES.assignment, 'Object.assign ' + property.name + ': ' + issue); }
 				}
