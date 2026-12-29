@@ -883,3 +883,80 @@ test('an enum in a record of a script comment keeps its type', t => compareAll(t
 		export const load = () => ({ mode: Mode.Fast });
 	` }, 's'],
 ]));
+
+// A script stores the 5 of Mode.Fast as an f64. The typed module reads it as the i32 of its enum.
+test('a typed module calculates with the enum that a script has stored', t => compareAll(t, [
+	['a choice of members', { main: `
+		import { make } from './lib.js';
+		import { Mode, show, type Row } from './dev.js';
+		const row: Row = make(true); console.log(row.mode + 1, show(row.mode), Mode[make(false).mode]);
+		row.mode = Mode.Slow; console.log(row.mode + 1);
+	`, dev: `
+		export enum Mode { Slow = 1, Fast = 5 }
+		export interface Row { mode: Mode }
+		export const show = (m: Mode): string => Mode[m] + (m + 1);
+	`, lib: `
+		import { Mode } from './dev.js';
+		/** @param {boolean} on */
+		export const make = on => ({ mode: on ? Mode.Fast : Mode.Slow });
+	` }, '6 Fast6 Slow', '2'],
+	['one member', { main: `
+		import { slow } from './lib.js';
+		import { show, type Row } from './dev.js';
+		const row: Row = slow; console.log(row.mode + 1, show(row.mode));
+	`, dev: `
+		export enum Mode { Slow = 1, Fast = 5 }
+		export interface Row { mode: Mode }
+		export const show = (m: Mode): string => Mode[m] + (m + 1);
+	`, lib: `
+		import { Mode } from './dev.js';
+		export const slow = { mode: Mode.Slow, id: 3 };
+		slow.mode = 5;
+	` }, '6 Fast6'],
+	['a member or null', { main: `
+		import { find } from './lib.js';
+		import type { Mode } from './dev.js';
+		const row: { mode: Mode | null } = find(3); console.log(row.mode === null ? 0 : row.mode + 1, find(1).mode === null);
+	`, dev: `
+		export enum Mode { Slow = 1, Fast = 5 }
+		export interface Row { mode: Mode }
+		export const show = (m: Mode): string => Mode[m] + (m + 1);
+	`, lib: `
+		import { Mode } from './dev.js';
+		/** @param {number} n */
+		export const find = n => { const mode = n > 2 ? Mode.Fast : null; return { mode }; };
+	` }, '6 true'],
+	['a class', { main: `
+		import { Motor } from './lib.js';
+		import { show, type Row } from './dev.js';
+		const motor = new Motor(), row: Row = motor; motor.go(); console.log(show(row.mode), row.mode + 1, motor.level());
+	`, dev: `
+		export enum Mode { Slow = 1, Fast = 5 }
+		export interface Row { mode: Mode }
+		export const show = (m: Mode): string => Mode[m] + (m + 1);
+	`, lib: `
+		import { Mode } from './dev.js';
+		export class Motor { mode = Mode.Slow; go() { this.mode = Mode.Fast; } level() { return this.mode * 0.5; } }
+	` }, 'Fast6 6 2.5'],
+	['a callback', { main: `
+		import { each } from './lib.js';
+		each(row => { console.log(row.mode + 1); });
+	`, dev: `
+		export enum Mode { Slow = 1, Fast = 5 }
+		export interface Row { mode: Mode }
+		export const show = (m: Mode): string => Mode[m] + (m + 1);
+	`, lib: `
+		import { Mode } from './dev.js';
+		/** @param {(row: { mode: Mode }) => void} run */
+		export const each = run => { const row = { mode: Mode.Slow }; run(row); run({ mode: Mode.Fast }); };
+	` }, '2', '6'],
+	['an enum with fractions', { main: `
+		import { set } from './lib.js';
+		import { Rate } from './dev.js';
+		const own: { rate: Rate } = set; console.log(own.rate + 1, Rate[own.rate], own.rate === Rate.High);
+	`, dev: `export enum Rate { Low = 0.25, High = 0.75 }`, lib: `
+		import { Rate } from './dev.js';
+		export const set = { rate: Rate.Low };
+		set.rate = Rate.High;
+	` }, '1.75 High true'],
+]));

@@ -4,7 +4,7 @@ import { catchable } from './operands.mjs';
 import { removeCopies } from './scalar-copies.mjs';
 
 /** The innermost handler around an instruction. */
-const around = (handlers, pc) => handlers.reduce((best, handler) => pc >= handler.start && pc < handler.end &&
+export const around = (handlers, pc) => handlers.reduce((best, handler) => pc >= handler.start && pc < handler.end &&
 	(!best || handler.end - handler.start < best.end - best.start) ? handler : best, undefined);
 
 /** The instructions that can run, the handlers that can receive an error and whether an error can leave the function. */
@@ -25,10 +25,21 @@ function follow(fn, handlers, fails) {
 	return { seen, used, escapes };
 }
 
+/** For each function, whether an error can leave it. A call can fail only if its target can. */
+export function failingFunctions(functions, owned) {
+	const fails = functions.map(() => false);
+	for (let changed = true; changed;) {
+		changed = false;
+		for (const [id, fn] of functions.entries())
+			if (!fails[id] && follow(fn, owned[id], fails).escapes) fails[id] = changed = true;
+	}
+	return fails;
+}
+
 /**
  * Remove each handler that no error can reach and the code that only it could
- * enter. The function then compiles like one without `try`. A call can fail
- * only if its target can. A panic ends the program and enters no handler.
+ * enter. The function then compiles like one without `try`. A panic ends the
+ * program and enters no handler.
  * The instructions in `idleState` of a function write the state of a `finally`
  * block that no code reads.
  */
@@ -37,13 +48,7 @@ export function dropIdleHandlers(compiler) {
 	if (!compiler.handlers?.length) return;
 	const owned = functions.map(() => []);
 	for (const handler of compiler.handlers) owned[handler.function].push(handler);
-	const fails = functions.map(() => false);
-	for (let changed = true; changed;) {
-		changed = false;
-		for (const [id, fn] of functions.entries())
-			if (!fails[id] && follow(fn, owned[id], fails).escapes) fails[id] = changed = true;
-	}
-	const idle = new Set();
+	const fails = failingFunctions(functions, owned), idle = new Set();
 	for (const [id, fn] of functions.entries()) {
 		if (!owned[id].length) continue;
 		const code = fn.instructions, { seen, used } = follow(fn, owned[id], fails), remove = new Set();

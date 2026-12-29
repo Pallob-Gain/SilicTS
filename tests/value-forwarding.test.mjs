@@ -10,6 +10,7 @@ import { buildAot, findClang } from '../tools/aot.mjs';
 import { decodeOutput } from '../tools/protocol.mjs';
 import { instructionOffset } from './package-sections.mjs';
 import { root } from './thread-fixtures.mjs';
+import { compareTyped } from './typed-executors.mjs';
 
 let clang, missing;
 try { clang = findClang(); } catch (error) { missing = error.message; }
@@ -137,6 +138,64 @@ test('operands read the original value unless it can change first', () => {
 	const joined = suspended.find(i => i.op === OP.ADD && i.pc > wait.pc);
 	assert.ok(suspended.some(i => i.op === OP.MOVE && i.a === joined.b && i.pc < wait.pc));
 });
+
+// The compiler expands each helper. Its result then leaves the `try` block by a jump over the handlers.
+const results = (open, end) => `
+	interface Conf { gain: i32; steps: i32[]; }
+	interface Item { id: i32; on: boolean; name: string; }
+	function read(text: string): Conf { ${open} return JSON.parse<Conf>(text); ${end} }
+	function item(n: i32): Item { ${open} return { id: n, on: n % 2 === 0, name: 'i' + n }; ${end} }
+	function label(n: i32): string { ${open} return 'n' + n; ${end} }
+	function total(text: string): string {
+		const conf = read(text), it = item(text.length); let sum = 0, out = '';
+		for (let i = 0; i < conf.steps.length; i++) { sum += conf.steps[i] * conf.gain + it.id; const name = label(i); out += name; out += name.length; }
+		return out + it.name + sum;
+	}
+	console.log(total('{"gain":3,"steps":[1,2,3,4]}')); console.log(total('{"gain":1,"steps":[5]}'));
+`;
+
+test('the result of a try block passes no other copies than outside of it', () => {
+	const copies = source => {
+		const { binary, sourceMap } = compileSourceArtifact(source, { fileName: 'forwarding.ts' }), first = instructionOffset(binary, sourceMap.functions.find(fn => fn.name === 'total').id);
+		// Without an error, no handler runs.
+		let count = 0;
+		for (const seen = new Set([0]), work = [0]; work.length;) {
+			const pc = work.pop(), at = first + 8 * pc, op = binary[at], target = binary.readUInt32LE(at + 4);
+			if (op === OP.MOVE) count++;
+			for (const next of [...op === OP.JUMP || op === OP.RETURN || op === OP.THROW ? [] : [pc + 1], ...op === OP.JUMP || op === OP.JUMP_FALSE ? [target] : []])
+				if (!seen.has(next)) { seen.add(next); work.push(next); }
+		}
+		return count;
+	};
+	const plain = copies(results('', ''));
+	assert.ok(plain > 5);
+	assert.equal(copies(results('try {', '} catch (error) { throw error; }')), plain);
+});
+
+test('results of try blocks keep their values and handlers', { timeout: 420000 }, t => compareTyped(t, `
+	interface Conf { gain: i32; steps: i32[]; }
+	interface Item { id: i32; on: boolean; name: string; }
+	let last = 'none';
+	function risky(n: i32): i32 { if (n % 3 === 2) throw new Error('bad ' + n); return n * 2; }
+	function read(text: string): Conf { try { return JSON.parse<Conf>(text); } catch (e) { throw e; } }
+	function item(n: i32): Item { try { risky(n); return { id: n, on: n % 2 === 0, name: 'i' + n }; } finally { last += '.'; } }
+	function pick(n: i32): string { try { risky(n); return 'v' + n; } catch (e) { if (n > 5) throw e; return 'c' + last; } }
+	function own(n: i32): string { let s = 'own'; try { s = pick(n) + s; risky(n + 1); s += '+'; } catch (e) { s += (e as Error).message; } return s; }
+	function total(text: string, n: i32): string {
+		const conf = read(text); let sum = 0, out = '';
+		for (let i = 0; i < conf.steps.length; i++) sum += conf.steps[i] * conf.gain;
+		for (let i = 0; i < n; i++) {
+			let it: Item = { id: -1, on: false, name: '' };
+			try { it = item(i); it.id += i; out += it.name + it.id; last = pick(i + 3); } catch (e) { out += '[' + it.name + (e as Error).message + ']'; }
+			out += last + own(i);
+			it = i === 4 ? { id: 1, on: true, name: 'x' } : it;
+			sum += it.id;
+		}
+		return out + sum;
+	}
+	console.log(total('{"gain":3,"steps":[1,2,3,4]}', 9)); console.log(total('{"gain":1,"steps":[5]}', 2));
+`, ['i00v3v0own+i12v4v1ownbad 2[bad 2]v4.cv4.own+i36v6v3own+i48v7v4ownbad 5[bad 5]v7.cv7.own+i612v9v6own+i714v10v7ownbad 8[bad 8]v10.ownbad 862',
+	'i00v3v0own+i12v4v1ownbad 27'], ir => assert.match(ir, /@uvm_aot_catch/)));
 
 function run(executable, args) {
 	const result = spawnSync(executable, args, { cwd: root, windowsHide: true, encoding: 'latin1', input: 'quit\n', timeout: 20000 });

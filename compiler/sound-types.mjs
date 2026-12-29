@@ -22,9 +22,11 @@ const writtenType = declaration => declaration.type ?? (ts.isInJSFile(declaratio
 const isUntyped = declaration => !writtenType(declaration) || namesHidden(writtenType(declaration));
 // The machine type of a described number. An f64 is a plain TypeScript number.
 const storageOf = part => part.kind === 'native' ? part.name : 'f64';
+// The enumeration of Mode.Fast names its storage, also where TypeScript shows only the member.
+const isEnumerated = part => !!part.enumeration || !!(part.type?.flags & ts.TypeFlags.EnumLike);
 // The value of on ? 0 : 2 or on ? 2 : null, whose storage only the numeric pass knows.
-const isPlainNumber = value => value.kind === 'number' || value.kind === 'union' && value.items.some(part => part.kind === 'number') &&
-	value.items.every(part => part.kind === 'number' ? !part.enumeration : part.kind === 'null' || part.kind === 'undefined');
+const isPlainNumber = value => (parts => parts.some(part => part.kind === 'number') &&
+	parts.every(part => part.kind === 'number' ? !isEnumerated(part) : part.kind === 'null' || part.kind === 'undefined'))(value.kind === 'union' ? value.items : [value]);
 const readonly = declaration => declaration?.modifiers?.some(item => item.kind === ts.SyntaxKind.ReadonlyKeyword) ?? false;
 /** The T of an Awaited<T> that TypeScript cannot resolve, also of the inner part of an Awaited<Promise<T>>. */
 export const awaitedOperand = (type, isOwn) => {
@@ -211,7 +213,7 @@ export class SoundTypes {
 		if (!this.machine || !value || !shown || value === shown) return value;
 		if (seen.has(value)) return seen.get(value);
 		const arms = item => item.kind === 'union' ? item.items : [item], isNumber = part => part.kind === 'number' || part.kind === 'native';
-		const isPlain = part => !part.enumeration && !(part.type?.flags & ts.TypeFlags.EnumLike);
+		const isPlain = part => !isEnumerated(part);
 		// The f64 of a converted E.B has the value of that member.
 		const every = arms(shown).filter(isNumber), plain = every.filter(isPlain), numbers = plain.length ? plain : every;
 		// A type that is already described names its values as the members of its storage.
@@ -355,8 +357,7 @@ export class SoundTypes {
 		const isNoted = declaration && ts.isPropertyAssignment(declaration) && !!ts.getJSDocType(declaration);
 		const isLiteral = declaration && ts.isInJSFile(declaration) && (ts.isPropertyAssignment(declaration) || ts.isShorthandPropertyAssignment(declaration));
 		if (this.machine && declaration && ts.isInJSFile(declaration) && (ts.isPropertySignature(declaration) || ts.isJSDocPropertyTag(declaration) || isLiteral)) {
-			const isMember = part => !!part.enumeration || !!(part.type?.flags & ts.TypeFlags.EnumLike);
-			const parts = value.kind === 'union' ? value.items : [value], isFixed = part => part.kind === 'number' && part.literal !== undefined && !isMember(part);
+			const parts = value.kind === 'union' ? value.items : [value], isFixed = part => part.kind === 'number' && part.literal !== undefined && !isEnumerated(part);
 			const show = literal => ({ kind: 'number', literal, storage: 'f64', isScripted: true });
 			if (parts.some(part => isFixed(part) || isLiteral && part.members)) value = this.union(parts.flatMap(part => isNoted && isFixed(part) ? { kind: 'number' } :
 				isFixed(part) ? show(part.literal) : isLiteral && part.members && !part.enumeration ? part.members.map(show) : part));
@@ -412,13 +413,13 @@ export class SoundTypes {
 	// wrote the storage of that field into the program, which does not name these values.
 	compared(value, place, isScript = false) {
 		const parts = item => item.kind === 'union' ? item.items : [item], isNumber = item => item.kind === 'number' || item.kind === 'native';
-		const fixed = parts(place).filter(item => isNumber(item) && (item.literal ?? item.members) !== undefined && !item.enumeration && !(item.type?.flags & ts.TypeFlags.EnumLike));
+		const fixed = parts(place).filter(item => isNumber(item) && (item.literal ?? item.members) !== undefined && !isEnumerated(item));
 		// In a script both hold an f64: rows.map(r => r.id).forEach(show) with a show for 1 | 5.
 		const storage = fixed.length && (isScript ? 'f64' : this.literalStorage(place));
 		if (!storage) return value;
 		// Each reader converts the number of a new Map([['low', script()]]).
 		const holds = item => storageOf(item) === storage || !!this.machine?.shares && storageOf(item) === 'f64';
-		const show = item => isNumber(item) && (item.literal ?? item.members) === undefined && !item.enumeration && !(item.type?.flags & ts.TypeFlags.EnumLike) && holds(item) ? this.union(fixed) : item;
+		const show = item => isNumber(item) && (item.literal ?? item.members) === undefined && !isEnumerated(item) && holds(item) ? this.union(fixed) : item;
 		// A new union has no type of its own, which names the storage of its values.
 		return value.kind === 'union' ? value.items.some(item => show(item) !== item) ? this.union(value.items.map(show)) : value : show(value);
 	}
