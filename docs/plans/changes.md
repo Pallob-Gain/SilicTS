@@ -1995,6 +1995,9 @@ in the whole program.
   14,764 to 9,505.
 - Each `new` gets a copy of the expressions. A class with large ones and several `new` keeps
   its constructor.
+- The SDK classes for threads keep ordinary properties, because a worker gets copies of their
+  objects. `ThreadResult` had direct fields before, so a worker that stopped another thread
+  ended the program.
 
 ### Captured variables of direct calls (2026-12-28)
 

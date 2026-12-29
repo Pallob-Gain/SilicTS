@@ -110,6 +110,9 @@ export function namedClasses(compiler, node, found = []) {
 const slotMember = (record, slot) => record.members[Number(/\d+$/.exec(slot)[0])];
 const instanceSlots = record => [...record.slots.keys()].filter(slot => slot !== 'base' && !has(slotMember(record, slot), K.StaticKeyword));
 
+/** Whether a worker can get a copy of an object of this class. The copy has ordinary properties. */
+export const isCopied = (compiler, node) => !!compiler.callbackContracts?.carries(node);
+
 // Derive slots from actual class declarations. A simple derived constructor
 // contributes its own fields after the base prefix. No expression other than
 // a compile-time literal or a fresh empty container may move across argument
@@ -130,7 +133,7 @@ export function constructorPlans(compiler, classes, classUses, kindOf, scalar, v
 		if (!ts.isIdentifier(id)) return;
 		const symbol = compiler.resolveSymbol(id), node = symbol?.valueDeclaration;
 		if (!node || symbol.declarations?.length !== 1 || !ts.isClassDeclaration(node) ||
-			!ts.isSourceFile(node.parent)) return;
+			!ts.isSourceFile(node.parent) || isCopied(compiler, node)) return;
 		if (cache.has(node)) return cache.get(node);
 		cache.set(node, undefined);
 		const record = classes.records.get(node);
@@ -266,7 +269,7 @@ export function constructorPlans(compiler, classes, classUses, kindOf, scalar, v
 		i < args.length ? isKind(args[i], kind) : declaration.initializer || declaration.questionToken);
 	const isParameter = expr => ts.isIdentifier(expr) && !!compiler.resolveSymbol(expr)?.declarations?.some(ts.isParameter);
 	function computePlan(node) {
-		if (!ts.isClassDeclaration(node) || !ts.isSourceFile(node.parent)) return;
+		if (!ts.isClassDeclaration(node) || !ts.isSourceFile(node.parent) || isCopied(compiler, node)) return;
 		const record = classes.records.get(node), ctor = record?.constructor, isScript = !!(node.flags & ts.NodeFlags.JavaScriptFile);
 		if (!record?.plain || instanceSlots(record).length || ctor && (!ctor.body || ctor.parameters.some(p => !ts.isIdentifier(p.name) ||
 			p.dotDotDotToken || p.name.text === 'this' || isScript && (p.initializer || p.questionToken)))) return;
