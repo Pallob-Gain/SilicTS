@@ -1,7 +1,8 @@
 // uVM bounded byte storage and JavaScript binary views. Project license not selected.
+use super::weak_list::WeakList;
 use super::{Result, Value, MAX_STRING_BYTES, MAX_STRING_STORAGE_BYTES};
 use std::borrow::Cow;
-use std::cell::{Ref, RefCell};
+use std::cell::{Cell, Ref, RefCell};
 use std::rc::{Rc, Weak};
 
 mod numeric;
@@ -10,8 +11,8 @@ mod numeric_copy;
 pub(super) use numeric_copy::numeric_store;
 
 pub const MAX_BUFFER_BYTES: usize = 1024 * 1024;
-const MAX_BACKINGS: usize = 256;
-const MAX_VIEWS: usize = 1024;
+/// The most live allocations, and the most live views.
+const MAX_BUFFERS: usize = u16::MAX as usize;
 const WIDTHS: [usize; 21] = [
     1, 1, 1, 2, 2, 4, 4, 4, 8, 1, 1, 1, 1, 2, 2, 4, 4, 8, 8, 4, 8,
 ];
@@ -140,8 +141,11 @@ pub(super) fn bytes(value: &Value) -> Result<Bytes<'_>> {
 #[derive(Default)]
 pub(super) struct Registry {
     pub(super) gc_requested: super::gc::Request,
-    backings: Vec<Weak<Backing>>,
-    views: Vec<Weak<View>>,
+    backings: WeakList<Backing>,
+    views: WeakList<View>,
+    /// At least the bytes of all live allocations. Only a scan notices the end
+    /// of one.
+    bound: Cell<usize>,
 }
 /// Payload retained outside this registry, as a buffer quota check sees it:
 /// an upper bound, and the exact figure on demand. A check consults the exact
@@ -188,16 +192,12 @@ impl<'a> Other<'a> {
                 >= limit
         })
     }
-    /// Whether this payload plus `rest` exceeds `limit`.
-    fn exceeds(self, rest: usize, limit: usize) -> bool {
-        self.reaches(rest, limit.saturating_add(1))
-    }
 }
 
 impl Registry {
     fn scratch(&self, size: usize, other: Other<'_>) -> Result<()> {
         if size > MAX_BUFFER_BYTES
-            || other.exceeds(self.storage_bytes().saturating_add(size), MAX_STRING_STORAGE_BYTES)
+            || self.reaches(size, other, MAX_STRING_STORAGE_BYTES + 1)
         {
             Err("buffer scratch exceeds live value storage limit (4 MiB)".into())
         } else {
@@ -205,32 +205,40 @@ impl Registry {
         }
     }
     pub fn storage_bytes(&self) -> usize {
-        self.backings
+        let bytes = self
+            .backings
             .iter()
             .filter_map(Weak::upgrade)
             .map(|b| b.length)
-            .sum()
+            .sum();
+        self.bound.set(bytes);
+        bytes
+    }
+    pub fn storage_bound(&self) -> usize {
+        self.bound.get()
+    }
+    /// Whether `size` more bytes reach `limit`. Most checks need no scan.
+    fn reaches(&self, size: usize, other: Other<'_>, limit: usize) -> bool {
+        other.reaches(self.bound.get().saturating_add(size), limit)
+            && other.reaches(self.storage_bytes().saturating_add(size), limit)
     }
     fn reserve_backing(&mut self, length: usize, other_bytes: Other<'_>) -> Result<()> {
-        if length != 0
-            && other_bytes.reaches(
-                self.storage_bytes().saturating_add(length),
-                MAX_STRING_STORAGE_BYTES * 3 / 4,
-            )
-        {
+        if length != 0 && self.reaches(length, other_bytes, MAX_STRING_STORAGE_BYTES * 3 / 4) {
             self.gc_requested.set(true);
         }
-        self.backings.retain(|b| b.strong_count() > 0);
         if length > MAX_BUFFER_BYTES {
             return Err("buffer allocation exceeds 1 MiB".into());
         }
-        if self.backings.len() >= MAX_BACKINGS {
-            return Err("live buffer allocation limit exceeded (256)".into());
+        if !self.backings.reserve() {
+            return Err("out of memory for another buffer".into());
         }
-        if other_bytes.exceeds(
-            self.storage_bytes().saturating_add(length),
-            MAX_STRING_STORAGE_BYTES,
-        ) {
+        if self.backings.len() >= MAX_BUFFERS {
+            self.backings.clean();
+            if self.backings.len() >= MAX_BUFFERS {
+                return Err("live buffer allocation limit exceeded (65535)".into());
+            }
+        }
+        if self.reaches(length, other_bytes, MAX_STRING_STORAGE_BYTES + 1) {
             return Err("live value storage exceeds 4 MiB".into());
         }
         Ok(())
@@ -250,6 +258,7 @@ impl Registry {
             bytes: RefCell::new(bytes),
         });
         self.backings.push(Rc::downgrade(&backing));
+        self.bound.set(self.bound.get().saturating_add(backing.length));
         backing
     }
     fn allocate(&mut self, length: usize, other: Other<'_>) -> Result<Rc<Backing>> {
@@ -271,9 +280,14 @@ impl Registry {
         if offset % width != 0 || offset > backing.length || size > backing.length - offset {
             return Err("binary view offset or length is out of bounds or unaligned".into());
         }
-        self.views.retain(|v| v.strong_count() > 0);
-        if self.views.len() >= MAX_VIEWS {
-            return Err("live binary view limit exceeded (1024)".into());
+        if !self.views.reserve() {
+            return Err("out of memory for another binary view".into());
+        }
+        if self.views.len() >= MAX_BUFFERS {
+            self.views.clean();
+            if self.views.len() >= MAX_BUFFERS {
+                return Err("live binary view limit exceeded (65535)".into());
+            }
         }
         let view = Rc::new(View {
             backing,
@@ -316,7 +330,7 @@ impl Registry {
 
     pub(super) fn needs_storage_budget(op: usize, args: &[&Value]) -> bool {
         // Buffer.from(ArrayBuffer, offset, length) only aliases a registered
-        // backing. View headers are bounded by MAX_VIEWS, not the payload quota;
+        // backing. View headers are bounded by MAX_BUFFERS, not the payload quota;
         // operation/view still validate bounds, prune weak entries, and retain
         // the backing. String/view overloads allocate and must keep the budget.
         if op == 16 && matches!(args.first(), Some(Value::ArrayBuffer(_))) {
@@ -544,10 +558,7 @@ impl Registry {
                     }
                     if Rc::ptr_eq(&source.backing, &target.backing) {
                         let size = source.byte_length();
-                        if other.exceeds(
-                            self.storage_bytes().saturating_add(size),
-                            MAX_STRING_STORAGE_BYTES,
-                        ) {
+                        if self.reaches(size, other, MAX_STRING_STORAGE_BYTES + 1) {
                             return Err(
                                 "buffer copy scratch exceeds live value storage limit (4 MiB)"
                                     .into(),
@@ -2432,7 +2443,7 @@ mod tests {
         assert_eq!(registry.storage_bytes(), 0);
         assert!(registry.allocate(1, Other::exact(MAX_STRING_STORAGE_BYTES)).is_err());
         let backing = registry.allocate(0, Other::exact(0)).unwrap();
-        let views = (0..MAX_VIEWS)
+        let views = (0..MAX_BUFFERS)
             .map(|_| registry.view(backing.clone(), 1, 0, 0).unwrap())
             .collect::<Vec<_>>();
         assert!(registry.view(backing.clone(), 1, 0, 0).is_err());
@@ -2565,20 +2576,20 @@ mod owned_buffer_tests {
             .is_err());
         assert_eq!(registry.storage_bytes(), 0);
         let mut retained = Vec::new();
-        for _ in 0..MAX_BACKINGS {
+        for _ in 0..MAX_BUFFERS {
             retained.push(registry.adopt_bytes(vec![7], 0).unwrap());
         }
         assert!(registry.adopt_bytes(vec![8], 0).is_err());
         retained.pop();
         retained.push(registry.adopt_bytes(vec![8], 0).unwrap());
-        assert_eq!(registry.storage_bytes(), MAX_BACKINGS);
+        assert_eq!(registry.storage_bytes(), MAX_BUFFERS);
         drop(retained);
         let value = registry.adopt_bytes(vec![9], 0).unwrap();
         let Value::ByteView(owner) = &value else {
             unreachable!()
         };
         let mut aliases = Vec::new();
-        for _ in 1..MAX_VIEWS {
+        for _ in 1..MAX_BUFFERS {
             aliases.push(registry.view(owner.backing.clone(), 10, 0, 1).unwrap());
         }
         assert!(registry.adopt_bytes(vec![10], 0).is_err());

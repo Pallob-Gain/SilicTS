@@ -3276,7 +3276,7 @@ impl NativeState {
     fn owner_retained_storage_bound(&self) -> usize {
         self.asynchronous.storage_bound()
             + self.generator_storage_bound()
-            + self.buffers.storage_bytes()
+            + self.buffers.storage_bound()
             + self.values.storage_bound()
             + self.io.storage_bytes()
             + self.canvas.storage_bytes()
