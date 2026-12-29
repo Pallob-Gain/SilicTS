@@ -303,6 +303,11 @@ assembling a structurally similar object. Prototype mutation is rejected.
 Initialize fields before exposing `this`; definite-assignment assertions
 (`field!:` or `let value!:`) are not initialization. Constructors must not
 dispatch through overridable methods before their initialization guarantees hold.
+A constructor can use a getter or setter of its own class. A subclass can
+override that accessor, but its code then runs before the fields of the
+subclass have values. So the compiler reports the use if the override reads
+such a field or passes `this` on. The same rule holds for each member that
+the accessor or a private helper of the constructor uses.
 
 Keep a receiver when handing a method to a callback:
 

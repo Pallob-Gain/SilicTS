@@ -38,6 +38,9 @@ the host. Keep the host responsive while a session runs.
 - A program did not compile if a class had a setter with a captured variable that nothing used.
 - A caught error in a field or list of an interface type stopped the program, and so did a
   class value beside an instance. Neither of them has direct fields now.
+- A constructor that uses an accessor of its class is an error if a subclass overrides that
+  accessor and reads one of its own fields there (`compiler/constructor-overrides.mjs`).
+  Before, the program read a field that had no value.
 - NG5. Owned strings request the alignment of their header, 4 bytes on
   the MCU, instead of 8. ESP-IDF then uses plain `malloc` and `realloc`.
   Host kernel tests passed. No board timing yet.
