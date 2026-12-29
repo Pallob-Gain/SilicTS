@@ -153,6 +153,51 @@ console.log(depth, seen, last.x, last.name, list.length, list.map(point => point
 	for (const { lend, arity } of uses) assert.equal(lend, (1 << arity) - 2, 'every argument, but never the captured variable');
 }));
 
+test('a function keeps an argument that the caller lends', t => compare(t, `
+class P { constructor(public v: i32, public name: string) {} }
+type Keep = (p: P, text: string, list: P[]) => void;
+let field: P | null = null, held = '', count = 0;
+function nameOf(p: P | null): string { return p === null ? 'none' : p.name; }
+const kept: P[] = [], byName = new Map<string, P>(), box = { p: new P(0, 'box'), text: 'start' };
+const keeps: Keep[] = [
+	(p, text) => { field = p; held = text; },
+	(p, text) => { kept.push(p); held += text; },
+	(p, text) => { byName.set(text, p); },
+	(p, text) => { box.p = p; box.text = text; },
+	(p, text, list) => { list.push(p); count += list.length; },
+	(p, text, list) => { const again: P[] = [p, p]; for (const q of again) kept.push(q); count += again.length; },
+];
+for (let i = 0; i < 6; i++) {
+	let p = new P(i, 'p' + i), text = 'text' + i;
+	const list: P[] = [];
+	for (const keep of keeps) { keep(p, text, list); p = new P(i * 10, 'q' + i); text = 'other' + i + count; }
+	console.log(nameOf(field), held.length, box.p.name, box.text, list.length, list.map(x => x.name + x.v).join());
+}
+console.log(kept.map(p => p.name + p.v).join(), [...byName.keys()].join(), [...byName.values()].map(p => p.v).join(), count);`));
+
+test('an exception leaves the lent arguments with their caller', t => compare(t, `
+class P { constructor(public v: i32, public name: string) {} }
+type Use = (p: P, t: string, n: i32) => P;
+let trace = '';
+const uses: Use[] = [
+	(p, t, n) => { if (n % 2 === 0) throw new Error(t); return p; },
+	(p, t, n) => { try { if (n % 3 === 0) throw new Error(p.name); return p; } finally { trace += t; } },
+	(p, t, n) => { try { return uses[0](p, t + 'i', n); } catch (error) { trace += error.message; return new P(n, t); } },
+	(p, t, n) => { const q = uses[1](p, t, n); if (n === 5) throw new Error(q.name + 'five'); return q; },
+];
+let p = new P(0, 'p');
+for (let n = 0; n < 8; n++) {
+	const t = 't' + n;
+	for (const use of uses) {
+		let q = p;
+		try { q = use(p, t, n); p = use(q, t, n + 1); } catch (error) { trace += '[' + error.message + p.name + q.name + t + ']'; } finally { trace += ';'; }
+	}
+}
+console.log(trace, p.name, p.v);
+class Special { name = 'Special'; constructor(public code: i32, public message: string) {} }
+const bad: ((e: Special) => void)[] = [e => { throw e; }, e => { trace = e.message; throw new Special(e.code + 1, e.message + '!'); }];
+for (const f of bad) { const e = new Special(4, 'special'); try { f(e); } catch (error) { console.log(error.message, error.name, trace.length); } }`));
+
 test('more arguments than a caller can lend', t => compare(t, `
 type Many = (a: string, b: string, c: string, d: string, e: string, f: string, g: string, h: string, i: string) => string;
 const one = 'one', two = 'two', three = 'three';
@@ -242,6 +287,23 @@ for (let i = 0; i < 3; i++) {
 	current('n' + i); current('m' + i);
 }
 console.log(log, handlers.length);`));
+
+test('a function replaces the field that holds it', t => compare(t, `
+type Act = (name: string) => string;
+class Button {
+	onPress: Act | null = null; presses: i32 = 0; label: string;
+	constructor(label: string, public onHold: Act) { this.label = label; }
+	press(): string { this.presses++; return this.onPress?.(this.label) ?? 'idle'; }
+	hold(): string { return this.onHold(this.label + this.presses); }
+}
+const buttons: Button[] = [];
+for (let i = 0; i < 3; i++) {
+	const big = 'captured' + i;
+	const b: Button = new Button('b' + i, name => { const was = b.label; b.onHold = other => { b.onHold = third => third + 'last' + big; return other + was + big; }; b.label = big; return name + was + big; });
+	b.onPress = name => { b.onPress = null; b.label += '!'; const text = name + b.label + big; b.onPress = other => { b.onPress = null; return other + text; }; return text; };
+	buttons.push(b);
+}
+for (let r = 0; r < 4; r++) for (const b of buttons) console.log(b.press(), b.hold(), b.label, b.presses);`));
 
 test('recursion through function values reaches the depth limit', async t => {
 	const program = depth => `
@@ -406,5 +468,33 @@ function run(): void {
 }
 run();`;
 		await compare(t, source, undefined, lines < 6 ? 'live string storage exceeds 4 MiB' : undefined, (await model(source)).slice(0, lines));
+	});
+}
+
+// A function value holds texts of its own, and each frame counts its values again.
+for (const [kept, lines] of [[31, 9], [35, 8], [39, 4], [41, 1]]) {
+	test(`captured texts count at the storage limit with ${kept} kept texts`, async t => {
+		const source = `
+type Use = (a: string, b?: string) => string;
+type Visit = (use: Use, a: string) => i32;
+function text(n: i32): string { let out = '' + n; while (out.length < 60000) out += out.length < 30000 ? out : 'x'.repeat(60000 - out.length); return out; }
+const list: string[] = [];
+class Box { constructor(public use: Use, public tag: string) {} run(a: string): string { return this.use(a, this.tag); } }
+function build(seed: i32): Use[] {
+	const one = text(seed), two = text(seed + 1), three = text(seed + 2);
+	let count = 0;
+	return [(a, b) => { count++; return one; }, (a, b = three) => { count++; return b; }, (a, b) => { count += a.length; return a + (b ?? two).slice(0, 4000); }, (a, b) => { const c = one.slice(1) + count; count++; return c.length > 3 ? a : b ?? c; }];
+}
+const visits: Visit[] = [(use, a) => use(a).length, (use, a) => { const r = use(a, a); return r.length + use(r, a).length; }];
+const uses = build(5), boxes = uses.map(use => new Box(use, uses[0]('q')));
+for (let i = 0; i < ${kept}; i++) list.push(text(i));
+let total = 0;
+function run(a: string, b: string): void {
+	for (const use of uses) { total += use(a).length; console.log(total); total += use(a, b).length; console.log(total); }
+	for (const box of boxes) { const r = box.run(a); total += r.length; console.log(total); try { total += box.run(r + 'z').length; } finally { console.log(total); } }
+	for (const visit of visits) for (const use of uses) { total += visit(use, b); console.log(total); }
+}
+run(list[0], list[1]);`;
+		await compare(t, source, undefined, 'live string storage exceeds 4 MiB', (await model(source)).slice(0, lines));
 	});
 }
