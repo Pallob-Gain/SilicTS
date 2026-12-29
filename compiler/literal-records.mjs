@@ -1,0 +1,96 @@
+// SilicTS direct fields of records from object literals. Project license not selected.
+import ts from 'typescript';
+import { literalKey } from './crowded-records.mjs';
+import { fitsRecordBody, recordFields } from './records.mjs';
+
+const K = ts.SyntaxKind, REFERENCE = 13;
+// The most fields that a record gets because another record of the site has them. Each one takes memory.
+const ADDED_FIELDS = 4, MAX_FIELDS = 64;
+
+const isWrite = access => ts.isAssignmentTarget(access);
+const STORES = new Set([K.EqualsToken, K.QuestionQuestionEqualsToken, K.BarBarEqualsToken, K.AmpersandAmpersandEqualsToken]);
+/** Whether the access can store a number without a number in the field before. `r.n += 1` reads it first. */
+const isPlainStore = access => isWrite(access) && !(ts.isPrefixUnaryExpression(access.parent) || ts.isPostfixUnaryExpression(access.parent) ||
+	ts.isBinaryExpression(access.parent) && access.parent.left === access && !STORES.has(access.parent.operatorToken.kind));
+const isKey = key => !!key && key.isWellFormed() && key !== '__proto__';
+const isScript = node => (node.flags & ts.NodeFlags.JavaScriptFile) !== 0;
+
+/**
+ * Give the records of object literals direct fields wherever lists, fields and
+ * helpers hold them. One site of the container flow has every literal whose
+ * record can meet there, and nothing else can add a value to a closed site.
+ *
+ * The literals can differ. A field that holds a number in one record and null
+ * in another one gets a slot for any value. If nothing lists the keys of the
+ * records (`visible`), all of them have the same order, and a missing key is a
+ * slot with undefined. Otherwise each record keeps its own keys and order. An
+ * access finds its field by name, so it only needs one in every record.
+ *
+ * A field that some records lack can also be a number. A read of a number
+ * stops the program if the field is missing, with and without a direct
+ * access. Such a field needs no slot in the other records.
+ *
+ * `orders` gets each literal of a site. Its value tells for each field of the
+ * layout which property of the literal it holds, or -1 for a missing one. It
+ * is undefined if the layout has exactly the properties.
+ */
+export function literalRecords(compiler, sites, { fields, layouts, orders, sealed, isTaken, checkField, reserve, keyOf, outer }) {
+	for (const site of sites) {
+		const { records, accesses = [] } = site;
+		if (!records || site.open || site.instances || site.literals || site.results || site.typed || isTaken(records, accesses) ||
+			records.some(node => compiler.closedHelpers?.has(literalKey(node)))) continue;
+		const shapes = records.map(node => recordFields(compiler, node, true, true));
+		if (!shapes.every(Boolean)) continue;
+		const uses = new Map(), keys = new Map();
+		for (const access of accesses) uses.set(keyOf(access), [...uses.get(keyOf(access)) ?? [], access]);
+		if ([...uses].some(([key, found]) => !isKey(key) && found.some(access => isWrite(outer(access))))) continue;
+		for (const [key, kind] of shapes.flat()) keys.set(key, [...keys.get(key) ?? [], kind]);
+		// A store can add a key that no literal has.
+		for (const [key, found] of uses) if (!keys.has(key) && found.some(access => isWrite(outer(access)))) keys.set(key, []);
+		const kinds = new Map(), direct = new Map(), wanted = [], missing = new Set(), scripts = records.some(isScript) || accesses.some(isScript);
+		for (const [key, found] of keys) {
+			const all = uses.get(key) ?? [], fits = kind => all.filter(access => checkField(access, key, kind, true));
+			let kind = found.length && found.every(kind => kind === found[0]) ? found[0] : REFERENCE;
+			if (kind !== REFERENCE && all.some(access => isWrite(outer(access)) && !checkField(access, key, kind, true))) kind = REFERENCE;
+			if (found.length < shapes.length) {
+				missing.add(key);
+				if (kind !== REFERENCE && (scripts || fits(kind).length < all.length || all.some(access => isPlainStore(outer(access))))) kind = REFERENCE;
+				if (kind === REFERENCE && all.length) wanted.push([key, all]);
+			}
+			kinds.set(key, kind);
+			direct.set(key, fits(kind));
+		}
+		// The most used ones first.
+		const extra = shapes.map(() => 0), slots = new Set();
+		if (!site.visible) for (const [key, all] of wanted.sort(([, left], [, right]) => right.length - left.length)) {
+			const without = [...shapes.keys()].filter(i => !shapes[i].some(([own]) => own === key));
+			if (without.some(i => extra[i] === ADDED_FIELDS || shapes[i].length + extra[i] === MAX_FIELDS)) continue;
+			for (const i of without) extra[i]++;
+			slots.add(key);
+			missing.delete(key);
+		}
+		// A store of another key gives a record a table without slots for
+		// references. The numbers in it stay direct.
+		const isStable = [...missing].every(key => kinds.get(key) !== REFERENCE || !uses.get(key)?.some(access => isWrite(outer(access))));
+		for (const key of keys.keys()) if (kinds.get(key) === REFERENCE && (missing.has(key) || !isStable)) direct.delete(key);
+		const order = [...keys.keys()], plans = shapes.map(shape => {
+			const own = shape.map(([key]) => key), names = site.visible ? own : order.filter(key => own.includes(key) || slots.has(key));
+			return { shape: names.map(key => [key, kinds.get(key)]), order: names.every((key, i) => key === own[i]) ? undefined : names.map(key => own.indexOf(key)) };
+		});
+		if (!plans.every(({ shape }) => fitsRecordBody(shape, 0))) continue;
+		const reserved = plans.map(({ shape }) => reserve(shape));
+		if (!reserved.every(Boolean)) continue;
+		for (const [i, node] of records.entries()) {
+			layouts.set(node, reserved[i]);
+			orders.set(node, plans[i].order);
+		}
+		let count = 0;
+		for (const [key, found] of direct) for (const access of found) {
+			const kind = kinds.get(key);
+			fields.set(access, { key, kind, isMixed: kind === REFERENCE && (slots.has(key) || keys.get(key).some(kind => kind !== REFERENCE)) });
+			count++;
+		}
+		if (!site.general && !missing.size && count === accesses.length && [...kinds.values()].every(kind => kind !== REFERENCE))
+			for (const node of records) sealed.add(node);
+	}
+}

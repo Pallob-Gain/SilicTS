@@ -1,24 +1,8 @@
 // SilicTS direct fields of records whose keys the program lists. Project license not selected.
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { compileSourceArtifact } from '../compiler/index.mjs';
-import { VALUE } from '../compiler/library.mjs';
-import { OP } from '../compiler/opcodes.mjs';
 import { compareAll } from './compare-programs.mjs';
-import { instructionOffset } from './package-sections.mjs';
-
-/** The number of reads and stores that find a field by its name, in the whole program or one function. */
-function generalAccesses(source, only) {
-	const { binary, sourceMap } = compileSourceArtifact(source, { fileName: 'fixture.ts' });
-	return sourceMap.functions.filter(({ name }) => !only || name === only).reduce((sum, { id }) => {
-		const start = instructionOffset(binary, id);
-		for (let i = 0; i < binary.readUInt32LE(start - 4); i++) {
-			const at = start + i * 8;
-			if (binary[at] === OP.VALUE_OP && [VALUE.GET, VALUE.SET].includes(binary.readUInt16LE(at + 2))) sum++;
-		}
-		return sum;
-	}, 0);
-}
+import { generalAccesses } from './general-accesses.mjs';
 
 const rows = `interface R { q: i32; r: i32; name: string }
 	const l: R[] = []; for (let i: i32 = 0; i < 4; i++) l.push({ q: i, r: i * 2, name: 'n' + i });
@@ -32,7 +16,7 @@ test('a use that lists the keys of records leaves their fields direct', () => {
 	// The nested records and the instances of a class have the same proof.
 	assert.equal(generalAccesses(`const a = { rows: [{ q: 1 }, { q: 2 }], at: { x: 1.5 } }; for (const r of a.rows) { r.q += 1; a.at.x += r.q; } console.log(JSON.stringify([a]));`), 0);
 	assert.equal(generalAccesses(`class P { x: i32 = 1; constructor(public y: i32) {} sum(): i32 { return this.x + this.y; } } const l = [new P(2), new P(3)];
-		function run(): i32 { let s: i32 = 0; for (const p of l) { p.x += 1; s += p.x * p.sum(); } return s; } console.log(run(), JSON.stringify(l), run());`, 'run'), 0);
+		function run(): i32 { let s: i32 = 0; for (const p of l) { p.x += 1; s += p.x * p.sum(); } return s; } console.log(run(), JSON.stringify(l), run());`, { only: 'run' }), 0);
 	// Object.assign changes the record.
 	assert.ok(generalAccesses(`${rows} console.log(Object.assign(l[0], { q: 5 }).q);`) > 0);
 });
