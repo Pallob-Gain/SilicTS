@@ -1333,8 +1333,9 @@ impl Registry {
         self.objects.swap(index, last);
         self.objects.swap_remove(last);
         let Some(header) = Rc::get_mut(&mut object) else { return };
-        let mut data = std::mem::take(header.get_mut());
-        if let Properties::Shaped { mut slots, .. } = std::mem::take(&mut data.properties) {
+        // Nothing else is in this object, so only the properties go.
+        let properties = std::mem::take(&mut header.get_mut().properties);
+        if let Properties::Shaped { mut slots, .. } = properties {
             slots.clear();
             self.json_spare = Some((object, slots));
         }

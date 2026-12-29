@@ -2024,6 +2024,11 @@ means of the times, new to old:
 - The four workloads use the same memory: at most 72 bytes less free internal RAM and 112
   bytes more of the main stack. Their application code grows by 1.6 to 3.6 KB (0.2 to 0.6 %).
 
+**JSON after the sessions.** `recycle_json` keeps the object of a finished `JSON.parse` for
+the next one. It took the whole object apart, so an empty one went through the bounded release
+each time. Now it takes only the properties. This should make up for the slower `JSON.parse`
+above. No session has measured it yet.
+
 **Ownership audit.** `node tools/check-ownership-asan.mjs` stopped, because the compiler now
 removes the copies that D7 lends. The compiler option `keepCopies` keeps them for this tool
 only. With it the tool passes again, and normal packages do not change.
