@@ -1110,8 +1110,8 @@ test('one selector survives nested calls, aliases, mutable stores and a larger d
 	assert.deepEqual(targets('relayStep').sort(), ['AddOp_extra','ScaleOp_extra','finalStep']);
 	assert.deepEqual(targets('shadowStep').filter(name => name.endsWith('_run')).sort(),
 		['AddOp_run','ScaleOp_run','ScaleOp_run']);
-	// The types name two classes here, so the call tests both.
-	assert.deepEqual(targets('changedStep').filter(name => name.endsWith('_run')).sort(), ['AddOp_run','ScaleOp_run']);
+	// The flow of the values joins all places that these objects can reach.
+	assert.deepEqual(targets('changedStep').filter(name => name.endsWith('_run')).sort(), ['AddOp_run','OffsetOp_run','ScaleOp_run']);
 	for (const name of ['enterStep','relayStep','finalStep','changedStep'])
 		assert.ok(!body(name).some(i => i.op === OP.INVOKE_METHOD));
 	for (const name of ['enterStep','relayStep']) {
