@@ -423,8 +423,8 @@ class FunctionRecords {
 				const place = this.#placeAt(pc, register);
 				if (!place) continue;
 				const seen = { place, values: contents.values[place.id], size: contents.sizes[place.id] };
-				this.seen.set(pc, seen);
-				if (!isPlainUse(this.code[pc], register) || !this.#accepts(pc, seen, contents)) place.group.isRefused = true;
+				if (isPlainUse(this.code[pc], register) && this.#accepts(pc, seen, contents)) this.seen.set(pc, seen);
+				else place.group.isRefused = true;
 			}
 		});
 	}
@@ -437,6 +437,8 @@ class FunctionRecords {
 		}
 		const test = this.#test(pc);
 		if (test) {
+			// The null of a comparison can be in a variable that holds an object later. Only the other side is tested.
+			if (test.place !== place) return false;
 			const found = values & test.when;
 			if (found && found !== values) {
 				if (found !== (values & ABSENT) && found !== (values & PRESENT)) return false;

@@ -116,7 +116,8 @@ test('long literals keep their charges in loops, handlers and async bodies', { t
 });
 
 // Suspended frames and mixed bodies write native locals back at the next
-// effect, so the literal has to publish the values that outlive it.
+// effect, so the literal has to publish the values that outlive it. Each list
+// has one read with a computed index. Without it, registers hold the elements.
 test('numbers computed before a literal survive it', { timeout: 720000 }, async t => {
 	const expected = ['43 21 7 -2.5 true', 'late 3.75 26', '45 5', '2209 26 45', '40 47 6 false', '1060 0.5 true 3'];
 	await compareTyped(t, padded(`
@@ -126,7 +127,7 @@ test('numbers computed before a literal survive it', { timeout: 720000 }, async 
 			const x = read(y) + 1;
 			const steps: int[] = [5, 6, 7, 8];
 			await null;
-			return x * 100 + steps[1] + y;
+			return x * 100 + steps[y - 2] + y;
 		}
 		async function mixed(y: int): Promise<int> {
 			const ratio = half(y) + 0.25;
@@ -135,7 +136,7 @@ test('numbers computed before a literal survive it', { timeout: 720000 }, async 
 			try {
 				const steps: int[] = [5, 6, 7, 8];
 				await null;
-				sum += steps[2];
+				sum += steps[y - 5];
 				if (big) throw new Error('late');
 			} catch (error) {
 				await null;
@@ -170,7 +171,7 @@ test('numbers computed before a literal survive it', { timeout: 720000 }, async 
 			let sum = 0;
 			for (const item of walk(0)) sum += item * steps[1];
 			sum -= 29;
-			console.log(base + sum + steps[3] + 1, ratio, odd, steps[2]);
+			console.log(base + sum + steps[start] + 1, ratio, odd, steps[2]);
 			return odd;
 		}
 		const base = read(3);
@@ -179,7 +180,7 @@ test('numbers computed before a literal survive it', { timeout: 720000 }, async 
 		const odd = level % 2 === 1;
 		const steps: int[] = [5, 6, 7, 8];
 		await null;
-		console.log(level, base, steps[2], ratio, odd);
+		console.log(level, base, steps[base - 19], ratio, odd);
 		const results = await Promise.all([scaled(3), mixed(7), looped(5)]);
 		console.log(results[0], results[1], results[2]);
 		const items = walk(5);
