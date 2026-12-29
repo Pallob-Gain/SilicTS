@@ -295,6 +295,42 @@ test('a record type cannot read the operation of a built-in value', t => {
 	`, ['3 1 1', '2 1 10'], () => {});
 });
 
+test('an assignment pattern reads a missing optional field', async t => {
+	await compareTyped(t, `
+		interface P { x?: i32 }
+		interface O { w?: i32; v?: f64; u?: u8; p: P }
+		class C { x: i32 | undefined = 1; }
+		const c = new C(), list: O[] = [{ p: {} }, { w: 3, v: 2.5, u: 200, p: { x: 4 } }];
+		let w: f64 | undefined, v: f64 | undefined, u: i32 | undefined, d: i32 = 0;
+		for (const o of list) {
+			({ w, v, u, w: d = 9, p: { x: c.x } } = o);
+			console.log(w, v, u, d, c.x);
+		}
+		for ({ w } of list) console.log(w);
+		type U = { kind: 'a', n?: i32 } | { kind: 'b', n: i32 };
+		const all: U[] = [{ kind: 'a' }, { kind: 'b', n: 2 }];
+		let n: i32 | undefined;
+		for (const item of all) { ({ n } = item); console.log(n); }
+	`, ['undefined undefined undefined 9 undefined', '3 2.5 200 3 4', 'undefined', '3', 'undefined', '2'], () => {});
+});
+
+test('a pattern reads a class object, a text or an empty record behind the type of a record', async t => {
+	await compareTyped(t, `
+		class K { static size: i32 = 4; static n: i32 = 1; }
+		interface Z { size: i32 }
+		const sizes: Z[] = [{ size: 1 }, K, { size: 2 }];
+		let s: i32 = K.n;
+		for (const { size } of sizes) s += size;
+		interface L { length?: i32 }
+		const lengths: L[] = [{ length: 3 }, { length: 4 }, {}];
+		for (const { length } of lengths) s += length ?? 7;
+		interface O { w?: i32; t?: string }
+		function area({ w = 1, t }: O = {}): i32 { return w + (t ?? '').length; }
+		for (let i: i32 = 0; i < 3; i++) s += area() + area({ w: i }) + area({ t: 'abc' });
+		console.log(s);
+	`, ['40'], () => {});
+});
+
 test('a pattern that cannot read its source has a source error', () => {
 	const compile = source => compileSource(source, { fileName: 'fixture.ts' });
 	for (const [source, message] of [

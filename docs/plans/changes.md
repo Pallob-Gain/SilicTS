@@ -1955,6 +1955,10 @@ No firmware image was built with this change.
   `1 | 5` of its record as an `i32`. The slot now converts the number once, like `r.m`. Before,
   a new record, a list or a result took the `i32`, and the program stopped with
   `typed violation`.
+- `({ w } = row)` gives undefined for a missing optional number `w?: i32`. Before, the program
+  stopped there with `typed violation`.
+- A class with static members or a text can have the type of a record. A pattern reads it by
+  name, like `row.size`.
 
 A pattern with a rest element or a computed key and a pattern that stores into a field or
 into an element of a list still make the reads general.
