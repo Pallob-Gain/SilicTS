@@ -12,7 +12,7 @@ import { checkNumericBindings } from './numeric-inference.mjs';
 import { fixedMember, mayWriteMethod } from './sound-methods.mjs';
 import { NarrowingCheck, declaredRead } from './narrowing.mjs';
 import { isProjectedCatchBinding } from './exception-types.mjs';
-import { isList, keyTypes, readsLength } from './length-keys.mjs';
+import { isLengthKey, isList, keyTypes, readsLength } from './length-keys.mjs';
 import { presentType } from './optional-types.mjs';
 import { isCreatedField } from './script-numbers.mjs';
 import { ConstructorOverrides } from './constructor-overrides.mjs';
@@ -857,10 +857,11 @@ class SoundValidator {
 			this.error(node, SOUND_CODES.assignment, `${parameter.symbol.name} is a Promise here, but the called code awaits a Promise<${parameter.symbol.name}>, and no Promise delivers another Promise. Await the value first`);
 	}
 	// A store through 0 | 'length' takes the type of the elements. TypeScript shows only the i32 of the length for an f64[].
+	// The 'index' | 'length' of a match result names no element.
 	mixedElement(node) {
 		node = unparen(node);
-		const type = item => this.checker.getTypeAtLocation(item);
-		return ts.isElementAccessExpression(node) && readsLength(this.checker, type(node.expression), type(node.argumentExpression)) ? this.types.element(this.types.expression(node.expression)) : undefined;
+		const type = item => this.checker.getTypeAtLocation(item), isElement = key => !key.isStringLiteral() || isLengthKey(key) || Number.isInteger(Number(key.value));
+		return ts.isElementAccessExpression(node) && readsLength(this.checker, type(node.expression), type(node.argumentExpression)) && keyTypes(this.checker, type(node.argumentExpression)).every(isElement) ? this.types.element(this.types.expression(node.expression)) : undefined;
 	}
 	writableType(node) {
 		node=unparen(node);
