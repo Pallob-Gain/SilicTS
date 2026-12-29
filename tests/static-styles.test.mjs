@@ -115,6 +115,14 @@ test('layout reads do not fold a rounded division or overflowing integer interme
 	}
 });
 
+test('a layout reads a constant by its name like the number itself', () => {
+	const layout = `export function App(){return <View style={{width:inner,height:SIZE,gap:half,padding:compact?Space.Small:Space.Large}}><Text>{inner} {half} {SIZE}</Text></View>;}`;
+	const named = compile(`console.log('start'); enum Space { Small = 8, Large = 20 } const EDGE:i32=40, PART=3; const SIZE:u8=300;
+		const measured=display.getWidth(), inner:i32=measured-EDGE*2-Space.Small; const half:i32=7/2; const compact=inner<PART*100; ${layout}`);
+	assert.deepEqual(execute(named).widgets.map(({ style, text }) => text || style),
+		[{ width: 232, height: 44, gap: 3, padding: 8 }, '232 3 44']);
+});
+
 test('display-derived constants initialize cells captured before their declaration', () => {
 	const binary = compile(`const read=()=>width;
 		const width=display.getWidth()-40;

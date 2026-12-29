@@ -40,7 +40,9 @@ import { findMissingReads } from './missing-reads.mjs';
 import { ClassLanguage } from './classes.mjs';
 import { CollectionLanguage } from './collections.mjs';
 import { ControlFlowLanguage } from './control-flow.mjs';
+import { holds, isFloat } from './numeric-rules.mjs';
 import { EnumLanguage } from './enums.mjs';
+import { TypedConstants } from './typed-constants.mjs';
 import { SourceMapCollector } from './source-map.mjs';
 import { ComponentTemplates, StateGroup } from './components.mjs';
 import { nativeWidget, attachCanvasReferences } from './widgets.mjs';
@@ -800,6 +802,7 @@ class BootstrapCompiler extends Compiler {
 		this.bufferLanguage = new BufferLanguage(this);
 		this.libraryLanguage = new LibraryLanguage(this);
 		this.enumLanguage = new EnumLanguage(this);
+		this.machine.typed = new TypedConstants(this);
 		this.collectionLanguage = new CollectionLanguage(this);
 		this.classes = new ClassLanguage(this);
 		this.generatorLanguage = new GeneratorLanguage(this);
@@ -810,11 +813,11 @@ class BootstrapCompiler extends Compiler {
 				const declaration = symbol.declarations?.find(ts.isEnumDeclaration);
 				if (declaration && !this.enumLanguage.hasObject(declaration)) this.asyncLanguage.captured.delete(symbol);
 			}
-			const { values, objects, reads } = moduleLiterals(this);
+			const { values, objects, reads } = moduleLiterals(this), { copiedCaptures } = this.asyncLanguage;
 			this.moduleLiterals = values;
 			this.moduleObjects = objects;
 			this.modulePropertyReads = reads;
-			for (const symbol of values.keys()) this.asyncLanguage.captured.delete(symbol);
+			for (const symbol of values.keys()) for (const captures of [this.asyncLanguage.captured, copiedCaptures]) captures?.delete(symbol);
 			for (const symbol of objects) this.asyncLanguage.captured.delete(symbol);
 		}
 		this.captures = new Captures(this);
@@ -1227,14 +1230,17 @@ class BootstrapCompiler extends Compiler {
 	// Layout arithmetic may depend on board queries which the numeric pass
 	// cannot fold until resources have been resolved. Reuse the style
 	// evaluator only when every evaluated step is also exact in the VM.
-	staticWordExpression(node) {
-		const { kinds, conversions } = this.machine.report;
+	staticWord(node) {
+		const { kinds, conversions } = this.machine.report, { pointer } = this.machine;
 		const reject = () => { throw new Error('Not an exact static word'); };
 		const read = expression => {
 			const operand = unwrapValue(expression, true);
 			let value;
 			if (isStaticScalarExpression(operand)) {
 				value = evaluateStaticScalar(operand, read, reject);
+			} else if (this.machine.constant(operand)) {
+				value = Number(this.machine.constant(operand).value);
+				if (value !== this.staticValue(operand, true)) return reject();
 			} else if (ts.isNumericLiteral(operand) || this.configurationMethod(operand)) {
 				value = this.staticValue(operand, true);
 			} else if (ts.isIdentifier(operand)) {
@@ -1245,11 +1251,11 @@ class BootstrapCompiler extends Compiler {
 			if (typeof value === 'boolean') return value;
 			if (!kinds.get(operand) || !Number.isInteger(value) || value < -2147483648 || value > 2147483647) return reject();
 			for (const type of [kinds.get(operand), conversions.get(operand)?.to, conversions.get(expression)?.to]) {
-				if (type !== undefined && type !== 'i32' && !(type === 'u16' && value >= 0 && value <= 65535)) return reject();
+				if (type !== undefined && (isFloat(type) || !holds(type, { value }, pointer))) return reject();
 			}
 			return value;
 		};
-		try { return Number.isInteger(read(node)); } catch { return false; }
+		try { return read(node); } catch { return undefined; }
 	}
 	staticBinding(declaration, init) {
 		const kinds = this.machine?.report.kinds;
@@ -1257,7 +1263,7 @@ class BootstrapCompiler extends Compiler {
 		// Retain startup evaluation for narrowing (which can throw) and
 		// for ordinary calls, even if they happen to have the same name.
 		if (kinds && this.configurationMethod(init) && kinds.get(init) === kinds.get(declaration.name)) return true;
-		if (kinds?.get(declaration.name) === 'i32' && isStaticScalarExpression(init) && this.staticWordExpression(init)) return true;
+		if (kinds?.get(declaration.name) === 'i32' && isStaticScalarExpression(init) && Number.isInteger(this.staticWord(init))) return true;
 		return !kinds?.has(declaration.name) &&
 			(!this.primitiveLanguage.kind(declaration.name) || this.exactNativeConstant(declaration)) &&
 			!this.primitiveLanguage.kind(init);
@@ -1383,7 +1389,7 @@ class BootstrapCompiler extends Compiler {
 		if (ts.isNonNullExpression(node)) return false;
 		if(this.enumLanguage?.constantValue(node))return true;
 		if (isStaticScalarExpression(node)) {
-			if (readsModuleLiteral(this, node)) return false;
+			if (readsModuleLiteral(this, node) && this.staticWord(node) === undefined) return false;
 			// Folding is optional for ordinary program expressions. Non-finite
 			// numbers must retain runtime arithmetic, since package constants
 			// cannot encode them. Probing must not open resources or cache values.
@@ -1445,6 +1451,9 @@ class BootstrapCompiler extends Compiler {
 				this.fail(node, 'A state group is not a value: read an element (group[i].value), a field (group.name.value) or group.length, or map it in JSX');
 			const declaration = this.graph.constants.get(symbol);
 			if (!declaration) this.fail(node, 'Configuration requires a const literal or a declared resource handle');
+			// const SIZE: u8 = 300 holds 44.
+			const known = declaration.type && this.machine?.typed?.declaration(declaration)?.value;
+			if (typeof known === 'bigint' && Number.isSafeInteger(Number(known))) return Number(known);
 			const runtime = this.libraryLanguage?.object(this.checker.getTypeAtLocation(node)) &&
 				(this.startupLocals.has(symbol) || (probe && !this.staticConfiguration(declaration)));
 			if (runtime && !this.isReadOnly(declaration))
@@ -2458,7 +2467,7 @@ class FunctionCompiler {
 			this.compiler.libraryLanguage.bindPattern(this,declaration.name,value,constant,declaration);return;
 		}
 		if (!ts.isIdentifier(declaration.name) || !declaration.initializer) this.fail(declaration, 'Local variables need a scalar initializer and simple name');
-		if (constant && this.compiler.moduleObjects?.has(this.compiler.resolveSymbol(declaration.name))) return;
+		if (constant && [this.compiler.moduleObjects, this.compiler.moduleLiterals].some(known => known?.has(this.compiler.resolveSymbol(declaration.name)))) return;
 		if (constant && this.compiler.asyncLanguage?.bindLocalArrow(this, declaration)) return;
 		if (constant && this.compiler.controlFlowLanguage?.bindStringChoice(this, declaration)) return;
 		if (this.compiler.libraryLanguage?.typeTests.isOnlyAsked(declaration)) return;

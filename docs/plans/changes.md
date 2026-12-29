@@ -2153,6 +2153,17 @@ the value. For text members it stopped the program before, for numbers it did no
 comparison of a constant expression of enum members, such as `C.A / C.B > 0.4`, uses the
 integer division of the language. For a `const enum` it used the division of JavaScript.
 
+**Constants with a written type.** `const STEP: i32 = 50` was a variable that each function
+received as an argument or captured in a cell. A class before such a constant did not
+compile. Now it is a constant of its type at each place that already knew an untyped one:
+arithmetic, conversions, comparisons, `switch` labels, shift counts, defaults, tables,
+`state(START)` and the initializer of an enum member (`compiler/typed-constants.mjs`). The
+constants of a function need no variable and no capture either. A parameter default that
+names a constant gets the direct form of a literal. A layout constant such as
+`display.getWidth() - EDGE` accepts a name in place of the number, and a `u8` of 300 is 44
+there as well. A callback that reads such a constant before its declaration has run gets
+the value, as it does without the written type.
+
 ## Timing coverage and compiler follow-up (2026-12-21 UTC)
 
 - See the [historical review](ng-measurement-review.md) and

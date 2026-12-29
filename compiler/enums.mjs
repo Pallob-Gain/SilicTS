@@ -45,10 +45,13 @@ export class EnumLanguage {
 	}
 	#valueOf(member) {
 		if (this.#values.has(member)) return this.#values.get(member);
-		const { checker, machine } = this.compiler, value = checker.getConstantValue(member);
+		const { checker, machine } = this.compiler;
+		let value = checker.getConstantValue(member);
+		// TypeScript has no value for an initializer that reads const P: i32 = 5.
+		if (value === undefined) value = Number(machine.typed.member(member)?.value);
 		const isKnown = isConst(member.parent) ? typeof value === 'string' || Number.isFinite(value) :
 			typeof value === 'string' ? this.#isText(member.initializer) :
-				Number.isFinite(value) && !!machine.report.constant(member) && machine.report.kinds.has(member);
+				Number.isFinite(value) && (!!machine.typed.member(member) || !machine.report.kinds.has(member));
 		const known = isKnown ? { value } : undefined;
 		this.#values.set(member, known);
 		return known;
@@ -63,14 +66,19 @@ export class EnumLanguage {
 		const type = this.compiler.checker.getTypeAtLocation(node);
 		return !!(type.flags & ts.TypeFlags.StringLiteral);
 	}
-	/** The text or finite number that a direct read of a member always gives, as `{ value }`. */
-	constantValue(node) {
+	/** The member that an expression names without a value that the program has to evaluate. */
+	directMember(node) {
 		node = unwrapValue(node);
 		const member = this.member(node);
-		if (!member) return;
-		if (!isConst(member.parent) && (node.flags & ts.NodeFlags.JavaScriptFile ||
-			!ts.isIdentifier(node) && (node.questionDotToken || !this.#isName(node.expression, member)))) return;
-		return this.#valueOf(member);
+		if (!member || isConst(member.parent)) return member;
+		const isDirect = !(node.flags & ts.NodeFlags.JavaScriptFile) &&
+			(ts.isIdentifier(node) || !node.questionDotToken && this.#isName(node.expression, member));
+		return isDirect ? member : undefined;
+	}
+	/** The text or finite number that a direct read of a member always gives, as `{ value }`. */
+	constantValue(node) {
+		const member = this.directMember(node);
+		return member && this.#valueOf(member);
 	}
 	/** Whether the program needs the object of this enum. */
 	hasObject(declaration) {
@@ -123,7 +131,8 @@ export class EnumLanguage {
 		return value;
 	}
 	#load(fn, node, member, value) {
-		return typeof value === 'number' && !isConst(member.parent) ? this.compiler.machine.enumMember(fn, node, member) : fn.loadConstant(value, node);
+		const { machine } = this.compiler;
+		return typeof value === 'number' && !isConst(member.parent) && machine.report.kinds.has(member) ? machine.enumMember(fn, node, member) : fn.loadConstant(value, node);
 	}
 	read(fn, node) {
 		const declaration = this.#declaration(node);
