@@ -59,15 +59,25 @@ firmware for the board.
 flowchart TD
     Source["TypeScript / TSX"] --> Compiler["SilicTS compiler"]
     Board["Board JSON + driver definitions"] --> Compiler
+    Library["Your C / C++ library"] --> Bind["silicts bind (FFI)"]
+    Bind -->|"TypeScript functions"| Compiler
+    Bind -->|"C++ wrapper + library source"| Native["C / C++ compiler"]
     Compiler --> Package["app.uvm"]
     Package --> AOT["LLVM ahead-of-time compiler"]
     AOT --> Code["Native machine code"]
     Code --> Link["Target platform linker"]
+    Native --> Link
     Drivers["Selected native drivers + runtime support"] --> Link
     Link --> Firmware["Native firmware for the selected board"]
     Package --> Interpreter["uVM interpreter"]
+    Native -->|"shared library, host target"| Interpreter
     Interpreter --> Simulator["Desktop simulator"]
 ```
+
+A C or C++ library is optional. `silicts bind` reads its header and generates the
+TypeScript functions and a small C++ wrapper. The firmware links the wrapper and the
+library. The simulator loads the same code as a shared library when the library
+supports the desktop. See [how the binding works](docs/native-binding-walkthrough.md).
 
 For example, after [installing the toolchain](#set-up-the-firmware-toolchain),
 build the [ESP32-S3 benchmark](examples/benchmark/README.md) for the ES3C28P board.
