@@ -102,9 +102,9 @@ class Site {
 		item.setLate();
 		return item;
 	}
-	/** The members that have to join the common one. */
+	/** The members that have to join the common one. It must stay the same, because a record can be its own member. */
 	mergeMembers() {
-		const own = [...this.children ?? []].filter(([key]) => key[0] === '.');
+		const own = [...this.children ?? []].filter(([key]) => key[0] === '.' && key !== '.*');
 		for (const [key] of own) this.children.delete(key);
 		this.keyed = true;
 		const item = this.member('*');

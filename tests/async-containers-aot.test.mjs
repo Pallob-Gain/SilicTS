@@ -43,7 +43,7 @@ await main();
 		assert.match(ir, new RegExp(`call \\w+ @uvm_aot_${direct}\\(`));
 }));
 
-test('every other use of a promise keeps the general layout', { timeout: 360000 }, t => compareTyped(t, start + `
+test('a handler, a list of promises and a new promise keep the direct layout', { timeout: 360000 }, t => compareTyped(t, start + `
 interface Source { read(): Promise<Item[]>; }
 class Direct implements Source { async read(): Promise<Item[]> { return fill(4); } }
 class Late implements Source {
@@ -59,7 +59,12 @@ const [a, b] = await Promise.all([one(5), one(7)]);
 const then = await chained(8).then(list => { list.push({ id: 50, on: true }); return list; });
 const none = await either(null), some = await either(fill(3));
 console.log(read, sum(a), sum(b), sum(then), none === null, some ? sum(some) : -1);
-`, ['8 6 12 62 true 2'], ir => assert.match(ir, general)));
+`, ['8 6 12 62 true 2'], ir => assert.doesNotMatch(ir, general)));
+
+test('a promise with another use keeps the general layout', { timeout: 360000 }, t => compareTyped(t, start + `
+async function one(count: i32): Promise<Item[]> { await tick(); return fill(count); }
+for (const result of await Promise.allSettled([one(5), one(7)])) if (result.status === 'fulfilled') console.log(sum(result.value));
+`, ['6', '12'], ir => assert.match(ir, general)));
 
 test('a promise in a record, a Map or a list still delivers its own value', { timeout: 360000 }, t => compareTyped(t, start + `
 interface Job { name: string; done: Promise<Item[]>; }

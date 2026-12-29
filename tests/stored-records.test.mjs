@@ -336,6 +336,32 @@ test('records in a dictionary behave as before', t => compareAll(t, [
 	'211 true false'],
 ]));
 
+test('records that hold themselves behave as before', t => compareAll(t, [
+	['self-member', `interface N { a: N | null; b: N | null; v: i32 } const l: N[] = []; const n: N = { a: null, b: null, v: 1 }; n.a = n; n.b = { a: n, b: null, v: 2 }; l.push(n);
+		const keys: ('a' | 'b')[] = ['a', 'b']; let s: i32 = 0;
+		for (const k of keys) { const m = n[k]; if (m) { s = s * 10 + m.v; m.v++; const q = m[k]; if (q) s = s * 10 + q.v; } } n.a = null; n.b = null;
+		console.log(s, l.length);`,
+	'122 1'],
+	['self-dict', `interface D { [k: string]: D } const d: D = { a: {}, b: { c: {} } }; d['self'] = d; let n: i32 = 0; for (const k in d) { for (const q in d[k]) { n += q.length; } }
+		d['self'] = {}; console.log(n, Object.keys(d).length);`,
+	'7 3'],
+	['self-dict-record', `interface D { v: i32; to: { [k: string]: D } } const mk = (v: i32): D => ({ v, to: {} }); const a = mk(1), b = mk(2); a.to['b'] = b; b.to['a'] = a; b.to['b'] = b;
+		let s: i32 = 0, at = a; for (const k of ['b', 'b', 'a', 'b']) { at = at.to[k]; s = s * 10 + at.v; at.v++; } console.log(s); delete a.to['b']; delete b.to['a'];
+		delete b.to['b'];`,
+	'2314'],
+	['class-self-key', `class N { left: N | null = null; right: N | null = null; constructor(public v: i32) {} get(side: 'left' | 'right'): N | null { return this[side]; } put(side: 'left' | 'right', n: N): void { this[side] = n; } }
+		const r = new N(5);
+		const add = (v: i32): void => { let at = r; while (true) { const side = v < at.v ? 'left' : 'right', next = at.get(side); if (!next) { at.put(side, new N(v)); return; } at = next; } };
+		for (const v of [3, 8, 1, 4, 9]) add(v); const walk = (n: N | null): string => n ? walk(n.left) + n.v + walk(n.right) : ''; console.log(walk(r));`,
+	'134589'],
+	['tuple-self', `type T = [i32, T | null]; const list = (n: i32): T | null => n ? [n, list(n - 1)] : null; let s = '', at = list(4); while (at) { s += at[0]; at[0] = 0; at = at[1]; }
+		console.log(s);`,
+	'4321'],
+	['map-of-self', `interface N { v: i32; to: Map<string, N> } const a: N = { v: 1, to: new Map() }; a.to.set('x', a); a.to.set('y', { v: 5, to: new Map([['z', a]]) }); let s: i32 = 0;
+		for (const [k, n] of a.to) { s = s * 10 + n.v; for (const m of n.to.values()) { s = s * 10 + m.v; m.v++; } } a.to.clear(); console.log(s, a.v);`,
+	'11562 3'],
+]));
+
 test('dictionaries in classes, lists and other dictionaries behave as before', t => compareAll(t, [
 	['dict-in-class', `interface P { x: i32; hits: i32 }
 		class Store { #d: Record<string, P> = {}; all: Record<string, i32> = {}; get(k: string): P { if (!(k in this.#d)) this.#d[k] = { x: k.length, hits: 0 }; const p = this.#d[k]; p.hits++; this.all[k] = p.hits; return p; } }
