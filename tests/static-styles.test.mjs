@@ -22,7 +22,7 @@ function compile(app, files = {}, dimensions = [320, 240]) {
 		fileName: join(directory, 'main.ts'), target: 'desktop', files: {
 			'display.ts': `import {createDisplay} from '@silicts/display';
 				export const display=createDisplay({width:${dimensions[0]},height:${dimensions[1]}});`,
-			'app.tsx': `import {View,Text,state} from '@silicts/ui';import {display} from './display';${app}`,
+			'app.tsx': `import {View,Text,Progress,state,stateTuple} from '@silicts/ui';import {display} from './display';${app}`,
 			...files,
 		},
 	});
@@ -126,6 +126,49 @@ test('a layout reads a constant by its name like the number itself', () => {
 		export function App(){return <View style={{padding:${gap},backgroundColor:${color}}}><Text>{title.value}</Text><Row size={${gap}*2} label={${title}}/><Text>{count.value+${gap}}</Text></View>;}`);
 	const read = binary => execute(binary).widgets.map(({ style, text }) => text || style);
 	assert.deepEqual(read(form('Theme.GAP', 'Theme.COLOR', 'Theme.TITLE')), read(form('12', "'#ff0000'", "'Pump'")));
+});
+
+test('a layout calculates a member of an enum or class like the program', () => {
+	const forms = [
+		'enum Size { Width = 325, Small = 7, Low = -3, Real = 5 / 2 * 2 } enum Part { Half = 2.5, Tenth = 0.1 } enum Slot { First = 1, Last = 3 }',
+		`class Size { static readonly Width: i32 = 325; static readonly Small: u8 = 7; static readonly Low: i32 = -3; static readonly Real = 5 / 2 * 2; }
+		class Part { static readonly Half: f32 = 2.5; static readonly Tenth: f32 = 0.1; } class Slot { static readonly First: i32 = 1; static readonly Last: i32 = 3; }`,
+	];
+	// The left part of each row is the layout, and the right one is the number that a text shows for it.
+	const rows = [['Size.Width / 2', 162], ['Size.Width / 2 * 2', 324], ['(Size.Width - 1) / Size.Small', 46], ['Size.Real', 4], ['HALF', 162], ['WIDE', 81], ['-Size.Low / 2', 1],
+		['Size.Width > 300 ? Size.Width / 3 : 1', 108], ['display.getWidth() / Size.Small', 45], ['(Size.Width / 2 > 162 ? 9 : 8)', 8], ['Part.Half * 3', 7.5], ['Part.Half / 2.0', 1.25], ['Math.floor(Size.Width / 2)', 162], ['Size.Small << 2', 28]];
+	for (const form of forms) {
+		const binary = compile(`${form} const HALF = Size.Width / 2, WIDE: i32 = HALF / 2; const on = state(true); const levels = stateTuple([10, 20, 30, 40]);
+			function Box(props: { size: i32 }) { return <View style={{ width: props.size, height: props.size / 2 }}><Text>{props.size / 2}</Text></View>; }
+			export function App() { return <View>${rows.map(([layout]) => `<View style={{ width: ${layout} }}/><Text>{${layout}}</Text>`).join('')}
+				<View style={{ width: on.value ? Size.Width / 2 : 5, borderRadius: Size.Small / 2, borderWidth: Size.Small / 3, height: Part.Tenth * 3 }}/>
+				<Progress value={50} style={{ width: Size.Width / 2 }}/><Box size={Size.Width / 2}/>
+				<Text>{levels[Slot.Last / 2].value} {levels[Slot.First * Slot.Last].value}</Text></View>; }`);
+		const [, ...widgets] = execute(binary).widgets.map(({ style, text }) => text || style);
+		assert.deepEqual(widgets, [...rows.flatMap(([, value]) => [{ width: value }, String(value)]),
+			{ width: 162, height: Math.fround(Math.fround(0.1) * 3), borderRadius: 3, borderWidth: 2 }, { width: 162, height: 12 }, { width: 162, height: 81 }, '81', '20 40']);
+	}
+	// The same layout with the numbers makes the same package.
+	const layout = (half, third) => compile(`enum Size { Width = 325 } const box = { third: ${third} } as const;
+		export function App() { return <View style={{ width: ${half}, height: box.third }}><Text>{box.third}</Text></View>; }`);
+	assert.deepEqual(layout('Size.Width / 2', 'Size.Width / 3'), layout('162', '108'));
+});
+
+test('a member outside of the range of a layout or state group is an error only without a condition', () => {
+	const view = (width, more = '') => compile(`enum Size { Huge = 5000, Slot = 7 } const on = state(false); const levels = stateTuple([10, 20]);
+		export function App() { return <View style={{ width: ${width} }}>${more}</View>; }`);
+	assert.throws(() => view('Size.Huge'), /up to 4096/);
+	assert.throws(() => view('10', '<Progress value={5} style={{ width: Size.Huge / 1000 * 1000 }}/>'), /from 1 to 1024/);
+	assert.deepEqual(execute(view('on.value ? Size.Huge : 10', '<Text>{on.value ? levels[Size.Slot * 1].value : 3}</Text>')).widgets.map(({ style, text }) => text || style), [{ width: 10 }, '3']);
+});
+
+test('a color can be a number', () => {
+	const form = color => compile(`enum Color { Red = 0xff0000ff, Half = 0x0000ff80 } const enum Fixed { Red = 0xff0000ff } const RED = 0xff0000ff, TYPED: u32 = 0xff0000ff;
+		class Theme { static readonly Red: u32 = 0xff0000ff; } const theme = { red: 0xff0000ff } as const;
+		export function App() { return <View style={{ backgroundColor: ${color} }}/>; }`);
+	for (const color of ['Color.Red', 'Fixed.Red', 'Theme.Red', 'theme.red', 'RED', 'TYPED', '0xff0000ff']) assert.deepEqual(form(color), form("'#ff0000'"), color);
+	assert.deepEqual(form('Color.Half'), form("'#0000ff80'"));
+	for (const color of ['-1', '1.5', '0x1ffffffff']) assert.throws(() => form(color), /0xRRGGBBAA/, color);
 });
 
 test('display-derived constants initialize cells captured before their declaration', () => {

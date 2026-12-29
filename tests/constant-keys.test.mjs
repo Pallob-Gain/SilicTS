@@ -54,6 +54,10 @@ test('constant keys keep the result of JavaScript', t => compareAll(t, [
 		for (const n of [1, 2]) { const KEY = 'b'; calls.push(() => o[KEY] * n); }
 		function f(n: i32): i32 { let s = 0; for (let i = 0; i < n; i++) switch (i) { case 0: const KEY = 'a'; s += o[KEY]; break; default: s += o['b']; } return s; }
 		o.b = 5; console.log(calls[0]() + calls[1](), f(3));`, '15 11'],
+	['a member with another value than in TypeScript', `enum E { A = 7 / 2 * 2, B = 1 } enum F { X = 16777217, Y = 0.5 } enum T { Half = \`\${325 / 2}px\`, Default = Half, Plain = 'p' }
+		const enum C { Half = \`\${325 / 2}px\`, Real = 5 / 2 } const W = 325, KEY = \`\${W / 2}px\`; const e: Record<string, i32> = { [E.A]: 1, [E.B]: 2, [F.X]: 3 }, t: Record<string, i32> = { [T.Default]: 4, [T.Plain]: 5 }, c: Record<string, i32> = { [C.Half]: 6, [C.Real]: 7 }, k: Record<string, i32> = { [KEY]: 8 };
+		for (const o of [e, t, c, k]) console.log(Object.keys(o).join()); console.log(e[E.A], e[F.X], t[T.Half], t[T.Plain], t['162px'], c[C.Half], c[C.Real], k[KEY]);
+		const names: Record<E, string> = { [E.A]: 'a', [E.B]: 'b' }; const all: E[] = [E.A, E.B]; console.log(all.map(x => names[x]).join());`, '1,6,16777216', '162px,p', '162.5px,2.5', '162px', '1 3 4 5 4 6 7 8', 'a,b'],
 	['a dictionary and a missing key', `enum M { A = 'a', B = 'b' } const hits: Record<string, i32> = {}; hits[M.B] = 1; hits[M.B]++;
 		const part: { a?: i32 } = {}; console.log(hits[M.B], M.A in hits, part[M.A] ?? 'none'); delete hits[M.B]; console.log(Object.keys(hits).length);`, '2 false none', '0'],
 ]));

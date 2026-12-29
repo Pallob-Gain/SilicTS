@@ -1,6 +1,6 @@
 // SilicTS constants with a written type. Project license not selected.
 import ts from 'typescript';
-import { compare, convert, convertConstant, isFloat, literal, machineType, typedOperation } from './numeric-rules.mjs';
+import { compare, convert, convertConstant, holds, isFloat, literal, machineType, typedOperation } from './numeric-rules.mjs';
 import { moduleReference } from './module-literals.mjs';
 
 const arithmetic = new Set(['+', '-', '*', '/', '%', '&', '|', '^', '<<', '>>', '>>>']);
@@ -19,12 +19,16 @@ const outside = new Set(['search', 'copy', 'clamp', 'checked', 'wrap', 'trunc', 
  * step, as the program would do it at run time. The recorded kinds and
  * conversions decide each step, never the written type alone. The result is
  * undefined wherever the program could stop or needs its own math functions.
+ * A layout also reads the size of the display, a prop or a record. `given`
+ * returns the number or boolean of such a read.
  */
 export class TypedConstants {
 	#numbers = new Map();
 	#declarations = new Map();
-	constructor(compiler) {
+	#given;
+	constructor(compiler, given = () => undefined) {
 		this.compiler = compiler;
+		this.#given = given;
 	}
 	get #machine() { return this.compiler.machine; }
 	#same(a, b) { return machineType(a, this.#machine.pointer) === machineType(b, this.#machine.pointer); }
@@ -108,7 +112,7 @@ export class TypedConstants {
 			const field = this.compiler.statics?.member(node);
 			if (field) return this.converted(field.initializer);
 			const declaration = moduleReference(this.compiler, node)?.valueDeclaration;
-			return declaration && this.declaration(declaration);
+			return declaration && this.declaration(declaration) || this.#outer(node, kind);
 		}
 		if (ts.isConditionalExpression(node)) {
 			const choice = this.choice(node);
@@ -117,10 +121,17 @@ export class TypedConstants {
 		const operation = report.operations.get(node);
 		if (operation) return this.#operation(node, operation);
 		const mode = ts.isCallExpression(node) && node.arguments.length === 1 && report.casts.get(node);
-		if (!mode || mode === 'parse' || mode === 'tryFrom') return;
+		if (!mode) return this.#outer(node, kind);
+		if (mode === 'parse' || mode === 'tryFrom') return;
 		const [argument] = node.arguments, exact = report.constant(argument);
 		return exact ? isFloat(kind) ? convertConstant(exact, kind, pointer) : convert(exact, kind, pointer, mode) :
 			this.#convertKnown(this.converted(argument), kind, mode);
+	}
+	#outer(node, kind) {
+		const value = this.#given(node), { pointer } = this.#machine;
+		if (typeof value !== 'number') return;
+		if (isFloat(kind)) return convert({ kind: 'f64', value }, kind, pointer);
+		return Number.isSafeInteger(value) && holds(kind, { value }, pointer) ? { kind, value: BigInt(value) } : undefined;
 	}
 	#convertKnown(known, kind, mode) {
 		return known && convert(known, kind, this.#machine.pointer, mode);
@@ -172,7 +183,11 @@ export class TypedConstants {
 			}
 		}
 		const operation = this.#machine.report.operations.get(node);
-		if (!operation || !comparisons.has(operation.op) || !ts.isBinaryExpression(node) || node.flags & ts.NodeFlags.JavaScriptFile) return;
+		if (!operation) {
+			const value = this.#given(node);
+			return typeof value === 'boolean' ? value : undefined;
+		}
+		if (!comparisons.has(operation.op) || !ts.isBinaryExpression(node) || node.flags & ts.NodeFlags.JavaScriptFile) return;
 		return this.#try(() => {
 			const a = this.#operand(node.left, operation.left), b = a && this.#operand(node.right, operation.right);
 			return b && compare(operation.op, a.value, b.value);

@@ -1,5 +1,8 @@
 // SilicTS keys with a constant text. Project license not selected.
 import ts from 'typescript';
+import { isExactText } from './enums.mjs';
+import { createNumericConstantResolver } from './numeric-constants.mjs';
+import { convertConstant } from './numeric-rules.mjs';
 import { RunOrder } from './run-order.mjs';
 
 const F = ts.factory, K = ts.SyntaxKind;
@@ -9,10 +12,11 @@ const isName = text => /^[A-Za-z_$][\w$]*$/.test(text);
 const placeOf = node => `${node.pos}:${node.end}`;
 
 class Keys {
-	#checker; #order;
+	#checker; #order; #constant;
 	constructor(program) {
 		this.#checker = program.getTypeChecker();
 		this.#order = new RunOrder(this.#checker);
+		this.#constant = createNumericConstantResolver(this.#checker);
 	}
 	#symbol(node) {
 		const symbol = this.#checker.getSymbolAtLocation(node);
@@ -34,10 +38,22 @@ class Keys {
 			const list = declaration.parent, isAmbient = list.getSourceFile().isDeclarationFile || !!(ts.getCombinedModifierFlags(list) & ts.ModifierFlags.Ambient);
 			// A read in front of the enum is an error, except in a function.
 			if (isAmbient || list.getSourceFile() === place.getSourceFile() && list.pos > place.pos && !ts.findAncestor(place, ts.isFunctionLike)) return;
-			return this.#checker.getConstantValue(declaration);
+			const value = this.#checker.getConstantValue(declaration);
+			return this.#isStored(declaration, value) ? value : undefined;
 		}
 		if (ts.isVariableDeclaration(declaration) && declaration.initializer && ts.getCombinedNodeFlags(declaration) & ts.NodeFlags.Const &&
 			ts.isVariableStatement(declaration.parent.parent) && this.#order.isEarlier(declaration.parent.parent, place)) return this.#value(declaration.initializer, place, depth + 1);
+	}
+	// The program can store another value than TypeScript shows. It has a 6 for
+	// 7 / 2 * 2 and 16777216 for 16777217 beside a 0.5.
+	#isStored(member, value) {
+		if (typeof value === 'string') return !!(ts.getCombinedModifierFlags(member.parent) & ts.ModifierFlags.Const) ||
+			isExactText(member.initializer, node => this.#symbol(node));
+		const members = this.#symbol(member.parent.name).declarations.filter(ts.isEnumDeclaration).flatMap(node => [...node.members]);
+		try {
+			const kind = this.#constant.underlyingType(members);
+			return !kind || Number(convertConstant(this.#constant(member), kind).value) === value;
+		} catch { return false; }
 	}
 	/** The text of a key that the source does not write as a literal. */
 	of(node) {

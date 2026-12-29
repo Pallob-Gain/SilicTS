@@ -64,6 +64,21 @@ test('a field starts with a constant like with the literal', t => {
 		['an infinite number', 'const NONE: f64 = 1.0 / 0.0; class A { v: f64 = NONE; } const a = new A(), b = new A(); a.v = 2; console.log(a.v, b.v);', '2 Infinity']]);
 });
 
+test('a boolean or null constant is the same as the literal', t => {
+	const form = (on, off, none, names = '') => `${names} class Pump { on: boolean = ${on}; idle = ${off}; error: string | null = ${none}; level = 0;
+			next(): string { this.on = !this.on; if (this.on) this.error = 'e'; this.level++; return \`\${this.on} \${this.idle} \${this.error} \${this.level}\`; } }
+		const pumps = [new Pump(), new Pump()], later = [() => ${on}]; pumps[0].next(); if (${on}) console.log(pumps.map(pump => pump.next()).join(), later[0]());`;
+	const named = form('ON', 'OFF', 'NONE', 'const ON = true, OFF: boolean = false, NONE = null;');
+	assert.deepEqual(operations(named), operations(form('true', 'false', 'null')));
+	// The constructor does not run, also with a literal behind the constant.
+	assert.ok(operations(named).startup.includes(OP.STRUCT_NEW));
+	const first = (step, title) => operations(`const STEP: i32 = 7, TITLE = 'a'; class Row { step: i32 = ${step}; title: string = ${title}; n = 1; } const rows = [new Row(), new Row()]; rows[0].n = 3; console.log(rows.map(row => row.n + row.step).join(), rows[1].title);`);
+	assert.deepEqual(first('STEP', 'TITLE'), first('7', "'a'"));
+	return compareAll(t, [['the fields of two instances', named, 'true false e 2,false false null 1 true'],
+		['a read before the constant', `const seen: string[] = []; function show(): void { seen.push(ready()); } console.log('start');
+			const ON: boolean = true, NONE: i32 | null = null; const ready = (): string => \`\${ON} \${NONE}\`; class A { on: boolean = ON; none: i32 | null = NONE; } show(); const a = new A(); console.log(seen.join(), a.on, a.none);`, 'start', 'true null true null']]);
+});
+
 test('a value that the program changes, calculates or cannot store stays a variable', () => {
 	const program = operations(`const TIME: i32 = clock(), NONE: f64 = NaN; let count: i32 = 5; count++;
 		function clock(): i32 { console.log('clock'); return 3; }

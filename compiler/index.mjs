@@ -706,12 +706,13 @@ class Compiler {
 			if (this.fontAssets && key === 'fontSize' && (typeof value !== 'number' || !Number.isFinite(value) || value < 0 || value > 256))
 				this.fail(property, 'fontSize must be finite logical pixels from 0 to 256');
 			if (key === 'textAlign' && !['left', 'center', 'right'].includes(value)) this.fail(property, 'textAlign supports left, center or right');
-			if (typeof value === 'number' && (!Number.isFinite(value) || value < 0 || value > 4096))
+			const isColor = ['color', 'backgroundColor', 'borderColor'].includes(key);
+			if (!isColor && typeof value === 'number' && (!Number.isFinite(value) || value < 0 || value > 4096))
 				this.fail(property, 'Style dimensions must be finite and nonnegative, up to 4096');
-			if (['color', 'backgroundColor', 'borderColor'].includes(key) && (typeof value !== 'string' || [...value].length > 64))
-				this.fail(property, 'Colors must be strings of at most 64 characters');
+			if (isColor && typeof value !== 'number' && (typeof value !== 'string' || [...value].length > 64))
+				this.fail(property, 'Colors must be strings of at most 64 characters or 0xRRGGBBAA numbers');
 			// Packages carry resolved RGBA colors and numeric dimensions.
-			if (['color', 'backgroundColor', 'borderColor'].includes(key)) {
+			if (isColor) {
 				try { resolveColor(value); } catch (error) { this.fail(property, error.message); }
 			} else if (!['flexDirection', 'alignItems', 'justifyContent', 'fontWeight', 'textAlign'].includes(key) && typeof value !== 'number')
 				this.fail(property, `Style ${key} must be a number`);
@@ -753,9 +754,12 @@ class Compiler {
 			if (type.isStringLiteral()) known = { value: type.value };
 		}
 		if (known) {
+			let message;
 			if (kind >= 3 && ['width', 'height'].includes(key) && (!Number.isInteger(known.value) || known.value < 1 || known.value > 1024))
-				this.fail(node, `${['Image', 'Progress', 'Slider'][kind - 3]} dimensions must be integer logical pixels from 1 to 1024`);
-			try { return fn.loadConstant(styleCode(key, known.value), node); } catch (error) { this.fail(node, error.message); }
+				message = `${['Image', 'Progress', 'Slider'][kind - 3]} dimensions must be integer logical pixels from 1 to 1024`;
+			else try { return fn.loadConstant(styleCode(key, known.value), node); } catch (error) { message = error.message; }
+			// The condition around Size.Huge can still prevent such a value.
+			if (typeof known.value !== 'number' || !this.readsMember(node)) this.fail(node, message);
 		}
 		const choices = STYLE_CHOICES[key];
 		if (!choices) {
@@ -1217,7 +1221,7 @@ class BootstrapCompiler extends Compiler {
 			if (this.moduleLiterals) {
 				const binding = this.resolveSymbol(declaration.name);
 				const literal = this.moduleLiterals.get(binding);
-				if (typeof literal === 'string') this.staticValues.set(binding, literal);
+				if (literal === null || typeof literal === 'string' || typeof literal === 'boolean') this.staticValues.set(binding, literal);
 				if (this.moduleLiterals.has(binding) || this.moduleObjects.has(binding)) continue;
 			}
 			const init = unwrap(declaration.initializer), resource = this.resourceCall(init);
@@ -1420,7 +1424,7 @@ class BootstrapCompiler extends Compiler {
 		if (ts.isNonNullExpression(node)) return false;
 		if(this.enumLanguage?.constantValue(node))return true;
 		if (isStaticScalarExpression(node)) {
-			if (readsModuleLiteral(this, node) && this.staticWord(node) === undefined) return false;
+			if (readsModuleLiteral(this, node) && this.staticWord(node) === undefined && !(this.readsMember(node) && this.machineValue(node) !== undefined)) return false;
 			// Folding is optional for ordinary program expressions. Non-finite
 			// numbers must retain runtime arithmetic, since package constants
 			// cannot encode them. Probing must not open resources or cache values.
@@ -1448,7 +1452,54 @@ class BootstrapCompiler extends Compiler {
 		return ts.isNumericLiteral(node) || ts.isStringLiteral(node) || ts.isNoSubstitutionTemplateLiteral(node) ||
 			[ts.SyntaxKind.TrueKeyword, ts.SyntaxKind.FalseKeyword, ts.SyntaxKind.NullKeyword].includes(node.kind);
 	}
+	/**
+	 * Whether a layout number reads an enum member or a static member, also through a constant
+	 * or a prop. It has the value that the program calculates, so 325 / 2 is 162. Layouts of
+	 * literals, other constants and sizes keep the fractions that they always had.
+	 */
+	readsMember(node, seen = new Set()) {
+		if (ts.isTypeNode(node)) return false;
+		if (ts.isIdentifier(node) || ts.isPropertyAccessExpression(node) || ts.isElementAccessExpression(node)) {
+			if (this.enumLanguage?.isStored(node) || this.statics?.member(node)) return true;
+			const prop = this.components?.prop(node);
+			if (prop) return !!prop.readsMember;
+			const symbol = moduleReference(this, node), declaration = this.graph.constants.get(symbol);
+			if (declaration && ts.isVariableDeclaration(declaration)) {
+				if (seen.has(symbol)) return false;
+				seen.add(symbol);
+				return !!declaration.initializer && this.readsMember(declaration.initializer, seen);
+			}
+		}
+		return !!ts.forEachChild(node, child => this.readsMember(child, seen));
+	}
+	/** A number or comparison with the types of the program and the conversion of its place. */
+	machineValue(node) {
+		// A name leads to its declaration there. Only sizes, props and fields remain.
+		const typed = new TypedConstants(this, operand => {
+			if (ts.isIdentifier(operand) || isStaticScalarExpression(operand)) return;
+			try { return this.configurationRead(operand, true); } catch { return; }
+		});
+		const isNumber = this.machine.report.kinds.has(node), value = isNumber ? typed.converted(node)?.value : typed.truth(node);
+		if (!isNumber || value === undefined) return value;
+		return Number.isFinite(Number(value)) && (typeof value === 'number' || Number.isSafeInteger(Number(value))) ? Number(value) : undefined;
+	}
 	staticValue(node, probe = false) {
+		const { kinds, operations } = this.machine?.report ?? {}, value = unwrapValue(node, true);
+		// The parts of a choice such as a ? b : c have their values one by one.
+		const isChoice = ts.isConditionalExpression(value) || ts.isBinaryExpression(value) && ts.isLogicalOrCoalescingBinaryOperator(value.operatorToken.kind);
+		const isNumber = kinds?.has(node) && kinds.has(value);
+		if ((isNumber || operations?.has(value)) && !isChoice && !ts.isNonNullExpression(value) && this.readsMember(value)) {
+			const known = this.machineValue(isNumber ? node : value);
+			if (known !== undefined) return known;
+			if (isStaticScalarExpression(value)) {
+				// An operand that is not constant has a message of its own.
+				this.configurationRead(value, probe);
+				this.fail(value, 'This calculation has no constant result');
+			}
+		}
+		return this.configurationRead(value, probe);
+	}
+	configurationRead(node, probe) {
 		node = unwrapValue(node, true);
 		if (ts.isNonNullExpression(node)) {
 			const value = this.staticValue(node.expression, probe);

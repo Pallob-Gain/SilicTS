@@ -11,6 +11,26 @@ const isWrapper = node => ts.isParenthesizedExpression(node) || ts.isAsExpressio
 const isAccess = node => ts.isPropertyAccessExpression(node) || ts.isElementAccessExpression(node);
 
 /**
+ * Whether the program makes the same text as TypeScript. TypeScript writes a
+ * number of a template with the digits of a binary64 and divides integers like
+ * JavaScript, so the program has to make such a text itself. The type of a name
+ * hides this, so follow it to its declaration.
+ */
+export function isExactText(node, symbolOf, depth = 0) {
+	if (!node || depth > 64) return false;
+	const read = part => isExactText(part, symbolOf, depth + 1);
+	if (ts.isParenthesizedExpression(node)) return read(node.expression);
+	if (ts.isStringLiteralLike(node)) return true;
+	if (ts.isBinaryExpression(node)) return read(node.left) && read(node.right);
+	if (ts.isTemplateExpression(node)) return node.templateSpans.every(span => read(span.expression));
+	if (!ts.isIdentifier(node) && !isAccess(node)) return false;
+	const declaration = symbolOf(ts.isElementAccessExpression(node) ? node.argumentExpression : node)?.valueDeclaration;
+	// The program stores the text of TypeScript for a member of a const enum.
+	if (declaration && ts.isEnumMember(declaration)) return isConst(declaration.parent) || read(declaration.initializer);
+	return !!declaration && ts.isVariableDeclaration(declaration) && read(declaration.initializer);
+}
+
+/**
  * A read of a member with a constant value needs no object. An enum therefore
  * has an object only if the program uses it in another way: with a computed
  * key, as a value or in a script. The source check keeps every member
@@ -45,26 +65,21 @@ export class EnumLanguage {
 	}
 	#valueOf(member) {
 		if (this.#values.has(member)) return this.#values.get(member);
-		const { checker, machine } = this.compiler;
-		let value = checker.getConstantValue(member);
-		// TypeScript has no value for an initializer that reads const P: i32 = 5.
-		if (value === undefined) value = Number(machine.typed.member(member)?.value);
+		const { checker, machine } = this.compiler, stored = isConst(member.parent) ? undefined : machine.typed.member(member);
+		// TypeScript has the 7 of JavaScript for 7 / 2 * 2, where the program stores
+		// a 6, and no value for an initializer that reads const P: i32 = 5.
+		const value = stored ? Number(stored.value) : checker.getConstantValue(member);
 		const isKnown = isConst(member.parent) ? typeof value === 'string' || Number.isFinite(value) :
-			typeof value === 'string' ? this.#isText(member.initializer) :
-				Number.isFinite(value) && (!!machine.typed.member(member) || !machine.report.kinds.has(member));
+			typeof value === 'string' ? isExactText(member.initializer, node => this.compiler.resolveSymbol(node)) :
+				Number.isFinite(value) && (!!stored || !machine.report.kinds.has(member));
 		const known = isKnown ? { value } : undefined;
 		this.#values.set(member, known);
 		return known;
 	}
-	// TypeScript writes a number of a template with the digits of a binary64.
-	// The program can show other digits, so it has to make such a text itself.
-	#isText(node) {
-		if (ts.isParenthesizedExpression(node)) return this.#isText(node.expression);
-		if (ts.isStringLiteralLike(node)) return true;
-		if (ts.isBinaryExpression(node)) return this.#isText(node.left) && this.#isText(node.right);
-		if (ts.isTemplateExpression(node)) return node.templateSpans.every(span => this.#isText(span.expression));
-		const type = this.compiler.checker.getTypeAtLocation(node);
-		return !!(type.flags & ts.TypeFlags.StringLiteral);
+	/** Whether an expression names a member of an enum that is not a const enum. */
+	isStored(node) {
+		const member = this.member(node);
+		return !!member && !isConst(member.parent);
 	}
 	/** The member that an expression names without a value that the program has to evaluate. */
 	directMember(node) {
@@ -165,6 +180,8 @@ export class EnumLanguage {
 			const number = this.compiler.checker.getConstantValue(member);
 			let value;
 			if (constant) value = this.#load(fn, member, member, constant.value);
+			// The program calculates 2 ** -1 in its own types.
+			else if (member.initializer && this.compiler.machine.report.kinds.has(member)) value = fn.expression(member.initializer);
 			else if (typeof number === 'number') value = this.compiler.machine.configuration(fn, member, number);
 			else if (member.initializer) value = fn.expression(member.initializer);
 			else fn.fail(member, 'Enum member needs a numeric or string initializer');

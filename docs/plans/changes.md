@@ -2344,6 +2344,18 @@ table, and a template of members is one text. A read before the declaration has 
 the value. For text members it stopped the program before, for numbers it did not. A
 comparison of a constant expression of enum members, such as `C.A / C.B > 0.4`, uses the
 integer division of the language. For a `const enum` it used the division of JavaScript.
+A constant member always has the value that the program calculates. TypeScript shows a 7
+for `7 / 2 * 2` where the program has a 6, and `162.5px` for `${325 / 2}px`, also through
+`Default = Half`. A member such as `2 ** -1`, or an enum with only `7 / 2`, stopped the
+compiler. The first is calculated at startup now, the second is a constant.
+
+**Members in a layout.** `width: Size.Width / 2` was a binding that calculated 162 at run
+time. Now it is a static 162, also through a constant, a prop, a record, an index of a state
+group or together with `display.getWidth()`. The binding of a small view needed 24
+instructions. The same constants and records can also stand in a text or a condition, where
+some of them were refused. A layout without a member keeps the division of JavaScript. A
+wrong number such as `width: Size.Huge` is a compile error now. It stopped the program at
+mount before. A color can be a number in static styles too, as the types already said.
 
 **Constants with a written type.** `const STEP: i32 = 50` was a variable that each function
 received as an argument or captured in a cell. A class before such a constant did not
@@ -2351,7 +2363,8 @@ compile. Now it is a constant of its type at each place that already knew an unt
 arithmetic, conversions, comparisons, `switch` labels, shift counts, defaults, tables,
 `state(START)` and the initializer of an enum member (`compiler/typed-constants.mjs`). The
 constants of a function need no variable and no capture either. A parameter default that
-names a constant gets the direct form of a literal. A layout constant such as
+names a constant gets the direct form of a literal. `const ON = true` and `const NONE = null`
+need no variable either. A layout constant such as
 `display.getWidth() - EDGE` accepts a name in place of the number, and a `u8` of 300 is 44
 there as well. A callback that reads such a constant before its declaration has run gets
 the value, as it does without the written type.
@@ -2359,10 +2372,10 @@ the value, as it does without the written type.
 **Fields that start with a constant.** One field such as `step: i32 = STEP` or
 `mode: Mode = Mode.Heat` made the whole class ordinary: each `new` ran the constructor, and
 each method looked its fields up by name. A construction plan (`compiler/class-layouts.mjs`)
-now accepts every constant (`isConstantRead`), also in a buffer size, a new list, `this.n = STEP`
-and an argument of a planned construction. The program is the same as with the literal. A text
-that is declared behind the first statement with an effect stays a variable and keeps the
-constructor.
+now accepts every constant (`isConstantRead`), also `on = ON`, a buffer size, a new list, `this.n = STEP`
+and an argument of a planned construction. The program is the same as with the literal. A text,
+boolean or null that is declared behind the first statement with an effect stays a variable
+and keeps the constructor.
 
 **Constant keys.** `POWER[Mode.Heat]`, `{ [Mode.Heat]: 80 }`, `const { [NAME]: n } = row` and
 `class C { [NAME] = 3; }` made an ordinary object with a dictionary access at each use. Now
@@ -2371,7 +2384,8 @@ the compiler replaces such a key with its text before the first check
 accepts keys that the source check refused, for example a new number in a pushed row and
 `super[Mode.Run]()`. A key keeps its form if its constant can still be without a value there.
 A numeric enum gives the field `'0'`. An index such as `LIST[AT]` or `LIST[Pin.Clock]` of a
-constant table is folded like `LIST[2]`.
+constant table is folded like `LIST[2]`. A member that the program stores with another value
+than TypeScript shows keeps its written form, so `{ [E.A]: 1 }` and `row[E.A]` name one field.
 
 **Static constants.** `Config.LIMIT` of `static readonly LIMIT: i32 = 100` read a property
 of the class each time and checked its type. Now it is the constant itself, like an untyped
