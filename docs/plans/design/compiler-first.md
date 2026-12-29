@@ -13,7 +13,7 @@ fields. So one general access costs at most about 800 cycles.
 
 | # | Work | Why the device does it today | Where | Effort |
 | --- | --- | --- | --- | --- |
-| 1 | Enum members, typed module constants and `static readonly` literals become constants | Only `const enum` folds, and a constant with a written type is a captured variable behind the first statement | `compiler/enums.mjs`, `module-literals.mjs`, `numeric-constants.mjs` | small |
+| 1 | Done: enum members, typed module constants and `static readonly` literals are constants, also as keys and conditions | | `compiler/enums.mjs`, `typed-constants.mjs`, `static-constants.mjs`, `constant-keys.mjs` | |
 | 2 | Object patterns and optional chains read direct fields | `for (const { q, r } of list)` and `a.next?.v` use general reads although the record has direct fields | `bindPattern` in `library.mjs`, `patternMember`, `chainRead` and `checkField` in `typed-heap.mjs` | small |
 | 3 | Constructor plans accept ordinary values | One enum member, `i32 \| null`, default parameter, text join, arrow function or seeded Map takes the direct fields from the whole class | `compiler/class-layouts.mjs` | small to medium |
 | 4 | `if (node)` as an inline test, and no check for a `!` that cannot fail | `VALUE.TRUTHY` calls the runtime, and `list[i]!` on numbers loses the window of the loop | `aot/src/scalar/strings.rs`, `checkPresent` in `compiler/index.mjs` | small |
@@ -24,7 +24,7 @@ fields. So one general access costs at most about 800 cycles.
 | 9 | One layout for literals that differ in null, key order or missing keys | `{ last: null }` beside `{ last: 5 }` makes even other fields general | `compiler/typed-heap.mjs` | small to medium |
 | 10 | Constant byte arrays, lists and Maps from one table | 1,024 constant bytes need 3,114 instructions at startup and 38 KB of package | `compiler/buffers.mjs`, `collections.mjs` | small |
 | 11 | No copies of typed arrays in the loops of a function with 256 registers | Two shared slots cost two runtime calls for each step | `compiler/registers.mjs`, `aot/src/seq/shared.rs` | medium |
-| 12 | Static fields as module variables, and literals with methods as direct records | `static total`, a singleton and `{ n: 1, step() { … } }` use general reads | `compiler/classes.mjs`, `typed-heap.mjs` | medium |
+| 12 | Static fields that change as module variables, and literals with methods as direct records | `static total`, a singleton and `{ n: 1, step() { … } }` use general reads | `compiler/classes.mjs`, `typed-heap.mjs` | medium |
 | 13 | One read of the prototype for each class instead of one for each `new` | A getter or an `export` is enough to keep the read in the loop | `prototypeOf` in `compiler/classes.mjs` | small |
 | 14 | Records with a closed set of text keys: `counts[mode]` | The computed key also makes `counts.run` general elsewhere | `compiler/container-flow.mjs`, `string_switch.rs` | medium |
 | 15 | Fewer steps for templates and `console.log` | Each piece of a text is one join, and a log line ends with an empty one | `compiler/string-joins.mjs` | small, then medium |

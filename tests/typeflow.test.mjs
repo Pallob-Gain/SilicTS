@@ -581,11 +581,14 @@ test('source key proof respects shadowing and leaves valid mutable/captured alia
 	`);
 	excludes(exact.pruned, ['Choice.blue']);
 	includes(exact.pruned, ['Choice.red', 'Choice.unused']);
+	// The constant always has its value when the function runs.
+	const captured = analyze(body + " const key = 'red'; function run() { console.log(new Choice()[key]()); } run();");
+	excludes(captured.pruned, ['Choice.red']);
+	includes(captured.pruned, ['Choice.blue', 'Choice.unused']);
 	for (const code of [
 		"let key: 'red' | 'blue' = 'red'; console.log(new Choice()[key]());",
 		"let key: 'red' | 'blue'; key = 'red'; console.log(new Choice()[key]());",
 		"function keyValue(): 'red' | 'blue' { return 'red'; } const key = keyValue(); console.log(new Choice()[key]());",
-		"const key = 'red'; function run() { console.log(new Choice()[key]()); } run();",
 		"let key: 'red' | 'blue' = 'red'; function write() { key = 'blue'; } console.log(new Choice()[key]());",
 		"let key: 'red' | 'blue' = 'red'; function write() { [key] = ['blue']; } console.log(new Choice()[key]());",
 		"let key: 'red' | 'blue' = 'red'; function write() { ({ value: key } = { value: 'blue' }); } console.log(new Choice()[key]());",

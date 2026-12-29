@@ -393,6 +393,7 @@ export class NumericEmission {
 
 	// The program has to make a binary64 NaN or infinity from its text, so a
 	// constant keeps the variable that already holds it.
+	literalOf({ kind, value }) { return literal(this.kind(kind), value); }
 	isLoadable({ kind, value }) { return this.kind(kind) !== 0 || Number.isFinite(value); }
 
 	coerce(fn, node, value, from, to, mode) {
@@ -919,7 +920,11 @@ export class NumericEmission {
 			}
 		}
 		if (ts.isConditionalExpression(node)) {
-			const result = fn.register(node);
+			const result = fn.register(node), only = this.typed?.choice(node);
+			if (only) {
+				fn.emit(OP.MOVE, result, fn.expression(only));
+				return result;
+			}
 			const branch = fn.emit(OP.JUMP_FALSE, fn.condition(node.condition));
 			fn.emit(OP.MOVE, result, fn.expression(node.whenTrue));
 			const done = fn.emit(OP.JUMP);

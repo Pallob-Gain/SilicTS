@@ -13,7 +13,7 @@ export function compiledNode(compiler, node) {
 		node = selected;
 	}
 	// The checker's synthetic catch initializer never constructs a runtime record.
-	if (node && !isProjectedCatchStatement(node) &&
+	if (node && !isProjectedCatchStatement(node) && !compiler.statics?.reads?.has(node) &&
 		!compiler.unusedClassMembers?.has(node) && !compiler.unusedClasses?.has(node) &&
 		!compiler.unusedModuleValues?.has(node)) return node;
 }

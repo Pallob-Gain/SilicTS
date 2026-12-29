@@ -282,6 +282,15 @@ Construction analysis follows object values explicitly returned by constructors,
 
 The exported `classesAt()` result includes all observed abstract kinds and an `observed` flag, but reports `proofComplete: false`. This reachability summary is not a proof that a source type is sound: it cannot justify smart downcasts, removing runtime checks or selecting an unboxed layout. Primitive/undefined, plain-object and Promise alternatives must not disappear from a later proof.
 
+A read such as `Config.LIMIT` of `static readonly LIMIT: i32 = 100` is a constant and costs
+the same as the number itself. This holds for a class declaration whose member starts with a
+number, text or boolean, or with a calculation of other constants. A class that only holds
+such members is not part of the program. The class keeps its members if the program uses it
+as a value, for example in a list, as an argument or in `Object.keys`, or if it has a
+decorator. In a static method, `this.LIMIT` can belong to a derived class, so write
+`Config.LIMIT` there. An `if` or `? :` that only depends on constants, such as
+`if (Config.DEBUG)`, compiles only the part that runs.
+
 The compiler follows uses from startup code, including calls through a base
 type, inherited field initializers, `super`, callbacks and observable getters.
 For example, when a function receives either of two subclasses, it keeps both

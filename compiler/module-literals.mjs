@@ -87,7 +87,7 @@ function numeric(node) {
 		(node.operator === K.PlusToken || node.operator === K.MinusToken) && ts.isNumericLiteral(unparen(node.operand));
 }
 
-function foldableRead(access) {
+export function foldableRead(access) {
 	// LibraryLanguage.chain starts at the base receiver even when the first
 	// optional step comes later (obj.x?.y or obj['x'].method?.()). It never
 	// evaluates that prefix as a standalone read. Arguments and computed

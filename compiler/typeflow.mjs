@@ -65,12 +65,15 @@ export function analyzeTypeFlow(host, options = {}) {
 }
 
 class TypeFlow {
-	constructor({ checker, graph, inertValues = new Set(), projectedMethod = () => undefined }, { prune = true } = {}) {
+	constructor({ checker, graph, inertValues = new Set(), constantReads = new Map(), isConstant = () => false, truth = () => undefined, projectedMethod = () => undefined }, { prune = true } = {}) {
 		// Declarations outside the compiled source files (libraries, SDK
 		// declarations and natively implemented modules) are unknown code.
 		this.checker = checker; this.graph = graph; this.sources = new Set(graph.files); this.projectedMethod = projectedMethod;
 		this.prune = prune;
 		this.inertValues = inertValues;
+		this.constantReads = constantReads;
+		this.isConstant = isConstant;
+		this.truth = truth;
 		this.selectedBranches = new Map();
 		this.queue = [];
 		this.interned = new Map();
@@ -994,6 +997,8 @@ class TypeFlow {
 	// Crossing into a function could instead observe its temporal dead zone.
 	branchBoolean(input, statement, depth = 0) {
 		if (depth >= 32) return;
+		const known = this.truth(input);
+		if (known !== undefined) return known;
 		let negate = false;
 		while (ts.isParenthesizedExpression(input) ||
 			ts.isPrefixUnaryExpression(input) && input.operator === ts.SyntaxKind.ExclamationToken) {
@@ -1241,6 +1246,7 @@ class TypeFlow {
 		return result;
 	}
 	evaluate(node, ctx) {
+		if (this.constantReads.has(node)) return this.primitiveNode;
 		switch (node.kind) {
 		case ts.SyntaxKind.Identifier: return this.identifier(node, ctx);
 		case ts.SyntaxKind.ThisKeyword: return ctx.this ?? this.primitiveNode;
@@ -1695,7 +1701,7 @@ class TypeFlow {
 		// A non-null assertion is an observable check, even when
 		// neither the initialized property nor the class has any reader.
 		node = unwrap(node, true);
-		if (!node) return true;
+		if (!node || this.isConstant(node)) return true;
 		if (ts.isLiteralExpression(node) || ts.isNoSubstitutionTemplateLiteral(node) || [ts.SyntaxKind.TrueKeyword, ts.SyntaxKind.FalseKeyword, ts.SyntaxKind.NullKeyword, ts.SyntaxKind.ThisKeyword].includes(node.kind)) return true;
 		if (ts.isIdentifier(node)) return this.initializedClassRead(node);
 		if (ts.isFunctionExpression(node) || ts.isArrowFunction(node)) return true;
@@ -1905,6 +1911,7 @@ class TypeFlow {
 		const visit = node => {
 			if (!node || unusedMembers.has(node) || this.inertValues.has(node) || this.graph.namespaces.has(node)) return;
 			if (this.selectedBranches.has(node)) return visit(this.selectedBranches.get(node));
+			if (this.constantReads.has(node)) return;
 			if (ts.isPrivateIdentifier(node) && !(ts.isClassElement(node.parent) && node.parent.name === node)) privates.add(node);
 			// TypeScript classifies the evaluated base in "extends makeBase()"
 			// as a type node. Only its type arguments are erased.

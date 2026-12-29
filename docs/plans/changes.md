@@ -2181,6 +2181,22 @@ accepts keys that the source check refused, for example a new number in a pushed
 A numeric enum gives the field `'0'`. An index such as `LIST[AT]` or `LIST[Pin.Clock]` of a
 constant table is folded like `LIST[2]`.
 
+**Static constants.** `Config.LIMIT` of `static readonly LIMIT: i32 = 100` read a property
+of the class each time and checked its type. Now it is the constant itself, like an untyped
+module constant (`compiler/static-constants.mjs`): in calculations, labels, defaults, field
+initializers, other modules and derived classes. A class that only holds constants is no
+longer part of the program. A read keeps the class if the program uses the class as a value,
+if the code can run before the member has its value (`compiler/run-order.mjs`), or if the
+initializer calls something. A worker can read static constants and enum members. Before, the
+first was an error and the second stopped the program. A layout, a display configuration and
+`state(Config.TITLE)` accept them as well.
+
+**Constant conditions.** `if (DEBUG)`, `if (LEVEL > 2)`, `if (BOARD === 'es3c' && Build.REV >= 3)`
+and `TLS ? a : b` with constants compile only the part that runs, also inside of functions.
+Before, only a boolean constant in the same block did this. A small pump class with two static
+limits needs 12 operations instead of 20 in its method, and a function with three such
+conditions 3 instead of 32.
+
 ## Timing coverage and compiler follow-up (2026-12-21 UTC)
 
 - See the [historical review](ng-measurement-review.md) and

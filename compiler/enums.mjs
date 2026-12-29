@@ -75,10 +75,16 @@ export class EnumLanguage {
 			(ts.isIdentifier(node) || !node.questionDotToken && this.#isName(node.expression, member));
 		return isDirect ? member : undefined;
 	}
-	/** The text or finite number that a direct read of a member always gives, as `{ value }`. */
+	/** The text, boolean or finite number that a direct read of an enum member or a static constant always gives, as `{ value }`. */
 	constantValue(node) {
 		const member = this.directMember(node);
-		return member && this.#valueOf(member);
+		return member ? this.#valueOf(member) : this.#staticValue(unwrapValue(node));
+	}
+	#staticValue(node) {
+		const { statics, machine } = this.compiler, literal = statics?.value(node);
+		if (typeof literal !== 'object') return literal === undefined ? undefined : { value: literal };
+		const value = Number(machine.typed.number(node).value);
+		return Number.isInteger(value) && !Number.isSafeInteger(value) ? undefined : { value };
 	}
 	/** Whether the program needs the object of this enum. */
 	hasObject(declaration) {

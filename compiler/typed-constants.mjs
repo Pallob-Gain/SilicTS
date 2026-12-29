@@ -105,12 +105,14 @@ export class TypedConstants {
 			if (!checker.isTypeAssignableTo(checker.getTypeAtLocation(node), checker.getNumberType())) return;
 			const member = this.compiler.enumLanguage?.directMember(node);
 			if (member) return this.member(member);
+			const field = this.compiler.statics?.member(node);
+			if (field) return this.converted(field.initializer);
 			const declaration = moduleReference(this.compiler, node)?.valueDeclaration;
 			return declaration && this.declaration(declaration);
 		}
 		if (ts.isConditionalExpression(node)) {
-			const isTrue = this.truth(node.condition);
-			return isTrue === undefined ? undefined : this.converted(isTrue ? node.whenTrue : node.whenFalse);
+			const choice = this.choice(node);
+			return choice && this.converted(choice);
 		}
 		const operation = report.operations.get(node);
 		if (operation) return this.#operation(node, operation);
@@ -142,6 +144,11 @@ export class TypedConstants {
 		const a = this.#operand(isPrefix ? node.operand : node.arguments[0], left);
 		return a && typedOperation(op, a, undefined, pointer);
 	}
+	/** The part of `a ? b : c` that always runs, if a constant decides it. */
+	choice(node) {
+		const isTrue = this.truth(node.condition);
+		return isTrue === undefined ? undefined : isTrue ? node.whenTrue : node.whenFalse;
+	}
 	/** The result of a condition that only reads constants. */
 	truth(node) {
 		while (ts.isParenthesizedExpression(node)) node = node.expression;
@@ -150,6 +157,19 @@ export class TypedConstants {
 		if (ts.isPrefixUnaryExpression(node) && node.operator === ts.SyntaxKind.ExclamationToken) {
 			const isTrue = this.truth(node.operand);
 			return isTrue === undefined ? undefined : !isTrue;
+		}
+		const { statics } = this.compiler, origin = statics?.origin(node);
+		if (origin) return this.truth(origin);
+		if (ts.isBinaryExpression(node)) {
+			const type = node.operatorToken.kind;
+			if (type === ts.SyntaxKind.AmpersandAmpersandToken || type === ts.SyntaxKind.BarBarToken) {
+				const left = this.truth(node.left);
+				return left === undefined || left === (type === ts.SyntaxKind.BarBarToken) ? left : this.truth(node.right);
+			}
+			if (statics && [ts.SyntaxKind.EqualsEqualsEqualsToken, ts.SyntaxKind.ExclamationEqualsEqualsToken].includes(type) && !this.#machine.report.operations.has(node)) {
+				const left = statics.text(node.left), right = left === undefined ? undefined : statics.text(node.right);
+				return right === undefined ? undefined : (left === right) === (type === ts.SyntaxKind.EqualsEqualsEqualsToken);
+			}
 		}
 		const operation = this.#machine.report.operations.get(node);
 		if (!operation || !comparisons.has(operation.op) || !ts.isBinaryExpression(node) || node.flags & ts.NodeFlags.JavaScriptFile) return;

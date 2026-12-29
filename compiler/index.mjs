@@ -43,6 +43,7 @@ import { CollectionLanguage } from './collections.mjs';
 import { ControlFlowLanguage } from './control-flow.mjs';
 import { holds, isFloat } from './numeric-rules.mjs';
 import { EnumLanguage } from './enums.mjs';
+import { StaticConstants } from './static-constants.mjs';
 import { TypedConstants } from './typed-constants.mjs';
 import { SourceMapCollector } from './source-map.mjs';
 import { ComponentTemplates, StateGroup } from './components.mjs';
@@ -463,6 +464,8 @@ class Compiler {
 		if (node.kind === ts.SyntaxKind.NullKeyword) return null;
 		if (ts.isPrefixUnaryExpression(node) && [ts.SyntaxKind.MinusToken, ts.SyntaxKind.PlusToken].includes(node.operator) && ts.isNumericLiteral(node.operand))
 			return Number(node.operand.text) * (node.operator === ts.SyntaxKind.MinusToken ? -1 : 1);
+		const constant = ts.isIdentifier(node) || ts.isPropertyAccessExpression(node) ? this.statics?.text(node) ?? this.machine?.typed?.truth(node) : undefined;
+		if (constant !== undefined) return constant;
 		this.fail(node, 'Expected a static scalar literal');
 	}
 	stateDeclaration(statement) {
@@ -819,7 +822,6 @@ class BootstrapCompiler extends Compiler {
 		this.bufferLanguage = new BufferLanguage(this);
 		this.libraryLanguage = new LibraryLanguage(this);
 		this.enumLanguage = new EnumLanguage(this);
-		this.machine.typed = new TypedConstants(this);
 		this.collectionLanguage = new CollectionLanguage(this);
 		this.classes = new ClassLanguage(this);
 		this.generatorLanguage = new GeneratorLanguage(this);
@@ -834,7 +836,7 @@ class BootstrapCompiler extends Compiler {
 			}
 			const { objects, reads } = moduleTables(this, constants), { copiedCaptures } = this.asyncLanguage;
 			this.moduleObjects = objects;
-			this.modulePropertyReads = reads;
+			this.modulePropertyReads = new Map([...reads, ...this.statics.reads]);
 			for (const symbol of values.keys()) for (const captures of [this.asyncLanguage.captured, copiedCaptures]) captures?.delete(symbol);
 			for (const symbol of objects) this.asyncLanguage.captured.delete(symbol);
 		}
@@ -851,7 +853,12 @@ class BootstrapCompiler extends Compiler {
 		this.graph.finalize();
 		// Whole-program type flow: reachability, class sets and dead class/member
 		// pruning (disabled by --no-prune; the analysis results stay available).
-		this.typeFlow = analyzeTypeFlow({ checker: this.checker, graph: this.graph, inertValues: inertModuleValues(this),
+		this.enumLanguage = new EnumLanguage(this);
+		this.machine.typed = new TypedConstants(this);
+		this.statics = new StaticConstants(this);
+		this.statics.solve();
+		this.typeFlow = analyzeTypeFlow({ checker: this.checker, graph: this.graph, inertValues: inertModuleValues(this), constantReads: this.statics.reads,
+			isConstant: node => this.statics.isConstant(node), truth: node => this.machine.typed.truth(node),
 			projectedMethod: expression => this.sdk.nativeMethods.get(this.checker.getSymbolAtLocation(expression.name)) }, { prune: this.prune !== false });
 		this.unusedClassMembers = this.typeFlow.unusedMembers;
 		const unusedClasses = this.unusedClasses = this.typeFlow.unusedClasses;
@@ -2149,6 +2156,8 @@ class FunctionCompiler {
 	}
 	condition(node) {
 		if (this.compiler.isStaticHandle?.(node)) return this.loadConstant(true, node);
+		const known = this.compiler.machine?.typed?.truth(node);
+		if (known !== undefined) return this.loadConstant(known, node);
 		const boolean = input => { const type = this.compiler.checker.getTypeAtLocation(input); return (type.isUnion() ? type.types : [type]).every(item => item.flags & ts.TypeFlags.BooleanLike); };
 		if (this.compiler.libraryLanguage) {
 			const choice = ts.skipParentheses(node), kind = ts.isBinaryExpression(choice) && choice.operatorToken.kind;
@@ -2381,6 +2390,12 @@ class FunctionCompiler {
 			return result;
 		}
 		if (ts.isConditionalExpression(node)) {
+			const only = this.compiler.machine?.typed?.choice(node);
+			if (only) {
+				const result = this.register(node);
+				this.emit(OP.MOVE, result, this.expression(only));
+				return result;
+			}
 			const condition = this.condition(node.condition), result = this.register(node);
 			const branch = this.emit(OP.JUMP_FALSE, condition);
 			this.emit(OP.MOVE, result, this.expression(node.whenTrue));
