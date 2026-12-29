@@ -530,7 +530,9 @@ test('observable instances keep inheritance, accessors, class identity and enume
 	// inspects Escaped's prototype, unlike the remaining class families.
 	assert.ok(!names.includes('Escaped_constructor'));
 	assert.equal(definitions(names), 4);
-	for (const name of ['Ordered', 'Named']) assert.ok(names.includes(name + '_constructor'), name);
+	// The list of the keys has the same order without the constructor.
+	assert.ok(!names.includes('Ordered_constructor'));
+	assert.ok(names.includes('Named_constructor'));
 	await checkOutput(t, { binary, app }, ['1 3 true true', '16', '12 24', 'z,a {"z":4,"a":5}']);
 });
 
@@ -1604,16 +1606,16 @@ test('retained class layout proof rejects array and element escapes, unverified 
 		}
 		work();`;
 	const result = compile(source);
-	// C and D expose the same verified own field. Escapes and make()
-	// still need ordinary constructors and the d[0] read stays checked.
-	for (const name of ['A','B','D']) assert.ok(result.names.includes(name + '_constructor'),name);
-	assert.ok(!result.names.includes('C_constructor'));
+	// C and D expose the same verified own field, and JSON only reads A and B.
+	// make() still needs an ordinary constructor and the d[0] read stays checked.
+	for (const name of ['A','B','C']) assert.ok(!result.names.includes(name + '_constructor'),name);
+	assert.ok(result.names.includes('D_constructor'));
 	assert.deepEqual(fields(result.body('work')).map(i => [i.op, i.c >>> 16]), [[OP.FIELD_GET, 10]]);
 	assert.ok(accesses(result.body('work'), VALUE.GET).length);
 	await checkOutput(t, result, ['[{"x":1}] {"x":2} 5 4']);
 	const mixed = compile(source.replace('class D { constructor(public x:f64) {} }',
 		'class D { constructor(public y:f64) {} get x():f64 { console.log("read"); return this.y; } set x(v:f64){this.y=v;} }'));
-	for (const name of ['A','B']) assert.ok(mixed.names.includes(name + '_constructor'),name);
+	assert.ok(!mixed.names.some(name => name.endsWith('_constructor')));
 	assert.equal(definitions(mixed.names), 4);
 	assert.deepEqual(fields(mixed.body('work')), []);
 	await checkOutput(t, mixed, ['read', 'read', '[{"x":1}] {"x":2} 5 4']);
@@ -1715,7 +1717,7 @@ test('shared field mutation and surviving aliases prevent replacement of a class
 test('copied captures preserve mixed writes, later initialization, nested environments and per-iteration values', async t => {
 	const result = compile(`
 		function mixed(){ const step=3; let count:f64=0; return (n:f64)=>{count+=step*n;return count;}; }
-		function after(){ const read=()=>n; const n=8; return read; }
+		function after(){ const read=()=>n; const n='of eight'.length; return read; }
 		function nested(){ const first=11; return ()=>()=>first; }
 		function loop(){
 			const callbacks: (()=>int)[] = [];

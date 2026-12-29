@@ -107,9 +107,9 @@ test('each step of an optional chain reads a direct field', () => {
 	assert.deepEqual(step('this.count!'), { named: 0, direct: 1, checks: 0 });
 	// Behind the test of a chain.
 	assert.deepEqual(step('r.next?.v ? r.next.v++ : 0'), { named: 0, direct: 4, checks: 0 });
-	// The record has another layout in one place, so the key decides.
+	// The records differ, but each one has a slot for the field.
 	assert.equal(reads(`interface R { v: i32; w?: i32; next: R | null } const a: R = { v: 1, next: null }, b: R = { v: 2, w: 3, next: a };
-		export function f(r: R): i32 { return r.next?.v ?? 0; } console.log(f(a), f(b));`, 'f').named, 2);
+		export function f(r: R): i32 { return r.next?.v ?? 0; } console.log(f(a), f(b));`, 'f').named, 0);
 	// A getter can stand behind the name.
 	assert.equal(reads(`class A { next: A | null = null; get v(): i32 { return 1; } } class B extends A { override get v(): i32 { return 2; } }
 		export function f(a: A): i32 { return a.next?.v ?? 0; } const a = new A(), b = new B(); a.next = b; console.log(f(a), f(b));`, 'f').direct, 1);

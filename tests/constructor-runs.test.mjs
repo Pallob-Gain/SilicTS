@@ -63,11 +63,11 @@ test('statements in a constructor leave the direct fields', () => {
 	assert.deepEqual([box.named, box.direct > 2], [0, true]);
 });
 
-test('an object whose keys the program lists stays ordinary', () => {
+test('an object keeps its direct fields although the program lists its keys', () => {
 	const members = 'n: i32; constructor(n: i32) { if (n > 9) n = 9; this.n = n; }';
 	assert.equal(operations(looped(members), 'run').named, 0);
 	for (const use of ['console.log(JSON.stringify(items[0]));', 'console.log(Object.keys(items[0]).join());', 'for (const key in items[0]) console.log(key);'])
-		assert.ok(operations(looped(members, '4', '', use), 'run').named > 0, use);
+		assert.equal(operations(looped(members, '4', '', use), 'run').named, 0, use);
 	assert.ok(operations(looped(members, '...[4] as [i32]'), 'run').named > 0);
 });
 
