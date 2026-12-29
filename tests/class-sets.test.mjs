@@ -106,6 +106,9 @@ const groups = {
 		['a null in a field', `class Animal { v(): i32 { return 0; } } class Cat extends Animal { override v(): i32 { return 3; } } const a: { p: Animal } = { p: new Cat() }, b: { p: Animal | null } = { p: new Animal() }; const both = [a, b];
 			function f(x: Animal): boolean { return x instanceof Cat; } console.log(f(a.p), a.p.v()); both[0].p = null; console.log(f(a.p), a.p instanceof Cat, a.p instanceof Animal, b.p?.v());`],
 	],
+	'a value that a Promise delivers': [
+		['a list of Promises', `${pair} Promise.all([Promise.resolve<S>(new A()), Promise.resolve<S>(new B())]).then(l => { let t: i32 = 0; for (let i: i32 = 0; i < 6; i++) t += l[i & 1].m(i); console.log(t); });`],
+	],
 };
 for (const [title, programs] of Object.entries(groups)) {
 	for (const [name, source] of programs) test(`${name}: no general method call`, () => assert.equal(count(source, OP.INVOKE_METHOD), 0));
@@ -124,7 +127,7 @@ const kept = [
 	['classes inside of a function', `function make(k: i32): i32 { class A { m(): i32 { return k; } } class B extends A { override m(): i32 { return k * 2; } } class H { l: A[] = [new A(), new B()]; go(): i32 { let t: i32 = 0; for (const x of this.l) t = t * 10 + x.m(); return t; } } return new H().go(); } console.log(make(1), make(3));`],
 	['a pattern that assigns the variable of the receiver', `class A { n: i32 = 1; m(k: i32): i32 { return this.n * 10 + k; } } class B extends A { override m(k: i32): i32 { return this.n * 100 + k; } } class Box { a: A = new A(); b: A = new B(); } const box = new Box(); function two(x: Box): i32 { return 2; } function go(b: A): i32 { return b.m(two({ b } = box)) + b.m(2); } console.log(go(box.a));`],
 	['generator methods', `interface S { m(k: i32): Generator<i32> } class A implements S { a: i32 = 1; *m(k: i32): Generator<i32> { yield this.a; yield k; } } class B implements S { b: i32 = 2; *m(k: i32): Generator<i32> { yield this.b * k; } } class H { l: S[] = [new A(), new B()]; go(): i32 { let t: i32 = 0; for (let i: i32 = 0; i < 6; i++) for (const v of this.l[i & 1].m(i)) t = t * 3 + v; return t; } } console.log(new H().go());`],
-	['a value that a Promise delivers', `${pair} Promise.all([Promise.resolve<S>(new A()), Promise.resolve<S>(new B())]).then(l => { let t: i32 = 0; for (let i: i32 = 0; i < 6; i++) t += l[i & 1].m(i); console.log(t); });`],
+	['a value of Promise.allSettled', `${pair} Promise.allSettled([Promise.resolve<S>(new A()), Promise.resolve<S>(new B())]).then(l => { let t: i32 = 0; for (const x of l) if (x.status === 'fulfilled') t = t * 10 + x.value.m(3); console.log(t); });`],
 ];
 for (const [name, source] of kept) test(`${name} keeps the general call`, () => assert.ok(count(source, OP.INVOKE_METHOD) > 0));
 test('programs that keep a general call', { timeout: 600000 }, t => compareGroup(t, kept));
