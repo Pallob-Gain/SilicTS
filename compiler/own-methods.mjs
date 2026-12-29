@@ -1,6 +1,7 @@
 // SilicTS calls of a method on its own receiver. Project license not selected.
 import ts from 'typescript';
 import { namedClass } from './class-families.mjs';
+import { memberKey } from './private-names.mjs';
 import { compiledNode } from './reachability.mjs';
 
 const K = ts.SyntaxKind;
@@ -38,7 +39,8 @@ export function ownMethods(compiler, records, layout, numericKey) {
 		}
 	}
 	const take = name => {
-		if (ts.isIdentifier(name) || ts.isStringLiteralLike(name) || ts.isNumericLiteral(name)) taken.add(name.text);
+		const key = memberKey(name);
+		if (key !== undefined || ts.isStringLiteralLike(name) || ts.isNumericLiteral(name)) taken.add(key ?? name.text);
 		else if (!ts.isPrivateIdentifier(name)) open = true;
 	};
 	function visit(node) {
@@ -64,9 +66,9 @@ export function ownMethods(compiler, records, layout, numericKey) {
 		// An arrow function shares the receiver of its method.
 		let owner = access.parent;
 		while (owner && !ts.isClassLike(owner) && (!ts.isFunctionLike(owner) || ts.isArrowFunction(owner))) owner = owner.parent;
-		if (!owner || !ts.isMethodDeclaration(owner) || has(owner, K.StaticKeyword) || !ts.isIdentifier(owner.name) ||
-			taken.has(owner.name.text)) return;
-		const name = ts.isPropertyAccessExpression(access) && ts.isIdentifier(access.name) ? access.name.text : undefined;
+		if (!owner || !ts.isMethodDeclaration(owner) || has(owner, K.StaticKeyword) || !memberKey(owner.name) ||
+			taken.has(memberKey(owner.name))) return;
+		const name = ts.isPropertyAccessExpression(access) ? memberKey(access.name) : undefined;
 		const slot = name && layout(owner.parent)?.members.get(name);
 		if (slot && (derived.get(owner.parent) ?? []).every(node => layout(node)?.members.get(name) === slot)) return slot;
 	};

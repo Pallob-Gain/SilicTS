@@ -3,6 +3,7 @@ import ts from 'typescript';
 import { compiledNode } from './reachability.mjs';
 import { innerConstructions } from './class-layouts.mjs';
 import { helperKey } from './module-owners.mjs';
+import { memberKey } from './private-names.mjs';
 import { MAX_REGISTERS } from './registers.mjs';
 import { CALL_SLOTS, callKey, compileAgain, hasMarkup, isSingle, selectorKey, usesOuterThis } from './direct-calls.mjs';
 
@@ -22,6 +23,8 @@ function blockOf(declaration) {
 
 /** This function cannot name the variable, so it cannot call the method directly. */
 const LOST = Symbol('lost variable');
+/** A direct call can pass the variable only if its function uses it anyway. */
+const OWN = Symbol('own variable');
 
 /**
  * The variables that each function takes from outside. A direct call passes the
@@ -184,7 +187,7 @@ export class Captures {
 				return;
 			}
 			if (ts.isPrivateIdentifier(item)) {
-				const info = classes.privateInfo(item);
+				const info = memberKey(item) ? undefined : classes.privateInfo(item);
 				if (info) read(this.#token(info.record));
 			} else if (ts.isPropertyAccessExpression(item) || ts.isIdentifier(item) && !(ts.isPropertyAccessExpression(item.parent) && item.parent.name === item)) {
 				if (!ts.isIdentifier(item) && ts.isIdentifier(item.expression)) (unit.accesses ??= []).push(item);
@@ -286,7 +289,15 @@ export class Captures {
 
 	// The variable of the callee as the caller names it, undefined if the
 	// caller creates it, or LOST if a direct call of a method cannot pass it.
-	#across({ from, isMethod }, variable) {
+	#across({ from, to, isMethod }, variable) {
+		// Only the members of a class can name its hidden table. The brand of a
+		// private method shows that the object belongs to the same table. The
+		// caller of a function that takes the table for a public method could
+		// not call that function directly.
+		if (isMethod && variable.record) {
+			if (!inside(from.node, variable.place)) return LOST;
+			return ts.isPrivateIdentifier(to.node.name) ? variable : isSingle(variable.place) ? OWN : LOST;
+		}
 		// The name inside of a class has its value before the outer one, while
 		// the static members still start.
 		if (isMethod && (!variable.isSingle || variable.isInner && !this.compiler.classes.isReady(variable.place))) return LOST;
@@ -319,7 +330,7 @@ export class Captures {
 		const active = new Set(units);
 		for (let isLost = true; isLost;) {
 			isLost = false;
-			const work = [];
+			const work = [], tables = [];
 			const add = (unit, variable) => {
 				if (unit.need.has(variable)) return;
 				unit.need.add(variable); work.push([unit, variable]);
@@ -336,9 +347,11 @@ export class Captures {
 					if (edge.isClosed || !active.has(edge.from)) continue;
 					const own = this.#across(edge, variable);
 					if (own === LOST) edge.isClosed = isLost = true;
+					else if (own === OWN) tables.push([edge, variable]);
 					else if (own) add(edge.from, own);
 				}
 			}
+			for (const [edge, variable] of tables) if (!edge.isClosed && !edge.from.need.has(variable)) edge.isClosed = isLost = true;
 		}
 	}
 
@@ -490,7 +503,7 @@ export class Captures {
 			if (variable) order.add(variable);
 			else if (!edge.isClosed) for (const inner of edge.to.order ?? edge.to.need) {
 				const own = this.#across(edge, inner);
-				if (own && own !== LOST) order.add(own);
+				if (own && own !== LOST && own !== OWN) order.add(own);
 			}
 		}
 		unit.order = [...order];

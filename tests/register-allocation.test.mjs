@@ -787,6 +787,31 @@ test('small records of different shapes leave the registers together', async () 
 	}
 });
 
+test('instances of many classes share slots in a crowded function', async () => {
+	// Each class has a layout of its own. The fields keep their slots, so one attempt is enough.
+	for (const mark of ['#', 'own']) {
+		const classes = Array.from({ length: 45 }, (_, i) => `class C${i} { ${mark}a${i}: i32 = ${i}; ${mark}l${i}: i32[] = [];
+			${mark}m(k: i32): i32 { this.${mark}l${i}.push(k); return this.${mark}a${i}++ + k; } r(k: i32): i32 { return this.${mark}m(k) + this.${mark}m(2) + this.${mark}l${i}.length; }
+			eq(o: C${i}): boolean { return o.${mark}a${i} === this.${mark}a${i}; } }`);
+		const counts = await runsLikeNode(`${classes.join('\n')} let s: i32 = 0;
+			${classes.map((_, i) => `{ const c = new C${i}(); s += c.r(${i}); if (c.eq(new C${i}())) s++; }`).join('\n')} console.log(s); console.log('done');`, mark);
+		assert.deepEqual(crowdedNames(counts), [], mark);
+	}
+});
+
+test('a crowded function runs the constructor of a class with many fields', async () => {
+	// A construction with direct fields needs one register for each of them at the same time.
+	for (const mark of ['#', 'own']) for (const [size, live] of [[12, 236], [30, 220], [60, 230]]) {
+		const { start, end } = liveValues(live, i => `k + ${i}`), fields = Array.from({ length: size }, (_, i) => `${mark}f${i}`);
+		const counts = await runsLikeNode(`class C { ${fields.map((name, i) => i % 3 ? `${name}: i32 = ${i};` : `${name}: string = 's${i}';`).join(' ')}
+				${mark}m(k: i32): i32 { this.${fields[1]} += k; return this.${fields[1]} * 2; }
+				sum(k: i32): string { let r: i32 = this.${mark}m(k); ${fields.map((name, i) => `r += this.${name}${i % 3 ? '' : '.length'};`).join(' ')} return this.${fields[0]} + r; } }
+			function run(k: i32): string { let s: i32 = 0; ${start} const c = new C(); const r = c.sum(k); ${end} return r + s; }
+			console.log(run(1), run(2)); console.log('done');`, `${mark} ${size}`);
+		assert.deepEqual(crowdedNames(counts), ['run'], `${mark} ${size}`);
+	}
+});
+
 test('a callback that no closure can hold does not spoil the other choices', async () => {
 	// The callback reads 34 variables. It can only run in place.
 	const records = ['q', 'r', 't'], first = liveValues(241, i => `back(${i})`), wide = Array.from({ length: 34 }, (_, i) => 'v' + i).join(' + ');

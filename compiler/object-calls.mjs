@@ -2,6 +2,7 @@
 import ts from 'typescript';
 import { namedClass } from './class-families.mjs';
 import { isSingle } from './direct-calls.mjs';
+import { memberKey } from './private-names.mjs';
 import { compiledNode } from './reachability.mjs';
 
 const K = ts.SyntaxKind;
@@ -63,9 +64,9 @@ export function objectCalls(compiler, records, { derived }) {
 		}
 		const own = new Map();
 		for (const member of node.members) {
-			if (!has(member, K.StaticKeyword) || !member.name || ts.isPrivateIdentifier(member.name)) continue;
-			if (!ts.isIdentifier(member.name) && !ts.isStringLiteral(member.name)) return;
-			const { text } = member.name, known = own.get(text);
+			if (!has(member, K.StaticKeyword) || !member.name || ts.isPrivateIdentifier(member.name) && !memberKey(member.name)) continue;
+			if (!memberKey(member.name) && !ts.isStringLiteral(member.name)) return;
+			const text = memberKey(member.name) ?? member.name.text, known = own.get(text);
 			if (BUILT_IN.has(text) || isNumber(text) || known && !isAccessor(member)) return;
 			if (ts.isMethodDeclaration(member) && member.body) own.set(text, { method: member });
 			else if (isAccessor(member) && member.body) own.set(text, { ...known, [ts.isGetAccessorDeclaration(member) ? 'get' : 'set']: member });
@@ -119,8 +120,8 @@ export function objectCalls(compiler, records, { derived }) {
 			if (ts.isClassLike(member) || ts.isClassStaticBlockDeclaration(member)) return;
 			member = member.parent;
 		}
-		if (!member || !ts.isMethodDeclaration(member) || !member.name || !ts.isIdentifier(member.name)) return;
-		const object = member.parent, name = member.name.text;
+		if (!member || !ts.isMethodDeclaration(member) || !member.name || !memberKey(member.name)) return;
+		const object = member.parent, name = memberKey(member.name);
 		if (ts.isClassLike(object)) return derived && has(member, K.StaticKeyword) ? { object, name, via: [] } : undefined;
 		const via = [];
 		for (let literal = object; ;) {
@@ -135,7 +136,7 @@ export function objectCalls(compiler, records, { derived }) {
 		if (isOpen || !(node = compiledNode(compiler, node))) return;
 		if (ts.isPropertyAccessExpression(node) || ts.isElementAccessExpression(node)) {
 			const key = ts.isPropertyAccessExpression(node) ? node.name : node.argumentExpression;
-			const name = ts.isIdentifier(key) && ts.isPropertyAccessExpression(node) || ts.isStringLiteralLike(key) ? key.text : undefined;
+			const name = ts.isPropertyAccessExpression(node) ? memberKey(key) : ts.isStringLiteralLike(key) ? key.text : undefined;
 			const target = outer(node), { parent } = target;
 			const isStore = ts.isAssignmentTarget(target), isCall = ts.isCallExpression(parent) && parent.expression === node;
 			if (CHANGES.has(compiler.builtins.intrinsics.get(compiler.resolveSymbol(key))?.kind) || ts.isPropertyAccessExpression(node) && REFLECTION.has(name)) isOpen = true;

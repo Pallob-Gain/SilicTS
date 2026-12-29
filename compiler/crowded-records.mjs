@@ -1,6 +1,9 @@
 // SilicTS limit for records in registers. Project license not selected.
 import ts from 'typescript';
 import { helperKey } from './module-owners.mjs';
+import { RECORD_REP } from './numeric-bytecode.mjs';
+import { OP } from './opcodes.mjs';
+import { window } from './operands.mjs';
 
 const recordKey = root => 'record ' + helperKey(root);
 
@@ -35,6 +38,33 @@ export function followedClasses(compiler, declaration) {
 	// The code of field initializers belongs to no function of the source.
 	const isFunction = !!declaration && ts.isFunctionLike(declaration) && !ts.isConstructorDeclaration(declaration);
 	return [classesKey(declaration), ...isFunction ? [] : [classesKey()]].filter(key => compiler.followedClasses?.has(key));
+}
+
+/** The choice to run the constructor of a class. Otherwise its fields are the arguments of the construction. */
+const constructorKey = declaration => 'constructor ' + helperKey(declaration);
+export const runsConstructor = (compiler, declaration) => !!compiler.closedHelpers?.has(constructorKey(declaration));
+
+/** Notes that this construction of a class has this layout. */
+export function noteLayout(compiler, node, layout) {
+	const declaration = compiler.resolveSymbol(node.expression)?.valueDeclaration, { constants } = compiler;
+	// The number of a constant can change later, but not the constant itself.
+	const known = constants[compiler.constant(layout, node)], classes = compiler.classLayouts ??= new Map();
+	if (declaration) classes.set(known, (classes.get(known) ?? new Set()).add(constructorKey(declaration)));
+}
+
+/**
+ * The classes whose instances a function constructs from a window with all
+ * fields, and the width of that window. An instance from elsewhere has a type
+ * of its own, which can take a slot as well.
+ */
+export function windowsOfClasses(compiler, fn, reps = []) {
+	const widths = new Map();
+	const add = (layout, width) => {
+		for (const key of compiler.classLayouts?.get(compiler.constants[layout]) ?? []) widths.set(key, Math.max(widths.get(key) ?? 0, width));
+	};
+	for (const [op, , layout, c] of fn.instructions) if (op === OP.STRUCT_NEW) add(layout, window(c).count);
+	for (const rep of new Set(reps)) if (rep & RECORD_REP) add(rep & ~RECORD_REP, 2);
+	return widths;
 }
 
 /** Whether a record stays on the heap because its function found no room for it. */
@@ -104,9 +134,38 @@ const isExpansion = trial => trial.length === 1 && trial[0][0].startsWith('expan
 export class Crowding {
 	refused = new Set();
 	#functions = new Map();
+	#constructors = new Set();
+	#excess;
 
-	/** Whether to compile again. Otherwise `error` is that of the best attempt. */
+	/**
+	 * Whether to compile again. Otherwise `error` is that of the best attempt.
+	 * A program that still follows the classes of its receivers gives that up
+	 * before its constructors run.
+	 */
 	retry(error) {
+		return this.#give(error) || !error.followedClasses && this.#runConstructors();
+	}
+
+	// If nothing else helps, the classes with the widest windows run their
+	// constructors, and in the next round every class that a crowded function
+	// constructs. All code of the program then finds their fields by name. The
+	// other choices start again.
+	#runConstructors() {
+		const given = this.#constructors, before = given.size;
+		for (const { excess, windows } of this.#functions.values()) {
+			let missing = excess;
+			for (const [key, width] of [...windows].sort(([, left], [, right]) => right - left)) {
+				if (missing <= 0) break;
+				given.add(key);
+				if (!before) missing -= width - 1;
+			}
+		}
+		this.#functions = new Map();
+		this.refused = new Set(given);
+		return given.size > before;
+	}
+
+	#give(error) {
 		const { crowded } = error, states = this.#functions, trying = [...states.values()].filter(state => state.trial.length);
 		// An error of another kind can only come from the choices on trial. It
 		// says nothing about the other functions.
@@ -120,21 +179,22 @@ export class Crowding {
 			}
 		}
 		for (const state of trying) if (state.trial.length) this.#reject(state, error.helper);
-		for (const { key, excess, error, helpers, records } of reports.values()) {
-			if (!states.has(key)) states.set(key, { excess, error, kept: [], trial: [], next: [], tried: new Set(), seen: new Set(), impossible: new Set(), trials: 0, offers: new Map() });
-			const { offers } = states.get(key);
+		for (const { key, excess, error, helpers, records, windows } of reports.values()) {
+			if (!states.has(key)) states.set(key, { excess, error, kept: [], trial: [], next: [], tried: new Set(), seen: new Set(), impossible: new Set(), trials: 0, offers: new Map(), windows: new Map() });
+			const { offers, windows: widths } = states.get(key);
+			for (const [name, width] of windows) widths.set(name, width);
 			for (const helper of helpers) if (!offers.has(helper)) offers.set(helper, { key: helper });
 			for (const record of records) offers.set(record.key, record);
 		}
 		for (const state of states.values()) if (state.excess > 0 && !this.#select(state)) {
-			this.error = state.error;
+			if (!(this.#excess <= state.excess)) [this.error, this.#excess] = [state.error, state.excess];
 			return false;
 		}
 		// A record on the heap must not return to registers as a new object of the bytecode.
-		this.refused = new Set([...states].flatMap(([key, { kept, trial }]) => {
+		this.refused = new Set([...this.#constructors, ...[...states].flatMap(([key, { kept, trial }]) => {
 			const choices = [...kept, ...trial.flat()];
 			return choices.some(choice => choice.startsWith('record ')) ? [...choices, 'fields ' + key] : choices;
-		}));
+		})]);
 		return true;
 	}
 

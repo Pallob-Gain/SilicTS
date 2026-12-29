@@ -12,13 +12,14 @@ import { emitReceiver } from './scalar-dispatch.mjs';
 import { selectorArms } from './field-dispatch.mjs';
 import { machineRecordSites } from './typed-heap.mjs';
 import { machineFieldKind, reserveLayout } from './records.mjs';
-import { refusedRecord } from './crowded-records.mjs';
+import { noteLayout, refusedRecord } from './crowded-records.mjs';
 import { helperKey } from './module-owners.mjs';
 import { CALL_SLOTS, isSingle } from './direct-calls.mjs';
 import { classCalls } from './class-calls.mjs';
 import { ClassFamilies } from './class-families.mjs';
 import { objectCalls } from './object-calls.mjs';
 import { markInstance } from './present-values.mjs';
+import { brandedSlot, memberKey, privateKeys } from './private-names.mjs';
 
 const isStatic = node => ts.isClassStaticBlockDeclaration(node) || (node.modifiers?.some(item => item.kind === ts.SyntaxKind.StaticKeyword) ?? false);
 const decorators = node => ts.canHaveDecorators(node) ? ts.getDecorators(node) ?? [] : [];
@@ -33,13 +34,15 @@ const isConstant = node => ts.isNumericLiteral(node) || ts.isStringLiteralLike(n
 	node.kind === ts.SyntaxKind.TrueKeyword || node.kind === ts.SyntaxKind.FalseKeyword || ts.isPrefixUnaryExpression(node) && isConstant(node.operand) ||
 	ts.isArrayLiteralExpression(node) && node.elements.every(isConstant) ||
 	ts.isObjectLiteralExpression(node) && node.properties.every(property => ts.isPropertyAssignment(property) && !ts.isComputedPropertyName(property.name) && isConstant(property.initializer));
+/** A private name without a property of its own (private-names.mjs). */
+const isBranded = name => ts.isPrivateIdentifier(name) && !memberKey(name);
 const privateGroup = member => `${isStatic(member)}:${member.name.text}`;
-// Whether a subtree reads a class's hidden values: a private name or super.
+// Whether a subtree reads a class's hidden values: the brand of a private name or super.
 const usesHidden = (node, directSuper) => {
 	let found = false;
 	const visit = child => {
 		if (found) return;
-		if (ts.isPrivateIdentifier(child) || child.kind === ts.SyntaxKind.SuperKeyword && !directSuper(child)) found = true;
+		if (isBranded(child) || child.kind === ts.SyntaxKind.SuperKeyword && !directSuper(child)) found = true;
 		else ts.forEachChild(child, visit);
 	};
 	visit(node); return found;
@@ -49,7 +52,7 @@ const usesHidden = (node, directSuper) => {
 // defaults and nested arrows, and keep explicit receiver contracts.
 function usesReceiver(node) {
 	return node.kind === ts.SyntaxKind.ThisKeyword || node.kind === ts.SyntaxKind.SuperKeyword ||
-		ts.isPrivateIdentifier(node) || ts.forEachChild(node, usesReceiver);
+		isBranded(node) || ts.forEachChild(node, usesReceiver);
 }
 
 const isSingleSymbol = symbol => isSingle(symbol?.valueDeclaration);
@@ -76,6 +79,7 @@ export class ClassLanguage {
 			fn.loadConstant(true, node), fn.loadConstant(enumerable, node), fn.loadConstant(true, node)], node);
 	}
 	prepare() {
+		privateKeys(this.compiler, this.lib.machineLists?.flow);
 		// Class bodies form lexical environments even before they are linked.
 		for (const source of this.compiler.graph.files) {
 			const visit = node => {
@@ -173,7 +177,7 @@ export class ClassLanguage {
 		}
 	}
 	/** The member that this access always reaches. */
-	directSlot(node) { return this.directSites?.get(node) ?? this.objectSites?.get(node); }
+	directSlot(node) { return this.directSites?.get(node) ?? this.objectSites?.get(node) ?? brandedSlot(this.compiler.checker, node); }
 	record(node) {
 		if (this.records.has(node)) return this.records.get(node);
 		for (const member of node.members) if (ts.isIndexSignatureDeclaration(member))
@@ -215,7 +219,8 @@ export class ClassLanguage {
 		if (record.base && (!record.inheritsInitializer ||
 			record.members.some(member => usesHidden(member, () => false)))) add('base');
 		for (const [index, member] of record.members.entries()) {
-			if (!member.name || (!ts.isPrivateIdentifier(member.name) && !isAutoAccessor(member))) continue;
+			member.silictsPrivateFirst = undefined;
+			if (!member.name || (!isBranded(member.name) && !isAutoAccessor(member))) continue;
 			const group = ts.isPrivateIdentifier(member.name) ? privateGroup(member) : `auto:${index}`;
 			const first = record.privateGroups.get(group) ?? index; record.privateGroups.set(group, first); member.silictsPrivateFirst = first;
 			if (first === index) add(`brand${index}`);
@@ -255,8 +260,10 @@ export class ClassLanguage {
 	 * its call, or undefined if this function cannot name one of them.
 	 */
 	capturePrefix(fn, target, member, node) {
-		const prefix = [];
+		const prefix = [], { parent } = member;
 		for (const symbol of target.captureSymbols) {
+			// A public method of another definition of this class has a table of its own.
+			if (symbol === this.records.get(parent)?.token && !ts.isPrivateIdentifier(member.name) && !isSingle(parent)) return;
 			const local = fn.localSymbol(this.compiler.captures.rename(symbol, member, node));
 			if (!local?.cell) return;
 			prefix.push(local.register);
@@ -267,6 +274,8 @@ export class ClassLanguage {
 	// The name of a class inside its own body has a variable of its own. It has
 	// its value before the outer one, while the static members still start.
 	isSettled(node, symbols) {
+		// Only the members of the same class can name its hidden table.
+		symbols = symbols.filter(symbol => symbol !== this.records.get(node)?.token);
 		if (!symbols.every(symbol => isSingle((this.outerNames?.get(symbol) ?? symbol)?.valueDeclaration))) return false;
 		return !node || !symbols.some(symbol => symbol?.valueDeclaration === node) || this.isReady(node);
 	}
@@ -324,7 +333,7 @@ export class ClassLanguage {
 	 * receiver and attribute slots load once, each field writes key and value.
 	 */
 	defineWindow(fn, record, staticFields, properties, receiver = fn.thisRegister) {
-		const needed = record.members.some(member => isStatic(member) === staticFields && dataField(member) && !omitted(member) && !ts.isPrivateIdentifier(member.name)) ||
+		const needed = record.members.some(member => isStatic(member) === staticFields && dataField(member) && !omitted(member) && !isBranded(member.name)) ||
 			(properties && this.parameterPropertyList(record).length > 0);
 		return needed ? this.window(fn, [receiver, undefined, undefined, { constant: true }, { constant: true }, { constant: true }], record.node) : undefined;
 	}
@@ -458,7 +467,7 @@ export class ClassLanguage {
 		}
 		compiler.callables.push({ fn: fn.id, arity });
 		if (ordinary.at(-1)?.dotDotDotToken) fn.restIndex = arity - 1;
-		if (this.directTargets && (ts.isMethodDeclaration(node) || ts.isAccessor(node)) && this.isCallable(node) && !environment && !compiler.closedHelpers?.has(helperKey(node)) &&
+		if (this.directTargets && (ts.isMethodDeclaration(node) || ts.isAccessor(node)) && this.isCallable(node) && !compiler.closedHelpers?.has(helperKey(node)) &&
 			this.isSettled(record?.node, fn.captureSymbols)) this.directTargets.set(node, fn);
 		const lower = child => {
 			for (const [symbol, local] of captured) child.scopes[0].set(symbol, { register: child.register(node), cell: true, mutable: local.mutable });
@@ -780,7 +789,7 @@ export class ClassLanguage {
 		for (const [index, member] of record.members.entries()) {
 			if (omitted(member)) continue;
 			this.temporaries(fn, () => {
-				const isPrivate = ts.isPrivateIdentifier(member.name), target = isStatic(member) ? classValue : prototype;
+				const isPrivate = isBranded(member.name), target = isStatic(member) ? classValue : prototype;
 				if (dataField(member)) {
 					if (ts.isComputedPropertyName(member.name)) hide(`key${index}`, this.lib.key(fn, member.name, member), member);
 					return;
@@ -840,8 +849,8 @@ export class ClassLanguage {
 			if (ts.isClassStaticBlockDeclaration(member)) { if (staticFields) fn.block(member.body); continue; }
 			if (!ts.isPropertyDeclaration(member) || omitted(member)) continue;
 			this.temporaries(fn, () => {
-				const isPrivate = ts.isPrivateIdentifier(member.name), publicData = !isPrivate && dataField(member);
-				const key = !publicData ? undefined : ts.isComputedPropertyName(member.name) ? this.hidden(fn, record, `key${index}`, member) : nameText(member.name);
+				const isPrivate = isBranded(member.name), publicData = !isPrivate && dataField(member);
+				const key = !publicData ? undefined : ts.isComputedPropertyName(member.name) ? this.hidden(fn, record, `key${index}`, member) : memberKey(member.name) ?? nameText(member.name);
 				if (publicData && key === undefined) fn.fail(member, 'Object properties require a public literal or computed key');
 				const value = member.initializer ? fn.expression(member.initializer) : undefined;
 				if (isPrivate || isAutoAccessor(member)) {
@@ -883,11 +892,11 @@ export class ClassLanguage {
 		const copies = [];
 		for (const [index, field] of fields.entries()) {
 			const statement = ctor.body.statements[index];
-			if (!dataField(field) || field.initializer || !ts.isIdentifier(field.name) || !ts.isExpressionStatement(statement)) return;
+			if (!dataField(field) || field.initializer || !memberKey(field.name) || !ts.isExpressionStatement(statement)) return;
 			const expr = statement.expression;
 			if (!ts.isBinaryExpression(expr) || expr.operatorToken.kind !== ts.SyntaxKind.EqualsToken ||
 				!ts.isPropertyAccessExpression(expr.left) || expr.left.expression.kind !== ts.SyntaxKind.ThisKeyword ||
-				expr.left.name.text !== field.name.text || !ts.isIdentifier(expr.right)) return;
+				memberKey(expr.left.name) !== memberKey(field.name) || !ts.isIdentifier(expr.right)) return;
 			const symbol = checker.getSymbolAtLocation(expr.right);
 			const conversion = this.compiler.machine.report.conversions.get(expr.right);
 			if (!symbol || !parameters.has(symbol) || conversion && (!machineFieldKind(this.compiler, expr.right) ||
@@ -969,7 +978,7 @@ export class ClassLanguage {
 				const previous = child.sourceNode;
 				for (const copy of copies) {
 					child.sourceNode = copy;
-					this.defineInto(child, window, copy.left.name.text, child.expression(copy.right), copy);
+					this.defineInto(child, window, memberKey(copy.left.name), child.expression(copy.right), copy);
 				}
 				child.sourceNode = previous;
 			} else if (record.constructor?.body) child.block(record.constructor.body);
@@ -985,7 +994,7 @@ export class ClassLanguage {
 		// fields and assign them in the constructor, so their keys come first
 		// while field initializers still read them as undefined.
 		const declared = this.parameterPropertyList(record).length > 0 &&
-			record.members.some(member => !isStatic(member) && dataField(member) && !omitted(member) && !ts.isPrivateIdentifier(member.name));
+			record.members.some(member => !isStatic(member) && dataField(member) && !omitted(member) && !isBranded(member.name));
 		if (record.plain) {
 			window ??= this.defineWindow(fn, record, false, properties);
 			if (declared) this.parameterProperties(fn, record, window, false);
@@ -1012,7 +1021,7 @@ export class ClassLanguage {
 	}
 	privateMethods(fn, record, staticMethods) {
 		for (const [index, member] of record.members.entries()) {
-			if (!member.name || !ts.isPrivateIdentifier(member.name) || (ts.isPropertyDeclaration(member) && !isAutoAccessor(member)) || isStatic(member) !== staticMethods || member.silictsPrivateFirst !== index) continue;
+			if (!member.name || !isBranded(member.name) || (ts.isPropertyDeclaration(member) && !isAutoAccessor(member)) || isStatic(member) !== staticMethods || member.silictsPrivateFirst !== index) continue;
 			this.temporaries(fn, () => this.op(fn, 30, [fn.thisRegister, this.entry(fn, record, `brand${index}`, member), this.entry(fn, record, `privateValue${index}`, member)], member));
 		}
 	}
@@ -1162,8 +1171,9 @@ export class ClassLanguage {
 			if (closed) {
 				const sealed = proven.sealed.has(node);
 				const prototype = fn.loadConstant(sealed ? undefined : null, node);
-				const inputs = proven.inputs.get(node) ?? node.arguments;
-				return this.lib.struct(fn, node, closed, prototype, inputValues(fn, inputs, arg => fn.expression(arg)));
+				const values = inputValues(fn, proven.inputs.get(node) ?? node.arguments, arg => fn.expression(arg));
+				noteLayout(this.compiler, node, closed);
+				return this.lib.struct(fn, node, closed, prototype, values);
 			}
 			// Operation 27 accepts only a class, whose own prototype property is a
 			// non-configurable, non-writable data property (operation 26), so it is
@@ -1185,8 +1195,9 @@ export class ClassLanguage {
 				// The body only copies the arguments in source order.
 				const prototype = this.prototypeOf(fn, constructor, node);
 				const inputs = defaults?.inputs ?? heap.inputs.get(node);
-				return this.lib.struct(fn, node, layout, prototype, inputValues(fn, inputs, arg =>
-					arg === undefined ? this.undef(fn, node) : fn.expression(arg)));
+				const values = inputValues(fn, inputs, arg => arg === undefined ? this.undef(fn, node) : fn.expression(arg));
+				noteLayout(this.compiler, node, layout);
+				return this.lib.struct(fn, node, layout, prototype, values);
 			}
 			const copies = record?.inlineCopies;
 			const inline = copies && node.arguments?.length === copies.length && !node.arguments.some(ts.isSpreadElement);
@@ -1198,7 +1209,7 @@ export class ClassLanguage {
 				// Evaluate all arguments once, in order, before the first definition.
 				const values = node.arguments.map(argument => fn.expression(argument));
 				const window = this.defineWindow(fn, record, false, true, instance);
-				for (const [i, copy] of copies.entries()) this.defineInto(fn, window, copy.left.name.text, values[i], copy);
+				for (const [i, copy] of copies.entries()) this.defineInto(fn, window, memberKey(copy.left.name), values[i], copy);
 				return instance;
 			}
 			return fn.callValues(OP.INVOKE, initializer, [instance, this.argsArray(fn, node.arguments ?? [], node)], node);
@@ -1253,6 +1264,11 @@ export class ClassLanguage {
 		// back to ordinary property lookup for a lexical base access.
 		if (base && (!getter || slot.set && !setter)) return;
 		return { getter, setter, base, slot };
+	}
+	callAccessor(fn, target, member, args, node) {
+		fn.calls.add(target.id);
+		fn.callSites.push({ function: target.id, node });
+		return fn.callValues(OP.CALL, target.id, [...this.capturePrefix(fn, target, member, node), ...args], node);
 	}
 	choiceReference(fn, node, choice) {
 		const getters = this.choiceTargets(choice, 'get', fn, node);
@@ -1333,19 +1349,15 @@ export class ClassLanguage {
 		if (projection?.receiver) return { get: () => this.lib.inlineFieldCall(fn, node, projection) };
 		const choice = this.compiler.methodChoices?.get(node);
 		if (choice) return this.choiceReference(fn, node, choice);
-		const direct = this.directAccessor(node, fn);
+		const direct = !ts.isPrivateIdentifier(node.name ?? node) || memberKey(node.name) ? this.directAccessor(node, fn) : undefined;
 		if (!direct) return;
 		const { getter, setter, base, slot } = direct;
 		this.lib.use(fn, node);
 		// Snapshot the receiver before evaluating the RHS, including for a
 		// compound assignment.
 		if (base) this.assertThis(fn, node);
-		const object = base ? fn.thisRegister : fn.expression(node.expression), key = (slot.get ?? slot.set).name.text;
-		const call = (target, member, args) => {
-			fn.calls.add(target.id);
-			fn.callSites.push({ function: target.id, node });
-			return fn.callValues(OP.CALL, target.id, [...this.capturePrefix(fn, target, member, node), ...args], node);
-		};
+		const object = base ? fn.thisRegister : fn.expression(node.expression), { name } = slot.get ?? slot.set, key = memberKey(name) ?? name.text;
+		const call = (target, member, args) => this.callAccessor(fn, target, member, args, node);
 		return {
 			object,
 			get: () => {
@@ -1417,10 +1429,22 @@ export class ClassLanguage {
 		}
 		const accessor = this.accessorReference(fn, node);
 		if (accessor) return accessor;
-		if (ts.isPropertyAccessExpression(node) && ts.isPrivateIdentifier(node.name)) {
+		if (ts.isPropertyAccessExpression(node) && isBranded(node.name)) {
 			const info = this.privateInfo(node.name); if (!info) fn.fail(node, 'Unknown private member');
 			const object = fn.expression(node.expression), brand = this.brand(fn, info, node);
-			return { object, key: brand, get: () => this.privateGet(fn, object, brand, info.member, node), set: value => this.privateSet(fn, object, brand, info.member, value, node) };
+			const { getter, setter, slot } = this.directAccessor(node, fn) ?? {};
+			// The brand decides whether the object has the accessor at all.
+			const call = (target, member, args) => {
+				this.op(fn, 31, [object, brand], node);
+				return this.callAccessor(fn, target, member, args, node);
+			};
+			return { object, key: brand,
+				get: () => getter ? call(getter, slot.get, [object]) : this.privateGet(fn, object, brand, info.member, node),
+				set: value => {
+					if (!setter) return this.privateSet(fn, object, brand, info.member, value, node);
+					call(setter, slot.set, [object, value]);
+					return value;
+				} };
 		}
 		if (node.expression.kind === ts.SyntaxKind.ThisKeyword) {
 			// Inlined data methods may bind this field in the caller
@@ -1550,14 +1574,15 @@ export class ClassLanguage {
 			this.lib.checkArguments(node);
 			// Preserve cell reads (including temporal-dead-zone errors) before
 			// evaluating arguments. An uncaptured local is already initialized.
-			const receiver = node.expression.expression;
+			const access = node.expression, receiver = access.expression, isChecked = ts.isPropertyAccessExpression(access) && isBranded(access.name);
 			const local = ts.isIdentifier(receiver) ? fn.local(receiver) : undefined;
 			const args = [];
 			if (receiver.kind === ts.SyntaxKind.SuperKeyword) {
 				this.assertThis(fn, node);
 				if (target.receivesThis) args.push(fn.thisRegister);
-			} else if (target.receivesThis || !local || local.cell) {
+			} else if (target.receivesThis || !local || local.cell || isChecked) {
 				const value = fn.expression(receiver);
+				if (isChecked) this.op(fn, 31, [value, this.brand(fn, this.privateInfo(access.name), access)], access);
 				if (target.receivesThis) args.push(value);
 			}
 			args.push(...this.lib.arguments(fn, node.arguments, method, node));

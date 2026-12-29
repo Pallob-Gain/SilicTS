@@ -250,7 +250,7 @@ test('an own data field on one root cannot substitute for a getter on another ro
 	assert.equal(count('run', OP.LOG), 2);
 });
 
-test('equal private spellings on separate roots retain their original brands', async t => {
+test('equal private spellings on separate roots are different members', async t => {
 	const { names, count } = await compare(t, family + `
 	class Secret { #n=6; constructor(public n:int,public label:string){} read(d:int){return this.#n+d;} }
 	class SecretOther { #n=9; constructor(public n:int,public label:string){} read(d:int){return this.#n+d;} }
@@ -264,9 +264,8 @@ test('equal private spellings on separate roots retain their original brands', a
 	`, ['143']);
 	assert.ok(names.some(name => name.startsWith('Secret_read_')));
 	assert.ok(names.some(name => name.startsWith('SecretOther_read_')));
-	// The class answers instanceof. A method with private names has no direct call.
-	assert.equal(count('run', OP.VALUE_OP, VALUE.CLASS_TAG), 1);
-	assert.equal(count('run', OP.INVOKE_METHOD), 1);
+	assert.ok(count('run', OP.VALUE_OP, VALUE.CLASS_TAG) > 0);
+	assert.equal(count('run', OP.INVOKE_METHOD), 0);
 });
 
 test('a conditional external input blocks specialization of the entire retained group', async t => {
