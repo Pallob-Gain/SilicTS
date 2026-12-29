@@ -50,7 +50,7 @@ impl Machine<'_> {
             };
             let input_count = array.borrow().items.len();
             if input_count > async_state::MAX_ASYNC
-                || self.native.asynchronous.reactions.len() + input_count > async_state::MAX_ASYNC
+                || self.native.asynchronous.reaction_count() + input_count > async_state::MAX_ASYNC
             {
                 return Err("Promise combinator exceeds pending reaction limit (65535)".into());
             }

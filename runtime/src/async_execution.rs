@@ -3955,7 +3955,7 @@ mod joined_turn {
         s.enqueue_await(task(1), None);
         assert!(s.take_turn(&parent).is_none());
         s.tasks.clear();
-        while s.tasks.len() < async_state::MAX_ASYNC - 2 { s.enqueue_await(task(0), None); }
+        while s.tasks.len() < async_state::MAX_ASYNC - 2 { s.tasks.push_back(task(0)); }
         s.forget_discard_proof();
         assert!(s.take_turn(&parent).is_none());
         s.tasks.clear();
@@ -3964,7 +3964,7 @@ mod joined_turn {
         // The waiting caller still occupies one of the task slots.
         while s.tasks.len() < async_state::MAX_ASYNC - 1 {
             assert!(!s.tasks_full());
-            s.enqueue_await(task(0), None);
+            s.tasks.push_back(task(0));
         }
         assert!(s.tasks_full());
         assert!(matches!(s.return_turn(), (true, None)));
@@ -4187,8 +4187,10 @@ impl Turn<'_> {
     }
 
     #[inline(never)]
-    fn adopt(&mut self, index: usize) -> JobResult {
-        self.native.asynchronous.run_adoption(index);
+    fn adopt(&mut self) -> JobResult {
+        if let Err(error) = self.native.asynchronous.run_adoption() {
+            return Err(self.fail(error.into(), 0, 0));
+        }
         if *self.live_strings + self.native.retained_storage_bytes() > MAX_STRING_STORAGE_BYTES {
             return Err(self.fail("live string storage exceeds 4 MiB".into(), 0, 0));
         }
@@ -4198,7 +4200,11 @@ impl Turn<'_> {
     #[cfg(not(all(target_os = "espidf", feature = "fixed-no-reactions")))]
     #[inline(never)]
     fn react(&mut self, index: usize) -> JobResult {
-        let reaction = self.native.asynchronous.reactions.remove(index).unwrap();
+        let scheduler = &mut self.native.asynchronous;
+        let Some(reaction) = scheduler.reactions.remove(index).or_else(|| match scheduler.take_aside() {
+            Some(waiters::Waiter::Reaction(reaction)) => Some(reaction),
+            _ => None,
+        }) else { unreachable!() };
         if self.native.asynchronous.forward_without_callback(&reaction) {
             drop(reaction);
             if *self.live_strings + self.native.retained_storage_bound(&mut None) > MAX_STRING_STORAGE_BYTES
@@ -4229,7 +4235,11 @@ impl Turn<'_> {
     // dequeue only sheds roots, while any other job could add some.
     #[inline(never)]
     fn resume(&mut self, index: usize, owner: Option<usize>) -> JobResult {
-        let mut task = self.native.asynchronous.tasks.remove(index).unwrap();
+        let scheduler = &mut self.native.asynchronous;
+        let Some(mut task) = scheduler.tasks.remove(index).or_else(|| match scheduler.take_aside() {
+            Some(waiters::Waiter::Task(task)) => Some(task),
+            _ => None,
+        }) else { unreachable!() };
         if owner.is_some() && task.waiting.is_none() && self.compiled.is_some() && self.budget == 0 {
             self.native.asynchronous.note_private_resume(&task.completion);
         }
@@ -4455,7 +4465,7 @@ pub(super) fn poll_with_scratch(
             }
             #[cfg(not(all(target_os = "espidf", feature = "fixed-no-reactions")))]
             Some(async_state::Job::Reaction(index)) => turn.react(index)?,
-            Some(async_state::Job::Adopt(index)) => turn.adopt(index)?,
+            Some(async_state::Job::Adopt) => turn.adopt()?,
             None => {
                 if let Some(value) = turn.native.asynchronous.rejected() {
                     return Err(turn.fail(ExecutionError::Thrown(value), 0, 0));

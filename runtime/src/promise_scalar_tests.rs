@@ -256,8 +256,8 @@ fn async_then_and_decline_reserve_one_inner_identity_and_keep_both_adoption_jobs
             assert!(!Rc::ptr_eq(&inner, &outer));
             let peer = s.next_order();
             for expected_ready in [false, true] {
-                let (index, _) = s.adoption_job().unwrap();
-                s.run_adoption(index);
+                assert!(s.adoption_job().is_some());
+                s.run_adoption().unwrap();
                 assert_eq!(outer.borrow().ready(), expected_ready);
             }
             assert!(inner.borrow().order < peer && peer < outer.borrow().order);
@@ -453,8 +453,8 @@ fn scalar_finally_keeps_the_peer_preserve_and_adoption_turns_for_both_outcomes()
                     m.run_reaction(preserve, &mut spare).unwrap();
                     let s = &mut m.native.asynchronous;
                     for ready in [false, true] {
-                        let index = s.adoption_job().unwrap().0;
-                        s.run_adoption(index);
+                        assert!(s.adoption_job().is_some());
+                        s.run_adoption().unwrap();
                         assert_eq!(outer.borrow().ready(), ready);
                     }
                     let original = match async_state::settlement(&outer) {
