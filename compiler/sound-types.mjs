@@ -1145,7 +1145,15 @@ export class SoundTypes {
 			visit(file);
 			return names;
 		}));
-		return holder === body && ts.isIdentifier(body.name) && !this.overrides.has(body.name.text) && !this.overrides.has('*');
+		return holder === body && ts.isIdentifier(body.name) && !this.overrides.has(body.name.text) && !this.overrides.has('*') &&
+			(!ts.isPropertyAccessExpression(callee) || this.#isInstance(callee.expression) || !this.narrowing.effects.isHidden(body) && !this.narrowing.effects.returning(callee.expression).length);
+	}
+	// Whether this value is a class or an instance for sure. TypeScript can show other values as an instance as well.
+	#isInstance(node) {
+		node = unwrap(node);
+		if (node.kind === ts.SyntaxKind.ThisKeyword || node.kind === ts.SyntaxKind.SuperKeyword || ts.isNewExpression(node)) return true;
+		const holder = ts.isIdentifier(node) ? this.symbol(node)?.valueDeclaration : undefined;
+		return !!holder && (ts.isClassLike(holder) || ts.isVariableDeclaration(holder) && !!(holder.parent.flags & ts.NodeFlags.Const) && !!holder.initializer && this.#isInstance(holder.initializer));
 	}
 	// Whether this name, or the o.q of a const o = { q: {} }, always stands for this literal.
 	#isLiteral(node, literal) {

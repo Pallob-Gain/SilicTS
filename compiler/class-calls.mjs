@@ -1,5 +1,6 @@
 // SilicTS calls that follow from the class of their receiver. Project license not selected.
 import ts from 'typescript';
+import { namedClass } from './class-families.mjs';
 import { isSingle } from './direct-calls.mjs';
 import { declaredClassMembers } from './direct-methods.mjs';
 import { inner, outer } from './object-calls.mjs';
@@ -10,30 +11,23 @@ const isAbstract = node => !!node.modifiers?.some(modifier => modifier.kind === 
 
 /**
  * Finds the calls and accessors of an instance that always run the same function,
- * whatever object the variable, field or list holds. A class is nominal in a
- * typed module: the source check lets only instances of the class and of the
- * classes that extend it into such a place, and nothing replaces a declared
- * method. So the method is known if all of these classes share it. A script can
- * give an object any type, so a program with one keeps the general calls.
+ * whatever object the variable, field or list holds. The source check lets only
+ * instances of a class and of the classes that extend it into a place with its
+ * type, and nothing replaces a declared method. So the method is known if all
+ * of these classes share it. `related` knows what TypeScript hides behind a
+ * class when it joins types. A script can give an object any type, so a program
+ * with one keeps the general calls.
  * `narrowing` knows the classes that TypeScript hides after an outdated test.
  */
-export function classCalls(compiler, records, narrowing, taken) {
-	const { checker, graph } = compiler, sites = new Map();
-	if (!records.size || !narrowing || graph.files.some(file => file.flags & ts.NodeFlags.JavaScriptFile)) return sites;
-	const declarationOf = node => node && ts.isIdentifier(node) ? compiler.resolveSymbol(node)?.valueDeclaration : undefined;
-	const families = new Map(), derived = new Map();
-	for (const { node, base } of records.values()) {
-		if (!base) continue;
-		const parent = declarationOf(base);
-		// Any class can stand behind this base.
-		if (!parent || !ts.isClassLike(parent)) return sites;
-		derived.set(parent, [...derived.get(parent) ?? [], node]);
-	}
+export function classCalls(compiler, records, related, narrowing, taken) {
+	const { checker, graph, typeFlow } = compiler, { derived } = related, sites = new Map();
+	if (!records.size || !derived || !narrowing || graph.files.some(file => file.flags & ts.NodeFlags.JavaScriptFile)) return sites;
+	const families = new Map();
 	// The members of a class with the inherited ones, or undefined.
 	function membersOf(node) {
 		if (families.has(node)) return families.get(node);
 		families.set(node, undefined);
-		const record = records.get(node), base = record?.base && membersOf(declarationOf(record.base));
+		const record = records.get(node), base = record?.base && membersOf(namedClass(compiler, record.base));
 		if (record?.plain && !(record.base && !base)) families.set(node, declaredClassMembers(node, base));
 		return families.get(node);
 	}
@@ -43,8 +37,16 @@ export function classCalls(compiler, records, narrowing, taken) {
 		return target.objectFlags & ts.ObjectFlags.Class && symbol.declarations.length === 1 ? symbol.valueDeclaration : undefined;
 	};
 	// The one member that each of these classes and of the classes below them has.
-	function slotOf(types, name) {
-		const open = types.map(classOf), seen = new Set();
+	// Another class or a record can stand behind the shown one. The flow of the
+	// values tells which of them can arrive here.
+	function slotOf(types, name, receiver) {
+		const open = types.map(classOf), seen = new Set(), shown = [...open], flow = typeFlow.classesAt(receiver);
+		if (!flow) return;
+		const hidden = shown.filter(type => type && !(shown.length === 1 && related.isProven(receiver, type)));
+		if ([...flow.kinds].some(kind => kind !== 'instance') && hidden.some(type => related.hidesOthers(type))) return;
+		const isMixed = hidden.some(type => related.isMixed(type));
+		if (isMixed && [...flow.kinds].some(kind => kind !== 'instance' && kind !== 'primitive')) return;
+		for (const node of flow.instances) if (isMixed || hidden.some(type => related.looksLike(node, type))) open.push(node);
 		let found;
 		while (open.length) {
 			const node = open.pop();
@@ -66,12 +68,12 @@ export function classCalls(compiler, records, narrowing, taken) {
 			const target = outer(node), { parent } = target, receiver = inner(node.expression);
 			const isCall = ts.isCallExpression(parent) && parent.expression === node && !parent.questionDotToken, isStore = ts.isAssignmentTarget(target);
 			const types = partsOf(checker.getTypeAtLocation(receiver)).filter(type => !isEmpty(type));
-			const slot = types.length && types.every(classOf) ? slotOf(types, node.name.text) : undefined;
+			const slot = types.length && types.every(classOf) ? slotOf(types, node.name.text, receiver) : undefined;
 			const fits = slot && isSingle((slot.method ?? slot.get ?? slot.set).parent) && (slot.method ? isCall :
 				!isCall && (isStore ? slot.set && (slot.get || ts.isBinaryExpression(parent) && parent.operatorToken.kind === K.EqualsToken) : slot.get));
 			if (fits) {
 				const hidden = narrowing.hiddenTypes(receiver).filter(type => !isEmpty(type));
-				if (!hidden.length || slotOf(hidden, node.name.text) === slot) sites.set(node, slot);
+				if (!hidden.length || slotOf(hidden, node.name.text, receiver) === slot) sites.set(node, slot);
 			}
 		}
 		ts.forEachChild(node, visit);

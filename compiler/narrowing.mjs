@@ -23,7 +23,8 @@ const isEmpty = type => !!(type.flags & emptyFlags);
 /** The class of an instance type. */
 const classOf = type => (type.objectFlags | type.target?.objectFlags) & ts.ObjectFlags.Class ? type.symbol : undefined;
 const extendsClass = (checker, type, symbol) => type.symbol === symbol ||
-	(type.flags & ts.TypeFlags.Intersection ? type.types : type.flags & ts.TypeFlags.TypeParameter ? items(checker.getBaseConstraintOfType(type) ?? type).filter(item => item !== type) : checker.getBaseTypes(type.target ?? type))
+	(type.flags & ts.TypeFlags.Intersection ? type.types : type.flags & ts.TypeFlags.TypeParameter ? items(checker.getBaseConstraintOfType(type) ?? type).filter(item => item !== type) :
+		(type.target ?? type).objectFlags & ts.ObjectFlags.ClassOrInterface ? checker.getBaseTypes(type.target ?? type) : [])
 		.some(base => extendsClass(checker, base, symbol));
 /**
  * Whether a value of a type fits another one. TypeScript compares the fields of
@@ -654,7 +655,9 @@ export class NarrowingCheck {
 	}
 	/** Whether TypeScript's type includes this one. */
 	covers(shown, type) {
-		if (!fits(this.checker, type, shown)) return false;
+		// TypeScript joins a record with a class that has the same members, as in `find() ?? { id: 1 }`.
+		const isInstance = item => !!classOf(item) || !!(item.flags & (ts.TypeFlags.Intersection | ts.TypeFlags.Instantiable));
+		if (!(items(type).some(isInstance) ? fits(this.checker, type, shown) : this.checker.isTypeAssignableTo(type, shown))) return false;
 		const kind = this.sound.types.nativeKind(type);
 		return !kind || items(shown).some(item => (this.sound.types.nativeKind(item) ?? kind) === kind);
 	}
