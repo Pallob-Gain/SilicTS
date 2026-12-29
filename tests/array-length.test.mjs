@@ -69,6 +69,7 @@ test("a key that can be 'length' follows the same rule", () => {
 	refuse("function put(list: i32[], key: 0 | 'length') {\n\tlist[key] = 20000;\n}\nput([1], 0);", /main\.ts:2:2: This key can be 'length'/);
 });
 
+const key = "key: 0 | 'length'", sides = (name, rest = '') => `console.log(${name}(0${rest}), ${name}('length'${rest}));`;
 const cut = "function cut(list: i32[], key: 0 | 'length')";
 const shrink = [
 	['each form that cannot grow the list', `const list = [1, 2, 3, 4, 5, 6, 7, 8, 9];
@@ -124,7 +125,6 @@ const read = [
 test("reads through a key that can be 'length' agree in Node, the interpreter and native code", { timeout: 300000 }, t => compareAll(t, read));
 
 // TypeScript shows string | i32 or u8 | i32 for list[key]. Such a value has one number type: the usual one of an element and an i32.
-const key = "key: 0 | 'length'", sides = (name, rest = '') => `console.log(${name}(0${rest}), ${name}('length'${rest}));`;
 const joined = [
 	['a text or a number of another type', `const list = ['a', 'b']; const half = (v: string | f64) => typeof v === 'number' ? v / 4 : v; class Box { v: string | f64 = 0.5; }
 		function result(${key}): string | f64 { return list[key]; } function variable(${key}) { let v: string | f64 = list[key]; v = list[key]; return half(v); }
@@ -166,6 +166,20 @@ const joined = [
 		function d(list: f64[], ${key}) { const { [key]: v } = list; return v + 0.25; } function e(list: (u8 | undefined)[], ${key}) { const { [key]: v = 400 } = list; return v + 1; } function f(o: { list: u16[] }, ${key}) { const { list: { [key]: v } } = o; return v === 2; }
 		console.log(a([7], 0), a([7], 'length'), b([2], 0), b([9, 9], 'length'), c(['a'], 0), c(['a'], 'length')); console.log(d([1.5], 0), d([1.5], 'length'), e([undefined], 0), e([7], 0), e([7], 'length'), f({ list: [2] }, 0), f({ list: [9, 9] }, 'length'));`,
 	'8 2 true true a 1.5', '1.75 1.25 401 8 2 true true'],
+	['a default of another number type', `function a(list: (i32 | undefined)[], ${key}) { const { [key]: v = 0.5 } = list; return v; } function b(list: string[], ${key}) { const { [key]: v = 0.5 } = list; return v; } function c(list: (i32 | undefined)[], ${key}, d: i64) { const { [key]: v = d } = list; return v; }
+		function d(list: (i32 | undefined)[], ${key}) { const { [key]: v = 5000000000 } = list; return v + 1; } function e(${key}, { [key]: v = 0.5 }: (i32 | undefined)[]) { return v + 1; } function f(rows: (i32 | undefined)[][], ${key}) { let sum: f64 = 0; for (const { [key]: v = 0.5 } of rows) sum += v; return sum; }
+		function g(list: (boolean | undefined)[], ${key}) { const { [key]: v = 2.5 } = list; return typeof v === 'number' ? v / 2 : v; } function h(list: (u8 | undefined)[], ${key}, d: f64) { const { [key]: v = d } = list; return v / 2; }
+		console.log(a([undefined], 0), a([7], 0), a([16777217], 0), a([7, 8], 'length')); console.log(b([], 0), b(['a'], 0), b(['a'], 'length')); console.log(c([undefined], 0, 5000000000), c([7], 0, 1), c([7, 8], 'length', 1)); console.log(d([undefined], 0), d([7], 0), d([7, 8], 'length'));
+		console.log(e(0, [undefined]), e(0, [7]), e('length', [7])); console.log(f([[undefined], [4]], 0), f([[undefined], [4]], 'length')); console.log(g([undefined], 0), g([true], 0), g([true, false], 'length')); console.log(h([undefined], 0, 0.5), h([7], 0, 0.5), h([7, 8], 'length', 0.5));`,
+	'0.5 7 16777217 2', '0.5 a 1', '5000000000 7 2', '5000000001 8 3', '1.5 8 2', '4.5 2', '1.25 true 1', '0.25 3.5 1'],
+	['a tuple with two number types', `function a(list: [i32, u32], key: 0 | 1 | 'length') { return list[key]; } function b(list: [i32, f64], key: 0 | 1 | 'length') { const v = list[key]; return v / 2; } function c(list: [u8, i32], key: 0 | 1 | 'length') { return list[key] + 1; }
+		function d(list: [string, i32, u32], key: 0 | 1 | 2 | 'length') { const v = list[key]; return typeof v === 'number' ? v - 1 : v; } function e(list: [i32, f32], key: 0 | 1 | 'length') { return \`\${list[key]}\`; } function f(list: [i32, u32], key: 0 | 1 | 'length') { const { [key]: v } = list; return [v, v + 1].join(); }
+		console.log(([0, 1, 'length'] as const).map(k => a([-3, 4000000000], k)).join(), ([0, 1, 'length'] as const).map(k => b([5, 0.5], k)).join(), ([0, 1, 'length'] as const).map(k => c([7, -2], k)).join());
+		console.log(([0, 1, 2, 'length'] as const).map(k => d(['a', -3, 4000000000], k)).join(), ([0, 1, 'length'] as const).map(k => e([16777217, 0.5], k)).join(), ([0, 1, 'length'] as const).map(k => f([-3, 4000000000], k)).join('|'));`,
+	'-3,4000000000,2 2.5,0.25,1 8,-1,3', 'a,-4,3999999999,2 16777217,0.5,2 -3,-2|4000000000,4000000001|2,3'],
+	['a function in a place with another number type', `const list = ['a', 'b', 'c'], half = (v: string | f64) => typeof v === 'number' ? \`\${v / 2}\` : v; type F = (${key}) => string | f64; const get = (${key}) => list[key];
+		const a: F = key => list[key], b: F = key => { return list[key]; }, c: { f: F } = { f: key => list[key] }, d: Record<string, F> = { f: key => list[key] }, e: F | null = key => list[key], f: F = key => get(key), g: (${key}) => (string | f64)[] = key => [list[key]];
+		function all(...v: (string | f64)[]) { return v.map(half).join(); } console.log([a, b, c.f, e, f].map(f => half(f(0)) + half(f('length'))).join(), half(d.f('length')), g('length').map(half).join()); function h(${key}) { return all(...[list[key], 'x']); } ${sides('h')}`, 'a1.5,a1.5,a1.5,a1.5,a1.5 1.5 1.5', 'a,x 1.5,x'],
 	['a missing element of a list that can be missing', "function a(list: string[] | undefined, key: 5 | 'length') { return list?.[key] ?? 'none'; } console.log(a(['x'], 5), a(['x'], 'length'), a(undefined, 5));", 'none 1 none'],
 ];
 

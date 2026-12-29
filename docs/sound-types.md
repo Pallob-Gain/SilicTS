@@ -376,7 +376,10 @@ name `length` freely.
 The result of a regular expression is an array and follows the same rule.
 A read through such a key has one number type: the usual type of an element and
 an `i32`. For a `u8[]` or a `string[]` it is `i32`, and for an `f64[]` it is
-`f64`. `const { [key]: value } = list` has the same type. An assertion can name
+`f64`. A tuple counts all its numbers, so a `[i32, u32]` gives an `i64`. If no
+type holds all numbers, as for an `i64` and a `u64`, test the key first.
+`const { [key]: value } = list` has the same type, and a default such as
+`{ [key]: value = 0.5 }` widens it to an `f64`. An assertion can name
 another one for a list without numbers, as in `texts[key] as string | f64`. A
 typed array needs a test of the key first. A test of the element such as
 `list[key] !== null` ends at a store or call that can change the list.

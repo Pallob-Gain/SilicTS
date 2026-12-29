@@ -10,7 +10,7 @@ import { admitsNumber, argumentPosition, argumentText, checkNumericConstraint, r
 import { inferConstantBindings, integralExpression, numericReturns } from './numeric-assignment.mjs';
 import { alternatives, assigns, eachValue, elementOf, fits, isFresh, isLiteral, pairLiterals, readValues } from './literal-types.mjs';
 import { freshWidths, isMixed, isProjected, isWidened, joinWidths, projectedArgument } from './numeric-constructors.mjs';
-import { commonType, constantType, defaultType, holds, isFloat, resultType, underlyingType } from './numeric-rules.mjs';
+import { commonType, constantType, defaultType, holds, isFloat, resultType, sharedType, underlyingType } from './numeric-rules.mjs';
 import { chosenMember, contextualType, recordPlace, targetType } from './contextual-types.mjs';
 import { isLengthKey, keyTypes, readsLength } from './length-keys.mjs';
 import { presentType } from './optional-types.mjs';
@@ -809,9 +809,12 @@ export function machineExpressions(validator, declarations, options) {
 	}
 	/**
 	 * The number type of such a read: that of the elements, or i32 if they are
-	 * no numbers or too small for a length. TypeScript shows u8 | i32 for a
-	 * u8[], and the read converts both numbers. The result is undefined if the
-	 * elements have no single type. A store needs the type of the elements.
+	 * no numbers or too small for a length. A length fits each larger type.
+	 * TypeScript shows u8 | i32 for a u8[], and the read converts both numbers.
+	 * The [i32, u32] of a tuple gives an i64, and so does the default of a
+	 * pattern that no i32 stores. If no type stores all these numbers without a
+	 * change, the result is undefined, and the numbers stay as they are. The
+	 * program must then test the key. A store needs the type of the elements.
 	 */
 	function elementOrLength(node) {
 		const isAccess = ts.isElementAccessExpression(node), holder = isAccess ? node.expression : node.parent, source = isAccess ? holder : holder.parent.initializer ?? holder;
@@ -829,7 +832,19 @@ export function machineExpressions(validator, declarations, options) {
 		while (ts.isParenthesizedExpression(place) || ts.isNonNullExpression(place)) place = place.parent;
 		const written = !widths.length && (ts.isAssertionExpression(place) || ts.isSatisfiesExpression(place)) && declared(place);
 		if (written && commonType([written, 'i32'], { pointer }) === written) return { kind: written };
-		return { kind: commonType([...widths, 'i32'], { pointer }), element: widths.every(item => item === widths[0]) ? widths[0] : undefined };
+		const kind = sharedType(widths.length ? widths : ['i32'], pointer);
+		return { kind: !isAccess && node.initializer ? besideDefault(node.initializer, widths, kind) : kind, element: widths.every(item => item === widths[0]) ? widths[0] : undefined };
+	}
+	function besideDefault(node, widths, kind) {
+		const value = constant(node) ?? (solved ? expression(node) : leaf(node));
+		if (!value) return holdsNumber(typeAt(node)) ? undefined : kind;
+		if (typeof value === 'string') return sharedType([...widths, value], pointer);
+		return kind && canHold(kind, value) ? kind : sharedType([...widths, value.family === 'floating' ? 'f64' : defaultType(value)], pointer);
+	}
+	// Whether a constant keeps its value in a slot of this type.
+	function canHold(kind, { family, value }) {
+		if (isFloat(kind)) return kind === 'f64' || family === 'floating' && !Number.isInteger(value) || Math.fround(Number(value)) === Number(value);
+		return family !== 'floating' && holds(kind, { value }, pointer);
 	}
 	function lengthRead(node) {
 		const { kind } = elementOrLength(node) ?? {};
@@ -1220,6 +1235,7 @@ export function machineExpressions(validator, declarations, options) {
 		return kind;
 	}
 	function inferredBinding(decl) {
+		if (isLengthRead(decl)) return lengthRead(decl);
 		// The context of a literal converts its fields.
 		if ((ts.isShorthandPropertyAssignment(decl) || ts.isPropertyAssignment(decl)) && contextOf(decl.parent)) return literalMember(decl);
 		const placed = (ts.isShorthandPropertyAssignment(decl) || ts.isPropertyAssignment(decl)) && !js(decl) && placedSlot(decl);
@@ -4677,7 +4693,6 @@ export function machineExpressions(validator, declarations, options) {
 		const canConvert = node => canChange(node) || !js(node) && (type => type === checker.getNonNullableType(type) && checker.isTypeAssignableTo(type, checker.getNumberType()))(typeAt(node));
 		const slots = [...widths].map(([key, items]) => ({ key, to: join(key, items), own: leaves.get(key) ?? [], isShared: items.length > (leaves.get(key)?.length ?? 0), held: new Set(items.flatMap(item => item.held ?? [])), kinds: new Set(items.map(kindOf)),
 			fixed: [...items.filter(item => item.held).map(kindOf), ...(leaves.get(key) ?? []).filter(node => !canConvert(node)).map(node => expression(node))] }));
-		const canHold = (kind, { family, value }) => isFloat(kind) ? kind === 'f64' || family === 'floating' && !Number.isInteger(value) || Math.fround(Number(value)) === Number(value) : family !== 'floating' && holds(kind, { value }, pointer);
 		for (const slot of slots) {
 			const [kind, ...others] = new Set(before.get(slot.key)), { own, kinds } = slot;
 			if (!kind || others.length || slot.isShared || kinds.has(kind) && kinds.size === 1 || !own.every(node => canChange(node) && (constant(node) ? canHold(kind, constant(node)) : joinWidths([expression(node), kind], pointer) === kind))) continue;
@@ -4719,7 +4734,8 @@ export function machineExpressions(validator, declarations, options) {
 	// The number type of the 0.5 | 5 that stands for a T.
 	function shownKind(type) {
 		const own = numbersOf(type);
-		return own.length ? joinedLiterals(own) : undefined;
+		// The 2 of i32 | f32 | 2 says nothing about the other two.
+		return own.length && !isSplit(type) ? joinedLiterals(own) : undefined;
 	}
 	// Whether a type has only numbers, texts, booleans, null and undefined. The f64 | Promise<f64> of a handler has more.
 	const holdsScalars = type => parts(type).every(part => !(part.flags & ts.TypeFlags.Object));

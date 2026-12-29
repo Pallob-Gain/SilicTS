@@ -65,6 +65,18 @@ export function usual(left, right, pointer = 32) {
 	return a.endsWith('size') === (wa === 32) ? a : b;
 }
 
+/**
+ * The type that stores the numbers of all these types without a change, at
+ * least an i32. An f32 of 0.1 shows other digits as an f64, so it shares a type
+ * with small integers only. The result is undefined if no type fits.
+ */
+export function sharedType(kinds, pointer) {
+	const [first, ...others] = kinds.map(promote);
+	if (others.every(kind => kind === first)) return first;
+	const stores = (type, kind) => type === kind || (isFloat(type) ? !isFloat(kind) && bits(kind, pointer) <= (type === 'f64' ? 32 : 16) : holds(type, kind, pointer));
+	return ['i32', 'u32', 'i64', 'u64', 'f32', 'f64'].find(type => kinds.every(kind => stores(type, kind)));
+}
+
 const shifts = ['<<', '>>', '>>>'];
 const bitwise = ['&', '|', '^', '~'];
 const comparisons = ['===', '!==', '==', '!=', '<', '>', '<=', '>='];
