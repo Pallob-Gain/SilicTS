@@ -163,13 +163,14 @@ pub(super) struct State {
     attempted_at: u64,
     // Low word of the allocation count that ends the quiet window. Below it,
     // and with no request pending, the collection rule cannot start a
-    // collection (see collect_cycles_if_needed). The rule places it fewer
-    // than 2^17 allocations ahead, and one owner operation cannot create 2^29
+    // collection (see collect_cycles_if_needed). The rule places it at most
+    // 128 allocations ahead, and one owner operation cannot create 2^29
     // nodes before the next poll, so the wrapping distance is exact.
     quiet_low: u32,
-    // The nodes that the last collection left, and the requests since then
-    // that a large graph has put off.
+    // The nodes that the last collection left, the storage that starts the
+    // next one, and the requests since then that a large graph has put off.
     survivors: usize,
+    full_at: usize,
     postponed: usize,
     pub attempts: u64,
     pub completed: u64,
@@ -181,7 +182,9 @@ pub(super) struct State {
 
 #[cfg(not(all(target_os = "espidf", feature = "fixed-no-cycle-collector")))]
 impl State {
-    fn interval(&self) -> u64 { ALLOCATION_INTERVAL.max(self.survivors as u64 / 4) }
+    fn interval(&self) -> u64 {
+        ALLOCATION_INTERVAL.max(self.survivors as u64 / 4)
+    }
 }
 
 #[cfg(not(all(target_os = "espidf", feature = "fixed-no-cycle-collector")))]
@@ -829,18 +832,25 @@ impl NativeState {
                 || self.asynchronous.promises.len() >= NODE_PRESSURE
                 || self.generator_gc_stats().0 >= NODE_PRESSURE);
         let mut pressure = self.gc_requested() || node_pressure;
+        let since = allocations.saturating_sub(self.gc.attempted_at);
+        let interval = self.gc.interval();
+        // A long interval must not let the texts of dead cycles pile up.
+        let full = interval > ALLOCATION_INTERVAL
+            && (pressure || since >= ALLOCATION_INTERVAL)
+            && self.owner_retained_storage_bound() >= self.gc.full_at
+            && self.owner_retained_storage_bytes() >= self.gc.full_at;
         // Close to a quota every allocation can ask for a collection. A graph
         // that needs milliseconds answers only a part of these requests.
-        if pressure && self.gc.survivors > MAX_NODES && self.gc.postponed < self.gc.survivors / 512 {
+        if pressure
+            && !full
+            && self.gc.survivors > MAX_NODES
+            && self.gc.postponed < self.gc.survivors / 512
+        {
             self.gc.postponed += 1;
             self.clear_gc_requests();
             pressure = false;
         }
-        if count == 0
-            || !pressure
-                && (count < 64
-                    || allocations.saturating_sub(self.gc.attempted_at) < self.gc.interval())
-        {
+        if count == 0 || !pressure && !full && (count < 64 || since < interval) {
             // No graph to reclaim. Consume the value pressure notification
             // so a full heap of scalar leaves stays quiet between allocations.
             // A new allocation at pressure signals again, and a promotion
@@ -865,11 +875,12 @@ impl NativeState {
             .min()
             .unwrap_or(0)
             .max(1);
-            let skipping = self
-                .gc
-                .attempted_at
-                .saturating_add(self.gc.interval())
-                .max(allocations.saturating_add(64usize.saturating_sub(count) as u64));
+            let mut due = self.gc.attempted_at.saturating_add(interval);
+            if interval > ALLOCATION_INTERVAL {
+                due = due.min(allocations.saturating_add(ALLOCATION_INTERVAL));
+            }
+            let skipping =
+                due.max(allocations.saturating_add(64usize.saturating_sub(count) as u64));
             // A saturated count leaves an empty window.
             let window = if allocations < self.gc.attempted_at {
                 0
@@ -924,6 +935,10 @@ impl NativeState {
         }
         self.gc.survivors = self.tracked_gc_nodes();
         self.gc.postponed = 0;
+        if self.gc.interval() > ALLOCATION_INTERVAL {
+            let bytes = self.owner_retained_storage_bytes();
+            self.gc.full_at = bytes + super::MAX_STRING_STORAGE_BYTES.saturating_sub(bytes) / 4;
+        }
         self.gc.peak_scratch = self.gc.peak_scratch.max(stats.scratch_bytes);
         self.gc.last = stats;
         stats

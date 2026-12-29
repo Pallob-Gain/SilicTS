@@ -56,7 +56,12 @@ impl Machine<'_> {
             }
             let active = *self.live_strings + self.invocation.register_strings + self.suspended_strings;
             let other = self.native.storage_beside_values(active);
-            let values = self.native.values.new_array(vec![None; input_count], other)?;
+            // A race has no list of results. Its reactions can stay for ever.
+            let values = if kind == 3 {
+                Value::Undefined
+            } else {
+                self.native.values.new_array(vec![None; input_count], other)?
+            };
             let group = Rc::new(std::cell::RefCell::new(async_state::Aggregate {
                 kind,
                 remaining: input_count,
@@ -340,6 +345,7 @@ impl Machine<'_> {
                     return Ok(());
                 }
                 if kind == 3 || (kind == 2 && rejected) || (kind == 5 && !rejected) {
+                    group.borrow_mut().values = Value::Undefined;
                     async_state::settle(&completion, value, rejected);
                     return Ok(());
                 }

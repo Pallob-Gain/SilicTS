@@ -1409,16 +1409,16 @@ fn original_gate(native: &NativeState) -> bool {
             || native.asynchronous.closures.len() >= NODE_PRESSURE
             || native.asynchronous.promises.len() >= NODE_PRESSURE
             || native.generator_gc_stats().0 >= NODE_PRESSURE);
-    let pressure = (native.values.gc_requested.get()
+    let since = allocations.saturating_sub(native.gc.attempted_at);
+    let mut pressure = native.values.gc_requested.get()
         || native.asynchronous.gc_requested.get()
         || native.buffers.gc_requested.get()
-        || node_pressure)
-        && (native.gc.survivors <= MAX_NODES || native.gc.postponed >= native.gc.survivors / 512);
-    if count == 0 {
-        return false;
-    }
-    !(!pressure
-        && (count < 64 || allocations.saturating_sub(native.gc.attempted_at) < native.gc.interval()))
+        || node_pressure;
+    let interval = 64.max(native.gc.survivors as u64 / 4);
+    let full = interval > 64 && (pressure || since >= 64 && !inside_window(native))
+        && native.owner_retained_storage_bytes() >= native.gc.full_at;
+    pressure &= full || native.gc.survivors <= MAX_NODES || native.gc.postponed >= native.gc.survivors / 512;
+    count != 0 && (pressure || full || count >= 64 && since >= interval)
 }
 
 #[test]
@@ -1455,7 +1455,8 @@ fn check_gate(kept: usize, steps: usize) {
                 }
             }
             6 | 7 => {
-                if let Ok(cell) = native.asynchronous.cell(Value::Undefined) {
+                let size = 1 + xorshift(&mut random) % 9000;
+                if let Ok(cell) = native.asynchronous.cell(Value::String("x".repeat(size as usize).into())) {
                     captures.push(cell);
                 }
             }
