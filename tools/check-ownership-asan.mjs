@@ -179,7 +179,9 @@ try {
 		return result;
 	};
 	const input = 'reset\n'.repeat(10) + 'quit\n';
-	writeFileSync(join(tmp, 'check.uvm'), compileSource(source, { fileName: 'check.ts' }));
+	// The compiler removes these copies and records itself, so no loan would be left.
+	writeFileSync(join(tmp, 'check.uvm'), compileSource(source, { fileName: 'check.ts',
+		expandCalls: false, fieldRegisters: false, keepCopies: true }));
 	const emitArgs = ['check.uvm', '--emit-llvm', 'check.ll', '--emit-host',
 		'check.rs', '--target-triple', triple, '--fixed-shape'];
 	const build = capture(join(release, 'uvm-aot.exe'), emitArgs);

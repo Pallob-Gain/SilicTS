@@ -1981,6 +1981,10 @@ thread test and the unpacking test of the USB DFU source failed on the loaded PC
 alone. `numeric-editor` passes in the main checkout, the only place where it works. All
 tests of `cargo test --workspace --release` passed.
 
+**Ownership audit.** `node tools/check-ownership-asan.mjs` stopped, because the compiler now
+removes the copies that D7 lends. The compiler option `keepCopies` keeps them for this tool
+only. With it the tool passes again, and normal packages do not change.
+
 ### Captured variables of direct calls (2026-12-28)
 
 A direct call of a function, method or accessor passes the captured variables of its

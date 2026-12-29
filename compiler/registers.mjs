@@ -1296,9 +1296,9 @@ export function allocateRegisters(compiler, { enabled = process.env.SILICTS_REGI
 		let edited = dropInlineChecks(compiler, proof, () => programTypes(compiler, { lowerOrdering }));
 		for (const fn of compiler.functions) {
 			const before = fn.instructions;
-			aimResults(compiler, fn, proof.registers[fn.id], info, boundaries[fn.id]);
+			if (!compiler.keepCopies) aimResults(compiler, fn, proof.registers[fn.id], info, boundaries[fn.id]);
 			foldRecordCopies(compiler, fn, proof.registers[fn.id], info, boundaries[fn.id], reads);
-			forwardOperands(compiler, fn, proof.registers[fn.id], info, boundaries[fn.id], reads, rename);
+			if (!compiler.keepCopies) forwardOperands(compiler, fn, proof.registers[fn.id], info, boundaries[fn.id], reads, rename);
 			simplifyLeaf(fn, compiler, info);
 			edited ||= before !== fn.instructions;
 		}

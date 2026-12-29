@@ -137,7 +137,7 @@ export function compileSourceArtifact(source, options) {
 }
 
 function compileProgram(source, { fileName = 'app.tsx', files = {}, target, assets = 'embedded', publicDir, prune = true, packageVersion = MACHINE_PACKAGE_VERSION, numerics = 'machine', sdkDirectory: directory,
-	projectRoot, numericWarnings, warningsAsErrors, copyCleanups, dropHandlers = true, expandCalls = true, exactThreads = true, callbackHints = true, fieldRegisters = true, followClasses = true } = {}, closedHelpers, closedCalls = new Set()) {
+	projectRoot, numericWarnings, warningsAsErrors, copyCleanups, dropHandlers = true, expandCalls = true, exactThreads = true, callbackHints = true, fieldRegisters = true, followClasses = true, keepCopies = false } = {}, closedHelpers, closedCalls = new Set()) {
 	if (packageVersion !== MACHINE_PACKAGE_VERSION)
 		throw new Error(`Package version must be ${MACHINE_PACKAGE_VERSION}. Rebuild from source with the current compiler.`);
 	assets = assetMode(assets);
@@ -244,6 +244,8 @@ function compileProgram(source, { fileName = 'app.tsx', files = {}, target, asse
 	compiler.followClasses = followClasses;
 	compiler.dropHandlers = dropHandlers;
 	compiler.expandCalls = expandCalls;
+	// The ownership audit needs the copies that the compiler normally removes.
+	compiler.keepCopies = keepCopies;
 	compiler.callbackHints = callbackHints;
 	compiler.fieldRegisters = fieldRegisters;
 	compiler.resources = publicResources(publicDir, assets);
