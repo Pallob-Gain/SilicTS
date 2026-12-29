@@ -49,7 +49,7 @@ Ready Promise continuations run before timer callbacks. Each poll handles at mos
 
 ## Bounds and lifecycle
 
-At most 256 live Promises, captured cells, function values, suspended async tasks, and active timers are allowed in each category. Existing 32-frame, 32-argument/capture, 256-register, per-string, and 4 MiB managed-payload bounds remain enforced, including retained task values and closure graphs. These are runtime allocation bounds, not a complete native-process heap measurement. Reference-counted cycles are bounded and severed on disposal/reset; no tracing GC is added.
+At most 65,535 live Promises, captured cells, function values, suspended async tasks, and active timers are allowed in each category. The memory is usually the limit that a program meets first. Existing 32-frame, 32-argument/capture, 256-register, per-string, and 4 MiB managed-payload bounds remain enforced, including retained task values and closure graphs. These are runtime allocation bounds, not a complete native-process heap measurement. Reference-counted cycles are bounded and severed on disposal/reset; no tracing GC is added.
 
 Reset/disposal/panic cancel all scheduled work and release its values. Frames belong exclusively to the runtime execution owner. The host calls `Runtime::poll_events()` between application commands; `has_pending_events()` indicates timers or ready continuations. An unresolved Promise alone is not a headless keepalive. Polling and clock reads do not feed watchdogs.
 

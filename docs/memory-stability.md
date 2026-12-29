@@ -51,7 +51,8 @@ size. Together they may keep at most 16 objects from sites that can repeat and
 4 texts or buffers of at most 64 KiB each. Objects from sites that run once do
 not count toward the 16. There is one of each, and at most 256 of them, a quarter
 of the object limit. Of these, at most 64 can be callbacks, 64 captured variables
-and 64 promises, because each of these kinds has a limit of 256. A literal of more than 512 bytes counts as a text for each
+and 64 promises. These numbers are budgets for memory that never comes back. They
+do not follow from the number of live entries that a program can have. A literal of more than 512 bytes counts as a text for each
 field that can hold it, because the storage limit charges every reference. All
 fields and entries together may take at most 256 KiB, a sixteenth of the storage
 limit. Each counts as three values, 64 bytes for its name and 64 bytes for a
@@ -98,13 +99,15 @@ byte quotas still apply.
 
 ### Settled promises without a collector
 
-The scheduler keeps a settled promise until the next promise is created. Its
+The scheduler keeps a settled promise until the next promise is created. With more
+than eight live promises it can stay for some more registrations, at most one for
+each eight live ones, and never while such values hold more than 128 KiB. Its
 value can hold many objects. A collector releases it early under storage
 pressure, so a program without one must do the same. If the proof finds a
 promise, the policy is `omitted-acyclic-promises-v1` and the firmware also
 selects `fixed-promise-pressure`. A request near the container or byte limit
 then drops the settled promises that nothing else owns, at the point where a
-collection would have run. The limits of 256 captured variables, callbacks and
+collection would have run. The limits of 65,535 captured variables, callbacks and
 generators do this once before they report an error.
 
 ## Inspecting temporary reference copies
@@ -208,10 +211,15 @@ Promise scheduling to reclaim them.
 ## When collection happens
 
 Ordinary allocation counts provide a cheap trigger. A pass normally becomes
-eligible after 64 new managed allocations with at least 64 tracked entries. Near
+eligible after 64 new managed allocations with at least 64 tracked entries. If the
+last pass left more than 256 entries, the next one waits for a quarter of their
+number. So a new entry pays for the visit of a few old ones, and this price does
+not grow with the program. Such a graph is also collected as soon as its texts and
+buffers have used a quarter of the storage that the last pass left free. Near
 container, closure, cell or Promise quotas, new allocations can trigger an earlier
 pass. Managed payload growth at three quarters of the existing 4 MiB quota also
-requests a pass. Rewriting a live object property or buffer without growing its
+requests a pass. A graph of more than 4,096 entries answers only a part of these
+requests, because close to the quota every allocation can send one. Rewriting a live object property or buffer without growing its
 storage does not repeat that request. Async payload checks retry for increasing
 bytes or a new async allocation; their quota validation still runs every time.
 
@@ -239,8 +247,9 @@ scanned simply because the application reads it. Pure scalar arithmetic does not
 run a collection pass. Allocation-heavy programs can still pause for collection;
 this is not an incremental or hard real-time collector.
 
-A pass walks at most 4,096 graph nodes and 32,768 owning edges. Its estimated
-scratch-capacity budget is 512 KiB. Capacity growth uses fallible reservations;
+With up to 4,096 tracked entries a pass walks at most 4,096 graph nodes and 32,768
+owning edges, and its estimated scratch-capacity budget is 512 KiB. More entries
+raise all three limits in proportion. Capacity growth uses fallible reservations;
 allocator bookkeeping and temporary reallocation overhead are not included in
 that estimate. Node and edge limits bound the traversal independently of the
 estimate. Scratch storage is released after each pass.

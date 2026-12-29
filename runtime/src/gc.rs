@@ -822,15 +822,19 @@ impl NativeState {
         let allocations = self.gc_allocations();
         let count = self.tracked_gc_nodes();
         let containers = self.values.container_slots();
+        let nodes = [
+            self.asynchronous.cells.len(),
+            self.asynchronous.closures.len(),
+            self.asynchronous.promises.len(),
+            self.generator_gc_stats().0,
+        ]
+        .into_iter()
+        .fold(0, usize::max);
         // Being close to a node quota does not itself mean the graph changed.
         // Retry that pressure only after another allocation; otherwise every
         // managed read on a large, fully reachable heap would rescan it.
         let node_pressure = allocations != self.gc.attempted_at
-            && (containers >= CONTAINER_PRESSURE
-                || self.asynchronous.cells.len() >= NODE_PRESSURE
-                || self.asynchronous.closures.len() >= NODE_PRESSURE
-                || self.asynchronous.promises.len() >= NODE_PRESSURE
-                || self.generator_gc_stats().0 >= NODE_PRESSURE);
+            && (containers >= CONTAINER_PRESSURE || nodes >= NODE_PRESSURE);
         let mut pressure = self.gc_requested() || node_pressure;
         let since = allocations.saturating_sub(self.gc.attempted_at);
         let interval = self.gc.interval();
@@ -864,17 +868,10 @@ impl NativeState {
             // changes only by collecting. Until `allocations` reaches the
             // window's end, no node threshold, count or interval rule can
             // change this decision; pressure flags are checked on every call.
-            let headroom = [
-                CONTAINER_PRESSURE.saturating_sub(containers),
-                NODE_PRESSURE.saturating_sub(self.asynchronous.cells.len()),
-                NODE_PRESSURE.saturating_sub(self.asynchronous.closures.len()),
-                NODE_PRESSURE.saturating_sub(self.asynchronous.promises.len()),
-                NODE_PRESSURE.saturating_sub(self.generator_gc_stats().0),
-            ]
-            .into_iter()
-            .min()
-            .unwrap_or(0)
-            .max(1);
+            let headroom = CONTAINER_PRESSURE
+                .saturating_sub(containers)
+                .min(NODE_PRESSURE.saturating_sub(nodes))
+                .max(1);
             let mut due = self.gc.attempted_at.saturating_add(interval);
             if interval > ALLOCATION_INTERVAL {
                 due = due.min(allocations.saturating_add(ALLOCATION_INTERVAL));
@@ -1135,7 +1132,7 @@ impl NativeState {
             .iter()
             .filter_map(std::rc::Weak::upgrade)
             .collect();
-        let callbacks: Vec<_> = self
+        let mut callbacks: Vec<_> = self
             .asynchronous
             .closures
             .iter()
@@ -1158,7 +1155,9 @@ impl NativeState {
         drop(cells);
         // A callback captures only older ones for good. So drop the newest pins
         // first, which keeps the destruction independent of the chain depth.
-        for callback in callbacks.into_iter().rev() { drop(callback); }
+        while let Some(callback) = callbacks.pop() {
+            drop(callback);
+        }
         // Any remaining callbacks have outside owners; their values remain owned,
         // with this runtime's mutable storage already invalidated.
     }

@@ -3249,6 +3249,7 @@ impl NativeState {
 
     /// The payload beside the ordinary values, plus `active`. The bounds decide
     /// like a scan while they leave more room than one operation can need.
+    #[inline(never)]
     fn storage_beside_values(&self, active: usize) -> usize {
         let bound = active.saturating_add(self.owner_retained_storage_bound());
         let external = self.external_retained_storage_bytes();
@@ -3334,6 +3335,7 @@ impl NativeState {
             + self.thread_storage_bytes()
     }
 
+    #[inline(never)]
     fn retained_storage_bound(&self, owner_bound: &mut Option<usize>) -> usize {
         *owner_bound.get_or_insert_with(|| self.owner_retained_storage_bound())
             + self.external_retained_storage_bytes()

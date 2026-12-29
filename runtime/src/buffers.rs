@@ -1,5 +1,5 @@
 // uVM bounded byte storage and JavaScript binary views. Project license not selected.
-use super::weak_list::WeakList;
+use super::weak_list::{full, WeakList};
 use super::{Result, Value, MAX_STRING_BYTES, MAX_STRING_STORAGE_BYTES};
 use std::borrow::Cow;
 use std::cell::{Cell, Ref, RefCell};
@@ -218,6 +218,7 @@ impl Registry {
         self.bound.get()
     }
     /// Whether `size` more bytes reach `limit`. Most checks need no scan.
+    #[inline(never)]
     fn reaches(&self, size: usize, other: Other<'_>, limit: usize) -> bool {
         other.reaches(self.bound.get().saturating_add(size), limit)
             && other.reaches(self.storage_bytes().saturating_add(size), limit)
@@ -230,12 +231,12 @@ impl Registry {
             return Err("buffer allocation exceeds 1 MiB".into());
         }
         if !self.backings.reserve() {
-            return Err("out of memory for another buffer".into());
+            return Err(full("out of memory for another buffer"));
         }
         if self.backings.len() >= MAX_BUFFERS {
             self.backings.clean();
             if self.backings.len() >= MAX_BUFFERS {
-                return Err("live buffer allocation limit exceeded (65535)".into());
+                return Err(full("live buffer allocation limit exceeded (65535)"));
             }
         }
         if self.reaches(length, other_bytes, MAX_STRING_STORAGE_BYTES + 1) {
@@ -281,12 +282,12 @@ impl Registry {
             return Err("binary view offset or length is out of bounds or unaligned".into());
         }
         if !self.views.reserve() {
-            return Err("out of memory for another binary view".into());
+            return Err(full("out of memory for another binary view"));
         }
         if self.views.len() >= MAX_BUFFERS {
             self.views.clean();
             if self.views.len() >= MAX_BUFFERS {
-                return Err("live binary view limit exceeded (65535)".into());
+                return Err(full("live binary view limit exceeded (65535)"));
             }
         }
         let view = Rc::new(View {

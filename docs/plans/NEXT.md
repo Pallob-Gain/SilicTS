@@ -91,14 +91,15 @@ What is left:
    desktop. `compiler/class-layouts.mjs` refuses these classes. One way is to build the
    record from the plan and to run the other statements as an expanded method on the new
    instance.
-4. The fixed limit of 256 live Promises, reactions, callbacks, captured variables,
-   suspended tasks and timers. The user wants memory to be the only limit. Nothing is
-   reserved for the 256 places, but the runtime reads these lists from start to end:
-   each new Promise passes all live ones (`reclaim_promises`). The lists need another
-   form first, so that a long one costs no time. A full memory must still stop the
-   program with a clear message, and the collector proof uses the same constant
-   (`OBJECTS`, `ASYNC_SINGLES` in `runtime/src/gc_proof.rs`). Waiting for a free
-   place is no solution, because only the code that would wait can free one.
+4. The limit of 1,024 ordinary containers (objects, lists, Maps, Sets, iterators).
+   Promises, reactions, callbacks, captured variables, tasks, timers, generators, buffers
+   and views have none of this kind any more: only the memory and a last bound of 65,535
+   for each kind limit them ([rules](changes.md#lists-of-any-length-in-the-async-runtime-2026-12-29)).
+   The containers need the same steps. Many paths still pass all live ones for each new one
+   (`room` in `runtime/src/values.rs`), and a request for a collection or for the release of
+   settled Promises starts at a fixed 1,008 (`CONTAINER_PRESSURE`). The 256 pending waits and joins of
+   threads stay as well. Each poll takes the lock of every wait, and a waiting `send`
+   keeps its message outside of the storage quota.
 5. The [missed cycle limits](changes.md#final-es3c28p-session-2026-12-23). Most are first
    uses that read cold code from flash. The user accepts them when the case is faster
    than before.
@@ -134,8 +135,7 @@ None of these blocks a stage. Each is a task of its own.
   its field. A push, or a call of a function that the compiler does not know, closes the
   windows of the lists in a loop. A record with a text, list or object in it always gets
   new memory, and so does one that replaces an element of a list.
-- **Limit.** A program can hold at most 1,024 ordinary containers and 256 pending
-  Promises at a time.
+- **Limit.** A program can hold at most 1,024 ordinary containers at a time.
 - **Async.** Containers that pass through `Promise.all`, `.then` or a list of
   Promises use the general form in the whole program. An uncaught error of an async
   function is reported without its source position. A called async function that

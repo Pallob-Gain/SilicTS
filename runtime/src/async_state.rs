@@ -8,7 +8,7 @@ use std::collections::VecDeque;
 use std::rc::{Rc, Weak};
 use std::time::Instant;
 use super::waiters::{Waiter, Waiters, SHORT};
-use super::weak_list::{give_back, WeakList, SHARE};
+use super::weak_list::{full, give_back, WeakList, SHARE};
 
 /// The most live nodes of one kind: Promises, reactions, callbacks, captured
 /// variables, suspended tasks or timers. No list reserves a place in advance
@@ -988,12 +988,20 @@ pub(super) struct Reaction {
 #[cfg(not(all(target_os = "espidf", feature = "fixed-no-reactions")))]
 impl Reaction {
     fn direct_bytes(&self) -> usize {
-        match &self.action {
-            ReactionAction::Then { fulfilled, rejected, .. } => fulfilled.string_bytes() + rejected.string_bytes(),
-            ReactionAction::Finally { callback, .. } => callback.string_bytes(),
-            ReactionAction::Preserve { value, .. } => value.string_bytes(),
-            ReactionAction::Collect { group, .. } => group.borrow().values.string_bytes(),
-        }
+        let group;
+        let (value, other) = match &self.action {
+            ReactionAction::Then { fulfilled, rejected, .. } => (fulfilled, rejected),
+            ReactionAction::Finally { callback: value, .. } | ReactionAction::Preserve { value, .. } => {
+                (value, &Value::Undefined)
+            }
+            ReactionAction::Collect { group: shared, .. } => {
+                group = shared.borrow();
+                (&group.values, &Value::Undefined)
+            }
+        };
+        let mut bytes = 0;
+        for value in [value, other] { bytes += value.string_bytes(); }
+        bytes
     }
 }
 // All pending promises on one owner share this clock. Enqueuing or
@@ -1070,20 +1078,26 @@ impl QueueClock {
         }
     }
 
+    /// The waiter becomes ready when the Promise settles. Without a Promise it
+    /// is ready now.
     #[inline(never)]
-    fn change_waiters<T>(&self, change: impl FnOnce(&mut Waiters) -> T) -> T {
-        let mut waiters = self.waiters.borrow_mut();
-        let result = change(&mut waiters);
-        self.aside.set((waiters.count + usize::from(waiters.lost)) as u32);
-        result
+    fn wait_for(&self, promise: Option<&RefCell<Promise>>, waiter: Waiter) {
+        let waiters = &mut *self.waiters.borrow_mut();
+        if let Some(promise) = promise {
+            let mut promise = promise.borrow_mut();
+            debug_assert!(!promise.ready());
+            promise.order = waiters.append(promise.order as u32, waiter).into();
+        } else {
+            waiters.ready = waiters.append(waiters.ready, waiter);
+        }
+        self.aside.set(waiters.count as u32 + u32::from(waiters.lost));
     }
 
-    /// The waiter becomes ready when the Promise settles.
-    fn wait_for(&self, promise: &RefCell<Promise>, waiter: Waiter) {
-        let mut promise = promise.borrow_mut();
-        debug_assert!(!promise.ready());
-        let chain = promise.order as u32;
-        promise.order = self.change_waiters(|waiters| waiters.append(chain, waiter)).into();
+    /// The Promise of these waiters has settled.
+    #[inline(never)]
+    fn wake(&self, chain: u32) {
+        let waiters = &mut *self.waiters.borrow_mut();
+        waiters.ready = waiters.join(waiters.ready, chain);
     }
 
     fn remember_idle(&self, proof: Checkpoint) {
@@ -1281,11 +1295,12 @@ impl Scheduler {
     fn push_task(&mut self, task: Task) {
         if self.tasks.len() >= SHORT && task.ready_order == 0 {
             if let Some(waiting) = task.waiting.clone() {
-                return self.clock.wait_for(&waiting, Waiter::Task(task));
+                return self.clock.wait_for(Some(&waiting), Waiter::Task(task));
             }
         }
         if self.tasks.try_reserve(1).is_err() {
-            return self.clock.change_waiters(|waiters| waiters.lost = true);
+            self.clock.waiters.borrow_mut().lost = true;
+            return self.clock.aside.set(u32::MAX);
         }
         self.tasks.push_back(task);
     }
@@ -1684,7 +1699,7 @@ impl Scheduler {
     #[inline]
     fn require_promise_slot(&mut self) -> Result<()> {
         if self.promise_slots_taken() && (!self.release_settled_promises() || self.promise_slots_taken()) {
-            Err("live promise limit exceeded (65535)".into())
+            Err(full("live promise limit exceeded (65535)"))
         } else {
             Ok(())
         }
@@ -1694,7 +1709,7 @@ impl Scheduler {
         let spare = self.reclaim_promises(true);
         self.require_promise_slot()?;
         if self.promises.try_reserve(1).is_err() {
-            return Err("out of memory for another Promise".into());
+            return Err(full("out of memory for another Promise"));
         }
         // Preserve the pending-then-settle order and the logical allocation
         // counter used for quota invalidation and GC, even when reusing storage.
@@ -1940,13 +1955,13 @@ impl Scheduler {
     }
     pub fn callable(&mut self, c: Callable) -> Result<Value> {
         if !self.closures.reserve() {
-            return Err("out of memory for another callback".into());
+            return Err(full("out of memory for another callback"));
         }
         if self.closures.len() >= MAX_ASYNC {
             self.release_settled_promises();
             self.closures.clean();
             if self.closures.len() >= MAX_ASYNC {
-                return Err("live callback limit exceeded (65535)".into());
+                return Err(full("live callback limit exceeded (65535)"));
             }
         }
         self.clock.grow(c.captured_bytes());
@@ -1957,13 +1972,13 @@ impl Scheduler {
     }
     pub fn cell(&mut self, value: Value) -> Result<Value> {
         if !self.cells.reserve() {
-            return Err("out of memory for another captured variable".into());
+            return Err(full("out of memory for another captured variable"));
         }
         if self.cells.len() >= MAX_ASYNC {
             self.release_settled_promises();
             self.cells.clean();
             if self.cells.len() >= MAX_ASYNC {
-                return Err("live captured variable limit exceeded (65535)".into());
+                return Err(full("live captured variable limit exceeded (65535)"));
             }
         }
         self.clock.grow(value.string_bytes());
@@ -1975,7 +1990,8 @@ impl Scheduler {
     // Teardown only, after clearing every registered promise.
     pub fn clear_jobs(&mut self) {
         self.private_call = None;
-        drop(self.clock.change_waiters(std::mem::take));
+        self.clock.waiters.borrow_mut().clear();
+        self.clock.aside.set(0);
         #[cfg(not(all(target_os = "espidf", feature = "fixed-no-timer-jobs")))]
         self.timers.clear();
         #[cfg(not(all(target_os = "espidf", feature = "fixed-no-reactions")))]
@@ -2031,7 +2047,13 @@ impl Scheduler {
     }
 
     /// Takes the next waiter that is in no queue.
-    pub(super) fn take_aside(&self) -> Option<Waiter> { self.clock.change_waiters(Waiters::pop) }
+    #[inline(never)]
+    pub(super) fn take_aside(&self) -> Option<Waiter> {
+        let mut waiters = self.clock.waiters.borrow_mut();
+        let waiter = waiters.pop();
+        self.clock.aside.set(waiters.count as u32 + u32::from(waiters.lost));
+        waiter
+    }
 
     #[cfg(not(all(target_os = "espidf", feature = "fixed-no-reactions")))]
     // Run only the selected forwarding job. A missing handler invokes no
@@ -2062,7 +2084,7 @@ impl Scheduler {
         action: ReactionAction,
     ) -> Result<()> {
         if self.reaction_count() >= MAX_ASYNC {
-            return Err("pending Promise reaction limit exceeded (65535)".into());
+            return Err(full("pending Promise reaction limit exceeded (65535)"));
         }
         let (registered_order, ready_order) = self.register_wait(&waiting);
         let promise = waiting.clone();
@@ -2074,11 +2096,11 @@ impl Scheduler {
         };
         self.clock.grow(reaction.direct_bytes());
         if ready_order == 0 && self.reactions.len() >= SHORT {
-            self.clock.wait_for(&promise, Waiter::Reaction(reaction));
+            self.clock.wait_for(Some(&promise), Waiter::Reaction(reaction));
         } else if self.reactions.try_reserve(1).is_ok() {
             self.reactions.push_back(reaction);
         } else {
-            return Err("out of memory for another Promise reaction".into());
+            return Err(full("out of memory for another Promise reaction"));
         }
         Ok(())
     }
@@ -2094,7 +2116,7 @@ impl Scheduler {
     }
     pub fn run_adoption(&mut self) -> Result<()> {
         let Some(Waiter::Adopter(promise, _)) = self.take_aside() else {
-            return Err("out of memory for another waiting job".into());
+            return Err(full("out of memory for another waiting job"));
         };
         let (next, forwarding, handled) = match &promise.borrow().state {
             PromiseState::Adopt {
@@ -2109,11 +2131,8 @@ impl Scheduler {
             next.borrow_mut().mark_handled();
             if let PromiseState::Adopt { forwarding, .. } = &mut promise.borrow_mut().state { *forwarding = true; }
             let waiter = Waiter::Adopter(promise, order);
-            if next.borrow().ready() {
-                self.clock.change_waiters(|waiters| waiters.push_ready(waiter));
-            } else {
-                self.clock.wait_for(&next, waiter);
-            }
+            let ready = next.borrow().ready();
+            self.clock.wait_for((!ready).then_some(&*next), waiter);
         } else {
             // The forwarded value belongs to the source. Whether a rejection
             // has been observed belongs to this particular adopting promise.
@@ -2124,7 +2143,7 @@ impl Scheduler {
             let mut promise = promise.borrow_mut();
             promise.state = state;
             let chain = std::mem::replace(&mut promise.order, order) as u32;
-            if chain != 0 { self.clock.change_waiters(|waiters| waiters.wake(chain)); }
+            if chain != 0 { self.clock.wake(chain); }
         }
         Ok(())
     }
@@ -2186,7 +2205,7 @@ fn settle_with(
     clock.set(order);
     // Its waiters stay with a Promise that follows another one.
     let chain = if matches!(state, PromiseState::Adopt { .. }) { None } else { Some(pending.order as u32) };
-    if let Some(chain @ 1..) = chain { clock.change_waiters(|waiters| waiters.wake(chain)); }
+    if let Some(chain @ 1..) = chain { clock.wake(chain); }
     drop(pending);
     let mut promise = p.borrow_mut();
     if chain.is_some() { promise.order = order; }
@@ -2242,7 +2261,7 @@ pub(super) fn adopt(p: &Rc<RefCell<Promise>>, next: Rc<RefCell<Promise>>) {
             }
         } else {
             let waiter = Waiter::Adopter(p.clone(), clock.get().saturating_add(1));
-            clock.change_waiters(|waiters| waiters.push_ready(waiter));
+            clock.wait_for(None, waiter);
             PromiseState::Adopt {
                 next,
                 forwarding: false,

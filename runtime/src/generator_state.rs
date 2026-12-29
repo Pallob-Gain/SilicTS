@@ -1,5 +1,5 @@
 // SilicTS bounded owner-local pull-driven generator frames. No project license selected.
-use super::{async_state::SavedRegisters, release, weak_list::WeakList, Result, Value, MAX_STRING_STORAGE_BYTES};
+use super::{async_state::SavedRegisters, release, weak_list::{full, WeakList}, Result, Value, MAX_STRING_STORAGE_BYTES};
 use std::cell::{Cell, RefCell};
 use std::rc::{Rc, Weak};
 
@@ -55,10 +55,10 @@ impl Registry {
 	/// A suspended frame keeps the texts and buffers of its registers.
 	pub fn grow(&self,bytes:usize){self.bound.set(self.bound.get().saturating_add(bytes));}
 	pub fn allocate(&mut self,function:usize,registers:usize,other:usize)->Result<Rc<RefCell<Generator>>>{
-		if !self.frames.reserve(){return Err("out of memory for another generator".into());}
+		if !self.frames.reserve(){return Err(full("out of memory for another generator"));}
 		if self.frames.len()>=MAX_GENERATORS{
 			self.frames.clean();
-			if self.frames.len()>=MAX_GENERATORS{return Err("live generator limit exceeded (65535)".into());}
+			if self.frames.len()>=MAX_GENERATORS{return Err(full("live generator limit exceeded (65535)"));}
 		}
 		let frame=Generator{function,phase:Phase::Executing,registers:SavedRegisters::default(),register_capacity:registers,pc:0,destination:0,kind_destination:0,yielded:None,yielded_raw:false};
 		let used=other.saturating_add(frame.storage_bytes());

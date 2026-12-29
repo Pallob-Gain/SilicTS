@@ -34,7 +34,7 @@ pub(super) struct Waiters {
     /// Unused places. This chain is no ring and ends with zero.
     free: u32,
     /// The waiters whose Promise has settled, in the order of their jobs.
-    ready: u32,
+    pub ready: u32,
     pub count: usize,
     pub reactions: usize,
     /// There was no memory for a waiter. The program ends at its next job.
@@ -64,7 +64,7 @@ impl Waiters {
 
     fn place(&mut self, link: u32) -> &mut Place { &mut self.places[link as usize - 1] }
 
-    fn join(&mut self, first: u32, second: u32) -> u32 {
+    pub fn join(&mut self, first: u32, second: u32) -> u32 {
         if first != 0 {
             let next = self.place(second).next;
             let start = replace(&mut self.place(first).next, next);
@@ -72,11 +72,6 @@ impl Waiters {
         }
         second
     }
-
-    /// The Promise of these waiters has settled.
-    pub fn wake(&mut self, chain: u32) { self.ready = self.join(self.ready, chain); }
-
-    pub fn push_ready(&mut self, waiter: Waiter) { self.ready = self.append(self.ready, waiter); }
 
     pub fn has_ready(&self) -> bool { self.ready != 0 || self.lost }
 
@@ -102,12 +97,12 @@ impl Waiters {
         #[cfg(not(all(target_os = "espidf", feature = "fixed-no-reactions")))]
         if matches!(waiter, Some(Waiter::Reaction(_))) { self.reactions -= 1; }
         // The last waiter gives back the memory of a long list.
-        if self.count == 0 && self.places.len() > 8 * SHORT {
-            self.places = Vec::new();
-            self.free = 0;
-        }
+        if self.count == 0 && self.places.len() > 8 * SHORT { self.clear(); }
         waiter
     }
+
+    #[inline(never)]
+    pub fn clear(&mut self) { *self = Self { lost: self.lost, ..Self::default() }; }
 
     pub fn iter(&self) -> impl Iterator<Item = &Waiter> {
         self.places.iter().filter_map(|place| place.waiter.as_ref())

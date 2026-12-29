@@ -56,6 +56,11 @@ impl<T> WeakList<T> {
     pub fn clear(&mut self) { self.entries.clear(); }
 }
 
+/// The error of a list without a place for one more entry.
+#[cold]
+#[inline(never)]
+pub(super) fn full(message: &'static str) -> String { message.into() }
+
 /// A long list gives most of its memory back after its entries are gone.
 #[inline]
 pub(super) fn give_back<T>(entries: &mut Vec<T>) {
