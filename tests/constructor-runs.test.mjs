@@ -144,6 +144,14 @@ const programs = {
 		['two classes with other layouts in one list', `class A { a: i32; b: string; constructor(a: i32) { const q = a * 2; this.a = q; this.b = 'A' + q; } } class B { b: string; a: i32; constructor(a: i32) { let q = a; q += 1; this.b = 'B' + q; this.a = q; } }
 			const list: (A | B)[] = [new A(1), new B(2), new A(3)]; let t = ''; for (let i: i32 = 0; i < 2; i++) for (const x of list) { x.a += 3; t += x.a + x.b; } console.log(t);`],
 	],
+	'a constructor shows the keys that the object has so far': [
+		['a test for a key', `class A { a: i32; constructor(n: i32) { if (n > 5) n = 5; this.a = n; const k = [this]; log.push(String('z' in k[0]!)); } } class B extends A { z: i32 = 4; } const log: string[] = [];
+			const l: A[] = [new A(1), new B(9)]; for (const x of l) log.push(String('z' in x), String(x.a)); console.log(log.join());`],
+		['JSON', `const log: string[] = []; class A { a: i32; constructor(n: i32) { if (n > 5) n = 5; this.a = n; const k = [this]; log.push(JSON.stringify(k) ?? ''); } }
+			class B extends A { z: i32 = 4; w: f64; constructor(n: i32) { super(n); this.w = n; this.z += n; } } const l: A[] = [new A(1), new B(9)]; let s: i32 = 0; for (const x of l) { s += x.a; log.push(JSON.stringify(x) ?? ''); } console.log(s, log.join());`],
+		['behind the last field', `const log: string[] = []; class A { a: i32; b: i32 = 2; constructor(n: i32) { if (n > 5) n = 5; this.a = n; const k = [this]; log.push(Object.keys(k[0]).join('+')); } }
+			const l: A[] = [new A(1), new A(9)]; let s: i32 = 0; for (const x of l) s += x.a + x.b; console.log(s, log.join());`],
+	],
 };
 for (const [title, list] of Object.entries(programs))
 	test(title, { timeout: 600000 }, t => compareAll(t, list.map(([name, source]) => [name, source, ...nodeLogs(source)])));

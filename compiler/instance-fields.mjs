@@ -73,7 +73,7 @@ export function instanceFields(compiler, sites, state) {
 			let { fields } = known.find(plan => plan) ?? {};
 			if (!known.every(plan => plan && same(plan.fields, fields))) {
 				const run = runPlan(own, list);
-				if (!run) return;
+				if (!run || site.visible && showsLate(run)) return;
 				fields = run.fields.map(({ key, kind }) => [key, kind]);
 				for (const [i, node] of list.entries()) if (!known[i] || !same(known[i].fields, fields)) {
 					if (constructors.has(node)) return;
@@ -166,6 +166,12 @@ export function instanceFields(compiler, sites, state) {
 	function runPlan(own, list) {
 		if ([...own.chain].some(decl => runsConstructor(compiler, decl)) || list.some(({ arguments: args = [] }) => args.some(ts.isSpreadElement))) return;
 		return runs.of(own.decl);
+	}
+	/** Whether code that lists the keys can see a field before an ordinary object has it. */
+	function showsLate(plan) {
+		if (!plan.fields.some(field => field.isLate)) return false;
+		while (plan && !plan.escapes) plan = plan.base;
+		return !!plan;
 	}
 	const isStatic = (access, at) => ts.findAncestor(access, node => node.parent === at).modifiers?.some(modifier => modifier.kind === K.StaticKeyword);
 	/** Whether this is a store in a declared field that the type flow found unused. */
