@@ -359,7 +359,79 @@ function asyncParity(round) {
 	};
 }
 
-const checks = { strings, functions, 'async-parity': asyncParity, vary, dispatch, ownership, records, 'json-rows': jsonRows, 'json-stringify': jsonStringify,
+// Every case of calls.ts, computed without a call of its own form.
+function callForms(round) {
+	const count = 256, all = Array.from({ length: count }, (_, i) => i), sum = value => all.reduce((total, i) => total + value(i), 0);
+	const points = Array.from({ length: 16 }, (_, i) => ({ x: i, y: 16 - i }));
+	for (let r = 1; r <= round; r++) points[r % 16].x = r;
+	// Five passes, one of them untimed. A round starts with new values.
+	const five = run => run() + run() + run() + run() + run();
+	let calls = 0, seed = round, total = round, peak = 0, bins = 0, x = round, y = 1, filled = 0;
+	const random = n => {
+		let h = seed ^ n;
+		h ^= h << 13;
+		h ^= h >>> 17;
+		h ^= h << 5;
+		h = h & 1 ? h + 0x9e3779b9 | 0 : h ^ 0x85ebca6b;
+		h ^= h >>> 16;
+		h = Math.imul(h, 0xc2b2ae35);
+		h ^= h >>> 13;
+		seed = h || 1;
+		return h & 255;
+	};
+	const results = {};
+	results['module-small'] = five(() => { calls += count; return sum(i => i + round) + calls; });
+	results['module-large'] = five(() => { calls += count; return sum(random) + calls; });
+	results.recursive = 5 * 144;
+	results['method-small'] = five(() => { total += sum(i => i); peak = count - 1; return total + peak; });
+	results['method-large'] = five(() => sum(n => {
+		const before = total;
+		total = total * 5 + n & 0xffff;
+		peak = Math.max(peak, total) - (total < before ? 3 : 0);
+		total = Math.max(0, [total ^ 21, total + 9, total - 4][n % 3]);
+		return total + (peak & 7);
+	}));
+	results['method-private'] = five(() => filled += sum(i => i & 3));
+	results['view-field'] = five(() => bins += count / 16);
+	results['record-argument'] = 5 * sum(n => {
+		const p = points[n & 15];
+		let w = p.x * 3 + p.y + (n & 1 ? p.x : -p.y);
+		if (n & 2) w = w * 2 + p.x;
+		if (n & 4) w ^= p.y;
+		return Math.abs(w > 100 ? w - 100 : w) + (n & p.x);
+	});
+	results['text-argument'] = 5 * sum(n => {
+		const length = ('word' + (n & 15)).length;
+		let size = length + n + (n & 1 ? length * 2 : -1);
+		if (n & 2) size ^= length;
+		if (n & 4) size += 3;
+		return Math.abs(size > 200 ? size - length : size) + (n & 7);
+	});
+	results['record-result'] = 5 * sum(i => round - i);
+	results['record-large'] = 5 * sum(n => {
+		let a = n + round, b = n * 2;
+		if (n & 1) a += b; else b += a;
+		if (n & 2) a ^= 3;
+		return Math.abs(n & 4 ? b - a : b);
+	});
+	results['record-kept'] = five(() => {
+		for (const i of all) {
+			const at = i + x & 63;
+			x = at + round;
+			y = at * 2;
+		}
+		return x + y;
+	});
+	results['tuple-result'] = 5 * sum(i => Math.floor((i + round) / 7) * ((i + round) % 7));
+	results['default-argument'] = 5 * sum(i => Math.min(100, Math.max(10, i - round)));
+	results['three-classes'] = 5 * sum(i => (n => [n * n, 2 * n, 3 * (2 * n - 1)][n % 3])(i & 15));
+	results['callback-list'] = 5 * all.reduce((n, i) => [n + 1, n * 2, n - 3, n ^ 5][i & 3] & 0xfff, round);
+	results['callback-field'] = 5 * sum(i => i + 7 + round);
+	results['local-function'] = 5 * (sum(i => i + round) + count / 2);
+	return results;
+}
+
+const checks = { strings, functions, calls: callForms, 'async-parity': asyncParity, vary, dispatch, ownership, records, 'json-rows': jsonRows, 'json-stringify': jsonStringify,
 	'typed-memory': typedMemory, json, keys, growth, 'growth-memory': growthMemory };
 export function controlJob(entry) {
 	if (typeof entry !== 'string' || !Object.hasOwn(checks, entry)) throw new Error('Unknown stand-alone control');

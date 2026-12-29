@@ -46,6 +46,7 @@ export const referenceSuites = {
 export const referenceControls = {
 	vary: { cxx: 'c++17' },
 	functions: { cxx: 'c++17', variants: ['cpp-int'] },
+	calls: { cxx: 'c++17', variants: ['cpp-int'] },
 	strings: { cxx: 'c++17' },
 	dispatch: { cxx: 'c++17' },
 	'json-rows': { cxx: 'c++17' },
