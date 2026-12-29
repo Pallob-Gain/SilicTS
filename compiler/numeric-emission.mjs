@@ -173,6 +173,12 @@ export class NumericEmission {
 		return load(fn, node, this.kind(type), isFloat(type) ? value : BigInt(value));
 	}
 
+	/** The constant value of an enum member in the type of its enum. */
+	enumMember(fn, node, member) {
+		const type = this.report.kinds.get(member);
+		return load(fn, node, this.kind(type), convertConstant(this.report.constant(member), type, this.pointer).value);
+	}
+
 	// A scalar state has no startup expression. Apply the same checked
 	// conversion as an ordinary source literal when encoding its initial slot.
 	stateLiteral(node) {

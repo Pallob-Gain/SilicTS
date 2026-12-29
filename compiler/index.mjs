@@ -806,6 +806,10 @@ class BootstrapCompiler extends Compiler {
 		this.classes.prepare?.();
 		{
 			for (const symbol of this.asyncLanguage.copiedCaptures ?? []) this.asyncLanguage.captured.delete(symbol);
+			for (const symbol of this.asyncLanguage.captured) {
+				const declaration = symbol.declarations?.find(ts.isEnumDeclaration);
+				if (declaration && !this.enumLanguage.hasObject(declaration)) this.asyncLanguage.captured.delete(symbol);
+			}
 			const { values, objects, reads } = moduleLiterals(this);
 			this.moduleLiterals = values;
 			this.moduleObjects = objects;
@@ -1377,7 +1381,7 @@ class BootstrapCompiler extends Compiler {
 		node = unwrapValue(node, true);
 		// Let startup evaluate assertions that might panic, even for unused constants.
 		if (ts.isNonNullExpression(node)) return false;
-		if(this.enumLanguage?.constantValue(node,true))return true;
+		if(this.enumLanguage?.constantValue(node))return true;
 		if (isStaticScalarExpression(node)) {
 			if (readsModuleLiteral(this, node)) return false;
 			// Folding is optional for ordinary program expressions. Non-finite
@@ -1414,7 +1418,7 @@ class BootstrapCompiler extends Compiler {
 			if (value === null || value === undefined) this.fail(node, 'A non-null assertion in static configuration cannot unwrap null or undefined');
 			return value;
 		}
-		const enumConstant=this.enumLanguage?.constantValue(node,true);if(enumConstant)return enumConstant.value;
+		const enumConstant=this.enumLanguage?.constantValue(node);if(enumConstant)return enumConstant.value;
 		const prop = this.components?.prop(node);
 		if (prop?.kind === 'scalar') return prop.value;
 		if (isStaticScalarExpression(node))

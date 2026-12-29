@@ -20,13 +20,14 @@ export function moduleReference(compiler, node) {
 // Static resource arithmetic uses JS numbers. Ordinary expressions involving
 // a native literal must retain width, rounding and wrapping at each step.
 export function readsModuleLiteral(compiler, node) {
-	if (!compiler.moduleLiterals?.size && !compiler.modulePropertyReads?.size) return false;
 	const seen = new Set();
 	function read(child, depth) {
 		if (depth > 64 || compiler.modulePropertyReads?.get(child)?.primitive) return true;
+		const member = compiler.enumLanguage?.constantValue(child);
+		if (member) return typeof member.value !== 'string';
 		const symbol = moduleReference(compiler, child);
 		if (symbol) {
-			if (compiler.moduleLiterals.has(symbol)) return typeof compiler.moduleLiterals.get(symbol) !== 'string';
+			if (compiler.moduleLiterals?.has(symbol)) return typeof compiler.moduleLiterals.get(symbol) !== 'string';
 			// A boolean or number alias may itself come from a comparison
 			// evaluated at startup. Follow the same references as staticValue.
 			const decl = compiler.graph.constants.get(symbol);
@@ -240,7 +241,9 @@ function staticData(compiler, node, depth = 0) {
 	if (value.kind === K.TrueKeyword || value.kind === K.FalseKeyword) return value.kind === K.TrueKeyword;
 	if (value.kind === K.NullKeyword) return null;
 	if (ts.isCallExpression(value)) return checkedLiteral(compiler.machine, value);
-	if (numeric(value)) {
+	const text = compiler.enumLanguage?.constantValue(value)?.value;
+	if (typeof text === 'string') return text;
+	if (numeric(value) || text !== undefined) {
 		const literal = compiler.machine.stateLiteral(node);
 		return typeof literal === 'number' && !Number.isFinite(literal) ? undefined : literal;
 	}
@@ -296,7 +299,7 @@ export function constantText(compiler, node, values = compiler.moduleLiterals, d
 		}
 		return result;
 	} else {
-		const literal = values.get(moduleReference(compiler, node));
+		const literal = compiler.enumLanguage?.constantValue(node)?.value ?? values.get(moduleReference(compiler, node));
 		if (typeof literal === 'string') return literal;
 	}
 }

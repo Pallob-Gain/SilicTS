@@ -2140,6 +2140,19 @@ methods of a class with brands keep the general call if they read a private fiel
   record type is stored as an `f64`, so `x.length + 1` stopped the program. Such a read
   now converts it (`acceptLength` in `compiler/numeric-expressions.mjs`).
 
+### Constants of the source (2026-12-29)
+
+**Enum members.** Only the members of a `const enum` were constants. A text member was a
+read of a property at run time, and each enum was an object in a cell that every callback
+captured. Now each member with a constant value is a constant, also through an import, a
+re-export or `import * as lib`. The object remains only for another use: a computed key,
+`Object.keys`, `for...in`, the enum as a value, a script or a member that is computed at
+run time (`compiler/enums.mjs`). A `switch` over a text enum selects its label with one
+table, and a template of members is one text. A read before the declaration has run gives
+the value. For text members it stopped the program before, for numbers it did not. A
+comparison of a constant expression of enum members, such as `C.A / C.B > 0.4`, uses the
+integer division of the language. For a `const enum` it used the division of JavaScript.
+
 ## Timing coverage and compiler follow-up (2026-12-21 UTC)
 
 - See the [historical review](ng-measurement-review.md) and
