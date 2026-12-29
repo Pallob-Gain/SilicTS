@@ -41,7 +41,11 @@ fn loops(f: &Function, edges: &[Vec<usize>]) -> Vec<Loop> {
         })
         .map(|(head, back)| {
             let written = (head..=back)
-                .flat_map(|pc| [0, 1].map(|edge| definitions(f, pc, edge)))
+                .flat_map(|pc| {
+                    // A call outside of every handler has no second edge.
+                    let edges = successors(f, pc).into_iter().enumerate();
+                    edges.filter(|(_, next)| next.is_some()).map(move |(edge, _)| definitions(f, pc, edge))
+                })
                 .fold(EMPTY, union);
             Loop { head, back, written }
         })
