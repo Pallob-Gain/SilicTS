@@ -425,8 +425,11 @@ export function containerFlow(compiler) {
 	function assignPattern(node) {
 		node = unwrap(node);
 		if (ts.isObjectLiteralExpression(node)) {
-			for (const property of node.properties) assignPattern(ts.isPropertyAssignment(property) ? property.initializer :
-				ts.isSpreadAssignment(property) ? property.expression : property.name);
+			for (const property of node.properties) {
+				// ({ row = { x: 7 } } = options) stores the new record in row.
+				if (property.objectAssignmentInitializer) open(property.objectAssignmentInitializer);
+				assignPattern(ts.isPropertyAssignment(property) ? property.initializer : ts.isSpreadAssignment(property) ? property.expression : property.name);
+			}
 		} else if (ts.isArrayLiteralExpression(node)) {
 			for (const item of node.elements) if (!ts.isOmittedExpression(item)) assignPattern(ts.isSpreadElement(item) ? item.expression : item);
 		} else if (ts.isBinaryExpression(node)) {

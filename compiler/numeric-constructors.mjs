@@ -24,6 +24,52 @@ export const isFraction = item => typeof item === 'string' ? isFloat(item) : ite
 export function projectedArgument(type, widths, tools) {
 	const { checker, pointer, annotated, names } = tools;
 	const used = new Set();
+	let isGiven = false;
+	// The types that a value can have at a path, in new and in existing records.
+	const places = new Map();
+	function placesAt(path) {
+		const at = JSON.stringify(path);
+		if (!places.has(at)) places.set(at, objects(path.length ? placesAt(path.slice(0, -1)).flatMap(t => inside(t, path.at(-1))) : [type]));
+		return places.get(at);
+	}
+	const objects = list => list.flatMap(t => t.isUnion() ? t.types : t).filter(t => t.flags & (ts.TypeFlags.Object | ts.TypeFlags.Intersection));
+	function inside(t, key) {
+		if (checker.isArrayType(t)) return key === '*' ? checker.getTypeArguments(t)[0] : [];
+		if (checker.isTupleType(t)) return checker.getTypeArguments(t)[key] ?? [];
+		const field = checker.getPropertyOfType(t, key);
+		return field ? checker.getTypeOfSymbol(field) : [];
+	}
+	// An i32 in a dictionary cannot hold the 0.5 of a new record beside it. Both keep their types.
+	const holdsAll = (t, below, depth) => below.every(([key, items]) => {
+		const kinds = JSON.parse(key).slice(depth).reduce((types, name) => objects(types).flatMap(item => inside(item, name)), [t]).map(item => annotated(checker.getNonNullableType(item)));
+		return !items.some(isFraction) || kinds.every(kind => !kind || isFloat(kind));
+	});
+	// In on ? row : { m: 5 } and on ? row : {}, the new record takes the type that row: Row names for m. Its default does the same.
+	// The written type of a field names its storage. A new { m: 5 } has no written type.
+	function givenField(path, key, own) {
+		const at = JSON.stringify([...path, key]).slice(0, -1), below = [...widths].filter(([item]) => item.startsWith(at) && [',', ']'].includes(item[at.length]));
+		if (!below.length || below.some(([, items]) => items.some(item => item.held))) return;
+		const isWritten = item => item.declarations?.every(decl => ts.isPropertySignature(decl) || ts.isPropertyDeclaration(decl) || ts.isParameter(decl) || ts.isAccessor(decl));
+		const [field, ...others] = placesAt(path).flatMap(t => {
+			const item = checker.getPropertyOfType(t, key);
+			if (item) return tools.missing && isWritten(item) ? checker.getTypeOfSymbol(item) : [];
+			// The new { m: 3 } in on ? table : { m: 3 } stores the f32 of table: Record<string, f32>.
+			const entry = checker.getIndexInfosOfType(t).find(info => info.keyType.flags & ts.TypeFlags.String);
+			return entry && (entry.declaration || t.objectFlags & ts.ObjectFlags.Mapped) && (!own || checker.isTypeAssignableTo(own, entry.type)) && holdsAll(entry.type, below, path.length + 1) ? entry.type : [];
+		});
+		if (!field) return;
+		// The {} in on ? row : { inner: {} } lacks a field of row.inner, so each of its fields finds its own type.
+		if (own && placesAt([...path, key]).some(isRecord) && !checker.isTypeAssignableTo(own, field)) return;
+		const before = isGiven;
+		isGiven = true;
+		try {
+			const text = project(field, [...path, key]);
+			// A { m: f32 } | { m: i64 } names no single type for the new record.
+			if (!text || others.some(other => project(other, [...path, key]) !== text)) return '';
+			for (const [item] of below) used.add(item);
+			return text;
+		} finally { isGiven = before; }
+	}
 	function named(t, path) {
 		const symbol = t.aliasSymbol ?? t.symbol;
 		const decl = symbol?.declarations?.find(d => d.name && ts.isIdentifier(d.name) && (ts.isClassLike(d) || ts.isInterfaceDeclaration(d) ||
@@ -57,12 +103,14 @@ export function projectedArgument(type, widths, tools) {
 	// [5, 6] as const satisfies readonly f64[] stores no int in its slots, and
 	// [level] stores the 0.5 | 5 of level after a test has shown a 5.
 	function literals(members, path) {
-		const key = JSON.stringify(path), items = widths.get(key);
+		const key = JSON.stringify(path), items = isGiven ? undefined : widths.get(key);
 		if (items) used.add(key);
 		// A constant alone takes the type that is shown. The u8 of u8[] | (0.5 | 5)[] belongs to another arm.
 		// The 7.0 of Thread.spawn(() => ({ real: 7.0 })) shows a 7 there and is stored as an f32.
 		const width = items?.some(item => typeof item === 'string' || isFraction(item)) && joinWidths(items, pointer);
-		const values = width && (tools.isDeclared(key) || width !== tools.literalWidth(members)) ? tools.declared(key, width) : members.map(t => t.value);
+		// The 0.7 of load() ?? { m: 0.7 } is stored like the 0.1 | 0.7 of the script function load.
+		const isShared = width === 'f32' && tools.literalWidth(members) === 'f64' && items.every(item => typeof item !== 'string' && !item.held);
+		const values = width && !isShared && (tools.isDeclared(key) || width !== tools.literalWidth(members)) ? tools.declared(key, width) : members.map(t => t.value);
 		return !values ? width : values.length > 1 ? '(' + values.join('|') + ')' : String(values[0]);
 	}
 	const isRecord = t => !!(t.symbol?.flags & (ts.SymbolFlags.ObjectLiteral | ts.SymbolFlags.TypeLiteral)) && !t.getCallSignatures().length &&
@@ -92,9 +140,9 @@ export function projectedArgument(type, widths, tools) {
 		if (t.aliasSymbol && !(t.isUnion() ? checker.isTypeAssignableTo(t, checker.getNumberType()) : annotated(t))) return named(t, path);
 		// A union can hold one width beside other values. Project each arm.
 		const numeric = checker.isTypeAssignableTo(t, checker.getNumberType()) && annotated(t);
-		if (!numeric && isValue(t) && tools.literalWidth) return literals([t], path);
+		if (!numeric && isValue(t) && (isGiven || tools.literalWidth)) return literals([t], path);
 		if (numeric || t.flags & ts.TypeFlags.NumberLiteral && !tools.exact) {
-			const key = JSON.stringify(path), matches = widths.get(key);
+			const key = JSON.stringify(path), matches = isGiven ? undefined : widths.get(key);
 			if (matches) used.add(key);
 			if (apart && numeric && numeric !== 'f64' && matches?.some(item => item.held === numeric)) return numeric;
 			const width = matches ? joinWidths(matches, pointer) : numeric;
@@ -110,10 +158,11 @@ export function projectedArgument(type, widths, tools) {
 		if (t.isUnion() && !(t.flags & ts.TypeFlags.EnumLike)) {
 			// TS normalizes the records of one literal into a union. They
 			// still share the slots of that literal.
-			const values = tools.literalWidth ? t.types.filter(isValue) : [];
+			const values = isGiven || tools.literalWidth ? t.types.filter(isValue) : [];
 			const arms = t.types.filter(item => !members.includes(item) && !values.includes(item)), isApart = apart || arms.filter(isRecord).length > 1;
 			const items = all(arms, item => project(item, path, !!(item.flags & ts.TypeFlags.Object) && isApart));
-			if (!items) return;
+			// No union can hold an f64 and an f32. A later round knows the type of both numbers.
+			if (!items || new Set(items.filter((_, i) => annotated(arms[i]))).size > 1) return;
 			if (members.length) items.push(enumeration(members, path));
 			if (values.length) items.push(literals(values, path));
 			return items.every(Boolean) ? '(' + [...new Set(items)].join('|') + ')' : undefined;
@@ -122,20 +171,30 @@ export function projectedArgument(type, widths, tools) {
 			const item = project(checker.getTypeArguments(t)[0], [...path, '*'], apart);
 			if (item) return t.symbol?.name === 'ReadonlyArray' ? '(readonly ' + item + '[])' : item + '[]';
 		} else if (checker.isTupleType(t)) {
-			if (t.target.elementFlags.some(flag => flag !== ts.ElementFlags.Required)) return;
+			if (t.target.elementFlags.some(flag => flag !== ts.ElementFlags.Required) || tools.missing?.(path)?.some(([key]) => key >= t.target.elementFlags.length)) return;
 			const items = all(checker.getTypeArguments(t), (item, i) => project(item, [...path, i], apart));
 			if (items) return t.target.readonly ? '(readonly [' + items.join(',') + '])' : '[' + items.join(',') + ']';
 		} else if (isRecord(t)) {
 			const properties = [];
 			for (const field of t.getProperties()) {
 				if (!(field.flags & ts.SymbolFlags.Property) || field.name.startsWith('__@')) return;
-				const value = project(checker.getTypeOfSymbol(field), [...path, field.name], apart);
-				if (!value) return;
+				// const { o = 'a' } = on ? { o: 'b' } : {} shows only the 'b' of the record.
+				const [, other, isText] = tools.missing?.(path)?.find(([key]) => key === field.name) ?? [], at = [...path, field.name];
+				const own = checker.getTypeOfSymbol(field), shown = isText && !(other.flags & ts.TypeFlags.Literal) ? checker.getBaseTypeOfLiteralType(own) : own;
+				const given = isGiven ? undefined : givenField(path, field.name, own);
+				const items = given ? [given] : all(other && !checker.isTypeAssignableTo(other, shown) ? [shown, other] : [shown], item => project(item, at, apart));
+				if (!items || given === '') return;
+				const value = items.length > 1 ? '(' + items.join('|') + ')' : items[0];
 				// A mapped type such as Readonly<T> decides for itself.
 				const flags = field.links?.checkFlags ?? field.checkFlags ?? 0;
 				const readonly = flags & (ts.CheckFlags.Mapped | ts.CheckFlags.Readonly) ? flags & ts.CheckFlags.Readonly :
 					field.valueDeclaration && ts.getCombinedModifierFlags(field.valueDeclaration) & ts.ModifierFlags.Readonly;
 				properties.push((readonly ? 'readonly ' : '') + JSON.stringify(field.name) + (field.flags & ts.SymbolFlags.Optional ? '?:' : ':') + value);
+			}
+			for (const [key, type] of !isGiven && tools.missing?.(path) || []) if (!checker.getPropertyOfType(t, key)) {
+				const value = givenField(path, key) ?? project(type, [...path, key], apart);
+				if (!value) return;
+				properties.push(JSON.stringify(key) + '?:' + value);
 			}
 			return '{' + properties.join(';') + '}';
 		}

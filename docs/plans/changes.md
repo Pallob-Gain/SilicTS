@@ -1407,7 +1407,71 @@ The random programs of these reviews also found faults that have nothing to do w
   random programs of this form none stops any more. 177 of them stopped with the version of
   2026-12-23.
 - A fraction in the default of a pattern could get lost without a message, as in
-  `function f({ x = 0.5 }: { x?: i32 })`. It now gives the usual warning.
+  `function f({ x = 0.5 }: { x?: i32 })`. It now gives the usual warning. The warnings also
+  know the facts at the pattern: `const { x = w } = r` behind `w >= 0 && w < 100` gives none
+  for a `u8`.
+- A pattern can read two records of which one lacks a field, as in
+  `const { m = 5 } = on ? row : {}` or `const { m = 5 } = list.find(test) ?? {}`. The default,
+  the new record and the existing one now share one stored type. Before, `row.m` with a 0.5
+  could become 0, some of these programs stopped, and others were an error. An interface, a
+  class or a type such as `{ m: 0.5 | 5 }` names the number (`givenField` in
+  `compiler/numeric-constructors.mjs`). Two new records take a type that holds both numbers.
+- The inferred result of a function such as `n => m / 2` did not follow a later change of the
+  type of `m` and could cut its fraction. It now records the numbers that it reads
+  (`settledNumbers`).
+- The numbers in the lists of such a pattern get one type as well when a record also holds a
+  function, as in `const { steps = [1, 2], run } = on ? { steps: [0.5], run } : { run }`. No
+  type can be written for that record, so each number gets its type alone (`declareRead`).
+- A loop over new records takes a default for a field that only some of them have, as in
+  `for (const { step = 1 } of [{ step: 0.5 }, {}])`. Before, this was an error about `any`, or
+  the program stopped.
+- The default in `const [{ a } = { a: 9 }]: Row[] = rows` takes the types of `Row`. A default
+  beside a `null` in a callback parameter is valid. A key such as `['a']` or `[KEY]` reads the
+  same slot as `a`. With a `new Map` as the default it was an internal error.
+- The same rules hold for a list pattern such as `const [a = 0.5] = on ? [] : [n * 2]` and
+  for the numbers beside a function in a default record, as in
+  `const { r = { x: 7, run } } = on ? { r: { x: 0.5, run } } : {}`. The first one stopped
+  the program or stored a 0 with a warning. Many forms of the second one stopped it.
+- A list pattern can find fewer elements than it names. TypeScript shows an `f32` for the `a`
+  of `const [a] = list`, so `a ?? 0.75`, `row?.v` and `a || 4` gave `undefined` or stopped
+  the program for numbers. Every version had this fault. `compiler/missing-reads.mjs` now
+  follows these names, also through `const b = a`. Other uses of `a` stay as fast as before.
+- A new record beside a dictionary takes the type of its values, as in
+  `on ? table : { m: 3 }` with `table: Record<string, f32>`. Every version stored an `i32`
+  there, so `r.m / 2` lost the fraction or stopped the program.
+- `({ row = { x: 7 } } = options)` stopped the program when it used the default, because
+  the new record had direct fields and the variable did not (`compiler/container-flow.mjs`).
+- An existing record and a new one with a fraction, such as `[row, { x: 0.5, run }]` with
+  `row = { x: 9, run }`, and two existing records with an `i32` and an `f32` behind a
+  default are errors now if the program calculates with the number. These programs stopped
+  before. A program that only prints or tests such a number stays valid.
+- `on ? { go: () => 0 } : { go: () => level }` with `level: f64` is an error now, like the
+  same two records in a list or behind two `return` statements. So is
+  `on ? o.a : o.b` for two records or lists with different number types inside of one new
+  record `o`. Before, a program that calculated with the result stopped.
+- A default such as `const { v = 6 } = map.get(id) ?? { v: 3, run }` takes the type of `v` in
+  the existing record, also in the parameter of a callback and in a loop. The version of
+  2026-12-23 accepted some of these programs and refused others.
+- A whole number beside a function in the result of a callback, as in
+  `rows.map(r => ({ n: 1, run: () => r }))`, is an `i32` like everywhere else, so `n / 2`
+  is an integer division. The version of 2026-12-23 stored an `f64` only in this form.
+- All new records in the arguments of one call share the type of their numbers, as in
+  `new Map([['a', { n: 1, run }], ['b', { n: 0.5, run }]])`.
+- A record with a function can hold a list, as in `{ items: [1], add }`. A later
+  `this.items = [...this.items, 5]`, `s.items = [1, 2]` or `rows.push({ items: [4], add })`
+  was an error, because the first list had no written element type. It gets one now.
+- `for (const [a] of ids.map(get))` and `for (const [a] of await Promise.all(...))` know the
+  number type of their rows, so `a ?? 5` stores the 5 like the other elements. Two of these
+  forms printed a wrong number in every version.
+- `const [first, ...rest] = list` gives a new list. Before, `rest` had the type of one
+  element.
+- An element that a list pattern does not find can be stored in a field, pushed, returned or
+  handed to a parameter that accepts `undefined`.
+- `[row, { v: 3, get: () => 3 }]` takes the types of `row`, also for the result of the
+  function and for a `null` in a field such as `v: f64 | null`.
+- `load() ?? { m: 0.7 }` stores the 0.7 like the `0.1 | 0.7` of a JavaScript function `load`.
+  A JavaScript module can also run a typed function with `call()` and `apply()` for a
+  record of its own.
 - `m.get('x') ?? { n: 5000000000, run }` is an error now if the records of `m` hold an
   `i32` in `n`. The version of 2026-12-23 accepted it and kept two number types in one
   place.
@@ -1500,7 +1564,13 @@ five points were correct. The first three were already in the version of 2026-12
   now measures the linker map and compares the figures. It also compares the end of
   static data, all internal RAM sections of the map and their measured sum with the ELF.
 
-**Checks.** The full test run of the last commit is still open.
+**Checks.** The full run of 2026-12-27 at `988c55fc9` passed 527 of 528 parts. The other
+one, `numeric-editor`, works only in the main checkout. The later corrections passed
+117 suites for the compiler, numbers, async functions and loops on 2026-12-28, in 173
+parts without a failure. The next full run covers them together with the direct calls.
+
+The diagram in the main README now shows how a C or C++ library reaches the firmware and
+the simulator.
 
 **Limits.** A called function that contains an `await` always gets a frame of its own,
 also on a path that does not reach it. A method whose result has no proven type is

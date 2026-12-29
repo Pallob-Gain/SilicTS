@@ -563,21 +563,31 @@ export function analyzeNumericRanges(sourceFile, options) {
 		if (!flow) return [new Map(), new Map()];
 		return [guard(node, new Map(env), true), guard(node, env, false)];
 	}
-	// const { x = 0.5 } = row can lose a fraction like const x = 0.5. The default may not run, so it gets no facts.
-	function defaults(name) {
-		if (ts.isIdentifier(name)) return;
+	// const { x = 0.5 } = row can lose a fraction like const x = 0.5. The default can run or be skipped.
+	// A getter or iterator that the pattern calls can change fields, but no variable that has a place here.
+	function pattern(name, env) {
+		if (ts.isIdentifier(name)) return write(env, name);
 		for (const element of name.elements) if (ts.isBindingElement(element)) {
-			evaluate(element.initializer, new Map());
-			defaults(element.name);
+			invalidate(env);
+			if (element.initializer) {
+				const skipped = new Map(env);
+				evaluate(element.initializer, env);
+				replace(env, join(skipped, env));
+			}
+			pattern(element.name, env);
 		}
+		invalidate(env);
 	}
 	function declare(list, env) {
 		for (const decl of list.declarations) {
 			const fact = evaluate(decl.initializer, env);
-			defaults(decl.name);
+			if (!ts.isIdentifier(decl.name)) {
+				pattern(decl.name, env);
+				continue;
+			}
 			const value = cast(fact, kind(decl.name), pointer);
 			const stored = write(env, decl.name, value, decl.initializer);
-			if (stored && ts.isIdentifier(decl.name)) {
+			if (stored) {
 				const id = symbol(decl.name);
 				if (!writes.has(id) && (owner === sourceFile || captured.has(id))) immutable.set(id, stored);
 			}
@@ -731,7 +741,7 @@ export function analyzeNumericRanges(sourceFile, options) {
 			const env = new Map();
 			if (owner.parameters) for (const parameter of owner.parameters) {
 				evaluate(parameter.initializer, new Map());
-				defaults(parameter.name);
+				pattern(parameter.name, new Map());
 			}
 			if (ts.isSourceFile(body) || ts.isBlock(body)) statement(body, env, jumps());
 			else evaluate(body, env);

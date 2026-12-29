@@ -199,7 +199,7 @@ const direct = [
 	['const [a, l] = [n, { v: [[7]] }]; add(l.v[0]![0]! / 2, a / 2);', '3 2'],
 	['const [a = 1, l] = [n, [1, 2]]; add(l[1]! / 4, a / 2);', '0 2'],
 	['const [l, a = 1] = [[1, 0.5]]; add(l[0]! / 4, a / 2);', '0.25 0'],
-	['const { a = 0.5, o: { b, c } } = { a: n, o: { b: 1, c: 2.5 } }; add(a / 2, b / 2, c / 2);', '2 0 1.25'],
+	['const { a = 0.5, o: { b, c } } = { a: n, o: { b: 1, c: 2.5 } }; add(a / 2, b / 2, c / 2);', '2.5 0 1.25'],
 	['const { a: { b = 7 }, l } = { a: {}, l: [n] }; add(b / 2, l[0]! / 2);', '3 2'],
 	['const [[b = 7], l = [3]] = [[n, 0.5], [1, 2]]; add(b / 4, l[1]! / 2);', '1 1'],
 	['const { o = { x: 7 } } = n > 3 ? { o: { x: 0.5 } } : {}; add(o.x / 2);', '0.25'],
@@ -465,8 +465,8 @@ test('a container of a machine type is no container of an enum', () => {
 });
 
 test('a list default and a value of another storage type are reported at the default', () => {
-	assert.throws(() => compileSource('function f(n: int): void { const { l = [0.5] } = n > 3 ? { l: [1] } : {}; console.log(String(l[0]! / 2)); } f(5);'),
-		/app\.tsx:1:40: A list default and the value that it replaces need one declared numeric type\. Declare the type/);
+	assert.throws(() => compileSource('const a: int[] = [1]; function f(n: int): void { const { l = [0.5] } = n > 3 ? { l: a } : {}; console.log(String(l[0]! / 2)); } f(5);'),
+		/app\.tsx:1:63: The alternatives store different numeric types\. Give them the same declared type\./);
 });
 
 // The pattern or the loop names a list that already stores its numbers.

@@ -10,13 +10,15 @@ Since 2026-12-14 the remaining work follows stages NG1 to NG10 of the [native-ga
 
 ## Start here on dev_claude
 
-`dev_claude` continues from `a4177d444`, the last commit on `dev_pending`. The
-user approved one push, up to `8d2c3ce01`. Ask again before every later push. The
+`dev_claude` continues from `a4177d444`, the last commit on `dev_pending`. Since
+2026-12-28 the user wants a push of `dev_claude` after each finished and tested
+milestone. Never force it, and ask before a push of any other branch. The
 branch completes the remaining NG and N1 work.
 [changes.md](changes.md#completion-of-the-ng-stages-on-dev_claude-from-2026-12-22-utc)
 records what landed. `node tools/board-kit.mjs analyze` prints all 60 cycle limits
-for a sealed session. The baseline meets 32 of them, the finished tree 44
-([final session](changes.md#final-es3c28p-session-2026-12-23)). The
+for a sealed session. The baseline meets 32 of them, the tree of 2026-12-23 meets 44
+([final session](changes.md#final-es3c28p-session-2026-12-23)) and that of 2026-12-27
+meets 43 ([reason](changes.md#async-functions-at-the-speed-of-ordinary-functions-2026-12-23)). The
 [status per stage](roadmap.md#measured-status-on-dev_claude-2026-12-23) is in the
 roadmap.
 
@@ -69,7 +71,8 @@ What is left:
 3. Calls of ordinary functions. A call that writes a variable of its module or a field
    of an object without direct fields costs 1,250 to 1,520 cycles, because it makes a
    managed frame. On the board one such call takes 1,357 cycles, and one that returns a
-   record 4,109. This is now the largest distance to C in ordinary code.
+   record 4,109. This is now the largest distance to C in ordinary code, so it is the
+   proposed next topic.
 4. The fixed limit of 256 live Promises, reactions, callbacks, captured variables,
    suspended tasks and timers. The user wants memory to be the only limit. Nothing is
    reserved for the 256 places, but the runtime reads these lists from start to end:
@@ -134,8 +137,9 @@ None of these blocks a stage. Each is a task of its own.
   chains reach after about 64 links. Give one record in the middle a written type.
 - **Copied functions.** A record that gets its function out of a list, Map, tuple or generic
   class is not compared with the function. Neither is a later store such as
-  `b.show = menu.show` or a class field `show = menu.show`. If the types differ, the program stops with "typed violation". So
-  does a helper that stores a `null` that the function does not know.
+  `b.show = menu.show` or a class field `show = menu.show`. If the types differ, the
+  program stops with "typed violation". So does a helper that stores a `null` that the
+  function does not know.
 - **Fixed numbers.** These forms are errors. `Promise<1 | 3>` beside a Promise of another
   number type, `Promise.resolve(5)` for a `Promise<0.5 | 5>` (write an async function), a
   calculation such as `r.m = (r.m + 1) as Mode` for a field of an enumeration, a value of a
@@ -146,12 +150,35 @@ None of these blocks a stage. Each is a task of its own.
 - **Fixed numbers of a JavaScript module.** The version of 2026-12-23 accepted these
   forms, and they are errors now. `table[o.v]`, when a new TypeScript record, list or
   function holds the `1 | 5` of a script. Write `const v: 1 | 5 = o.v` first, or give
-  the record a type. A handler such as `half` in `failing.catch(() => half(2))`, when
+  the record a type. The same holds for `show({ m: o.m })`, `show({ ...o })` and
+  `const { m } = o; show({ m })` with a parameter `{ m: 1 | 5 }`. A handler such as
+  `half` in `failing.catch(() => half(2))`, when
   `failing` is a `Promise<i32>` of a TypeScript module. A new TypeScript list or Map of a
   script record and a literal, such as `[noted, { a: 1 }]`, was an error before as well.
   So were a `Promise<i32>` for a `Promise<number>` of a script, a getter, field or async
   method with `1 | 5` that overrides one of a script class, and a sum over the values of a
   constant table that mixes fractions and whole numbers.
+- **Two stored types behind a default.** `const { v = load().n, w = 1 } = on ? { v: 0.25 } : { w: 2 }`
+  stops the program if `load` returns a record with an `i32` or one with an `f32`. So does
+  `const [{ v = 0 } = { v: 7 }] = rows` if the records of `rows` have another field that the
+  default lacks. A chain of 63 functions that each read the one before through such a default
+  is an error, and 20 of them compile four times slower than without the defaults.
+- **Everyday forms that are still errors.** Every version so far refuses them, and each one
+  is a small task. A new record with a whole number, such as `{ v: 3 }`, does not take
+  the `f32` of a row with a named type in these places: beside it behind a second `return`, as
+  another argument of the same generic call (`orElse(rows[0], { v: 3 })`), in the result of
+  `promise.catch(...)`, beside an instance of a class, and in `push()` for a list of
+  `Record<string, f32>`. `rows.reduce(sum, { v: 0 })` keeps a whole number and warns about
+  each lost fraction (write `0.0`). A new row whose number comes from a variable of another type,
+  `[row, { v: i, get: () => i }]`, is an error when it also holds a function. A method that
+  reads `this` in a record for `push`, `push({ v: 3, get() { return this.v; } })`, needs a
+  written result. A default such as `{ r = base }` in a parameter cannot name a constant of
+  the module. `Promise.all([...more, get(0)])` cannot spread a list of Promises.
+- **Missing elements of a list pattern.** For `const [a] = list` with a shorter list,
+  `{ v: a ?? null }` stops the program, because TypeScript shows no null there. `a ?? 0` and a
+  record with a written type are correct. `[a] = list` stops as well for an existing variable
+  of the type `i32 | undefined`. `throw new Error(text)` with a missing `text` stops without
+  the error.
 - **Second names of a new record.** Such a name keeps the type of the literal. If the
   program stores another kind of value into a field of that name, the compiler refuses a
   second test of a number or text field after an `await` or a call inside of the first
