@@ -1658,12 +1658,12 @@ Cycles for one call in the board simulator, with the loop around it:
 | The function | Before | Now |
 |---|---:|---:|
 | adds to a module variable, small | 1,414 | 19 |
-| does nothing | 1,169 | 7 |
+| the same without a result, small | 1,169 | 7 |
 | adds to a module variable, too large to copy | 1,620 | 451 |
-| the same without a result | 1,336 | 411 |
+| the same without a result, too large to copy | 1,336 | 411 |
 | works with a float | 1,959 | 649 |
 | reads fields of a record argument | 2,206 | 1,012 |
-| returns a text | 2,311 | 1,097 |
+| reads the length of a text argument | 2,311 | 1,097 |
 | returns a new record, small | 2,175 | 18 |
 | returns a new record, too large to copy | 2,334 | 1,080 |
 | returns the record that it was given | 2,566 | 1,546 |
