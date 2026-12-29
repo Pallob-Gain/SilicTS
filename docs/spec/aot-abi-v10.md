@@ -663,11 +663,12 @@ invalidate it:
   owning register, and an `AWAIT`. Other jobs run during a wait, and the resumed
   invocation starts with empty native locals.
 - For lists and their lengths also: every operation that is not known to keep
-  all lists in place, which includes each call, push, pop and property access
-  that can run code. The checked path of an indexed list write closes them too,
-  because it can append through an alias. Map, Set, cursor, cell and record
-  operations keep the windows open: they store or drop references to lists, and
-  the owning register holds its own. Operators, conversions to text and property
+  all lists in place, which includes each push, pop and property access that can
+  run code, and each call without a [proof](#effects-of-direct-calls). The
+  checked path of an indexed list write closes them too, because it can append
+  through an alias. Map, Set, cursor, cell and record operations keep the
+  windows open: they store or drop references to lists, and the owning register
+  holds its own. Operators, conversions to text and property
   reads keep them open too, because they run no application code.
 - A push or length write to another list keeps them open too. The planner proves
   this only for a list that the function made itself, with `VALUE_OP` 212 or 219.
@@ -693,7 +694,10 @@ declined window stays closed until the next operation that would close it. A hit
 leaves its operands in native locals only. If another checked operation reads
 one of them from the frame, that operation writes it back itself. An index or a
 stored or pushed value may come from a checked element read, as in
-`v[j + 1] = v[j]`.
+`v[j + 1] = v[j]`, from a scalar field, as in `v[p.at]`, or from a direct call,
+as in `list[j] = f(j)`. An index of 8 or 16
+bits is extended by its own type. A negative one is then above every length, so
+the checked operation reports it.
 
 ### Element reads
 
@@ -701,10 +705,12 @@ stored or pushed value may come from a checked element read, as in
 typedef struct { uint8_t *address; uint32_t length; } OpenElement;
 int32_t uvm_aot_seq_get_open(Context *ctx, uint32_t destination, uint32_t receiver,
                              uint32_t index, uint32_t want, OpenElement *out);
+int32_t uvm_aot_field_get_open(Context *ctx, uint32_t destination, uint32_t receiver,
+                               uint32_t operand, uint32_t want, OpenElement *out);
 ```
 
 A `SEQ_GET` or `SEQ_AT` whose result is managed uses this helper if its index is a
-native `i32` or `u32`. Bit 31 of `destination` marks a `u32` and bit 30 a `SEQ_AT`,
+native integer of at most 32 bits. Bit 31 of `destination` marks a `u32` and bit 30 a `SEQ_AT`,
 which never opens a view or a window. The helper stores the element in the
 destination register and reports the traps of the operation. The index does not
 reach the frame. If the register already refers to a record or list and the element
@@ -715,13 +721,73 @@ changes the string charge of the frame. A scalar over a scalar changes neither.
 - zero for nothing;
 - bit 31 and a lane kind for the window of a compact list, as in `a[i][j]`. The
   window belongs to the destination register, and its rules are the ones above;
+- bit 30 and an element kind for the window of a byte view that is only read, or
+  bits 30 and 8 and a view kind for one that is also written. These are the
+  windows of `uvm_aot_machine_view_window` and `uvm_aot_numeric_window`;
 - otherwise a layout and field count as for a [record view](#record-views), as in
   `v[i].x`.
 
 `out` holds a null address and zero length if the element does not match. The
-later accesses then run their checked operations. A loop that replaces the owner
-of a list window only by such reads may keep the window, because each read opens
-it again without another call.
+later accesses then run their checked operations. A `FIELD_GET` of a reference
+that is no text uses `uvm_aot_field_get_open` in the same way, with its
+unchanged `operand`, if `want` is not zero. This serves `row.view[i]` where the
+field cannot be read in front of the loop.
+
+A loop that replaces the owner of a window only by such reads may keep the
+window, because each read opens it again without another call. An access also
+uses the window if every path to it opens the window and nothing closes it on
+the way. One read opens at most one window with elements, and the window that can
+write comes first. It also serves the reads of the same element kind.
+
+An access to a view often reads it from an argument slot that only this access
+uses. The copy into this slot then belongs to the checked operation, and a hit
+leaves it out.
+
+### Repeated loads
+
+A body that is no generator can skip a load of a reference in a loop while the
+register still holds the value and the place has not changed. This serves
+`CELL_GET` of a captured variable, `FIELD_GET` of a reference and `SEQ_GET` of a
+managed element, as in `buffer[i]` where the loop also calls a function that can
+replace `buffer`. A native flag tells whether the last run of the load still
+counts. The skipped load charges its instruction, and the windows and record
+views of its register stay open. Texts have a form of their own.
+
+The flag is cleared by
+
+- each write, ownership-taking move, release or catch binding of the result
+  register and of the registers that the load reads. Copies in front of the load
+  count as their source;
+- for a variable, each `CELL_SET` whose variable is not proven to hold scalars only;
+- for a field, each `FIELD_SET` with the same key;
+- for an element, each store or length change of a list. A store of a number
+  counts only if it misses its compact list, because such a list holds no
+  reference;
+- an `AWAIT`, a call without a [proof](#effects-of-direct-calls) and every
+  operation that `keeps_lists` or `keeps_bodies` does not list.
+
+A load that really runs closes the windows of its register first. A failed load
+ends the frame together with the flag, so it reports its trap at the first use.
+`load` and `Place` in `aot/src/scalar/refs.rs` hold these rules. One function has
+at most 12 such loads. `compiler/held-loads.mjs` gives the first 8 of them
+registers of their own, since two loads in one register would replace each
+other.
+
+### Effects of direct calls
+
+`aot/src/scalar/keeps.rs` finds out for each function of a verified package what
+a direct `CALL` of it leaves alone, together with everything that it calls:
+
+- all lists, if each operation is one that `keeps_lists` lists;
+- the form of all objects, if each one is listed by `keeps_bodies`;
+- the captured variables with references, if no `CELL_SET` can store one;
+- the fields of other keys than those of its `FIELD_SET` operations.
+
+Such a call closes no window, view or skipped load that depends only on these.
+Recursive functions start with everything and lose it with the first operation
+that is not listed. An async function, a generator, a call whose function is not
+known and a native library have no proof. The same holds for a program that was
+not read from a verified package.
 
 ### Pushes of native values
 
@@ -832,9 +898,10 @@ operation that is not known to leave all objects in their present form. The
 known operations are native scalar work, `POLL`, copies, state and captured
 variable access, field and element access, typed-array operations, record
 construction and the property reads, array and Map operations that
-`keeps_bodies` in `aot/src/scalar/views.rs` lists. Each call, property write
-and native library ends it. A new operation stays outside this list until its
-effect on objects is known. The emitter uses the bit only for a receiver whose
+`keeps_bodies` in `aot/src/scalar/views.rs` lists. Each property write, native
+library and call without a [proof](#effects-of-direct-calls) ends it. A new
+operation stays outside this list until its effect on objects is known. The
+emitter uses the bit only for a receiver whose
 layout the program also builds with a prototype. Without the bit the call
 admits sealed records only, so a missing bit costs speed and never safety.
 

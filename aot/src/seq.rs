@@ -2,7 +2,7 @@
 //! A successful checked read pins the view in its existing operand slot.
 //! Subsequent reads only need an unsigned bounds check and a native load.
 //! The first read and all out-of-range reads keep the original helper and PC.
-use super::{Analysis, Kind};
+use super::{refs::Staged, Analysis, Kind};
 
 use crate::ir::{Function, Operation, Program};
 use crate::values::writes;
@@ -12,6 +12,11 @@ use uvm_runtime::aot::{TRANSFORM_BYTE, TRANSFORM_MACHINE, TRANSFORM_NUMERIC};
 
 #[path = "seq/shared.rs"]
 mod shared;
+pub(super) use shared::keeps_lists;
+
+/// The element kind of each view kind that a typed array store names. A
+/// DataView has none.
+const VIEW_ELEMENTS: [u8; 11] = [2, 1, 1, 4, 3, 6, 5, 9, 10, 0, 1];
 
 fn target(operation: Operation) -> Option<usize> {
     match operation {
@@ -1197,8 +1202,7 @@ impl Transform {
             49 => Some(TRANSFORM_NUMERIC | 2),
             47..=55 | 57 => {
                 let view = code - 47;
-                let expected = [2, 1, 1, 4, 3, 6, 5, 9, 10, 0, 1][view];
-                (expected == tag).then_some(TRANSFORM_NUMERIC | view as u8)
+                (VIEW_ELEMENTS[view] == tag).then_some(TRANSFORM_NUMERIC | view as u8)
             }
             _ => None,
         }
@@ -1256,7 +1260,12 @@ const MAX_PINS: usize = 4;
 const LIKELY: &str = r#", !prof !{!"branch_weights", i32 64, i32 1}"#;
 
 impl Loops {
+    #[cfg(test)]
     pub(super) fn analyze(program: &Program, function: &Function, analysis: &Analysis) -> Self {
+        Self::analyze_staged(program, function, analysis, &Staged::default())
+    }
+
+    pub(super) fn analyze_staged(program: &Program, function: &Function, analysis: &Analysis, staged: &Staged) -> Self {
         if !eligible(function) {
             return Self::default();
         }
@@ -1627,7 +1636,7 @@ impl Loops {
         if function.bindings.machine_numbers {
             result.short_circuit_scans(program, function, analysis);
         }
-        let shared = shared::Windows::plan(program, function, analysis, |pc| result.pinned(pc));
+        let shared = shared::Windows::plan(program, function, analysis, staged, |pc| result.pinned(pc));
         result.shared = shared;
         result
     }
@@ -1699,6 +1708,11 @@ impl Loops {
             writeln!(out, "  %byte_base_{pc} = alloca ptr\n  %byte_len_{pc} = alloca i32\n  store i32 0, ptr %byte_len_{pc}\n  %byte_seen_{pc} = alloca i1\n  store i1 false, ptr %byte_seen_{pc}").unwrap();
         }
     }
+    /// The staged load at `pc` really replaces its register.
+    pub(super) fn replace(&self, out: &mut String, pc: usize) {
+        self.shared.replace(out, pc);
+    }
+
     /// How a strip can prove the pinned access at `pc`.
     pub(super) fn bound(&self, pc: usize) -> Option<Bound> {
         if let Some(read) = self.read(pc) {
@@ -1833,12 +1847,16 @@ impl Loops {
     pub(super) fn push(&self, out: &mut String, pc: usize, kinds: &[Kind]) -> bool {
         self.shared.push(out, pc, kinds)
     }
-    /// Element reads that can open the record they store in this register.
+    /// Element and field reads that can open the record they store in this register.
     pub(super) fn records(&self) -> BTreeMap<usize, usize> {
         self.shared.records()
     }
     pub(super) fn read_element(&self, out: &mut String, pc: usize, layout: Option<usize>) -> bool {
         self.shared.read_element(out, pc, layout)
+    }
+    /// The next access through this copy of a view makes it only if it misses.
+    pub(super) fn copies(&self, pc: usize) -> bool {
+        self.shared.copies(pc)
     }
     /// The operation at `pc` has its own native form before this one.
     pub(super) fn casts(&self, pc: usize) -> bool {

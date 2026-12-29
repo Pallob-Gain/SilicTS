@@ -108,6 +108,31 @@ fn mask_words(mask: &mut [u64]) -> *mut u64 {
     if mask.is_empty() { std::ptr::null_mut() } else { mask.as_mut_ptr() }
 }
 
+/// Let the register `$destination` own the reference `$item` instead of
+/// another one of the same variant. No such value has string bytes, so the
+/// frame's charge stays. Leave the function with None for every other pair.
+macro_rules! replace_owner {
+    ($slots:ident, $destination:ident, $item:ident) => {
+        replace_owner!($slots, $destination, $item;
+            Object Rc::ptr_eq, Array Rc::ptr_eq, ByteView Rc::ptr_eq,
+            #[cfg(any(not(target_os = "espidf"), feature = "number-lists"))] List Rc::ptr_eq,
+            #[cfg(any(not(target_os = "espidf"), feature = "number-lists"))] PrimitiveList typed::list::PrimitiveList::same,
+            #[cfg(any(not(target_os = "espidf"), feature = "packed-records"))] Heap typed::heap::ObjRef::same
+        )
+    };
+    ($slots:ident, $destination:ident, $item:ident; $($(#[$gate:meta])* $kind:ident $same:path),*) => {
+        match ($item, $slots.get($destination)?) {
+            $($(#[$gate])* (Value::$kind(next), Some(Value::$kind(current))) => {
+                if !$same(next, current) {
+                    let next = next.clone();
+                    if let Some(Some(Value::$kind(slot))) = $slots.get_mut($destination) { *slot = next; }
+                }
+            })*
+            _ => return None,
+        }
+    };
+}
+
 impl Machine<'_> {
     #[inline(always)]
     fn constant_slots(&self) -> *const Value {
@@ -1892,9 +1917,8 @@ impl Machine<'_> {
     }
 
     /// Move a register from one element of an array to another one of the same
-    /// variant. Neither a record nor a list has string bytes, so the frame's
-    /// charge stays. Only the reference changes, not the slot around it. A
-    /// loop often reads the same row again, which changes nothing at all.
+    /// variant. Only the reference changes, not the slot around it. A loop
+    /// often reads the same row again, which changes nothing at all.
     #[inline]
     fn replace_reference(
         &mut self, destination: usize, receiver: usize, index: i64, want: u32,
@@ -1907,25 +1931,45 @@ impl Machine<'_> {
         let array = unsafe { array.try_borrow_unguarded() }.ok()?;
         let item = array.items.get(usize::try_from(index).ok()?)?.as_ref()?;
         let opened = Self::opened(constants, item, want);
-        macro_rules! replace {
-            ($($(#[$gate:meta])* $kind:ident $same:path),*) => {
-                match (item, slots.get(destination)?) {
-                    $($(#[$gate])* (Value::$kind(next), Some(Value::$kind(current))) => {
-                        if !$same(next, current) {
-                            let next = next.clone();
-                            if let Some(Some(Value::$kind(slot))) = slots.get_mut(destination) { *slot = next; }
-                        }
-                    })*
-                    _ => return None,
-                }
-            };
+        replace_owner!(slots, destination, item);
+        Some(opened)
+    }
+
+    /// FIELD_GET of a reference. See `uvm_aot_field_get_open`.
+    #[cfg(any(not(target_os = "espidf"), feature = "rooted-fields"))]
+    #[inline]
+    pub(super) fn open_field(
+        &mut self, destination: usize, receiver: usize, operand: usize, want: u32, out: &mut aot::OpenElement,
+    ) -> i32 {
+        if let Some(opened) = self.replace_field(destination, receiver, operand, want) {
+            *out = opened;
+            return OK;
         }
-        replace!(
-            Object Rc::ptr_eq, Array Rc::ptr_eq,
-            #[cfg(any(not(target_os = "espidf"), feature = "number-lists"))] List Rc::ptr_eq,
-            #[cfg(any(not(target_os = "espidf"), feature = "number-lists"))] PrimitiveList typed::list::PrimitiveList::same,
-            #[cfg(any(not(target_os = "espidf"), feature = "packed-records"))] Heap typed::heap::ObjRef::same
-        );
+        let status = self.perform::<73>(destination, receiver, operand);
+        *out = match self.registers.get(destination) {
+            Some(Some(value)) if status == OK => Self::opened(self.constants, value, want),
+            _ => aot::OpenElement::NONE,
+        };
+        status
+    }
+
+    /// Move a register from the field of one record to that of another one.
+    #[cfg(any(not(target_os = "espidf"), feature = "rooted-fields"))]
+    #[inline]
+    fn replace_field(
+        &mut self, destination: usize, receiver: usize, operand: usize, want: u32,
+    ) -> Option<aot::OpenElement> {
+        let constants = self.constants;
+        let slots: &mut [Option<Value>] = &mut self.registers;
+        let (Value::String(key), Value::Object(owner)) = (constants.get(operand & 0xffff)?, slots.get(receiver)?.as_ref()?)
+            else { return None };
+        // SAFETY: Nothing writes to the record or drops a value while this
+        // shared borrow lives. It ends with the last use of `item`.
+        let object = unsafe { owner.try_borrow_unguarded() }.ok()?;
+        let crate::object_shapes::Properties::Mixed(body) = &object.properties else { return None };
+        let item = body.traced_roots().get(body.root_index(key, operand >> 24)?)?;
+        let opened = Self::opened(constants, item, want);
+        replace_owner!(slots, destination, item);
         Some(opened)
     }
 
@@ -1974,6 +2018,15 @@ impl Machine<'_> {
     fn opened(constants: &[Value], value: &Value, want: u32) -> aot::OpenElement {
         if want == 0 { return aot::OpenElement::NONE; }
         match value {
+            Value::ByteView(_) if want & (aot::OPEN_LANES | aot::OPEN_VIEW) == aot::OPEN_VIEW => {
+                let kind = want & 0xff;
+                let window = if want & aot::OPEN_WRITE != 0 {
+                    buffers::numeric_window(value, kind)
+                } else {
+                    buffers::machine_view_window(value, kind).map(|(address, length)| (address.cast_mut(), length))
+                };
+                window.map_or(aot::OpenElement::NONE, |(address, length)| aot::OpenElement { address, length })
+            }
             #[cfg(any(not(target_os = "espidf"), feature = "number-lists"))]
             Value::List(list) if want == aot::OPEN_LANES | 10 => {
                 let (address, length) = list.window();
@@ -1983,7 +2036,7 @@ impl Machine<'_> {
             Value::PrimitiveList(list) if want & aot::OPEN_LANES != 0 => list.read_window(want & 0xff)
                 .map_or(aot::OpenElement::NONE, |(address, length)| aot::OpenElement { address: address.cast_mut(), length }),
             #[cfg(any(not(target_os = "espidf"), feature = "packed-records"))]
-            Value::Heap(_) | Value::Object(_) if want & aot::OPEN_LANES == 0 => {
+            Value::Heap(_) | Value::Object(_) if want & (aot::OPEN_LANES | aot::OPEN_VIEW) == 0 => {
                 let address = Self::record_body(constants, value, want).unwrap_or(std::ptr::null_mut());
                 aot::OpenElement { address, length: 0 }
             }
@@ -6906,24 +6959,29 @@ mod accounting_tests {
             let plain = machine.native.values.new_struct(&layout, &Value::Null, &fields, 0).unwrap();
             assert!(matches!((&record, &plain), (Value::Heap(_), Value::Object(_))));
             const OPEN: u32 = 2 << 16 | aot::RECORD_VIEW_OPEN;
-            let priors = [lanes.clone(), record.clone(), plain.clone(), machine.native.values.new_array(Vec::new(), 0).unwrap()];
+            let mut view = |kind, bytes| machine.native.buffers.copy_bytes(&[1u8; 8][..bytes], kind, 0).unwrap();
+            let views = [view(1, 8), view(2, 8), view(5, 8), view(5, 0), view(10, 8)];
+            let priors = [lanes.clone(), record.clone(), plain.clone(), machine.native.values.new_array(Vec::new(), 0).unwrap(),
+                views[2].clone()];
             let mut items = vec![Some(lanes), Some(record), Some(Value::String("text".into())), None, Some(plain)];
             // Both sides can be a scalar, or a text that is shorter, equal or longer.
             items.extend([Value::String("a longer text with its own storage".into()), Value::String("previous".into()),
                 Value::Undefined, Value::Null, Value::Bool(true), Value::Number(-0.0), word(9, 0x7fc0_1234)].map(Some));
+            items.push(None);
+            items.extend(views.map(Some));
             let list = machine.native.values.new_array(items, 0).unwrap();
             machine.assign(0, list).unwrap();
             let mut out = aot::OpenElement { address: std::ptr::null_mut(), length: 1 };
-            let indexes = (0..13).chain([u32::MAX, u32::MAX - 5, u32::MAX - 20, 1 << 31]);
+            let indexes = (0..18).chain([u32::MAX, u32::MAX - 5, u32::MAX - 20, 1 << 31]);
             for (index, optional) in indexes.flat_map(|index| [(index, false), (index, true)]) {
-                for (kind, prior) in [5u8, 6].into_iter().flat_map(|kind| (0..9).map(move |prior| (kind, prior))) {
+                for (kind, prior) in [5u8, 6].into_iter().flat_map(|kind| (0..10).map(move |prior| (kind, prior))) {
                     // The slot is empty, holds text or a reference, or the element itself.
                     let prior = match prior {
                         0 => Value::Undefined,
                         1 => Value::String("previous".into()),
-                        2..=5 => priors[prior - 2].clone(),
-                        6 => Value::Number(1.5),
-                        7 => word(6, 77),
+                        2..=6 => priors[prior - 2].clone(),
+                        7 => Value::Number(1.5),
+                        8 => word(6, 77),
                         _ => Value::Bool(false),
                     };
                     machine.assign(1, word(kind, u64::from(index))).unwrap();
@@ -6933,15 +6991,23 @@ mod accounting_tests {
                     let status = if optional { machine.perform::<83>(2, 0, 1) } else { machine.perform::<81>(2, 0, 1) };
                     let failure = machine.error.take();
                     let charge = machine.invocation.register_strings as isize - before as isize;
-                    for want in [0, 2 << 16, OPEN, aot::OPEN_LANES | 6, aot::OPEN_LANES | 9, aot::OPEN_LANES | 10] {
+                    const WRITE: u32 = aot::OPEN_VIEW | aot::OPEN_WRITE;
+                    for want in [0, 2 << 16, OPEN, aot::OPEN_LANES | 6, aot::OPEN_LANES | 9, aot::OPEN_LANES | 10,
+                        aot::OPEN_VIEW | 1, aot::OPEN_VIEW | 6, WRITE | 2, WRITE | 5] {
                         machine.assign(3, prior.clone()).unwrap();
                         let before = machine.invocation.register_strings;
                         let flag = if kind == 5 { aot::OPEN_UNSIGNED } else { 0 } | if optional { aot::OPEN_OPTIONAL } else { 0 };
                         let ctx = (machine as *mut Machine<'_>).cast();
                         assert_eq!(unsafe { aot::uvm_aot_seq_get_open(ctx, 3 | flag, 0, index, want, &mut out) }, status);
                         assert_eq!(format!("{:?}", machine.error.take()), format!("{failure:?}"), "{index} {kind}");
-                        let found = match (index, want) {
+                        // Only SEQ_AT counts from the end.
+                        let at = if optional && kind == 6 && index as i32 == -1 { 17 } else { index };
+                        let found = match (at, want) {
                             (0, want) if want == aot::OPEN_LANES | 6 => 3,
+                            // Each kind of byte view reads alike, but only its own window may write.
+                            (13 | 14 | 17, want) if want == aot::OPEN_VIEW | 1 => 8,
+                            (14, want) if want == WRITE | 2 => 8,
+                            (15, want) if want == aot::OPEN_VIEW | 6 || want == WRITE | 5 => 2,
                             _ => 0,
                         };
                         assert_eq!(out.length, found);
@@ -6954,10 +7020,76 @@ mod accounting_tests {
                         let (stored, expected) = (&machine.registers[3], &machine.registers[2]);
                         assert!(stored == expected || matches!(stored, Some(Value::Primitive(9, _))));
                         assert_eq!(format!("{stored:?}"), format!("{expected:?}"));
-                        if found != 0 { assert_eq!(unsafe { *out.address.cast::<[u32; 3]>() }, [7, 8, 9]); }
+                        if index == 0 && found != 0 { assert_eq!(unsafe { *out.address.cast::<[u32; 3]>() }, [7, 8, 9]); }
+                        if at >= 13 && found != 0 { assert_eq!(unsafe { *out.address.cast::<[u8; 8]>() }, [1; 8]); }
                     }
                 }
             }
+        });
+    }
+
+    #[test]
+    fn an_opened_field_stores_what_field_get_stores() {
+        use crate::primitives::Primitive;
+        use record_layout::{Layout, LayoutRef};
+        let point = LayoutRef::new(Layout::new(vec![("x".into(), 6)]).unwrap());
+        let shape = |keys: [&str; 3]| LayoutRef::new(Layout::new(
+            keys.map(|key| (key.into(), if key == "n" { 6 } else { 13 })).to_vec()).unwrap());
+        let (ordered, turned) = (shape(["n", "a", "b"]), shape(["b", "n", "a"]));
+        let constants = [Value::String("a".into()), Value::String("b".into()), Value::RecordLayout(point.clone())];
+        with_constants(&mut NativeState::default(), &[], &constants, |machine| {
+            let word = Value::primitive(Primitive { kind: 6, bits: 3 });
+            let values = &mut machine.native.values;
+            let row = values.new_struct(&point, &Value::Undefined, &[Some(word.clone())], 0).unwrap();
+            let list = values.new_array(vec![Some(word.clone())], 0).unwrap();
+            let mut view = |kind| machine.native.buffers.copy_bytes(&[1u8; 8], kind, 0).unwrap();
+            let held = [view(5), view(2), row, list, Value::String("text".into()), Value::Null, word.clone()];
+            let mut owners = vec![Value::Null, held[0].clone(), word.clone()];
+            for (n, value) in held.iter().enumerate() {
+                let other = held[(n + 1) % held.len()].clone();
+                let by_name = |key: &str| Some(match key { "n" => word.clone(), "a" => value.clone(), _ => other.clone() });
+                for (layout, keys) in [(&ordered, ["n", "a", "b"]), (&turned, ["b", "n", "a"])] {
+                    let record = machine.native.values.new_struct(layout, &Value::Null, &keys.map(by_name), 0).unwrap();
+                    owners.push(record);
+                }
+                // This record has lost its layout.
+                let changed = machine.native.values.new_struct(&ordered, &Value::Null, &["n", "a", "b"].map(by_name), 0).unwrap();
+                machine.native.values.set_key(&changed, "n", Value::String("dynamic".into()), 0).unwrap();
+                owners.push(changed);
+            }
+            let ctx = (machine as *mut Machine<'_>).cast();
+            let mut opened = [0; 5];
+            for (owner, prior) in owners.iter().flat_map(|owner| held.iter().chain([owner]).map(move |prior| (owner, prior))) {
+                for operand in [2 << 24 | 13 << 16, 3 << 24 | 13 << 16 | 1] {
+                    machine.assign(0, owner.clone()).unwrap();
+                    machine.assign(2, prior.clone()).unwrap();
+                    let before = machine.invocation.register_strings;
+                    let status = machine.perform::<73>(2, 0, operand);
+                    let failure = format!("{:?}", machine.error.take());
+                    let charge = machine.invocation.register_strings as isize - before as isize;
+                    const WRITE: u32 = aot::OPEN_VIEW | aot::OPEN_WRITE;
+                    for (n, want) in [0, 1 << 16 | aot::RECORD_VIEW_OPEN | 2, aot::OPEN_VIEW | 6, WRITE | 5, WRITE | 2].into_iter().enumerate() {
+                        machine.assign(3, prior.clone()).unwrap();
+                        let before = machine.invocation.register_strings;
+                        let mut out = aot::OpenElement { address: std::ptr::null_mut(), length: 1 };
+                        assert_eq!(unsafe { aot::uvm_aot_field_get_open(ctx, 3, 0, operand as u32, want, &mut out) }, status);
+                        assert_eq!(format!("{:?}", machine.error.take()), failure);
+                        assert_eq!(format!("{:?}", machine.registers[3]), format!("{:?}", machine.registers[2]));
+                        assert_eq!(machine.invocation.register_strings as isize - before as isize, charge);
+                        // A separate request finds the same window.
+                        let mut length = 0;
+                        let address = match n {
+                            _ if n == 0 || status != OK => std::ptr::null_mut(),
+                            1 => machine.record_view(3, want).unwrap_or(std::ptr::null_mut()),
+                            2 => unsafe { aot::uvm_aot_machine_view_window(ctx, 3, 6, &mut length) }.cast_mut(),
+                            _ => unsafe { aot::uvm_aot_numeric_window(ctx, 3, want & 255, &mut length) },
+                        };
+                        assert_eq!((out.address, out.length), (address, if address.is_null() { 0 } else { length }));
+                        opened[n] += usize::from(!address.is_null());
+                    }
+                }
+            }
+            assert!(opened[0] == 0 && opened[1..].iter().all(|&count| count > 0), "{opened:?}");
         });
     }
 

@@ -39,7 +39,7 @@ fn plan_for(p: &Program, fused: bool, taken: &dyn Fn(usize) -> bool, layout: Opt
         Operation::Value { opcode: 81, a, c: 3, .. } => Some((block.pc, a)),
         _ => None,
     }).collect();
-    Views::plan(p, f, &a, Context { taken, restored: &|_| false, fused, layout, opens })
+    Views::plan(p, f, &a, Context { taken, restored: &|_| false, fused, layout, opens, staged: &Default::default() })
 }
 
 fn held(p: &Program, pc: usize) -> Option<Held> {
@@ -268,6 +268,10 @@ fn an_open_view_ends_where_an_object_can_change_its_form() {
         assert_eq!(held(&opened(between(change)), 2), Some(Held::No), "{change:?}");
         assert_eq!(held(&between(change), 2), Some(Held::Yes), "sealed {change:?}");
     }
+    // A call of a function that leaves the form of every object alone.
+    let mut p = opened(between(Operation::Call { target: 0, destination: 5, arguments: 0 }));
+    p.functions[0].bindings.keeps.bodies = true;
+    assert_eq!(held(&p, 2), Some(Held::Yes));
 }
 
 #[test]

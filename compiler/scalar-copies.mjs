@@ -66,7 +66,8 @@ const FORWARD_LIMIT = 48;
 // release, and its second owner prevents an in-place append. Read the source
 // instead when it still holds the same value: one definition and one use of
 // the copy, no other entry between them and no write to the source. An
-// argument slot stays separate, since a callee or a closure can own it.
+// argument slot stays separate, since a callee or a closure can own it. A
+// copy that nothing reads, like the receiver of a load that left its loop, goes.
 // The way from the end of a `try` block over its handlers has no other entry.
 // Copies at its end move in front of the jump, next to the source.
 export function forwardOperands(compiler, fn, reps, info, boundary, reads, rename) {
@@ -90,8 +91,12 @@ export function forwardOperands(compiler, fn, reps, info, boundary, reads, renam
 	const remove = new Set();
 	for (let pc = 0; pc < code.length; pc++) {
 		const [op, copy, source, transfer] = code[pc];
-		if (op !== OP.MOVE || remove.has(pc) || transfer || copy === source || copy < arity || defs[copy] !== 1 || uses[copy] !== 1 ||
+		if (op !== OP.MOVE || remove.has(pc) || transfer || copy === source || copy < arity || defs[copy] !== 1 || uses[copy] > 1 ||
 			reps[copy] !== reps[source] || reps[copy] !== REP.STRING && reps[copy] !== REP.DYN && reps[copy] < RECORD_REP) continue;
+		if (!uses[copy]) {
+			remove.add(pc);
+			continue;
+		}
 		for (let at = pc + 1, left = FORWARD_LIMIT; at < code.length && left > 0 && !split.has(at); at++, left--) {
 			if (code[at][0] === OP.JUMP) {
 				let to = code[at][3];

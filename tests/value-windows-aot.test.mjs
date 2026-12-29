@@ -485,6 +485,255 @@ test('byte offset writes share a window only for values of the stored kind', { t
 }));
 
 // In range, so Node's wrapping model converts to the same values.
+test('a read of a field or element opens the window of the view that it stores', { timeout: 600000 }, t => run(t, `
+	class Track {
+		readonly name: string;
+		seen: Int32Array;
+		constructor(name: string, size: i32) { this.name = name; this.seen = new Int32Array(size); }
+		mark(n: i32) { this.seen[n & 7] = this.seen[n & 7] + n; }
+		swap(other: Track) { const mine = this.seen; this.seen = other.seen; other.seen = mine; }
+	}
+	interface Frame { id: i32; bytes: Uint8Array; gains: Float32Array }
+	function fill(tracks: Track[], n: i32): i32 {
+		let sum: i32 = 0;
+		for (let i = 0; i < n; i++) {
+			const t = tracks[i % tracks.length];
+			t.seen[i & 7] = i;
+			sum += t.seen[(i + 1) & 7];
+			if (i % 5 === 0) t.swap(tracks[(i + 1) % tracks.length]);
+		}
+		return sum;
+	}
+	function paint(frames: Frame[], n: i32): f64 {
+		let sum: f64 = 0;
+		for (let i = 0; i < n; i++) {
+			const f = frames[i % frames.length];
+			for (let k = 0; k < f.bytes.length; k++) { f.bytes[k] = i * 40 + k & 255; sum += f.bytes[k]; }
+			for (let k = 0; k < f.gains.length; k++) sum += f.gains[k] * f.id;
+		}
+		return sum;
+	}
+	function clip(frames: { pixels: Uint8ClampedArray }[], n: i32): i32 {
+		let sum: i32 = 0;
+		for (let i = 0; i < n; i++) { const f = frames[i % frames.length]; f.pixels[i % f.pixels.length] = i * 60 - 100; sum += f.pixels[0]; }
+		return sum;
+	}
+	function planes(rows: Float64Array[], n: i32): f64 {
+		let sum: f64 = 0;
+		for (let i = 0; i < n; i++) for (let r = 0; r < rows.length; r++) {
+			if (rows[r].length > i) { rows[r][i] = rows[r][i] + r * 0.5; sum += rows[r][i]; }
+		}
+		return sum;
+	}
+	function packets(list: Buffer[]): i32 {
+		let sum: i32 = 0;
+		for (const packet of list) for (let i = 0; i < packet.length; i++) { sum = (sum * 31 + packet[i]) % 65521; packet[i] = packet[i] ^ 85; }
+		return sum;
+	}
+	const tracks = [new Track('a', 8), new Track('b', 8), new Track('c', 16)];
+	for (let round = 0; round < 3; round++) console.log(fill(tracks, 40 + round));
+	for (const t of tracks) { t.mark(11); console.log(t.name, t.seen.length, t.seen[3], t.seen[0]); }
+	const shared = new Uint8Array([1, 2, 3, 4]);
+	const frames: Frame[] = [{ id: 1, bytes: new Uint8Array(5), gains: new Float32Array([0.5, 1.5]) },
+		{ id: 2, bytes: new Uint8Array(3), gains: new Float32Array(0) },
+		{ id: 3, bytes: shared, gains: new Float32Array([2]) }, { id: 4, bytes: shared.subarray(1, 3), gains: new Float32Array([4]) }];
+	console.log(paint(frames, 23), shared[1], frames[1].bytes[2]);
+	console.log(clip([{ pixels: new Uint8ClampedArray(2) }, { pixels: new Uint8ClampedArray(3) }], 9));
+	console.log(planes([new Float64Array(3), new Float64Array(0), new Float64Array(6)], 6));
+	const packetsOf = [Buffer.from([1, 2, 3]), Buffer.from([]), Buffer.from('text')];
+	console.log(packets(packetsOf), packets(packetsOf), packetsOf[2][0]);`, ir => {
+	const VIEW = 1 << 30, WRITE = 1 << 8;
+	const opened = (read, want) => count(ir, new RegExp(`call i32 @uvm_aot_${read}_get_open\\([^\\n]*, i32 ${want}, ptr %element\\)`, 'g'));
+	assert.ok(opened('field', VIEW | WRITE | 5) >= 2, 'an Int32Array that is read and written');
+	assert.ok(opened('field', VIEW | WRITE | 2) >= 1, 'a clamped view that is written');
+	assert.ok(opened('field', VIEW | 9) >= 1, 'a Float32Array that is only read');
+	assert.ok(opened('seq', VIEW | WRITE | 8) >= 2, 'a row of Float64Array values');
+	assert.ok(opened('seq', VIEW | WRITE | 10) >= 1, 'a Buffer in a list');
+}));
+
+test('an index past the end of an opened view stops at its own access', { timeout: 600000 }, t => run(t, `
+	interface Row { cells: Int32Array }
+	const rows: Row[] = [{ cells: new Int32Array(4) }, { cells: new Int32Array(3) }];
+	let sum: i32 = 0;
+	for (let i = 0; i < 4; i++) for (const row of rows) { console.log(i); sum += row.cells[i]; row.cells[i] = i; }
+	console.log(sum);`, ir => assert.match(ir, /call i32 @uvm_aot_field_get_open\(/), 'panic: index 3 outside sequence of length 3',
+	['0', '0', '1', '1', '2', '2', '3', '3']));
+
+test('a load of a buffer that changes only sometimes is repeated only then', { timeout: 600000 }, t => run(t, `
+	function blend(k: i32): i32 {
+		let front = new Int32Array(16), back = new Int32Array(16), sum: i32 = 0;
+		const swap = (): void => { const other = front; front = back; back = other; };
+		for (let round: i32 = 0; round < 4; round++) {
+			for (let i: i32 = 0; i < k; i++) { front[i & 15] = i + sum % 1000; sum += back[i & 7]; }
+			swap();
+		}
+		for (let i: i32 = 0; i < k; i++) {
+			front[i & 15] = i;
+			if (i % 7 === 3) swap();
+			sum += front[(i + 1) & 15] - back[i & 3];
+		}
+		return sum;
+	}
+	let page = new Uint8Array(4), used: i32 = 0;
+	function put(value: u8): void {
+		if (used === page.length) { const next = new Uint8Array(page.length * 2); next.set(page); page = next; }
+		page[used++] = value;
+	}
+	function checksum(k: i32): i32 {
+		let sum: i32 = 0;
+		for (let i: i32 = 0; i < k; i++) { put(i * 7 & 255); sum = (sum * 31 + page[used >> 1] + page[i % page.length]) % 65521; }
+		return sum;
+	}
+	class Node { cells: Int32Array; next: Node | null = null; constructor(size: i32) { this.cells = new Int32Array(size); } }
+	class Chain {
+		head: Node = new Node(4);
+		moved: i32 = 0;
+		turn(k: i32): i32 {
+			let sum: i32 = 0;
+			for (let i: i32 = 0; i < k; i++) {
+				this.head.cells[i & 3] = i;
+				sum += this.head.cells[(i + 3) & 3];
+				if (i % 5 === 4) { const next = new Node(4 + i % 2); next.next = this.head; this.head = next; this.moved++; }
+			}
+			return sum;
+		}
+	}
+	function rows(table: Int32Array[], k: i32): i32 {
+		let sum: i32 = 0;
+		for (let i: i32 = 0; i < k; i++) {
+			table[1][i & 3] = i;
+			sum += table[1][(i + 1) & 3] * 3 + table[0][i & 3];
+			if (i % 6 === 5) { const first = table[0]; table[0] = table[1]; table[1] = first; }
+			if (i === 20) table.unshift(new Int32Array([9, 8, 7, 6]));
+		}
+		return sum;
+	}
+	async function turn(): Promise<void> {}
+	async function waits(k: i32): Promise<i32> {
+		let buffer = new Int32Array(8), sum: i32 = 0;
+		const renew = async (): Promise<void> => { await turn(); buffer = new Int32Array([5, 5, 5, 5, 5, 5, 5, 5]); };
+		for (let i: i32 = 0; i < k; i++) {
+			try {
+				buffer[i & 7] = i;
+				if (i % 9 === 8) { const done = renew(); buffer[2] += 100; await done; }
+				if (i % 11 === 10) throw new Error('late');
+				sum += buffer[(i + 2) & 7];
+			} catch (error) { sum -= buffer[0]; await renew(); }
+		}
+		return sum;
+	}
+	console.log(blend(50), checksum(40), used, page.length);
+	const chain = new Chain();
+	console.log(chain.turn(33), chain.moved, chain.head.cells.length);
+	console.log(rows([new Int32Array([1, 2, 3, 4]), new Int32Array(4)], 40));
+	waits(40).then(sum => console.log(sum));`, ir => {
+	// The load that a flag guards calls the helper only behind the test of the flag.
+	for (const helper of ['cell_get', 'field_get', 'seq_get'])
+		assert.match(ir, new RegExp(`br i1 %already_(\\d+), label %pc_\\d+, label %stage_\\1[^\\n]*\\nstage_\\1:\\n(?:(?!pc_|br ).*\\n)*?[^\\n]*@uvm_aot_${helper}`), helper);
+}));
+
+test('a variable without a value stops at its first use in a loop', { timeout: 600000 }, t => run(t, `
+	function fill(k: i32): void { for (let i: i32 = 0; i < k; i++) { console.log(i); late[i] = i; console.log(late[i]); } }
+	const jobs = new Map<string, () => void>([['fill', () => fill(2)]]);
+	const start = (name: string): void => { const job = jobs.get(name); if (job) job(); };
+	start('none');
+	start('fill');
+	let late = new Int32Array(4);
+	console.log(late[0]);`, () => {}, 'Cannot access lexical variable before initialization', ['0']));
+
+test('a field or a narrow integer selects an element without a call', { timeout: 600000 }, t => run(t, `
+	class Cursor { at: i32 = 0; step: i32 = 3; near: u8 = 0; }
+	function walk(a: Int32Array, c: Cursor, k: i32): i32 {
+		let sum: i32 = 0;
+		for (let i: i32 = 0; i < k; i++) {
+			c.at = (c.at + c.step) & 15;
+			a[c.at] = i;
+			c.near = c.at >> 1;
+			sum += a[c.near];
+			if (i % 10 === 9) { c.step += 2; c.at = 1; sum += a[c.at]; }
+		}
+		return sum;
+	}
+	function narrow(a: Int32Array, bytes: Uint8Array, signed: Int8Array, words: Uint16Array, halves: Int16Array): i32 {
+		let sum: i32 = 0;
+		for (let i: i32 = 0; i < bytes.length; i++) {
+			const b: u8 = bytes[i], s: i8 = signed[i], w: u16 = words[i], h: i16 = halves[i];
+			a[b] = i; a[s] += 2; a[w] += 3; a[h] += 5;
+			sum += a[b] * 7 + a[s] - a[w] * 3 + a[h];
+		}
+		return sum;
+	}
+	function pick(rows: Int32Array[], order: Uint8Array, k: i32): i32 {
+		let sum: i32 = 0;
+		for (let i: i32 = 0; i < k; i++) { const r: u8 = order[i & 3]; rows[r][i & 1] = i; sum += rows[r][0]; }
+		return sum;
+	}
+	const cursor = new Cursor();
+	console.log(walk(new Int32Array(16), cursor, 55), cursor.at, cursor.near, cursor.step);
+	const cells = new Int32Array(300), order = new Uint8Array([200, 7, 255, 0, 128]);
+	console.log(narrow(cells, order, new Int8Array([0, 127, 5, 7, 1]), new Uint16Array([299, 256, 0, 7, 40]), new Int16Array([1, 2, 299, 0, 7])));
+	console.log(cells.join('/'));
+	console.log(pick([new Int32Array(2), new Int32Array(2), new Int32Array(3)], new Uint8Array([2, 0, 1, 0]), 21));`, ir => {
+	for (const extend of ['zext i8', 'sext i8', 'zext i16', 'sext i16']) assert.match(ir, new RegExp(`%byte_index_\\d+ = ${extend} %byte_index_narrow_`), extend);
+	assert.match(ir, /%element_at_\d+ = zext i8 /);
+}));
+
+test('a negative narrow index stops at its own access', { timeout: 600000 }, t => run(t, `
+	const cells = new Int32Array(200), at = new Int16Array([5, 100, -200, 3]);
+	let sum: i32 = 0;
+	for (let i: i32 = 0; i < at.length; i++) { const n: i16 = at[i]; console.log(i); sum += cells[n] + i; }
+	console.log(sum);`, ir => assert.match(ir, /sext i16/), 'panic: index -200 outside sequence of length 200', ['0', '1', '2']));
+
+test('a call that leaves every list alone keeps the windows of its caller', { timeout: 600000 }, t => run(t, `
+	let calls: i32 = 0;
+	function fib(n: i32): i32 { calls++; return n < 2 ? n : fib(n - 1) + fib(n - 2); }
+	function even(n: i32): boolean { return n === 0 ? true : odd(n - 1); }
+	function odd(n: i32): boolean { return n === 0 ? false : even(n - 1); }
+	function grow(list: i32[], n: i32): i32 { if (n > 0) grow(list, n - 1); if (list.length < 30) list.push(n); return list.length; }
+	function tell(n: i32, say: (n: i32) => void): i32 { say(n); return n; }
+	class Gauge {
+		total: i32 = 0;
+		seen: i32[] = [0, 0, 0, 0];
+		other: i32[] = [9, 9, 9, 9];
+		bump(n: i32): i32 { if (n > 0) this.bump(n - 1); this.total += n; return this.total; }
+		turn(): void { const mine = this.seen; this.seen = this.other; this.other = mine; }
+	}
+	function quiet(k: i32): i32 {
+		const list: i32[] = [0, 0, 0, 0];
+		let sum: i32 = 0;
+		for (let i: i32 = 0; i < k; i++) { list[i & 3] = fib(i & 7); sum += list[(i + 1) & 3]; if (even(i & 7)) sum++; }
+		return sum;
+	}
+	function aliased(k: i32): i32 {
+		const list: i32[] = [1, 2, 3, 4], other = list;
+		let sum: i32 = 0;
+		for (let i: i32 = 0; i < k; i++) { list[i & 3] = i; sum += grow(other, i & 3); sum += list[list.length - 1]; }
+		return sum;
+	}
+	function called(k: i32): i32 {
+		let list: i32[] = [1, 2, 3, 4], sum: i32 = 0;
+		const add = (n: i32): void => { if (n % 3 === 0) list.push(n); else if (n % 7 === 0) list = [n, n, n, n]; };
+		for (let i: i32 = 0; i < k; i++) { list[i & 3] = i; sum += tell(i, add); sum += list[list.length - 1] + list[(i + 1) & 3]; }
+		return sum;
+	}
+	function gauge(g: Gauge, k: i32): i32 {
+		let sum: i32 = 0;
+		for (let i: i32 = 0; i < k; i++) {
+			g.seen[i & 3] = i;
+			sum += g.bump(i & 3) + g.seen[(i + 1) & 3] + g.total;
+			if (i % 5 === 4) g.turn();
+		}
+		return sum;
+	}
+	console.log(quiet(50), calls, aliased(40), called(40));
+	const g = new Gauge();
+	console.log(gauge(g, 60), g.total, g.seen.join(), g.other.join());`, ir => {
+	// Only the function whose calls change no list reads and writes it in place.
+	const bodies = ir.split(/^define /m).filter(body => /@uvm_aot_open_call\(/.test(body) && /@uvm_aot_seq_set\(/.test(body));
+	const kept = bodies.filter(body => /^byte_load_\d+:/m.test(body));
+	assert.ok(kept.length >= 2 && kept.length < bodies.length, `${kept.length} of ${bodies.length}`);
+}));
+
 test('checked conversions in range stay native and any other value traps in place', { timeout: 600000 }, async t => {
 	const source = last => `
 		function narrow(input: Int32Array, out: Uint8Array): i32 {

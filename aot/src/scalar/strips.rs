@@ -597,6 +597,11 @@ impl Strip {
             }
             _ => {}
         }
+        // A skipped element read does not need its native index in the frame.
+        if ctx.staged.load(start).is_some() && self.clean(ctx, start, named, ctx.windows.argument(start)) {
+            self.flags.insert(format!("staged_{start}"));
+            return Some(Work::Skip);
+        }
         if !self.clean(ctx, start, named, None) {
             return None;
         }
@@ -604,7 +609,7 @@ impl Strip {
             self.flags.insert(flag);
             return Some(Work::Skip);
         }
-        if ctx.staged.redundant(start) {
+        if ctx.staged.redundant(start) || ctx.windows.copies(start) {
             return Some(Work::Skip);
         }
         if ctx.staged.staged_copy(start) {

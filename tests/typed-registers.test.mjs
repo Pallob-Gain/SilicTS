@@ -3,8 +3,10 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { compileSource } from '../compiler/index.mjs';
 import { OP, crc32 } from '../compiler/bytecode.mjs';
+import { writes } from '../compiler/opcodes.mjs';
 import { MACHINE_OP, scalarRep } from '../compiler/numeric-bytecode.mjs';
 import { REP, registerRepresentations, stateRepresentations } from '../compiler/types.mjs';
+import { heldLoads } from '../compiler/held-loads.mjs';
 import { allocateFunction, allocateRegisters } from '../compiler/registers.mjs';
 import { instructionOffset, packageSections } from './package-sections.mjs';
 
@@ -320,4 +322,48 @@ test('UVM40 checks a machine operand but not the operands of mixed arithmetic an
 		constants: [{ primitive: 6, bits: '2' }, ':'] }, { enabled: true, report: false });
 	assert.deepEqual(format.instructions.filter(([op]) => op === OP.UNBOX).map(([, , source, rep]) => [source, rep]), [[0, scalarRep(6)]]);
 	assert.equal(format.instructions.filter(([op]) => op === OP.ADD).length, 2);
+});
+
+test('repeated loads of references keep registers of their own in a loop', () => {
+	const field = (kind, key) => 1 << 24 | kind << 16 | key, reference = 13;
+	const loop = start => [
+		[OP.CELL_GET, 10, 0, 0], [OP.MOVE, 11, 1, 0], [OP.CELL_GET, 12, 11, 0],
+		// The same variable once more, then two fields.
+		[OP.CELL_GET, 13, 1, 0], [OP.FIELD_GET, 14, 2, field(reference, 7)], [OP.FIELD_GET, 15, 2, field(6, 8)],
+		// Elements with a constant index and with one that the loop changes.
+		[OP.CONST, 16, 3, 0], [OP.SEQ_GET, 17, 2, 16], [OP.SEQ_GET, 18, 2, 4], [OP.ADD, 4, 4, 5],
+		// A load through a loaded record, and one of a text.
+		[OP.FIELD_GET, 19, 14, field(reference, 9)], [OP.CELL_GET, 20, 3, 0],
+		[OP.JUMP_FALSE, 6, 0, start + 14], [OP.JUMP, 0, 0, start],
+	];
+	const later = loop(14).map(([op, a, b, c]) => [op, a >= 10 ? a + 20 : a, b >= 10 && op !== OP.CONST ? b + 20 : b, op === OP.SEQ_GET && c >= 10 ? c + 20 : c]);
+	const code = [...loop(0), ...later, [OP.RETURN, 10, 0, 0]], reps = Array(41).fill(REP.DYN);
+	reps[20] = reps[40] = REP.STRING;
+	const numbers = [[10, 0], [12, 1], [13, 2], [14, 3], [17, 4], [19, 5]];
+	// Both loops load the same places, except for the field of another record.
+	assert.deepEqual([...heldLoads(code, 41, reps)], [...numbers, ...numbers.map(([register, number]) => [register + 20, number === 5 ? 6 : number])]);
+	assert.equal(heldLoads(loop(0).slice(0, -2), 41, reps).size, 0);
+	// In a compiled function nothing else writes the registers of these loads.
+	const bytes = compileSource(`function run(k: i32): i32 {
+		let a = new Int32Array(16), b = new Int32Array(16), sum: i32 = 0;
+		const swap = (): void => { const t = a; a = b; b = t; };
+		for (let j: i32 = 0; j < 4; j++) { for (let i: i32 = 0; i < k; i++) { a[i & 15] = i + sum; sum += b[i & 7]; } swap(); }
+		return sum;
+	}
+	console.log(run(50));`, { fileName: 'app.ts' });
+	let offset = packageSections(bytes).functions, found = 0;
+	const count = bytes.readUInt16LE(offset);
+	offset += 2;
+	for (let id = 0; id < count; id++) {
+		const length = bytes.readUInt32LE(offset + 4), instructions = [];
+		offset += 8;
+		for (let pc = 0; pc < length; pc++, offset += 8)
+			instructions.push([bytes[offset], bytes[offset + 1], bytes.readUInt16LE(offset + 2), bytes.readUInt32LE(offset + 4)]);
+		const loads = instructions.filter(([op]) => op === OP.CELL_GET);
+		if (!instructions.some(([op, , , target], pc) => op === OP.JUMP && target <= pc) || loads.length < 2) continue;
+		found++;
+		for (const load of loads) assert.deepEqual(instructions.filter(instruction => writes(instruction).includes(load[1])
+			&& (instruction[0] !== load[0] || instruction[2] !== load[2])), []);
+	}
+	assert.equal(found, 1);
 });

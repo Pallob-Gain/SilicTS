@@ -39,7 +39,10 @@ test('clock samples share a register class independent of unrelated opaque reads
 		[OP.CONST, 0, 0, 0], [OP.JUMP_FALSE, 0, 0, 5],
 		[OP.NATIVE_CALL, 1, 0, 0], [OP.MOVE, 2, 1, 0], [OP.JUMP, 0, 0, 1],
 		[OP.NATIVE_CALL, 3, 0, 0], [OP.MOVE, 4, 3, 0],
-		[OP.NATIVE_CALL, 5, 1, 0], [OP.RETURN, 5, 0, 0],
+		[OP.NATIVE_CALL, 5, 1, 0],
+		// A copy without a reader would go.
+		[OP.JUMP_FALSE, 4, 0, 10], [OP.RETURN, 2, 0, 0], [OP.JUMP_FALSE, 2, 0, 12], [OP.RETURN, 4, 0, 0],
+		[OP.RETURN, 5, 0, 0],
 	] };
 	allocateRegisters({ packageVersion: 40, functions: [fn], handlers: [], constants: [false],
 		nativeImports: [{ name: 'uvm.clock.microseconds', version: 1 }, { name: 'other', version: 1 }] },

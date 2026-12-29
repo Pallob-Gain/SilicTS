@@ -164,6 +164,10 @@ fn list_windows_close_at_anything_that_may_move_a_list() {
     ] {
         assert_eq!(windows(&changed(lists(), 17, change)), [10, 13], "{name}");
     }
+    // A call of a function that leaves every list alone, here the caller itself.
+    let mut p = changed(lists(), 17, Operation::Call { target: 0, destination: 16, arguments: 3 << 16 });
+    p.functions[0].bindings.keeps.lists = true;
+    assert_eq!(windows(&p), [10, 13]);
     for selector in [174, 178, 179] {
         assert!(windows(&changed(lists(), 17, op(55, 16, selector, 1 << 16))).is_empty(), "{selector}");
     }
@@ -213,13 +217,133 @@ fn an_element_read_opens_the_window_of_the_row_it_stores() {
     let miss = text.split("byte_checked_13:").nth(1).unwrap().split("pc_14:").next().unwrap();
     assert!(miss.contains("%dirty_10") || miss.contains("i64 %index_int_13"), "{miss}");
 
-    // Anything else that may move a list leaves the rows without a window.
-    let pushed = body(&changed(rows(), 17, op(84, 14, 0, 1 << 16 | 6)));
-    assert!(pushed.contains("i32 %element_at_8, i32 0, ptr %element)"), "{pushed}");
-    assert!(!pushed.contains("byte_inside_10"), "{pushed}");
-    // Another definition of the row has no helper that could open it.
-    let replaced = body(&changed(rows(), 17, op(3, 16, 17, 0)));
-    assert!(!replaced.contains("byte_inside_10"), "{replaced}");
+    // A growing list or another row closes the window, but the next read of an
+    // element opens it again before any access.
+    for change in [op(84, 14, 0, 1 << 16 | 6), op(3, 16, 17, 0)] {
+        let text = body(&changed(rows(), 17, change));
+        let group = text.split("\npc_17:").nth(1).unwrap().split("pc_18:").next().unwrap();
+        assert!(group.contains("store i32 0, ptr %byte_len_10"), "{group}");
+        assert!(text.contains(&format!("i32 %element_at_8, i32 {lanes}, ptr %element)")), "{text}");
+        assert!(text.contains("byte_inside_10") && text.contains("byte_inside_13"), "{text}");
+    }
+    // Between the read and its access nothing opens the window again.
+    let replaced = body(&changed(changed(rows(), 17, op(3, 11, 6, 0)), 9, op(38, 16, 0, 0)));
+    assert!(!replaced.contains("byte_inside_10") && replaced.contains("byte_inside_13"), "{replaced}");
+}
+
+/// for (let i = 0; i < n; i++) { total += row.view[i]; row.view[i] = total; }
+/// with the view kind of the store. PCs 12 and 18 are spare.
+fn fields(view: usize) -> Program {
+    let mut p = typed(vec![
+        op(0, 5, 0, 0), op(0, 6, 0, 0),
+        Operation::Poll, op(3, 7, 6, 0), op(3, 8, 2, 0), i32_op(13, 9, 7, 8),
+        Operation::Branch { register: 9, when_false: 21 },
+        op(73, 16, 0, 1 << 24 | 13 << 16 | 2), op(3, 10, 16, 0), op(3, 11, 6, 0), op(54, 12, 63, 2 << 16 | 10),
+        i32_op(1, 5, 5, 12), op(0, 14, 0, 0),
+        op(3, 17, 16, 0), op(3, 18, 6, 0), op(3, 19, 5, 0), op(54, 20, 47 + view, 3 << 16 | 17),
+        op(0, 15, 1, 0), op(0, 14, 0, 0), i32_op(1, 6, 6, 15), Operation::Jump { target: 2 },
+        Operation::Return { register: 5 },
+    ], 21, &[0, 1, 10, 16, 17, 20]);
+    p.constants.push(Constant::String("view".into()));
+    p
+}
+
+#[test]
+fn a_field_read_opens_the_window_of_the_view_it_stores() {
+    use uvm_runtime::aot::{OPEN_VIEW, OPEN_WRITE};
+    let text = body(&fields(5));
+    let read = text.split("\npc_7:").nth(1).unwrap().split("br label %pc_8").next().unwrap();
+    assert!(read.contains(&format!("call i32 @uvm_aot_field_get_open(ptr %ctx, i32 16, i32 0, i32 {}, i32 {}, ptr %element)",
+        1 << 24 | 13 << 16 | 2, OPEN_VIEW | OPEN_WRITE | 5)), "{read}");
+    assert!(read.contains("store ptr %element_base_7, ptr %byte_base_10"), "{read}");
+    // One window serves both accesses, and neither opens it a second time.
+    assert!(text.contains("%byte_limit_16 = load i32, ptr %byte_len_10") && !text.contains("%byte_len_16"), "{text}");
+    assert!(!text.contains("_view_window(ptr %ctx") && !text.contains("@uvm_aot_numeric_window(ptr %ctx"), "{text}");
+    // Only a checked operation copies the view into its argument slot.
+    for (pc, slot) in [(10, 10), (16, 17)] {
+        let copy = format!("call i32 @uvm_aot_move(ptr %ctx, i32 {slot}, i32 16, i32 0)");
+        assert_eq!(text.matches(&copy).count(), 1, "{text}");
+        assert!(text.split(&format!("byte_checked_{pc}:")).nth(1).unwrap().split(&format!("pc_{}:", pc + 1)).next().unwrap().contains(&copy));
+    }
+    // A read between the copy and the access still needs it.
+    let observed = body(&changed(fields(5), 12, op(39, 0, 10, 0)));
+    assert!(!observed.split("byte_checked_10:").nth(1).unwrap().split("pc_11:").next().unwrap().contains("@uvm_aot_move"), "{observed}");
+    // Another value in the register has no window.
+    for pc in [12, 18] {
+        let text = body(&changed(fields(5), pc, op(38, 16, 0, 0)));
+        let group = text.split(&format!("\npc_{pc}:")).nth(1).unwrap().split("call i32").next().unwrap();
+        assert!(group.contains("store i32 0, ptr %byte_len_10"), "{group}");
+        assert_eq!(text.contains("byte_inside_16"), pc == 18, "{text}");
+    }
+    // An element kind that the store does not have keeps the window of the read apart.
+    assert!(body(&fields(6)).contains("byte_checked_10:"));
+}
+
+/// for (let i = 0; i < n; i++) total += a[k], where `load` reads k.
+fn indexed(load: Operation, tag: u8) -> Program {
+    let mut p = typed(vec![
+        op(3, 3, 0, 0), op(3, 4, 1, 0), op(0, 5, 0, 0), op(0, 6, 0, 0),
+        Operation::Poll, op(3, 7, 6, 0), op(3, 8, 2, 0), i32_op(13, 9, 7, 8),
+        Operation::Branch { register: 9, when_false: 18 },
+        op(3, 13, 4, 0), op(3, 14, 6, 0), load,
+        op(3, 10, 3, 0), op(54, 12, 63, 2 << 16 | 10), i32_op(1, 5, 5, 12),
+        op(0, 15, 1, 0), i32_op(1, 6, 6, 15), Operation::Jump { target: 4 },
+        Operation::Return { register: 5 },
+    ], 17, &[0, 1, 3, 4, 10, 13, 16]);
+    p.constants.push(Constant::String("at".into()));
+    p.functions[0].verified_tags[11] = Some(5 + tag);
+    p
+}
+
+#[test]
+fn a_narrow_index_is_extended_by_its_own_type() {
+    for (tag, extend) in [(1, "zext i8"), (2, "sext i8"), (3, "zext i16"), (4, "sext i16")] {
+        let p = indexed(op(54, 11, 57 + usize::from(tag), 2 << 16 | 13), tag);
+        let text = body(&p);
+        // A negative index is above every length, so the checked read reports it.
+        assert!(text.contains(&format!("%byte_index_13 = {extend} %byte_index_narrow_13 to i32
+  %byte_limit_13 = load i32, ptr %byte_len_13
+  %byte_inside_13 = icmp ult i32 %byte_index_13, %byte_limit_13")), "{text}");
+        assert_eq!(windows(&p), [11, 13]);
+        // The checked read takes the index from the frame.
+        let checked = text.split("byte_checked_13:").nth(1).unwrap();
+        assert!(checked.find("flush_13_11:").unwrap() < checked.find("@uvm_aot_buffer").unwrap(), "{checked}");
+    }
+}
+
+#[test]
+fn a_list_takes_the_result_of_a_call_from_its_local() {
+    // for (let i = 0; i < n; i++) a[i] = f(i)
+    let mut p = typed(vec![
+        op(0, 5, 0, 0), op(0, 6, 0, 0),
+        Operation::Poll, op(3, 7, 6, 0), op(3, 8, 2, 0), i32_op(13, 9, 7, 8),
+        Operation::Branch { register: 9, when_false: 13 },
+        op(3, 10, 6, 0), Operation::Call { target: 1, destination: 11, arguments: 1 << 16 | 10 },
+        op(82, 0, 6, 11), op(0, 12, 1, 0), i32_op(1, 6, 6, 12), Operation::Jump { target: 2 },
+        Operation::Return { register: 5 },
+    ], 14, &[0, 1, 13]);
+    let mut callee = p.functions[0].clone();
+    callee.arity = 1;
+    callee.verified_tags[0] = Some(11);
+    callee.blocks.truncate(2);
+    // A clock read, so the call is no inline kernel.
+    callee.blocks[0].operation = op(49, 1, 0, 0);
+    callee.blocks[1].operation = Operation::Return { register: 0 };
+    p.functions.push(callee);
+    let access = |p: &Program| body(p).contains("byte_load_9:");
+    assert!(!access(&p));
+    p.functions[1].bindings.keeps.lists = true;
+    assert!(access(&p), "{}", body(&p));
+}
+
+#[test]
+fn a_field_can_be_the_index_of_an_access() {
+    let p = indexed(op(73, 11, 1, 1 << 24 | 6 << 16 | 2), 6);
+    let text = body(&p);
+    assert_eq!(windows(&p), [13]);
+    assert!(text.contains("%byte_index_13 = load i32, ptr %r11"), "{text}");
+    // A field that can hold any number has no index in a local.
+    assert!(windows(&indexed(op(73, 11, 1, 1 << 24 | 11 << 16 | 2), 6)).is_empty());
 }
 
 #[test]
