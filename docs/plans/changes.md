@@ -1571,6 +1571,21 @@ five points were correct. The first three were already in the version of 2026-12
   the block, and a new record passed one more than a text. `forwardOperands` in
   `compiler/scalar-copies.mjs` follows the jump over the handlers and knows records.
 
+**Callbacks with known functions.** A call through a list, a field, a Map, a parameter or
+a returned function was always a general `INVOKE`, with a frame and a machine of its own.
+Now the compiler asks its flows which functions the callback can be. In a loop it compares
+up to four of them, outside of a loop a single one, and calls the right one directly
+(`compiler/callback-targets.mjs`). Small callbacks then run in place. The new operations
+are `FUNCTION_TEST` (85) and `CLOSURE_CAPTURE` (86), which reads a captured variable from
+the object of the function. The flows are only hints, and the `INVOKE` stays as the last
+choice. Rebuild all packages and native artifacts. See
+[package v40](../spec/package-v40.md#known-functions-of-a-callback). Checks: every form
+in `tests/callback-targets.test.mjs` with the interpreter and native code, the same
+programs with wrong hints, and random programs against Node. On a busy desktop, native
+loops over callbacks took between a seventh (texts, called from a list) and a half (Map
+values, fields) of their earlier time. No board timing yet. Native code still asks the runtime for the function
+of an object. An inline test would need the layout of the three kinds of closures.
+
 **Checks.** The full test run of the last commit is still open.
 
 **Limits.** A called function that contains an `await` always gets a frame of its own,

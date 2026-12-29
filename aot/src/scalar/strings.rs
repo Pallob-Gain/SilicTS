@@ -37,6 +37,8 @@ pub(super) enum Read {
     /// Test the live tag of a slot. Bit n of the mask accepts representation
     /// n, and bit 0 every value without a scalar representation.
     Kind { input: usize, mask: usize },
+    /// Test whether a slot holds a closure of one function.
+    Function { input: usize, function: usize },
     /// The helper decides. Its verified scalar is read back from the slot.
     Checked { name: &'static str, b: usize, c: usize },
     /// The UTF-16 unit of a string at an i32 index.
@@ -86,6 +88,10 @@ pub(super) fn read(function: &Function, op: Operation) -> Option<Read> {
             Some(Read::Checked { name: "value_op", b: 32, c }),
         Operation::Value { opcode: 68, a, b, c } if machine && tag(a) == Some(2) && tag(b).is_none() =>
             Some(Read::Kind { input: b, mask: c }),
+        Operation::Value { opcode: 85, a, b, c } if machine && tag(a) == Some(2) =>
+            Some(Read::Function { input: b, function: c }),
+        Operation::Value { opcode: 86, a, b, c } if machine && matches!(tag(a), Some(1 | 2 | 6..=15)) =>
+            Some(Read::Checked { name: "closure_capture", b, c }),
         Operation::Value { opcode: 55, a, b: 66, c } if machine && c >> 16 == 2 && tag(a) == Some(8)
             && tag(c & 0xffff) == Some(3) && tag((c & 0xffff) + 1) == Some(11) =>
             Some(Read::Unit { text: c & 0xffff, index: (c & 0xffff) + 1, c }),
@@ -299,6 +305,18 @@ eq_other_{pc}:
                     return;
                 }
                 writeln!(out, "  store i1 %kind_test_{pc}, ptr %r{dst}").unwrap();
+            }
+            Self::Function { input, function } => {
+                writeln!(out, "  %closure_{pc} = call i32 @uvm_aot_is_closure(ptr %ctx, i32 {input}, i32 {function})").unwrap();
+                if kind != Kind::Bool {
+                    debug_assert!(!kind.native());
+                    let status = format!("closure_result_{pc}");
+                    writeln!(out, "  %{status} = call i32 @uvm_aot_set_bool(ptr %ctx, i32 {dst}, i32 %closure_{pc})").unwrap();
+                    fast_status(out, &status, &status, next);
+                    return;
+                }
+                writeln!(out, "  %closure_test_{pc} = icmp ne i32 %closure_{pc}, 0
+  store i1 %closure_test_{pc}, ptr %r{dst}").unwrap();
             }
             Self::Checked { name, b, c } => {
                 let status = format!("checked_{pc}");

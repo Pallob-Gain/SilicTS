@@ -145,6 +145,19 @@ impl Callable {
         }
     }
 
+    /// Whether this is a closure of the function. Built-in callables and
+    /// Promise resolvers belong to no function of the package.
+    pub fn is_closure_of(&self, id: usize) -> bool {
+        self.signature().is_some_and(|(function, _)| function == id)
+    }
+
+    /// One captured value of a closure of the function, as its entry gets it.
+    pub fn capture(&self, id: usize, index: usize) -> Option<Value> {
+        let mut slot = [Value::Undefined, Value::Undefined];
+        let (_, captures) = self.function(&mut slot).filter(|(function, _)| **function == id)?;
+        captures.get(index).cloned()
+    }
+
     // The caller owns the temporary slots for inline captures. Ordinary
     // environments stay borrowed from their live closure throughout entry.
     pub fn function<'a>(&'a self, slot: &'a mut [Value; 2]) -> Option<(&'a usize, &'a [Value])> {
@@ -2730,6 +2743,15 @@ mod tests {
         for capture in captures {
             assert!(matches!(capture, Value::Cell(c) if CellRef::ptr_eq(c, &cell) && *c.borrow() == Value::Bool(true)));
         }
+        // A closure of another function, and an index past the last capture, supply nothing.
+        for closure in [&empty, &shared, &pair, &Callable::closure(1, &wide), &Callable::closure(4, &[Some(Value::Number(2.))])] {
+            let (id, count) = closure.signature().unwrap();
+            assert!(closure.is_closure_of(id) && !closure.is_closure_of(id + 1));
+            assert!((0..count).all(|index| closure.capture(id, index).is_some() && closure.capture(id + 1, index).is_none()));
+            assert!(closure.capture(id, count).is_none());
+        }
+        assert!(matches!(pair.capture(3, 1), Some(Value::Cell(c)) if CellRef::ptr_eq(&c, &cell)));
+        assert_eq!(Callable::closure(1, &wide).capture(1, 1), Some(Value::Bool(false)));
         let make = || Callable::closure(2, &[Some(Value::Number(42.))]);
         let mut roots: Vec<_> = (0..MAX_ASYNC).map(|_| owner.callable(make()).unwrap()).collect();
         assert_ne!(roots[0], roots[1]);

@@ -31,6 +31,9 @@ export function capturedCells(functions, arity, handlers, external) {
 		for (const instruction of fn.instructions) {
 			const [op, a, b, c] = instruction;
 			if (op === OP.CELL) created[at + a] = 1;
+			// The captured cell is one that some CLOSURE of the function passed
+			// to the same parameter.
+			else if (op === OP.CLOSURE_CAPTURE) parent[find(at + a)] = find(base[c & 0xffff] + (c >>> 16));
 			else if (op !== OP.CELL_SET && op !== OP.MOVE) for (const slot of writes(instruction)) open[at + slot] = 1;
 			if (op === OP.CELL_GET) continue;
 			if (op === OP.MOVE) parent[find(at + a)] = find(at + b);

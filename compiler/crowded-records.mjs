@@ -16,6 +16,8 @@ export const expansionKey = (compiler, fn) => 'expansions ' + functionKey(compil
 export const loadsKey = (compiler, fn) => 'loads ' + functionKey(compiler, fn);
 /** The choice to place no check of a call result in the function. Without a function, no other one has such a check either. */
 export const resultsKey = (compiler, fn) => fn ? 'results ' + functionKey(compiler, fn) : 'all results';
+/** The choice to call every callback of a function through its object. */
+export const callbacksKey = (compiler, fn) => 'callbacks ' + functionKey(compiler, fn);
 
 /** Whether a record stays on the heap because its function found no room for it. */
 export const refusedRecord = (compiler, root) => !!compiler.closedHelpers?.has(recordKey(root));
@@ -137,8 +139,8 @@ export class Crowding {
 			trial = offers.filter(({ key, size }) => !size && !tried.has(key) && !kept.has(key)).map(({ key }) => [key]);
 			// A load in the loop or a check at each use costs less than a call, and
 			// a call less than what the other choices give up.
-			for (const kind of ['loads ', 'results ', 'expansions ']) {
-				const chosen = trial.filter(([key]) => key.startsWith(kind));
+			for (const kind of [/^loads /, /^results /, /^(?:expansions|callbacks) /]) {
+				const chosen = trial.filter(([key]) => kind.test(key));
 				if (chosen.length) { trial = chosen; break; }
 			}
 			if (!trial.length) trial = leastUseful(offers, tried, kept, state.excess);

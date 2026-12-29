@@ -63,9 +63,10 @@ test('a call by the name of a function passes its captures as arguments', () => 
 		assert.equal(program.uses(name, OP.CALL), calls, name);
 	}
 	// A function that is a value as well has a closure for that value. Its calls stay direct.
-	for (const name of ['saved', 'passed', 'compared']) {
+	// The loop of map() has a direct call too, for the case that the callback is this function.
+	for (const [name, calls] of [['saved', 1], ['passed', 2], ['compared', 1]]) {
 		assert.ok(program.uses(name, OP.CLOSURE) > 0, name);
-		assert.equal(program.uses(name, OP.CALL), 1, name);
+		assert.equal(program.uses(name, OP.CALL), calls, name);
 	}
 	// An export alone needs no closure.
 	for (const name of ['rest', 'exported']) {

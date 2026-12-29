@@ -40,7 +40,7 @@ function directResult([opcode, , b, c], constants, states) {
 	switch (opcode) {
 		case OP.CONST: return constantRep(constants[b]);
 		case OP.LOAD_STATE: return states?.[b] ?? REP.DYN;
-		case OP.TAG_TEST: return REP.BOOL;
+		case OP.TAG_TEST: case OP.FUNCTION_TEST: return REP.BOOL;
 		case OP.BOX: return REP.DYN;
 		case OP.UNBOX: return c;
 		case OP.VALUE_OP:
@@ -128,9 +128,10 @@ export function promisedResults(fn, arity, handlers, delivered) {
  * The worklist includes back edges, disjoint lifetimes, unreachable writes and
  * implicit call/catch/resume inputs. Each slot changes at most twice.
  * `cells` types the captured variables of this function (`solveCells`), and
- * `promised` the values behind its awaits (`promisedResults`).
+ * `promised` the values behind its awaits (`promisedResults`). `inputs` has the
+ * parameters of every function, which type the captures read from a closure.
  */
-export function registerRepresentations(fn, constants, arity, handlers, parameters, results, version = 38, states = undefined, cells = undefined, promised = undefined) {
+export function registerRepresentations(fn, constants, arity, handlers, parameters, results, version = 38, states = undefined, cells = undefined, promised = undefined, inputs = undefined) {
 	const count = Math.max(fn.registers, 1);
 	const reps = new Uint16Array(count).fill(UNSEEN);
 	const dependents = new Array(count), pending = [];
@@ -167,7 +168,8 @@ export function registerRepresentations(fn, constants, arity, handlers, paramete
 					merge(destination, RECORD_REP | b);
 				} else {
 					const specific = version !== MACHINE_PACKAGE_VERSION ? undefined :
-						opcode === OP.CELL_GET && cells?.of[b] >= 0 ? cells.kinds[cells.of[b]] : machineResult(instruction);
+						opcode === OP.CELL_GET && cells?.of[b] >= 0 ? cells.kinds[cells.of[b]] :
+						opcode === OP.CLOSURE_CAPTURE ? inputs?.[c & 0xffff]?.[c >>> 16] : machineResult(instruction);
 					merge(destination, opcode === OP.CALL && results ? results[b] : specific ?? directResult(instruction, constants, states));
 				}
 			}
@@ -272,6 +274,31 @@ export function indirectEntries(program, privateAsync = false) {
 export const discardableResult = rep => rep === REP.NUMBER || rep === REP.BOOL ||
 	rep === REP.NULL || rep === REP.UNDEFINED || rep >= REP.U8 && rep <= REP.F32;
 
+/** The instructions that something else than the previous one can start, for `passesCapture`. */
+function entryPoints(code, handlers) {
+	if (!code.some(([op]) => op === OP.CLOSURE_CAPTURE)) return;
+	const entries = new Uint8Array(code.length);
+	for (const [op, , , target] of code) if (op === OP.JUMP || op === OP.JUMP_FALSE) entries[target] = 1;
+	for (const handler of handlers) entries[handler.catchPC] = 1;
+	return entries;
+}
+
+/**
+ * Whether a direct call only hands the captured value of a closure on to the
+ * parameter that got it when the closure was created. The value adds no type
+ * there. Without this rule the first round, which knows no parameter, would
+ * keep the parameter opaque for ever. The verifier has the same rule.
+ */
+function passesCapture(code, entries, call, register, index) {
+	if (!entries) return false;
+	for (let pc = call; pc && !entries[pc];) {
+		const instruction = code[--pc];
+		if (writes(instruction).includes(register))
+			return instruction[0] === OP.CLOSURE_CAPTURE && instruction[3] === (index << 16 | code[call][2]) >>> 0;
+	}
+	return false;
+}
+
 /**
  * The proof of the verifier has four rounds. With `checked`, the proof only
  * answers a question of the compiler and has as many rounds as it needs. It
@@ -287,6 +314,7 @@ export function programTypes(program, { lowerOrdering, checked, stored } = {}) {
 	const handlers = functions.map(() => []);
 	for (const handler of program.handlers ?? []) handlers[handler.function].push(handler);
 	const excluded = indirectEntries(program), states = stateRepresentations(program);
+	const entries = functions.map((fn, id) => entryPoints(fn.instructions, handlers[id]));
 	let parameters = arity.map(n => new Uint16Array(n)), results = new Uint16Array(functions.length);
 	let delivered = new Uint16Array(functions.length), promised;
 	const waits = functions.map(fn => packageVersion === MACHINE_PACKAGE_VERSION &&
@@ -295,7 +323,7 @@ export function programTypes(program, { lowerOrdering, checked, stored } = {}) {
 	const solve = () => {
 		promised = functions.map((fn, id) => waits[id] ? promisedResults(fn, arity[id], handlers[id], delivered) : undefined);
 		return { promised, ...solveCells(functions, cells, UNSEEN, (id, view) =>
-			registerRepresentations(functions[id], constants, arity[id], handlers[id], parameters[id], results, packageVersion, states, view, promised[id]), stored) };
+			registerRepresentations(functions[id], constants, arity[id], handlers[id], parameters[id], results, packageVersion, states, view, promised[id], parameters), stored) };
 	};
 	// The first round from which each register keeps its final type. Registers
 	// with different rounds must not share a slot: the merged slot could delay
@@ -309,14 +337,15 @@ export function programTypes(program, { lowerOrdering, checked, stored } = {}) {
 		const outputs = new Uint16Array(functions.length).fill(UNSEEN), settles = new Uint16Array(functions.length);
 		for (const [id, fn] of functions.entries()) {
 			const reps = current.registers[id];
-			for (const [op, a, b, c] of fn.instructions) {
+			for (const [pc, [op, a, b, c]] of fn.instructions.entries()) {
 				if (op === OP.RETURN) outputs[id] = mergeRep(outputs[id], reps[a]);
 				// CLOSURE and direct calls supply the captures. An unknown
 				// caller can only choose the arguments that follow.
 				if (op !== OP.CALL && op !== OP.ASYNC_CALL && op !== OP.CLOSURE) continue;
 				const args = op === OP.CALL && packageVersion === MACHINE_PACKAGE_VERSION ? c & ~CALL_DISCARD : c;
 				const base = args & 0xffff, target = inputs[b], count = args >>> 16;
-				for (let i = 0; i < count; ++i) target[i] = mergeRep(target[i], reps[base + i]);
+				for (let i = 0; i < count; ++i)
+					if (op === OP.CLOSURE || !passesCapture(fn.instructions, entries[id], pc, base + i, i)) target[i] = mergeRep(target[i], reps[base + i]);
 			}
 		}
 		for (const [id, input] of inputs.entries()) {
@@ -327,8 +356,8 @@ export function programTypes(program, { lowerOrdering, checked, stored } = {}) {
 				if (outputs[id] !== REP.NULL && outputs[id] !== REP.UNDEFINED) settles[id] = outputs[id];
 				outputs[id] = REP.DYN;
 			}
-			if (input[0] === UNSEEN) input.fill(REP.DYN);
-			else if (excluded.has(id)) input.fill(REP.DYN, functions[id].captureCount ?? 0);
+			for (let i = 0; i < input.length; i++) if (input[i] === UNSEEN) input[i] = REP.DYN;
+			if (excluded.has(id)) input.fill(REP.DYN, functions[id].captureCount ?? 0);
 			if (checked?.[id]) for (let i = 0; i < input.length; i++) if (input[i] === REP.DYN) input[i] = checked[id][i];
 		}
 		const isSettled = checked && results.every((rep, id) => rep === outputs[id] && delivered[id] === settles[id]) &&

@@ -63,7 +63,7 @@ pub(crate) fn reads(operation: Operation, mut visit: impl FnMut(usize)) {
             }
             if matches!(
                 opcode,
-                3..=13 | 17 | 23..=26 | 30..=32 | 38..=40 | 42..=46 | 50..=52 | 56..=58 | 60 | 63 | 68 | 70 | 73 | 74 | 81..=84 | 90..=96
+                3..=13 | 17 | 23..=26 | 30..=32 | 38..=40 | 42..=46 | 50..=52 | 56..=58 | 60 | 63 | 68 | 70 | 73 | 74 | 81..=86 | 90..=96
             ) || (opcode == 37 && b != 65535)
             {
                 visit(b);
@@ -115,7 +115,7 @@ pub(crate) fn writes(operation: Operation) -> [Option<usize>; 2] {
                     | 70
                     | 72 | 73
                     | 81
-                    | 83..=84
+                    | 83..=86
                     | 90..=96
             )
             .then_some(a);

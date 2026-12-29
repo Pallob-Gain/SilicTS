@@ -1,5 +1,6 @@
 // SilicTS array callbacks inside their caller. Project license not selected.
 import ts from 'typescript';
+import { noteCallback } from './callback-targets.mjs';
 import { OP } from './bytecode.mjs';
 import { listCounter } from './number-map.mjs';
 import { helperKey } from './module-owners.mjs';
@@ -193,8 +194,11 @@ export function emitArrayCallback(lib, fn, name, object, node, body, { dense, st
 		fn.loops.pop();
 		fn.scopes.pop();
 		for (const jump of loop.continues) fn.patch(jump);
-	} else returned = fn.callValues(reduce ? OP.INVOKE : OP.INVOKE_METHOD, callback,
-		reduce ? inputs : [extra ?? lib.undefined(fn, node), ...inputs], node);
+	} else {
+		returned = fn.callValues(reduce ? OP.INVOKE : OP.INVOKE_METHOD, callback,
+			reduce ? inputs : [extra ?? lib.undefined(fn, node), ...inputs], node);
+		noteCallback(compiler, fn, node, node.arguments[0]);
+	}
 	const test = () => boolean ? returned : lib.truthy(fn, returned, node);
 	if (reduce) fn.emit(OP.MOVE, result, returned);
 	else if (name === 'map') fn.emit(OP.SEQ_SET, result, index, returned, node);

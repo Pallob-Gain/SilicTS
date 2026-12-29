@@ -203,6 +203,8 @@ enum Effect {
     New { to: Var, kind: Kind },
     Copy { to: Var, from: Var },
     Load { to: Var, owner: Var, place: Place, name: Name },
+    /// A captured value of those closures that belong to one function.
+    Capture { to: Var, closure: Var, function: usize, index: usize },
     Store { owner: Var, place: Place, name: Name, value: Var, fresh: bool },
     /// Add any number of elements to a sequence that nothing owns yet.
     Fill { to: Var, from: Var },
@@ -838,6 +840,11 @@ impl<'a> Proof<'a> {
                     // A part of a leaf, such as the backing of a view.
                     value.merge(&self.only(&self.sets[owner], |kind| matches!(kind, Kind::Text | Kind::Short | Kind::Bytes)));
                 }
+                self.add(to, &value);
+            }
+            Effect::Capture { to, closure, function, index } => {
+                let closures = self.only(&self.sets[closure], |kind| kind == Kind::Closure(function));
+                let value = self.read(&closures, (Place::Capture, index + 1));
                 self.add(to, &value);
             }
             Effect::Store { owner, place, name, value, fresh } => {
@@ -1709,7 +1716,7 @@ impl<'p, 'a> Builder<'p, 'a> {
                 self.current.insert(a, value);
             }
             // Numbers, tests, dates and pin handles have a small fixed size.
-            5..=13 | 20 | 26 | 30 | 31 | 34 | 48..=53 | 60 | 68 | 84 => self.leaf(a, NONE),
+            5..=13 | 20 | 26 | 30 | 31 | 34 | 48..=53 | 60 | 68 | 84 | 85 => self.leaf(a, NONE),
             4 | 17 | 21 | 23..=25 | 29 | 32 | 70 => self.leaf(a, TEXT),
             14 | 15 | 18 | 19 | 22 | 28 | 47 | 62 | 65..=67 => {}
             // Typed memory and views own numeric words only.
@@ -1772,6 +1779,15 @@ impl<'p, 'a> Builder<'p, 'a> {
                 for (index, value) in captures.into_iter().enumerate() {
                     self.put(to, (Place::Capture, index + 1), value, true);
                 }
+            }
+            86 => {
+                let closure = self.get(b)?;
+                let (function, index) = (c & 0xffff, c >> 16);
+                if self.proof.package.functions.get(function).is_none_or(|target| index >= target.captures) {
+                    return self.refuse(format_args!("an invalid capture"));
+                }
+                let to = self.set(a)?;
+                self.effect(Effect::Capture { to, closure, function, index });
             }
             37 => {
                 let value = if b == 65535 { NONE } else { self.get(b)? };
@@ -2053,6 +2069,7 @@ impl Effect {
                 name(key);
                 vars.extend([owner, value]);
             }
+            Self::Capture { to, closure, .. } => vars.extend([to, closure]),
             Self::PrivateLoad { to, owner, brand } => vars.extend([to, owner, brand]),
             Self::PrivateStore { owner, brand, value } => vars.extend([owner, brand, value]),
             Self::Step { to, iterator, .. } => vars.extend([to, iterator]),

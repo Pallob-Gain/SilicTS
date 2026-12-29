@@ -1985,6 +1985,15 @@ pub unsafe extern "C" fn uvm_aot_is_undefined(ctx: *mut Context, register: u32) 
     i32::from(machine(ctx).is_undefined(register as usize))
 }
 
+/// Whether a register holds a closure of one function: 1 or 0. It changes no
+/// runtime state, so the caller keeps the answer in a native Boolean.
+/// # Safety
+/// See the module's native execution contract.
+#[no_mangle]
+pub unsafe extern "C" fn uvm_aot_is_closure(ctx: *mut Context, register: u32, function: u32) -> i32 {
+    i32::from(machine(ctx).is_closure(register as usize, function as usize))
+}
+
 /// Nontrapping scalar specialization guard: 1=number copied, 0=not a number.
 /// A failed guard changes no runtime state and leaves `out` untouched. Guards
 /// must precede all effects when failure selects a generic function entry.
@@ -3258,6 +3267,8 @@ operation!(uvm_aot_promise_op, 59);
 operation!(uvm_aot_panic, 66);
 operation!(uvm_aot_unwrap, 67);
 operation!(uvm_aot_tag_test, 68);
+operation!(uvm_aot_function_test, 85);
+operation!(uvm_aot_closure_capture, 86);
 // BOX uses uvm_aot_move. The representation change is a host-side fact.
 operation!(uvm_aot_unbox, 70);
 operation!(uvm_aot_struct_new, 72);

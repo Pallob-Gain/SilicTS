@@ -2471,6 +2471,9 @@ impl Package {
                         {
                             return Err("closure capture count mismatch".into())
                         }
+                        86 if instruction.c >> 16 >= functions[instruction.c & 0xffff].captures => {
+                            return Err("CLOSURE_CAPTURE requires a capture of the function".into())
+                        }
                         _ => {}
                     }
                 }
@@ -2528,7 +2531,7 @@ impl Package {
 type Registers = [u64; 4];
 
 fn impure_instruction(instruction: &Instruction) -> bool {
-    matches!(instruction.opcode, 2 | 18..=23 | 27..=29 | 34..=54 | 56..=59 | 72 | 74 | 82)
+    matches!(instruction.opcode, 2 | 18..=23 | 27..=29 | 34..=54 | 56..=59 | 72 | 74 | 82 | 85 | 86)
         || (instruction.opcode == 84 && instruction.c != 0)
 }
 
@@ -2741,7 +2744,7 @@ fn prepare_handlers(function: &mut Function) -> Result<()> {
 
 fn writes(instruction: &Instruction) -> Option<usize> {
     match instruction.opcode {
-        0 | 1 | 3..=13 | 17 | 20 | 21 | 23..=26 | 29..=38 | 40..=46 | 48..=61 | 63..=64 | 68..=70 | 72 | 73 | 81 | 83 | 84 => {
+        0 | 1 | 3..=13 | 17 | 20 | 21 | 23..=26 | 29..=38 | 40..=46 | 48..=61 | 63..=64 | 68..=70 | 72 | 73 | 81 | 83..=86 => {
             Some(instruction.a)
         }
         _ => None,
@@ -2751,7 +2754,7 @@ fn writes(instruction: &Instruction) -> Option<usize> {
 fn reads(instruction: &Instruction) -> [Option<usize>; 2] {
     match instruction.opcode {
         2 | 15 | 16 | 18 | 19 | 22 | 27 | 28 | 67 => [Some(instruction.a), None],
-        3 | 12 | 13 | 17 | 23..=26 | 30 | 32 | 68..=70 | 73 => [Some(instruction.b), None],
+        3 | 12 | 13 | 17 | 23..=26 | 30 | 32 | 68..=70 | 73 | 85 | 86 => [Some(instruction.b), None],
         4..=11 | 31 | 81 | 83 => [Some(instruction.b), Some(instruction.c)],
         // SEQ_SET also reads c, included alongside the argument windows below.
         74 | 82 => [Some(instruction.a), Some(instruction.b)],
@@ -3058,6 +3061,12 @@ fn verify_function_full(
                 a < function.registers
                     && arguments(c, function.registers)
                         .is_some_and(|args| valid_promise_operation(b, args.len()))
+            }
+            // The number of captures is checked with that of CLOSURE.
+            85 | 86 => {
+                a < function.registers
+                    && b < function.registers
+                    && callables.get(if opcode == 85 { c } else { c & 0xffff }).is_some_and(Option::is_some)
             }
             _ => false,
         };

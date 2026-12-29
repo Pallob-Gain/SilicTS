@@ -53,7 +53,9 @@ fn classified(op: Operation, machine: bool) -> bool {
             | 68
             | 70
             | 72..=74
-            | 81..=83 => true,
+            | 81..=83
+            | 85
+            | 86 => true,
             _ => false,
         },
         _ => true,

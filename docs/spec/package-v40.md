@@ -330,6 +330,53 @@ This rule supersedes the older dynamic result of `CELL_GET`. The wire format
 stays the same. Rebuild affected packages, because the verifier checks exact
 claims.
 
+### Known functions of a callback
+
+Two instructions let a program call a callback directly. Both name a function `K`
+of the package.
+
+| Opcode | Operands | Result |
+| --- | --- | --- |
+| 85 `FUNCTION_TEST` | `a = (b is a closure of K)`, `c = K` | Bool |
+| 86 `CLOSURE_CAPTURE` | `a = capture i of b`, `c = i << 16 \| K` | the type of parameter `i` of `K` |
+
+`FUNCTION_TEST` never traps. It is false for every other value: null, undefined, a
+closure of another function and a function of the runtime such as the `resolve` of a
+Promise. `CLOSURE_CAPTURE` traps with "closure capture count mismatch" if `b` is no
+closure of `K`. So the instruction proves its own claim, and no rule asks for a test
+before it. A package is refused if `K` is no callable function or if `i` is not one of
+its captures.
+
+A closure of `K` can only come from a `CLOSURE K`, and the `i`-th value of that
+instruction is parameter `i` of `K`. The result of `CLOSURE_CAPTURE` therefore has the
+type that parameter `i` had in the previous round of the signature proof. The proof
+of cells joins the result with that parameter: both hold the same variable. A captured
+variable keeps its closed class and its type.
+
+A `CALL` or `ASYNC_CALL` of `K` can pass such a capture back at slot `i`. This
+adds no new value to the parameter, so the signature proof ignores that argument. It
+does so only if the last write of the window slot before the call is `CLOSURE_CAPTURE`
+with the same `i` and `K`, in the same stretch of code without a jump target or the
+start of a handler. Every other argument counts as before.
+
+The compiler uses both in [callback-targets.mjs](../../compiler/callback-targets.mjs).
+It asks the type flow which functions a call can reach. In code that runs in a loop it
+emits a test and a direct call for up to four functions, elsewhere for a single one.
+The original `INVOKE` or `INVOKE_METHOD` stays as the last choice:
+
+```text
+FUNCTION_TEST t, h, K ; JUMP_FALSE t, next
+CLOSURE_CAPTURE window, h, 0 << 16 | K ; MOVE and CONST undefined for the parameters
+CALL result, K, window ; JUMP done
+next: INVOKE result, h, arguments
+done:
+```
+
+The flow is only a hint. The test decides while the program runs, so a wrong or
+missing function changes the speed and nothing else. The direct call passes undefined
+for missing arguments and drops further ones, as `INVOKE` does. Functions with a rest
+parameter, generators and calls with a spread argument keep the general call.
+
 ### Expanded methods
 
 The compiler can [expand a small method](../classes-guide.md) at its call. The

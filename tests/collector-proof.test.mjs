@@ -203,6 +203,23 @@ for (let turn = 0; turn < 3; turn++) console.log(table(1000));`);
 	assert.deepEqual(interpret(file), ['7', '1000', '1000', '1000']);
 });
 
+test('a callback that runs in its caller keeps its references in the proof', { timeout: 180000 }, t => {
+	const compile = workspace(t), program = (type, body) => `interface Node { next: Node | null; read: (() => int) | null; n: int }
+function make(n: int): ${type} { const node: Node = { next: null, read: null, n }; ${body} }
+let total: int = 0;
+for (let i = 0; i < 2000; i++) { const f = make(i), g = make(i + 1); total = (total + f() + g()) % 1000; }
+console.log(total);`;
+	// Only the direct call reads the captured record. It closes a cycle in each turn.
+	for (const store of ['node.next = node;', 'node.read = () => node.n;', 'const other: Node = { next: node, read: null, n }; node.next = other;']) {
+		const { file, policy } = compile('kept', program('() => int', `return () => { ${store} return node.n; };`));
+		assert.equal(policy, 'retained', store);
+		assert.deepEqual(interpret(file), ['0']);
+	}
+	const { file, policy } = compile('dropped', program('() => int', 'return () => { node.n++; node.next = { next: null, read: null, n }; return node.next.n; };'));
+	assert.equal(policy, 'omitted-acyclic-v1');
+	assert.deepEqual(interpret(file), ['0']);
+});
+
 test('the description names the store that repeats a cycle', t => {
 	const compile = workspace(t);
 	const describe = source => JSON.parse(run(join(tools, 'uvm-aot' + suffix), [compile('explain', source).file, '--describe-collector']));

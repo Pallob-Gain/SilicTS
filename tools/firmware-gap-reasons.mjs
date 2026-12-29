@@ -66,8 +66,8 @@ const rules = [
 	[/^add$/, (dst, left, right) => ({ kinds: [left, right], text: [left, right], reason: 'allocates' })],
 	[/^(?:sub|mul|div|mod|eq|lt|le)$/, (dst, left, right) => ({ kinds: [left, right] })],
 	[/^(?:not|neg)$/, (dst, value) => ({ kinds: [value] })],
-	[/^(?:condition|is_undefined|register_initialized|unwrap|class_id)$/, value => ({ kinds: [value] })],
-	[/^(?:unbox(?:_scalar)?|tag_test|is_error|error_\w+)$/, (dst, value) => ({ kinds: [value] })],
+	[/^(?:condition|is_undefined|is_closure|register_initialized|unwrap|class_id)$/, value => ({ kinds: [value] })],
+	[/^(?:unbox(?:_scalar)?|tag_test|function_test|closure_capture|is_error|error_\w+)$/, (dst, value) => ({ kinds: [value] })],
 	[/^primitive_(?:op|scalar)$/, (dst, left, c) => ({ kinds: unary(c >>> 8 & 255) ? [left] : [left, c >>> 16],
 		// CONVERT, DIV, MOD and TRUNC can trap.
 		checks: [0, 4, 5, 17].includes(c >>> 8 & 255) })],

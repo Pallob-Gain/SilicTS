@@ -13,6 +13,8 @@ import { callOp, writes } from './opcodes.mjs';
 import { REP } from './types.mjs';
 import { machineFieldKind } from './records.mjs';
 import { callWithCallback } from './private-callbacks.mjs';
+import { callbackTargets, refuseTargets, shareCaptures } from './callback-targets.mjs';
+import { compileAgain } from './direct-calls.mjs';
 import { captureValues } from './captures.mjs';
 import { dropIdleHandlers } from './idle-handlers.mjs';
 import { inlineCalls } from './method-inlining.mjs';
@@ -121,7 +123,7 @@ export function compileSourceArtifact(source, options) {
 }
 
 function compileProgram(source, { fileName = 'app.tsx', files = {}, target, assets = 'embedded', publicDir, prune = true, packageVersion = MACHINE_PACKAGE_VERSION, numerics = 'machine', sdkDirectory: directory,
-	projectRoot, numericWarnings, warningsAsErrors, copyCleanups, dropHandlers = true, expandCalls = true, exactThreads = true } = {}, closedHelpers, closedCalls = new Set()) {
+	projectRoot, numericWarnings, warningsAsErrors, copyCleanups, dropHandlers = true, expandCalls = true, exactThreads = true, callbackHints = true } = {}, closedHelpers, closedCalls = new Set()) {
 	if (packageVersion !== MACHINE_PACKAGE_VERSION)
 		throw new Error(`Package version must be ${MACHINE_PACKAGE_VERSION}. Rebuild from source with the current compiler.`);
 	assets = assetMode(assets);
@@ -227,6 +229,7 @@ function compileProgram(source, { fileName = 'app.tsx', files = {}, target, asse
 	compiler.copyCleanups = copyCleanups;
 	compiler.dropHandlers = dropHandlers;
 	compiler.expandCalls = expandCalls;
+	compiler.callbackHints = callbackHints;
 	compiler.resources = publicResources(publicDir, assets);
 	const binary = compiler.compile();
 	const warnings = [...referenceCycleWarnings(compiler, sdkDirectory), ...promiseWarnings(compiler, sdkDirectory)];
@@ -749,6 +752,7 @@ const assetBrand = Symbol('uVM compiler image source');
 class BootstrapCompiler extends Compiler {
 	callableFunctions = new Map();
 	callableQueue = [];
+	callbackCallers = new Set();
 	handles = new Map();
 	staticValues = new Map();
 	readingConstants = new Set();
@@ -970,12 +974,15 @@ class BootstrapCompiler extends Compiler {
 		pruneLoweredProgram(this);
 		// An access helper can lose its last call here.
 		if (directProperties(this)) pruneLoweredProgram(this);
+		callbackTargets(this);
 		captureValues(this);
 		try {
 			// An expanded function can lose its last call.
 			if (this.expandCalls && inlineCalls(this)) { this.expandedCalls = true; pruneLoweredProgram(this); }
+			shareCaptures(this);
 			allocateRegisters(this);
 		} catch (error) {
+			if (error.operand && refuseTargets(this, error.operand.id)) throw compileAgain(this, 'An unlikely callback has other types');
 			// The proof found a width that the source rules did not. The only
 			// store of the right type can lie in a handler that is gone. An
 			// expanded call has no signature that could help the proof.
