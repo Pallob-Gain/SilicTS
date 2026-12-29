@@ -35,8 +35,8 @@ use crate::intloop::{
 };
 use crate::ir::Operation;
 
-/// Integer copies of guarded nests add at most this much IR text to one part
-/// of a function. Later guarded nests keep only their binary64 lowering.
+/// One share of the IR text that the integer copies of guarded nests can add
+/// to a function. Later guarded nests keep only their binary64 lowering.
 pub(crate) const MAX_FUNCTION_COPY_BYTES: usize = 24 * 1024;
 
 /// Text offsets that `scalar::emit` records while it writes one body.

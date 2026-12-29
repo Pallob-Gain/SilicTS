@@ -204,6 +204,30 @@ async function checkExpanded(t, plain, expected) {
 	checkIr(app);
 }
 
+// The copies of short loops need much text for few instructions. All of them
+// fit into the function that contains the loops, however many they are.
+test('short loops of many functions keep their integer versions in one caller', { timeout: 900000 }, async t => {
+	for (const count of [5, 12]) {
+		const each = make => Array.from({ length: count }, (_, k) => make(k)).join('\n');
+		const source = `
+			${each(k => `function sum${k}(n: f64): f64 { let sum: f64 = ${k}; for (let i: f64 = 0; i < n; i++) sum += i; return sum; }`)}
+			function run(count: i32, limit: f64): f64 {
+				let all: f64 = 0;
+				for (let round = 0; round < count; round++) { ${each(k => `all += sum${k}(limit);`)} }
+				return all % 1000;
+			}
+			console.log(run(2, 10), run(9, 1000), run(3, 2.5), run(1, NaN));`;
+		const app = await build(t, 'many', source, { extension: '.ts', compile: { expandCalls: true } });
+		if (!app) return;
+		assert.deepEqual(nests(app.report, 'run').filter(nest => nest.class !== 'guarded').map(nest => nest.reason), ['no-counted-test']);
+		assert.equal(app.report.summary.guarded, count);
+		const interpreter = observed(frames(app.runtime, [app.input], 'reset\nquit\n'));
+		for (const frame of interpreter) assert.deepEqual(frame.logs, nodeLogs(source.replace(/: [if]\d+/g, '')));
+		assert.deepEqual(observed(frames(app.output, [], 'reset\nquit\n')), interpreter);
+		checkIr(app);
+	}
+});
+
 // The entry of a direct call returns a status that also holds the charge, and
 // one more bit if the result is no scalar. The copy of a loop has the same
 // return with other names. compareTyped also builds the form without a count.

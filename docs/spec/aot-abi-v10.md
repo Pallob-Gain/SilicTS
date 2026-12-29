@@ -567,17 +567,20 @@ borrows out of generated code, and keep view geometry immutable.
 
 ### Value windows
 
-The [sequence pass](aot-abi-v9.md) gives up to four accesses of recognised
+The [sequence pass](aot-abi-v9.md) gives some accesses of recognised
 loops a private window. `aot/src/seq/shared.rs` serves the other element
 accesses of a body, except generators. A window belongs to one
 register that holds a view, buffer or list. The first successful checked
 access opens it. All later accesses to that value use it, in the same loop, in
 later loops and after calls. Copies that only stage a receiver count as their
-source register. A function has at most 24 such sites and 8 windows for each
-full 128 of its instructions, at least once. The other limits on fast forms,
-such as the text of loop strips, grow with the function in the same way
-(`Function::share`). A function that contains the bodies of its callees so
-keeps their fast loops.
+source register.
+
+The limits on fast forms bound the code and the native locals of one function.
+Each limit is a number of shares (`Function::share` in `aot/src/ir.rs`). A
+function has one share and one more for each full 32 of its instructions, at
+most 64. One share is 24 such sites and 8 windows, 4 private windows, 720 lines
+of loop strips and so on. So a function that contains the bodies of its callees
+keeps their fast loops, and a very long one still has a firm bound.
 
 | Window | Serves | Helper |
 | --- | --- | --- |

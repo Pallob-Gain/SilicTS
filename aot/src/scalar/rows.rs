@@ -13,7 +13,7 @@ use super::{verified_kind, Analysis, BTreeMap, Function, Kind, Operation};
 use crate::values::{reads, successors, writes};
 use std::fmt::Write;
 
-/// Borrowed traversals in one part of a function. Each one emits a second copy of its body.
+/// One share of the borrowed traversals of a function. Each one emits a second copy of its body.
 const MAX_LOOPS: usize = 8;
 
 /// Lane of a column that the loop reads as an ordinary value, such as text or

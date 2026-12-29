@@ -99,7 +99,7 @@ pub(crate) struct Options {
     pub(crate) policy: Policy,
     /// Largest guarded nest (instructions duplicated for its integer copy).
     pub(crate) max_nest_instructions: usize,
-    /// Largest total of duplicated instructions in one part of a function.
+    /// One share of the duplicated instructions of a function.
     pub(crate) max_function_duplicate: usize,
 }
 
@@ -5670,6 +5670,34 @@ mod tests {
             outcome.version().map(|v| (v.class, v.duplicated)),
             Some((Class::Static, 0))
         );
+    }
+
+    #[test]
+    fn the_last_copies_of_a_full_function_belong_to_the_loops_that_seldom_run() {
+        let one = counted(0.0, None, Test::Lt, 1.0);
+        let moved = |by: usize| one.functions[0].blocks.iter().map(move |block| match block.operation {
+            Operation::Jump { target } => jump(target + by),
+            Operation::Branch { register, when_false } => br(register, when_false + by),
+            operation => operation,
+        });
+        // Only an error at the start leads to the first loop.
+        let mut operations = vec![v(55, 5, 0, 0), jump(14)];
+        operations.extend(moved(2));
+        operations.extend(moved(14));
+        let mut p = program(Pool(one.constants.clone()), operations, 8, 1);
+        p.functions[0].blocks[0].catch = Some(crate::ir::CatchTarget { block: 2, register: 7 });
+        let versions = |p: &Program, max_function_duplicate| {
+            let options = Options { max_function_duplicate, ..Options::default() };
+            run_with(p, &reps(p), options, false).iter().map(|outcome| outcome.version().is_some()).collect::<Vec<_>>()
+        };
+        assert_eq!(versions(&p, 1024), [true, true]);
+        assert_eq!(versions(&p, 12), [false, true]);
+        // The first loop runs as often as the second one.
+        p.functions[0].blocks[0].operation = br(4, 2);
+        assert_eq!(versions(&p, 12), [true, false]);
+        // A loop that an error can leave comes last.
+        p.functions[0].blocks[8].catch = Some(crate::ir::CatchTarget { block: 13, register: 7 });
+        assert_eq!(versions(&p, 12), [false, true]);
     }
 
     #[test]

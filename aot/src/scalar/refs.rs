@@ -32,7 +32,7 @@ pub(super) fn native_boolean(
     }
     if uses.is_none_or(|live| live.needs(pc, reg)) { return true; }
     if analysis.suspends || f.pauses()
-        || !analysis.optional_reads.is_empty() || f.blocks.len() > 256
+        || !analysis.optional_reads.is_empty() || f.blocks.len() > 4096
     {
         return false;
     }

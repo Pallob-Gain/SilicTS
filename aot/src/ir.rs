@@ -142,15 +142,20 @@ pub struct Function {
     pub handlers: Vec<aot::Handler>,
 }
 
-/// Instructions that one limit on added code or native locals covers.
-const LIMITED_PART: usize = 128;
+/// The limits on added code and native locals grow by one share for each
+/// full part of this many instructions. No loop needs more than one share of
+/// a limit for a part, so a body that stands in its caller brings the room
+/// for its own fast forms.
+const SHARED_PART: usize = 32;
+/// The firm bound for a very long function.
+const MAX_SHARES: usize = 64;
 
 impl Function {
-    /// How many of something this function can have if each part of it can
-    /// have `each`. A long function often holds the loops of many short ones,
-    /// and none of them may lose its fast form because of the others.
+    /// How many of something this function can have if one share is `each`.
+    /// A long function often holds the loops of many short ones, and none of
+    /// them may lose its fast form because of the others.
     pub(crate) fn share(&self, each: usize) -> usize {
-        each * (self.blocks.len() / LIMITED_PART).max(1)
+        each * (1 + self.blocks.len() / SHARED_PART).min(MAX_SHARES)
     }
 
     /// The innermost handler whose range holds this instruction. The catch
@@ -1196,6 +1201,21 @@ mod tag_tests {
         }
         #[cfg(any(not(feature = "ownership-elision"), feature = "ownership-audit"))]
         assert!(FixedOwnershipProof::requested(expected, true).is_err());
+    }
+
+    #[test]
+    fn the_limits_of_a_function_grow_with_its_length_up_to_a_firm_bound() {
+        let share = |length: usize| Function {
+            name: "long".into(), registers: 1, arity: 0, captures: 0,
+            verified_tags: vec![None], suspensions: vec![], releases: vec![],
+            bindings: Default::default(), is_async: false, is_generator: false,
+            receives_this: false, rest_index: None, handlers: vec![],
+            blocks: vec![Block { pc: 0, operation: Operation::Poll, catch: None }; length],
+        }.share(8);
+        assert_eq!([1, 31, 32, 63, 64, 320].map(share), [8, 8, 16, 16, 24, 88]);
+        // A caller has room for what it contains and for its own loops.
+        assert!(share(40 + 5 * 32) >= share(40) + 5 * 8);
+        assert_eq!([2015, 2016, 20_000, 65_536].map(share), [504, 512, 512, 512]);
     }
 
     #[test]

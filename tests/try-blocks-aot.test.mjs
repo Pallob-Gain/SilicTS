@@ -64,7 +64,7 @@ ${report(['keep(3)', 'keep(30)', 'nest()', 'stop(20)'])}`), [
 	assert.ok(ir.match(/^catch_\d+_\d+\.i:/gm)?.length >= 2);
 }));
 
-test('a loop outside of a try block keeps its integer version beside a loop with one', { timeout: 420000 }, t => compareTyped(t, kept(`
+test('loops with and without a try block have their integer versions in one function', { timeout: 420000 }, t => compareTyped(t, kept(`
 let ticks: i32 = 0;
 function tick(a: f64): f64 { if (++ticks % 7 === 0) throw new Error('t' + a); return a; }
 function outside(n: f64, m: f64): f64 {
@@ -89,14 +89,13 @@ for (let m: f64 = 0; m < 4; m++) { ticks = 0; try { console.log(two(6, m), ticks
 	'3 27',
 	't2 28',
 ], ir => {
-	// The outer loop of `outside` calculates in floats, and both loops of
-	// `two` together exceed the size of all copies in one function.
-	// Neither has a copy with a handler. The third loop is the last one above.
-	assert.equal(ir.match(/^ng1_pre_\d+:/gm)?.length, 3);
-	assert.doesNotMatch(ir, /^catch_\d+_\d+\.i:/m);
+	// The outer loop of `outside` calculates in floats. Both loops of `two`
+	// have a copy, and the first one has its handler in it.
+	assert.equal(ir.match(/^ng1_pre_\d+:/gm)?.length, 4);
+	assert.match(ir, /^catch_\d+_\d+\.i:/m);
 }));
 
-test('a loop that only an error can enter leaves the size of all copies to the others', { timeout: 420000 }, t => compareTyped(t, `
+test('a loop in a handler has an integer version beside the ordinary loop', { timeout: 420000 }, t => compareTyped(t, `
 const bytes = Buffer.alloc(20);
 for (let i: i32 = 0; i < 20; i++) bytes[i] = i * 3;
 function check(value: f64): void { if (value > 9) throw new Error('large'); }
@@ -109,8 +108,8 @@ function sum(m: f64): f64 {
 console.log(sum(3), sum(12), sum(16));`, [
 	'-36 270 456',
 ], ir => {
-	// The copies of both loops together are too large. The loop in the handler comes first in the code and ends before instruction 40.
-	assert.deepEqual([...ir.matchAll(/^ng1_pre_(\d+):/gm)].map(([, pc]) => Number(pc) > 39), [true]);
+	// The loop in the handler comes first in the code and ends before instruction 40.
+	assert.deepEqual([...ir.matchAll(/^ng1_pre_(\d+):/gm)].map(([, pc]) => Number(pc) > 39), [false, true]);
 }));
 
 test('expanded methods keep their own handlers and the order of effects', { timeout: 420000 }, t => compareTyped(t, `

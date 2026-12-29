@@ -718,7 +718,8 @@ form one region. The proof requires a stable receiver, no intervening calls
 or other heap effects, and no handlers, suspension or re-entry. Dedicated
 scalar temporaries must have no later managed consumer of stale data.
 Non-reentrant checkpoints still charge the original instructions. The pass
-limits a function to four sites and limits each region to 128 instructions.
+limits each region to 128 instructions. Four sites are one
+[share](aot-abi-v10.md#value-windows) of a function.
 
 The first access uses the original checked operation at its original PC.
 A successful read or write can request a window while its receiver stays
@@ -977,11 +978,11 @@ strict continuation is rejected (`strict-continuation`), and the strict
 per-instruction path of desktop builds with an explicit budget never uses
 them. LLVM may still outline a version into an internal function of the
 same body. Such a function is never exported or registered, and only its
-registered body calls it. Guarded nests are limited to 512 instructions,
-and each function to 1,024 duplicated instructions and 24 KiB of
-duplicated IR text (`byte-cap`) for each full 128 of its instructions, at
-least once. If the module still exceeds the emitter's
-size limit, it is emitted again without integer versions.
+registered body calls it. Guarded nests are limited to 512 instructions. One
+[share](aot-abi-v10.md#value-windows) of the limits of a function is 1,024
+duplicated instructions and 24 KiB of duplicated IR text (`byte-cap`). If the
+module still exceeds the emitter's size limit, it is emitted again without
+integer versions.
 
 `uvm-aot --no-integer-loops` emits only the binary64 lowering (the board
 A/B control), and `--emit-loop-report` (fast-only IR) writes the
