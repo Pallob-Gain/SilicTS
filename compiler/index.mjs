@@ -1215,7 +1215,7 @@ class BootstrapCompiler extends Compiler {
 			if (this.moduleLiterals) {
 				const binding = this.resolveSymbol(declaration.name);
 				const literal = this.moduleLiterals.get(binding);
-				if (typeof literal === 'string') this.staticValues.set(binding, literal);
+				if (literal === null || typeof literal === 'string' || typeof literal === 'boolean') this.staticValues.set(binding, literal);
 				if (this.moduleLiterals.has(binding) || this.moduleObjects.has(binding)) continue;
 			}
 			const init = unwrap(declaration.initializer), resource = this.resourceCall(init);

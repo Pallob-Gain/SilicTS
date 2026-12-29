@@ -27,7 +27,8 @@ export function readsModuleLiteral(compiler, node) {
 		if (member) return typeof member.value !== 'string';
 		const symbol = moduleReference(compiler, child);
 		if (symbol) {
-			if (compiler.moduleLiterals?.has(symbol)) return typeof compiler.moduleLiterals.get(symbol) !== 'string';
+			const literal = compiler.moduleLiterals?.get(symbol);
+			if (literal !== undefined && literal !== null && typeof literal !== 'boolean') return typeof literal !== 'string';
 			// A boolean or number alias may itself come from a comparison
 			// evaluated at startup. Follow the same references as staticValue.
 			const decl = compiler.graph.constants.get(symbol);
@@ -312,7 +313,8 @@ export function isConstantRead(compiler, node) {
 		const known = machine.report.constant(node) ? machine.known(node, kind) : machine.typed.converted(node);
 		return !!known && machine.isLoadable(known);
 	}
-	return !!compiler.enumLanguage.constantValue(node) || ['string', 'boolean'].includes(typeof compiler.moduleLiterals?.get(moduleReference(compiler, unparen(node))));
+	const literal = compiler.moduleLiterals?.get(moduleReference(compiler, unparen(node)));
+	return !!compiler.enumLanguage.constantValue(node) || literal === null || ['string', 'boolean'].includes(typeof literal);
 }
 
 /** The scalar constants of the program, and the tables that can hold other ones. */
@@ -331,7 +333,7 @@ export function moduleConstants(compiler) {
 		if (data === undefined) data = constantText(compiler, decl.initializer, values);
 		if (data === undefined) return false;
 		if (data instanceof Map) candidates.set(name, { decl, fields: data, reads: [] });
-		else if (typeof data === 'string') {
+		else if (data === null || typeof data === 'string' || typeof data === 'boolean') {
 			values.set(name, data);
 			initialized.add(name);
 		} else if (data?.primitive || typeof data === 'number') {

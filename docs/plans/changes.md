@@ -2171,7 +2171,8 @@ compile. Now it is a constant of its type at each place that already knew an unt
 arithmetic, conversions, comparisons, `switch` labels, shift counts, defaults, tables,
 `state(START)` and the initializer of an enum member (`compiler/typed-constants.mjs`). The
 constants of a function need no variable and no capture either. A parameter default that
-names a constant gets the direct form of a literal. A layout constant such as
+names a constant gets the direct form of a literal. `const ON = true` and `const NONE = null`
+need no variable either. A layout constant such as
 `display.getWidth() - EDGE` accepts a name in place of the number, and a `u8` of 300 is 44
 there as well. A callback that reads such a constant before its declaration has run gets
 the value, as it does without the written type.
@@ -2179,10 +2180,10 @@ the value, as it does without the written type.
 **Fields that start with a constant.** One field such as `step: i32 = STEP` or
 `mode: Mode = Mode.Heat` made the whole class ordinary: each `new` ran the constructor, and
 each method looked its fields up by name. A construction plan (`compiler/class-layouts.mjs`)
-now accepts every constant (`isConstantRead`), also in a buffer size, a new list, `this.n = STEP`
-and an argument of a planned construction. The program is the same as with the literal. A text
-that is declared behind the first statement with an effect stays a variable and keeps the
-constructor.
+now accepts every constant (`isConstantRead`), also `on = ON`, a buffer size, a new list, `this.n = STEP`
+and an argument of a planned construction. The program is the same as with the literal. A text,
+boolean or null that is declared behind the first statement with an effect stays a variable
+and keeps the constructor.
 
 **Constant keys.** `POWER[Mode.Heat]`, `{ [Mode.Heat]: 80 }`, `const { [NAME]: n } = row` and
 `class C { [NAME] = 3; }` made an ordinary object with a dictionary access at each use. Now
