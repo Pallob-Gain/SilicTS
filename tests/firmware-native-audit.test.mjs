@@ -197,6 +197,8 @@ test('a remaining helper call is explained by proven register facts, never by it
 	assert.equal(at('view_checked_4', '', 'field_get_scalar', 0, 2, 4), 'checked-access');
 	assert.equal(at('view_checked_4', '', 'field_get_scalar', 0, 3, 4), 'unproven-layout r3');
 	assert.equal(at('first_field_4', '', 'field_get_scalar', 0, 2, 4), 'checked-access');
+	for (const label of ['view_checked_4.i', 'first_field_4.i'])
+		assert.equal(at(label, '', 'field_get_scalar', 0, 2, 4), 'checked-access');
 	assert.equal(at('pc_4', '', 'field_get_scalar', 0, 2, 4), undefined);
 	// A scalar that only the frame holds has no native operand. A text never has one.
 	assert.equal(at('pc_4', '....n', 'primitive_scalar', 4, 0, 0 << 16 | 12 << 8 | 6), 'frame');

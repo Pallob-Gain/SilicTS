@@ -126,7 +126,8 @@ export function gapReason(name, args, facts = '', locals = '', label = '') {
 		if (read && layout.every(register => fact(register) === '3')) return 'text';
 		if (layout.some(register => fact(register) !== 'r')) return;
 		if (!value) return reason;
-		if (/^(?:view_checked|first_field)_\d+$/.test(label)) return 'checked-access';
+		// The integer copy of a loop adds `.i` to the names of its blocks.
+		if (/^(?:view_checked|first_field)_\d+(?:\.i)?$/.test(label)) return 'checked-access';
 	}
 	if (value) {
 		const open = value.filter(register => fact(register) === '.');
