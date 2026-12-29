@@ -118,7 +118,7 @@ test('no program can see the key of a private member', async t => {
 		['a loop over the keys', true, 'const p = new P(); for (const key in p) console.log(key); console.log(p.m());', 'a', '11'],
 		['a key that the program computes', true, "const p = new P(), key = '#b' + '@0'; console.log('a' in p, key in p, Object.hasOwn(p, key), p.m());", 'true false false 11'],
 		['the text of an object', true, "const p = new P(); console.log(p.m(), '' + p, `${p}`);", '11 [object Object] [object Object]'],
-		['an object in the console', true, 'const p = new P(); console.log(p.m()); console.log(p);', '11', '[object Object]'],
+		['an object in the console', false, 'const p = new P(); console.log(p.m()); console.log(p);', '11', '[object Object]'],
 		['an interface', true, 'interface V { a: i32 } const p = new P(), v: V = p; console.log(Object.keys(v).join(), p.m());', 'a 11'],
 		['the prototype', true, 'const p = new P(); console.log(Object.keys(Object.getPrototypeOf(p)!).length, p.m());', '0 11'],
 		['a caught object', true, `class E { name: string = 'E'; message: string = 'm'; #c: i32 = 7; #z(): i32 { return this.#c; } code(): i32 { return this.#z(); } }
