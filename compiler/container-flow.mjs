@@ -527,7 +527,7 @@ export function containerFlow(compiler) {
 		}
 	}
 	/** Take the slot of an object pattern from its record. A table can lack the key. */
-	function slot(site, type, key) {
+	function patternSlot(site, type, key) {
 		const child = site.member(key);
 		if (!type || !checker.getPropertyOfType(checker.getNonNullableType(type), key)) child.setLate();
 		return child;
@@ -546,7 +546,7 @@ export function containerFlow(compiler) {
 				const field = key !== undefined && type && checker.getPropertyOfType(checker.getNonNullableType(type), key);
 				let child;
 				if (key === undefined || type && arrayType(type)) site?.setOpen();
-				else if (site) child = slot(site, type, key);
+				else if (site) child = patternSlot(site, type, key);
 				// ({ row = { x: 7 } } = options) stores the new record in row.
 				if (property.objectAssignmentInitializer) assignDefault(child, property.objectAssignmentInitializer);
 				assignPattern(ts.isPropertyAssignment(property) ? property.initializer : ts.isSpreadAssignment(property) ? property.expression : property.name,
