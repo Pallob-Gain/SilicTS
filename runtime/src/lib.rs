@@ -37,6 +37,8 @@ mod typed;
 #[cfg(feature = "native-widgets")]
 mod ui_events;
 mod values;
+#[cfg(not(all(target_os = "espidf", feature = "fixed-no-timer-jobs")))]
+mod timers;
 mod variable;
 mod waiters;
 mod weak_list;

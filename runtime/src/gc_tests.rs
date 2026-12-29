@@ -246,7 +246,7 @@ fn gc_keeps_suspended_await_frames_and_timer_callbacks_rooted() {
             captures: vec![Value::Array(value.clone())],
         })
         .unwrap();
-    native.asynchronous.timer(callback, 1000.0, false).unwrap();
+    native.asynchronous.timers.add(callback, 1000.0, false).unwrap();
     drop(value);
     assert_eq!(collect(&mut native).reclaimed_nodes, 0);
     native.asynchronous.tasks.clear();
@@ -498,7 +498,7 @@ fn gc_sustained_callback_object_cycles_keep_payload_and_live_data_stable() {
         .unwrap();
     native
         .asynchronous
-        .timer(persistent_callback, 1000.0, true)
+        .timers.add(persistent_callback, 1000.0, true)
         .unwrap();
     let live_weak = Rc::downgrade(&live);
     drop(live);
@@ -533,7 +533,7 @@ fn gc_sustained_callback_object_cycles_keep_payload_and_live_data_stable() {
         // While this callback is pending it owns the cycle and remains live.
         let timer = native
             .asynchronous
-            .timer(callback.clone(), 1000.0, false)
+            .timers.add(callback.clone(), 1000.0, false)
             .unwrap();
         if round % 250 == 0 {
             let before = Rc::downgrade(record);
@@ -547,7 +547,7 @@ fn gc_sustained_callback_object_cycles_keep_payload_and_live_data_stable() {
         native
             .asynchronous
             .timers
-            .retain(|timer| timer.id != id as u64);
+            .cancel(id);
         drop(callback);
         drop(cell);
         drop(object);
@@ -817,7 +817,7 @@ fn oversized_teardown_cycle(native: &mut NativeState) -> TeardownProbes {
     ]);
     native
         .asynchronous
-        .timer(callback_value, 1000.0, true)
+        .timers.add(callback_value, 1000.0, true)
         .unwrap();
     probes
 }

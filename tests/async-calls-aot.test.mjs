@@ -353,35 +353,35 @@ test('an async body that fails in a call is expanded and keeps the task order', 
 // A body without an await runs in the frame of its caller. Its own Promise is
 // made at the end, but it counts against the limit from the start.
 const crowded = (count, code, body = 'const p = execute(3); console.log(await p);') => `${code}
-const keep: Promise<i32>[] = [];
-for (let i = 0; i < ${count}; ++i) keep.push(new Promise<i32>(() => {}));
-console.log('full', keep.length);
-${body} console.log(keep.length);`; // Without this read, the first wait frees the list.
-const full = 'live promise limit exceeded (256)';
+const never = new Promise<i32>(() => {}); // Each of its reactions keeps one more Promise.
+for (let i = 1; i < ${count}; ++i) never.then(n => n);
+console.log('full');
+${body} console.log('end');`;
+const full = 'live promise limit exceeded (65535)';
 // The program keeps this Promise, so only the first mark is set.
 const observed = /@uvm_aot_async_call\(ptr %ctx, i32 \d+, i32 10737418\d\d,/;
 const limits = [
-	['an executor', 254, `async function execute(n: i32): Promise<i32> { return new Promise<i32>(resolve => { console.log('started'); resolve(n); }); }`,
-		['full 254'], full],
-	['a Promise that the body drops', 254, `const nap = (v: i32): Promise<i32> => Promise.resolve(v);
-async function execute(n: i32): Promise<i32> { nap(n); console.log('made'); return 7; }`, ['full 254'], full],
-	['nested calls', 253, `async function execute(n: i32): Promise<i32> { console.log('deep', n); if (n > 0) { execute(n - 1); console.log('back', n); } return n; }`,
-		['full 253', 'deep 3', 'deep 2'], full],
+	['an executor', 65533, `async function execute(n: i32): Promise<i32> { return new Promise<i32>(resolve => { console.log('started'); resolve(n); }); }`,
+		['full'], full],
+	['a Promise that the body drops', 65533, `const nap = (v: i32): Promise<i32> => Promise.resolve(v);
+async function execute(n: i32): Promise<i32> { nap(n); console.log('made'); return 7; }`, ['full'], full],
+	['nested calls', 65532, `async function execute(n: i32): Promise<i32> { console.log('deep', n); if (n > 0) { execute(n - 1); console.log('back', n); } return n; }`,
+		['full', 'deep 3', 'deep 2'], full],
 	// The program itself counts as one more after its first wait. A call that
 	// ends with an error gives its place back.
-	['nothing after many caught errors', 253, `async function fail(n: i32): Promise<i32> { if (n > 0) throw new Error('high'); return n; }
+	['nothing after many caught errors', 65532, `async function fail(n: i32): Promise<i32> { if (n > 0) throw new Error('high'); return n; }
 async function execute(n: i32): Promise<i32> { console.log('in'); return n; }
 for (let i = 0; i < 600; i++) { try { await fail(i % 2); } catch (e) { if (i === 599) console.log(e.message); } }`,
-		['high', 'full 253', 'in', '3', '253'], undefined],
+		['high', 'full', 'in', '3', 'end'], undefined],
 	// The interpreter still holds the Promise of the last call here. Native code
 	// makes none for an awaited call, except close to the limit. A body that runs
 	// inside of its caller needs none at all, so this program keeps its calls.
-	['awaited calls', 254, `let sum: i32 = 0;
-async function execute(n: i32): Promise<i32> { console.log('in', n); return n + 1; }`, ['full 254', 'in 0', 'out 1'], full,
+	['awaited calls', 65533, `let sum: i32 = 0;
+async function execute(n: i32): Promise<i32> { console.log('in', n); return n + 1; }`, ['full', 'in 0', 'out 1'], full,
 		`for (let i: i32 = 0; i < 3; i++) { sum += await execute(i); console.log('out', sum); }`, { expandCalls: false, checkExpanded: false }],
-	['Promises in a list of the body', 253, `const nap = (v: i32): Promise<i32> => Promise.resolve(v);
+	['Promises in a list of the body', 65532, `const nap = (v: i32): Promise<i32> => Promise.resolve(v);
 async function execute(n: i32): Promise<i32> { const own: Promise<i32>[] = []; for (let i = 0; i < n; i++) { own.push(nap(i)); console.log('nap', i); } return own.length; }`,
-		['full 253', 'nap 0', '1'], full, `console.log(await execute(1)); console.log(await execute(2));`],
+		['full', 'nap 0', '1'], full, `console.log(await execute(1)); console.log(await execute(2));`],
 ];
 for (const [name, count, code, logs, trap, body, options] of limits) {
 	test(`the Promise limit stops ${name} in an async function at the same place`, { timeout: 420000 }, t =>

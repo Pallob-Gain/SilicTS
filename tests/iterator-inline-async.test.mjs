@@ -277,11 +277,11 @@ await job;
 
 test('a private scalar resolution still needs a free Promise slot', async t => {
 	const { binary } = compileSourceArtifact(`
-const keep: Promise<i32>[] = [];
-for (let i = 0; i < 255; ++i) keep.push(Promise.resolve(i));
-console.log('full', keep.length);
+const never = new Promise<i32>(() => {});
+for (let i = 0; i < 65533; ++i) never.then(n => n);
+console.log('full');
 await Promise.resolve(7);
-console.log('unexpected', keep.length);
+console.log('unexpected');
 `, { fileName: 'capacity.ts' });
 	await mkdir(resolve('out'), { recursive: true });
 	const dir = await mkdtemp(resolve('out', 'scalar-capacity-'));
@@ -291,8 +291,8 @@ console.log('unexpected', keep.length);
 	const result = spawnSync(runtime, [file], { input: 'quit\n', encoding: 'latin1', windowsHide: true, timeout: 10000 });
 	assert.ifError(result.error);
 	const [failure] = decodeOutput(result.stdout);
-	assert.deepEqual(failure.logs, ['full 255']);
-	assert.equal(failure.failure.message, 'live promise limit exceeded (256)');
+	assert.deepEqual(failure.logs, ['full']);
+	assert.equal(failure.failure.message, 'live promise limit exceeded (65535)');
 });
 
 test('numeric async iterator has a scalar loop with one await and no captured counter', async t => {

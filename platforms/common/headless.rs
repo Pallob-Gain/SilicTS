@@ -459,7 +459,10 @@ fn execute(
             if !runtime.has_pending_events() || runtime.is_faulted() {
                 break;
             }
-            std::thread::sleep(Duration::from_millis(1));
+            // Each turn runs one timer. The next one may be due already.
+            if runtime.idle_timeout() != Some(Duration::ZERO) {
+                std::thread::sleep(Duration::from_millis(1));
+            }
             continue;
         }
         let (line, control) = match input.next() {

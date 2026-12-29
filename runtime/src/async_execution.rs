@@ -2101,12 +2101,10 @@ impl Machine<'_> {
             46 => {
                 let callback = get(b)?;
                 if c >> 16 == 2 {
-                    self.native.asynchronous.animation_frame(callback)?
+                    self.native.asynchronous.timers.add_frame(callback)?
                 } else {
                     let delay = get(c & 65535)?.number()?;
-                    self.native
-                        .asynchronous
-                        .timer(callback, delay, c >> 16 != 0)?
+                    self.native.asynchronous.timers.add(callback, delay, c >> 16 != 0)?
                 }
             }
             47 => {
@@ -2118,7 +2116,7 @@ impl Machine<'_> {
                 // when the application never registers a timer.
                 let _id = value.number()?;
                 #[cfg(not(all(target_os = "espidf", feature = "fixed-no-timer-jobs")))]
-                self.native.asynchronous.timers.retain(|timer| timer.id as f64 != _id);
+                self.native.asynchronous.timers.cancel(_id);
                 return Ok(None);
             }
             48 | 49 if crate::machine_numbers(self.functions) => {
@@ -2272,8 +2270,8 @@ fn initial_await_profile_separates_the_timer_and_its_suspended_child() {
         let callback = scheduler.callable(async_state::Callable::Function {
             function: 0, captures: vec![Value::Bool(true)],
         }).unwrap();
-        scheduler.timer(callback, 1., false).unwrap();
-        scheduler.timers[0].deadline = std::time::Instant::now();
+        scheduler.timers.add(callback, 1., false).unwrap();
+        scheduler.timers.expire();
         poll(&package, &mut [], &mut [], 0, &mut Metrics::default(), &mut 0,
             &mut native, Some(&abi)).unwrap();
         assert!(native.asynchronous.tasks.is_empty());
@@ -3203,7 +3201,7 @@ fn owner_job_reuse(asynchronous: bool) {
     for i in 0..jobs {
         let callback = scheduler.callable(Callable::closure(0, &[Some(Value::Number(i as f64))])).unwrap();
         if i == 3 {
-            scheduler.animation_frame(callback).unwrap();
+            scheduler.timers.add_frame(callback).unwrap();
             scheduler.begin_frame(42.);
         } else {
             let waiting = scheduler.settled_promise(Value::String("ok".into()), false).unwrap();
@@ -3386,11 +3384,11 @@ fn timer_owner_reuses_first_ready_await_and_releases_the_callback_before_resume(
             function: 0, captures: vec![Value::Bool(frame)],
         }).unwrap();
         if frame {
-            scheduler.animation_frame(callback).unwrap();
+            scheduler.timers.add_frame(callback).unwrap();
             scheduler.begin_frame(42.);
         } else {
-            scheduler.timer(callback, 1., false).unwrap();
-            scheduler.timers[0].deadline = std::time::Instant::now();
+            scheduler.timers.add(callback, 1., false).unwrap();
+            scheduler.timers.expire();
         }
         poll_with_scratch(&package, &mut [], &mut [], 0, &mut Metrics::default(), &mut 0,
             &mut native, Some(&abi), &mut scratch).unwrap();
@@ -3432,8 +3430,8 @@ fn timer_owner_transfers_slots_on_real_suspension_and_checks_the_live_promise_li
         let callback = scheduler.callable(async_state::Callable::Function {
             function: 0, captures: vec![Value::Promise(pending.clone())],
         }).unwrap();
-        scheduler.timer(callback, 1., false).unwrap();
-        scheduler.timers[0].deadline = std::time::Instant::now();
+        scheduler.timers.add(callback, 1., false).unwrap();
+        scheduler.timers.expire();
         let _keep = (1..if full { async_state::MAX_ASYNC } else { 1 })
             .map(|_| scheduler.promise().unwrap()).collect::<Vec<_>>();
         let before = scheduler.allocations;
@@ -3797,8 +3795,8 @@ mod joined_turn {
         if timer {
             let callback = native.asynchronous
                 .callable(async_state::Callable::Function { function: 0, captures: inputs }).unwrap();
-            native.asynchronous.timer(callback, 1., false).unwrap();
-            native.asynchronous.timers[0].deadline = std::time::Instant::now();
+            native.asynchronous.timers.add(callback, 1., false).unwrap();
+            native.asynchronous.timers.expire();
         } else {
             execute_arguments(&package.functions, 0, &inputs, &[], &[], &mut [], &mut [], 0,
                 &mut metrics, &mut 0, &mut native, &package.assets, Some(&abi)).unwrap();
@@ -4023,8 +4021,8 @@ fn private_child_gets_the_first_repeat_only_after_real_suspension() {
     let callback = scheduler.callable(async_state::Callable::Function {
         function: 0, captures: Vec::new(),
     }).unwrap();
-    scheduler.timer(callback, 1., false).unwrap();
-    scheduler.timers[0].deadline = std::time::Instant::now();
+    scheduler.timers.add(callback, 1., false).unwrap();
+    scheduler.timers.expire();
     poll(&package, &mut [], &mut [], 0, &mut Metrics::default(), &mut 0,
         &mut native, Some(&abi)).unwrap();
     assert!(native.asynchronous.tasks.is_empty());
@@ -4083,8 +4081,8 @@ fn timer_owner_queues_after_an_earlier_child_and_reports_its_own_rejection() {
     let callback = scheduler.callable(async_state::Callable::Function {
         function: 0, captures: vec![Value::Bool(false)],
     }).unwrap();
-    scheduler.timer(callback, 1., false).unwrap();
-    scheduler.timers[0].deadline = std::time::Instant::now();
+    scheduler.timers.add(callback, 1., false).unwrap();
+    scheduler.timers.expire();
     let error = poll(&package, &mut [], &mut [], 0, &mut Metrics::default(), &mut 0,
         &mut native, Some(&abi)).unwrap_err();
     assert!(matches!(error.error, ExecutionError::Thrown(Value::Bool(false))), "{error:?}");

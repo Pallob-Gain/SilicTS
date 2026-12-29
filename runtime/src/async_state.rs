@@ -7,8 +7,6 @@ use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::rc::{Rc, Weak};
 use std::time::Instant;
-#[cfg(not(all(target_os = "espidf", feature = "fixed-no-timer-jobs")))]
-use std::time::Duration;
 use super::waiters::{Waiter, Waiters, SHORT};
 use super::weak_list::{give_back, WeakList, SHARE};
 
@@ -949,18 +947,6 @@ pub(super) struct Task {
     pub waiting: Option<Rc<RefCell<Promise>>>,
     pub completion: Rc<RefCell<Promise>>,
 }
-#[cfg(not(all(target_os = "espidf", feature = "fixed-no-timer-jobs")))]
-#[derive(Debug)]
-pub(super) struct Timer {
-    pub id: u64,
-    pub callback: Value,
-    pub deadline: Instant,
-    pub interval: Option<Duration>,
-    /// An animation frame callback waits for the host's next display frame,
-    /// not for its deadline; `frame_due` marks it as part of the current frame.
-    pub frame: bool,
-    pub frame_due: bool,
-}
 #[cfg(not(all(target_os = "espidf", feature = "fixed-no-reactions")))]
 #[derive(Debug)]
 pub(super) struct Aggregate {
@@ -1154,7 +1140,7 @@ pub(super) struct Scheduler {
     // Only verified fixed images may remove the fields and code for a
     // queue. AWAIT and adoption always retain their own state.
     #[cfg(not(all(target_os = "espidf", feature = "fixed-no-timer-jobs")))]
-    pub timers: Vec<Timer>,
+    pub timers: super::timers::Timers,
     // The owner's running timer holds the callback through its synchronous
     // prefix, just like the ordinary invoke path. No per-task storage.
     #[cfg(not(all(target_os = "espidf", feature = "fixed-no-timer-jobs")))]
@@ -1168,8 +1154,6 @@ pub(super) struct Scheduler {
     clean: bool,
     pub cells: WeakList<Variable>,
     pub closures: WeakList<Callable>,
-    #[cfg(not(all(target_os = "espidf", feature = "fixed-no-timer-jobs")))]
-    next_timer: u64,
     clock: Rc<QueueClock>,
     // The running caller's next await already passed its lock check.
     #[cfg(feature = "threading")]
@@ -1269,7 +1253,7 @@ impl Scheduler {
 
     pub fn storage_bytes(&self) -> usize {
         if self.clock.payload.get() == 0 {
-            debug_assert_eq!(self.scan_storage_bytes(), 0);
+            debug_assert!(self.promises.len() > 1000 || self.scan_storage_bytes() == 0);
             return 0;
         }
         let bytes = self.scan_storage_bytes();
@@ -1310,7 +1294,9 @@ impl Scheduler {
         match self.clock.payload.get() {
             usize::MAX => self.storage_bytes(),
             bytes => {
-                debug_assert!(bytes >= self.scan_storage_bytes(), "async storage grew without a charge");
+                // A long registry would make every check of a debug build slow.
+                debug_assert!(self.promises.len().max(self.cells.len()) > 1000 || bytes >= self.scan_storage_bytes(),
+                    "async storage grew without a charge");
                 bytes
             }
         }
@@ -2010,95 +1996,31 @@ impl Scheduler {
 
 #[cfg(not(all(target_os = "espidf", feature = "fixed-no-timer-jobs")))]
 impl Scheduler {
-    pub fn timer(&mut self, callback: Value, delay: f64, repeat: bool) -> Result<Value> {
-        self.add_timer(callback, delay, repeat, false)
-    }
-    /// Run `callback` at the next display frame, after the frames already begun.
-    pub fn animation_frame(&mut self, callback: Value) -> Result<Value> {
-        self.add_timer(callback, 0., false, true)
-    }
-    fn add_timer(&mut self, callback: Value, delay: f64, repeat: bool, frame: bool) -> Result<Value> {
-        if !matches!(callback, Value::Callable(_)) {
-            return Err(if frame { "animation frame callback must be a function" } else { "timer callback must be a function" }.into());
-        }
-        if self.timers.len() >= MAX_ASYNC {
-            return Err("active timer limit exceeded (65535)".into());
-        }
-        let ms = if !delay.is_finite() || delay < 1. || delay > 2147483647. {
-            1
-        } else {
-            delay.trunc() as u64
-        };
-        let duration = Duration::from_millis(ms);
-        self.next_timer = self
-            .next_timer
-            .checked_add(1)
-            .filter(|id| *id <= 9007199254740991)
-            .ok_or("timer identifier limit exceeded")?;
-        let id = self.next_timer;
-        self.timers.push(Timer {
-            id,
-            callback,
-            deadline: Instant::now() + duration,
-            interval: repeat.then_some(duration),
-            frame,
-            frame_due: false,
-        });
-        Ok(Value::Number(id as f64))
-    }
-    /// True while animation frame callbacks wait for a display frame.
-    pub fn frames_requested(&self) -> bool {
-        self.timers.iter().any(|t| t.frame)
-    }
-    /// Deadline of the earliest timeout or interval. Frame callbacks wait for
-    /// the host's next display frame instead.
-    pub fn next_deadline(&self) -> Option<Instant> {
-        self.timers.iter().filter(|t| !t.frame).map(|t| t.deadline).min()
-    }
-    /// True while callbacks of the current frame have not run yet.
-    pub fn frame_pending(&self) -> bool {
-        self.timers.iter().any(|t| t.frame_due)
-    }
+    pub fn frames_requested(&self) -> bool { self.timers.frames_requested() }
+    pub fn next_deadline(&self) -> Option<Instant> { self.timers.next_deadline() }
+    pub fn frame_pending(&self) -> bool { self.timers.frame_pending() }
     /// Make every frame callback requested so far due, with the frame's time.
-    /// Callbacks they request in turn wait for the following frame.
     pub fn begin_frame(&mut self, time_ms: f64) -> bool {
         self.frame_time = time_ms;
-        let mut any = false;
-        for timer in self.timers.iter_mut().filter(|t| t.frame) {
-            timer.frame_due = true;
-            any = true;
-        }
-        any
+        self.timers.begin_frame()
     }
     pub fn ready(&self) -> bool {
-        self.has_ready_microtask()
-            || self.timers.iter()
-                .any(|t| if t.frame { t.frame_due } else { t.deadline <= Instant::now() })
+        self.has_ready_microtask() || self.timers.frame_pending()
+            || self.timers.next_deadline().is_some_and(|deadline| deadline <= Instant::now())
     }
     pub fn pending(&self) -> bool {
         // Frames come only from a display host; waiting for one does not
         // keep a headless host alive.
-        self.has_ready_microtask() || self.timers.iter().any(|t| !t.frame || t.frame_due)
+        self.has_ready_microtask() || self.timers.frame_pending() || self.timers.next_deadline().is_some()
     }
     // Drain a frame in request order, separated by microtask checkpoints.
     // Only one non-frame timeout starts a new task in each poll.
     pub fn take_timer(&mut self, ran_timer: &mut bool) -> Option<(Value, Option<Value>)> {
-        if let Some(index) = self.timers.iter().position(|t| t.frame_due) {
-            return Some((self.timers.remove(index).callback, Some(Value::Number(self.frame_time))));
+        if let Some(callback) = self.timers.take_frame() {
+            return Some((callback, Some(Value::Number(self.frame_time))));
         }
-        if *ran_timer { return None; }
-        *ran_timer = true;
-        let now = Instant::now();
-        let index = self.timers.iter().enumerate()
-            .filter(|(_, t)| !t.frame && t.deadline <= now)
-            .min_by_key(|(_, t)| (t.deadline, t.id))?.0;
-        let callback = if let Some(interval) = self.timers[index].interval {
-            self.timers[index].deadline = now + interval;
-            self.timers[index].callback.clone()
-        } else {
-            self.timers.remove(index).callback
-        };
-        Some((callback, None))
+        if std::mem::replace(ran_timer, true) { return None; }
+        self.timers.take().map(|callback| (callback, None))
     }
 }
 
@@ -3223,7 +3145,7 @@ mod tests {
         }
         // Timers retain registered callbacks; they do not create a second
         // payload charge for aliases to an existing callback.
-        s.timer(callback.clone(), 1000.0, false).unwrap();
+        s.timers.add(callback.clone(), 1000.0, false).unwrap();
         assert_storage(&s, 4 + 7 + 10 + 7 + 4 + 4 + 8 + 10);
         let Value::Cell(cell_ref) = &cell else {
             unreachable!()

@@ -165,7 +165,7 @@ fn frame_jobs_borrow_existing_event_storage_across_polls_without_retaining_captu
         let callback = scheduler.callable(async_state::Callable::Function {
             function: 0, captures: captures.to_vec(),
         }).unwrap();
-        scheduler.animation_frame(callback).unwrap();
+        scheduler.timers.add_frame(callback).unwrap();
         assert!(r.animation_frame());
     };
     // A timer-only owner does not acquire a persistent cache.

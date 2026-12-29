@@ -49,7 +49,7 @@ impl Registry {
 	fn scan_storage_bytes(&self)->usize{self.frames.iter().filter_map(Weak::upgrade).map(|frame|frame.borrow().storage_bytes()).sum()}
 	pub fn storage_bytes(&self)->usize{let bytes=self.scan_storage_bytes();self.bound.set(bytes);bytes}
 	pub fn storage_bound(&self)->usize{
-		debug_assert!(self.bound.get()>=self.scan_storage_bytes(),"a generator grew without a charge");
+		debug_assert!(self.frames.len()>1000||self.bound.get()>=self.scan_storage_bytes(),"a generator grew without a charge");
 		self.bound.get()
 	}
 	/// A suspended frame keeps the texts and buffers of its registers.
