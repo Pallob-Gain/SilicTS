@@ -1,5 +1,6 @@
 // SilicTS direct fields of class instances across the program. Project license not selected.
 import ts from 'typescript';
+import { patternSlots } from './container-flow.mjs';
 import { declaredClassMembers } from './direct-methods.mjs';
 
 const K = ts.SyntaxKind;
@@ -19,7 +20,7 @@ const K = ts.SyntaxKind;
  * class behind the shown one, so such a class counts as well.
  */
 export function instanceFields(compiler, sites, state) {
-	const { checker } = compiler, { classes, planFor, checkField, fields, constructors, inputs, methodSites, erased, reserve, keyOf, outer, unwrap, uses } = state;
+	const { checker } = compiler, { classes, planFor, checkField, fields, slots, constructors, inputs, methodSites, erased, reserve, keyOf, outer, unwrap, uses } = state;
 	const scripts = compiler.graph.files.some(file => file.flags & ts.NodeFlags.JavaScriptFile);
 	const families = new Map();
 	// The class of a declaration with its base classes, or undefined.
@@ -116,6 +117,16 @@ export function instanceFields(compiler, sites, state) {
 			if (slot && slots.size === 1 && !ts.isOptionalChain(access)) members.set(access, slot);
 		}
 		if (!receivers.every(([, shape]) => reserve(shape.fields))) return;
+		for (const pattern of site.patterns ?? []) {
+			const script = pattern.flags & ts.NodeFlags.JavaScriptFile, expected = script ? undefined : classOf(pattern);
+			if (site.isMixed && !(expected && excludesFunctions(expected))) continue;
+			for (const [slot, key] of patternSlots(pattern)) {
+				// The type tells which classes the source expects here. The read checks the layout.
+				const kinds = new Set(receivers.filter(([own, shape]) => shape.own.has(key) || own.info.members.has(key) || !expected || own.chain.has(expected))
+					.map(([, shape]) => shape.own.get(key))), [kind] = kinds;
+				if (kind && kinds.size === 1) slots.set(slot, { key, kind });
+			}
+		}
 		for (const [node, plan] of plans) if (!constructors.has(node)) {
 			constructors.set(node, plan.fields);
 			inputs.set(node, plan.inputs);

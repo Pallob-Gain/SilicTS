@@ -144,3 +144,67 @@ test('optional chains keep their results in native code', t => compareAll(t, [
 		const p = f(b); a.v = 5; for (const r of [a, b]) if (r.n?.s !== undefined) r.n.s += 'x';
 		console.log(a.s, b.s, b.n?.s.length, a.n?.s.length ?? 'none'); console.log(await p, await f(a));`, 'ax b 2 none', '6 0'],
 ]));
+
+test('an object pattern reads direct fields', () => {
+	const pattern = (use, name = 'f') => reads(`interface R { v: i32; w: string; n: { k: i32 }; o: i32 | undefined }
+		const row = (v: i32): R => ({ v, w: 'a', n: { k: v }, o: v > 1 ? v : undefined }), list = [row(1), row(2)];
+		class S { x: i32; y = 2; constructor(x: i32) { this.x = x; } sum(): i32 { const { x, y } = this; return x + y; } }
+		const all = [new S(1), new S(2)]; for (const s of all) console.log(s.sum());
+		export function f(list: R[], all: S[]): i32 { let sum: i32 = 0; ${use} return sum; }
+		console.log(f(list, all), f(list, all));`, name);
+	const direct = count => ({ named: 0, direct: count, checks: 0 });
+	assert.deepEqual(pattern('for (const { v, w: text } of list) sum += v + text.length;'), direct(2));
+	assert.deepEqual(pattern('for (let i = 0; i < list.length; i++) { const { v, n: { k } } = list[i]; sum += v * k; }'), direct(3));
+	assert.deepEqual(pattern('list.forEach(({ v, o = 5 }) => { sum += v + o; });'), direct(2));
+	assert.deepEqual(pattern('sum = list.map(({ v }) => v).length;'), direct(1));
+	assert.deepEqual(pattern('for (const { x, y } of all) sum += x * y;'), direct(2));
+	assert.deepEqual(pattern('for (const s of all) sum += s.sum();', 'S_sum'), direct(2));
+	// Assignment patterns keep the layout of their record.
+	assert.deepEqual(pattern('let v: i32 = 0, w = ""; for (const row of list) { ({ v, w } = row); sum += v + w.length; }'), direct(2));
+	assert.deepEqual(pattern('let v: i32 = 0, k: i32 = 0; for ({ v, n: { k } } of list) sum += v + k;'), direct(3));
+	assert.deepEqual(pattern('[list[0], list[1]] = [list[1], list[0]]; sum = list[0].v;'), direct(1));
+	// A key that is computed late, and a list pattern that is too short.
+	assert.equal(pattern('let key: "v" | "o" = "v"; if (list.length > 9) key = "o"; const { [key]: x } = list[0]; sum = x ?? 0;').direct, 0);
+	assert.equal(reads(`const l = [{ v: 1 }]; function g([a, b]: { v: i32 }[]): i32 { const { v } = b; return v + a.v; }
+		console.log(g([l[0], l[0]])); console.log(g(l));`, 'g').named > 2, true);
+});
+
+test('object patterns keep their results in native code', t => compareAll(t, [
+	['names, defaults and nested patterns', `
+		interface R { v: i32 | undefined; w: string; n: { k: i32 } | undefined; l: i32[]; m: { k: i32 } }
+		const l: R[] = [{ v: 1, w: 'a', n: { k: 5 }, l: [1, 2], m: { k: 7 } }, { v: undefined, w: 'b', n: undefined, l: [3, 4], m: { k: 8 } }];
+		for (const { v = 7, w: text, n: { k } = { k: 9 }, l: [x, y], m } of l) { m.k++; console.log(v, text, k, x + y, m.k); }
+		let c = 0; const next = () => { c++; return { k: c }; };
+		for (const { n = next() } of l) n.k += 10; console.log(l.map(({ n }) => n?.k ?? 0).join(), c, l[1].m.k);`, '1 a 5 3 8', '7 b 9 7 9', '15,0 1 9'],
+	['parameters', `
+		interface P { x: i32; y: i32 }
+		const l: P[] = []; for (let i = 0; i < 5; i++) l.push({ x: i, y: i * 2 });
+		function add({ x, y }: P, { x: z, y: w }: P): P { return { x: x + z, y: y + w }; }
+		let r = l[0]; for (const p of l) r = add(r, p); const f = ({ x }: P = { x: 5, y: 6 }) => x;
+		l.forEach(({ x }, i) => { l[i].y += x; });
+		console.log(r.x, r.y, l.map(({ y }) => y).join(), l.filter(({ x }) => x > 2).length, l.reduce((s, { y }) => s + y, 0), f(), f(l[1]));`, '10 20 0,3,6,9,12 2 30 5 1'],
+	['instances', `
+		class V { x: i32; y = 2; private z = 3; name = 'v'; next: V | null = null; constructor(x: i32) { this.x = x; }
+			sum() { const { x, y, name } = this; return name + (x + y + this.z); } set({ x, y }: V) { this.x = x; this.y = y; return this; } }
+		const l = [new V(1), new V(2)]; l[0].next = l[1];
+		for (const { x, y, next } of l) console.log(x, y, next === null); for (const v of l) console.log(v.sum()); console.log(l[0].set(l[1]).sum());`,
+	'1 2 false', '2 2 true', 'v6', 'v7', 'v7'],
+	['assignment patterns', `
+		interface M { k: i32 } interface R { a: i32; b: string; n: M }
+		const x: R = { a: 1, b: 'x', n: { k: 5 } }, y: R = { a: 2, b: 'y', n: { k: 6 } }; let a = 0, b = '', n = x.n, k = 0;
+		({ a, b, n } = y); n.k++; console.log(a, b, y.n.k); ({ n: { k } } = x); ({ a: a, n } = x); n.k = 40; console.log(k, a, x.n.k, y.n.k);
+		for ({ n: { k }, a } of [x, y]) console.log(k, a); const q = ({ a } = y); q.a = 9; console.log(a, y.a);
+		const l = [x, y]; [l[0], l[1]] = [l[1], l[0]]; let u = l[0], v = l[1]; [u, v] = [v, u]; console.log(l[0].a, u.a, v.a);`,
+	'2 y 7', '5 1 40 7', '40 1', '7 2', '2 9', '9 1 9'],
+	['a record that changes between the slots', `
+		const o: { a: i32 | undefined; b: i32 }[] = [{ a: undefined, b: 1 }, { a: 2, b: 3 }]; const set = () => { o[0].b = 9; return 4; };
+		for (const { a = set(), b } of o) console.log(a, b);
+		class A { n: A | null = null; k = 1; f(c: i32) { let s = 0; for (let i = 0; i < c; i++) { const { n, k } = this; s += k; if (n) { const { k: z } = n; s += z; } if (i === 1) this.n = null; } return s; } }
+		const a = new A(); a.n = new A(); a.n.k = 10; console.log(a.f(4), a.f(0), a.n === null);`, '4 9', '2 3', '24 0 true'],
+]));
+
+for (const [name, source, output] of [
+	['a list that is too short', 'interface R { v: i32 } const l: R[] = [{ v: 1 }]; const [{ v }] = l; console.log(v); const [, { v: w }] = l; console.log(w);', ['1']],
+	['a value that comes later', `interface R { v: i32 } let r: R; const f = () => { const { v } = r; return v; };
+		console.log('a'); if (Date.now() > 0) console.log(f()); r = { v: 1 };`, ['a']],
+]) test(`a pattern without its record stops the program: ${name}`, t => compareTyped(t, source, output, () => {}, 'cannot read property of null or undefined'));

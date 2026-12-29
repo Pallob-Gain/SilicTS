@@ -17,7 +17,7 @@ const mapMethods = new Set(['get', 'set', 'has', 'delete', 'clear', 'forEach']);
 const setMethods = new Set(['add', 'has', 'delete', 'clear', 'forEach']);
 // Facts that a site collects: producers first, then uses.
 const lists = ['literals', 'results', 'records', 'instances', 'stores', 'typed', 'loops', 'reads', 'pushes', 'pops',
-	'calls', 'cursors', 'copies', 'updates', 'accesses', 'shrinks', 'slices'];
+	'calls', 'cursors', 'copies', 'updates', 'accesses', 'patterns', 'shrinks', 'slices'];
 // Their own parent decides what these do with the expression inside.
 const passive = new Set([K.PropertyAssignment, K.ShorthandPropertyAssignment, K.SpreadAssignment, K.SpreadElement, K.Parameter,
 	K.BindingElement, K.PropertyDeclaration, K.ExpressionWithTypeArguments, K.LabeledStatement, K.ExpressionStatement,
@@ -38,6 +38,11 @@ const isStatic = node => !!node.modifiers?.some(m => m.kind === K.StaticKeyword)
 const decorated = node => !!node.modifiers?.some(ts.isDecorator);
 const literalName = name => ts.isIdentifier(name) || ts.isPrivateIdentifier(name) ||
 	ts.isStringLiteralLike(name) || ts.isNumericLiteral(name) ? name.text : undefined;
+/** The slots of an object pattern that a literal name selects, with their keys. */
+export const patternSlots = pattern => (pattern.elements ?? pattern.properties).flatMap(slot => {
+	const key = slot.dotDotDotToken || ts.isSpreadAssignment(slot) ? undefined : literalName(slot.propertyName ?? slot.name);
+	return key === undefined ? [] : [[slot, key]];
+});
 
 /**
  * One Site stands for every value that some set of expressions can hold.
@@ -138,7 +143,7 @@ function join(first, second) {
  */
 export function containerFlow(compiler) {
 	const { checker, graph } = compiler;
-	const values = new Map(), names = new Map(), functions = new Map(), classes = new Map(), roots = new Set(), calls = [];
+	const values = new Map(), names = new Map(), functions = new Map(), classes = new Map(), roots = new Set(), calls = [], pairs = new Set();
 	let failed = false;
 
 	const typeOf = node => checker.getTypeAtLocation(node);
@@ -438,23 +443,50 @@ export function containerFlow(compiler) {
 			site.setOpen();
 		}
 	}
-	function assignPattern(node) {
+	/** Take the slot of an object pattern from its record. A table can lack the key. */
+	function slot(site, type, key) {
+		const child = site.member(key);
+		if (!type || !checker.getPropertyOfType(checker.getNonNullableType(type), key)) child.setLate();
+		return child;
+	}
+	/**
+	 * Follow each value of an assignment pattern into its variable, like
+	 * `bind`. Every other target opens the value. `type` is the type of the
+	 * source.
+	 */
+	function assignPattern(node, site, type) {
 		node = unwrap(node);
 		if (ts.isObjectLiteralExpression(node)) {
+			site?.add('patterns', node);
 			for (const property of node.properties) {
+				const key = ts.isSpreadAssignment(property) ? undefined : literalName(property.name);
+				const field = key !== undefined && type && checker.getPropertyOfType(checker.getNonNullableType(type), key);
+				let child;
+				if (key === undefined || type && arrayType(type)) site?.setOpen();
+				else if (site) child = slot(site, type, key);
 				// ({ row = { x: 7 } } = options) stores the new record in row.
-				if (property.objectAssignmentInitializer) open(property.objectAssignmentInitializer);
-				assignPattern(ts.isPropertyAssignment(property) ? property.initializer : ts.isSpreadAssignment(property) ? property.expression : property.name);
+				if (property.objectAssignmentInitializer) assignDefault(child, property.objectAssignmentInitializer);
+				assignPattern(ts.isPropertyAssignment(property) ? property.initializer : ts.isSpreadAssignment(property) ? property.expression : property.name,
+					child, field ? checker.getTypeOfSymbolAtLocation(field, node) : undefined);
 			}
 		} else if (ts.isArrayLiteralExpression(node)) {
+			site?.setOpen();
 			for (const item of node.elements) if (!ts.isOmittedExpression(item)) assignPattern(ts.isSpreadElement(item) ? item.expression : item);
 		} else if (ts.isBinaryExpression(node)) {
-			open(node.right);
-			assignPattern(node.left);
+			assignDefault(site, node.right);
+			assignPattern(node.left, site, type);
+		} else if (site && ts.isIdentifier(node)) {
+			const target = value(node);
+			target ? join(target, site) : site.setGeneral();
 		} else {
+			site?.setOpen();
 			open(node);
 			if (ts.isPropertyAccessExpression(node) || ts.isElementAccessExpression(node)) open(node.expression);
 		}
+	}
+	function assignDefault(site, node) {
+		const initial = value(node);
+		if (initial) site ? join(site, initial) : initial.setOpen();
 	}
 	function bind(name, site) {
 		if (ts.isIdentifier(name)) {
@@ -462,7 +494,8 @@ export function containerFlow(compiler) {
 			return;
 		}
 		const type = typeOf(name), items = ts.isArrayBindingPattern(name) && arrayType(type);
-		site?.setGeneral();
+		if (ts.isObjectBindingPattern(name)) site?.add('patterns', name);
+		else site?.setGeneral();
 		for (const item of name.elements) {
 			if (ts.isOmittedExpression(item)) continue;
 			const key = item.propertyName ?? item.name, text = literalName(key);
@@ -655,7 +688,9 @@ export function containerFlow(compiler) {
 		const op = node.operatorToken.kind, { left, right } = node;
 		if (op === K.EqualsToken) {
 			const target = unwrap(left);
-			if (ts.isObjectLiteralExpression(target) || ts.isArrayLiteralExpression(target)) {
+			if (ts.isObjectLiteralExpression(target)) return assignPattern(target, value(right), typeOf(right));
+			if (ts.isArrayLiteralExpression(target)) {
+				if (swap(node, target.elements, unwrap(right).elements)) return;
 				open(right);
 				return assignPattern(target);
 			}
@@ -672,6 +707,15 @@ export function containerFlow(compiler) {
 			const target = unwrap(left);
 			if (ts.isAssignmentTarget(left) && ts.isElementAccessExpression(target)) value(target.expression)?.add('updates', node);
 		}
+	}
+	/** [a, list[0]] = [list[0], a] hands each value to one place. No name keeps the list between them. */
+	function swap(node, targets, sources) {
+		if (!ts.isExpressionStatement(outermost(node).parent) || !Array.isArray(sources) || sources.length < targets.length ||
+			[...targets, ...sources].some(item => ts.isSpreadElement(item) || ts.isOmittedExpression(item)) ||
+			!targets.every(item => ts.isIdentifier(item) || ts.isElementAccessExpression(item) && arrayType(typeOf(item.expression)) && !scalarType(typeOf(item)))) return false;
+		for (const [index, source] of sources.entries()) targets[index] ? assign(targets[index], source) : open(source);
+		pairs.add(targets[0]?.parent).add(sources[0]?.parent);
+		return true;
 	}
 	function assign(target, right) {
 		const from = value(right);
@@ -697,8 +741,7 @@ export function containerFlow(compiler) {
 		if (ts.isVariableDeclarationList(node.initializer)) {
 			for (const decl of node.initializer.declarations) bind(decl.name, item);
 		} else {
-			assignPattern(node.initializer);
-			item?.setOpen();
+			assignPattern(node.initializer, item, array && checker.getTypeArguments(array)[0]);
 		}
 	}
 	// An expression in a place that is not listed here leaves the analysis.
@@ -732,6 +775,8 @@ export function containerFlow(compiler) {
 					if (source) join(site, source);
 				} else visitMember(site, item);
 			}
+		} else if (pairs.has(node)) {
+			// swap() has followed the elements.
 		} else if (ts.isArrayLiteralExpression(node)) {
 			const site = value(node), array = arrayType(typeOf(node));
 			for (const item of node.elements) {
