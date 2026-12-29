@@ -611,6 +611,10 @@ invalidate it:
   value from elsewhere, only moves, accesses through the new list and `RETURN`
   may read a register that holds it.
 
+An operation closes a window only if an access of that window can follow it
+without another such operation between them. A register that holds a short copy
+in one loop and the owner in a later one closes nothing in the first loop.
+
 The storage of a byte view never moves or changes size while a view of it is
 alive. Calls and writes through aliases therefore keep view windows open, and
 each access reads the current bytes. A runtime change that resizes, detaches or
@@ -703,6 +707,9 @@ the largest n for which all of the following hold in the next n iterations:
   iteration tests its key. Both need at least one pinned row;
 - every operand copy, length and field that the ordinary loop reuses is already
   cached and stays cached;
+- no value of other code still waits for its writeback, if a group of the loop
+  writes that register back. The first ordinary iteration does this. The loop
+  itself must not use such a register, and at most 32 are allowed;
 - the pending charge plus the longest path of n-1 iterations stays within the
   thresholds of all checkpoint sites in the loop, so the ordinary loop would
   not poll either.

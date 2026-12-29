@@ -19,12 +19,12 @@
 use super::{eligible, target, Mode, Read, Transform};
 use crate::ir::{Function, Operation, Program};
 use crate::scalar::{checked::Checked, machine_read_kind, rep_kind, Analysis, Kind};
-use crate::values::{reads, writes};
+use crate::values::{reads, successors, writes};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
 use uvm_runtime::aot::{Constant, OPEN_LANES, OPEN_OPTIONAL, OPEN_UNSIGNED, TRANSFORM_NUMERIC};
 
-/// Limits on the code and native locals added to one part of a function.
+/// One share of the code and native locals that a function can get.
 const MAX_SITES: usize = 24;
 const MAX_WINDOWS: usize = 8;
 /// Accesses outside loops that repay one acquisition.
@@ -242,6 +242,7 @@ struct Plan<'a> {
     analysis: &'a Analysis,
     /// PCs that more than the previous instruction can reach.
     joins: Vec<bool>,
+    predecessors: Vec<Vec<usize>>,
     /// PCs of effects that read each register from the frame.
     managed: Vec<Vec<usize>>,
     /// Every definition of the register is a native operation or a checked
@@ -258,14 +259,17 @@ struct Plan<'a> {
 impl<'a> Plan<'a> {
     fn new(program: &'a Program, function: &'a Function, analysis: &'a Analysis, taken: Vec<bool>) -> Self {
         let mut joins = vec![false; function.blocks.len() + 1];
+        let mut predecessors = vec![Vec::new(); function.blocks.len()];
         let mut managed = vec![Vec::new(); function.registers];
         let mut loaded: Vec<_> = analysis.kinds.iter().map(|kind| kind.native()).collect();
         for default in &analysis.defaults { loaded[default.register] = false; }
         for block in &function.blocks {
             let pc = block.pc;
             if let Some(to) = target(block.operation) { joins[to] = true; }
+            successors(function, pc, |to| predecessors[to].push(pc));
             if let Some(catch) = block.catch {
                 joins[catch.block] = true;
+                predecessors[catch.block].push(pc);
                 loaded[catch.register] = false;
             }
             if !analysis.pure[pc] {
@@ -281,7 +285,7 @@ impl<'a> Plan<'a> {
         for &pc in &analysis.resumes { joins[pc] = true; }
         let pushes = function.bindings.compact_lists
             && !function.blocks.iter().any(|block| matches!(block.operation, Operation::Value { opcode: 55, b: 213, .. }));
-        Self { program, function, analysis, joins, managed, loaded, taken, made: Made::new(function), pushes }
+        Self { program, function, analysis, joins, predecessors, managed, loaded, taken, made: Made::new(function), pushes }
     }
 
     fn operation(&self, pc: usize) -> Operation {
@@ -599,6 +603,24 @@ impl<'a> Plan<'a> {
         }
         result
     }
+
+    /// The closing PCs from which an access of the window can come next.
+    /// Another change before each access closes the window in time. Loops
+    /// share the registers of short copies, and a strip cannot contain a
+    /// group that closes a window.
+    fn needed(&self, closing: BTreeSet<usize>, sites: impl Iterator<Item = usize>) -> BTreeSet<usize> {
+        let mut result = BTreeSet::new();
+        let mut open = vec![false; self.function.blocks.len()];
+        let mut work: Vec<_> = sites.collect();
+        for &pc in &work { open[pc] = true; }
+        while let Some(pc) = work.pop() {
+            for &from in &self.predecessors[pc] {
+                if closing.contains(&from) { result.insert(from); }
+                else if !std::mem::replace(&mut open[from], true) { work.push(from); }
+            }
+        }
+        result
+    }
 }
 
 /// Neither resizes nor replaces any list, directly or through a call. A Map,
@@ -699,7 +721,8 @@ impl Windows {
         let stores: BTreeSet<_> = result.sites.iter()
             .filter(|(_, site)| site.access.list_store()).map(|(&pc, _)| pc).collect();
         for (index, window) in result.windows.iter().enumerate() {
-            for pc in plan.closing(window.owner, window.class, &stores) {
+            let sites = result.sites.iter().filter(|(_, site)| site.window == index).map(|(&pc, _)| pc);
+            for pc in plan.needed(plan.closing(window.owner, window.class, &stores), sites) {
                 let group = analysis.groups.partition_point(|&(start, _)| start <= pc) - 1;
                 result.closes.entry(analysis.groups[group].0).or_default().insert(index);
             }
