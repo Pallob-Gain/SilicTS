@@ -2172,6 +2172,15 @@ and an argument of a planned construction. The program is the same as with the l
 that is declared behind the first statement with an effect stays a variable and keeps the
 constructor.
 
+**Constant keys.** `POWER[Mode.Heat]`, `{ [Mode.Heat]: 80 }`, `const { [NAME]: n } = row` and
+`class C { [NAME] = 3; }` made an ordinary object with a dictionary access at each use. Now
+the compiler replaces such a key with its text before the first check
+(`compiler/constant-keys.mjs`), so the program is the same as with `POWER.heat`. This also
+accepts keys that the source check refused, for example a new number in a pushed row and
+`super[Mode.Run]()`. A key keeps its form if its constant can still be without a value there.
+A numeric enum gives the field `'0'`. An index such as `LIST[AT]` or `LIST[Pin.Clock]` of a
+constant table is folded like `LIST[2]`.
+
 ## Timing coverage and compiler follow-up (2026-12-21 UTC)
 
 - See the [historical review](ng-measurement-review.md) and

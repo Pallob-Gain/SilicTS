@@ -1,5 +1,6 @@
 import { scriptProgram, sourceErrors } from './script-numbers.mjs';
 import { defaultExports } from './default-exports.mjs';
+import { constantKeys } from './constant-keys.mjs';
 import { installExceptionTypeProjection, projectedCatchBinding, isProjectedCatchStatement } from './exception-types.mjs';
 import { GeneratorLanguage } from './generators.mjs';
 // uVM prototype compiler. A project license has not yet been selected.
@@ -106,6 +107,17 @@ function throwSourceDiagnostics(diagnostics, exactThreads) {
 }
 
 export function compileSourceArtifact(source, options) {
+	// record[Mode.Heat] is compiled like record.heat. If that has an error, the
+	// program and its message stay as they are written.
+	const keys = { hasNames: false };
+	try { return compileAttempts(source, options, keys); }
+	catch (error) {
+		if (!keys.hasNames) throw error;
+		return compileAttempts(source, options);
+	}
+}
+
+function compileAttempts(source, options, constantNames) {
 	// A record in registers and captures passed as leading arguments need more
 	// registers. When a function no longer fits its frame, compile again
 	// without some of them.
@@ -115,7 +127,7 @@ export function compileSourceArtifact(source, options) {
 	const first = { copyCleanups: true, dropHandlers: true, expandCalls: options?.expandCalls ?? true, fieldRegisters: options?.fieldRegisters ?? true };
 	for (let { copyCleanups, dropHandlers, expandCalls, fieldRegisters } = first;;) {
 		const { size } = closedCalls;
-		try { return compileProgram(source, { ...options, copyCleanups, dropHandlers, expandCalls, fieldRegisters, followClasses, exactThreads: !mixedThreads }, crowding.refused, closedCalls); }
+		try { return compileProgram(source, { ...options, constantNames, copyCleanups, dropHandlers, expandCalls, fieldRegisters, followClasses, exactThreads: !mixedThreads }, crowding.refused, closedCalls); }
 		catch (error) {
 			if (mixedThreads && error.isSource) throw mixedThreads;
 			if (error.exactThreads) { mixedThreads = error; continue; }
@@ -139,7 +151,7 @@ export function compileSourceArtifact(source, options) {
 }
 
 function compileProgram(source, { fileName = 'app.tsx', files = {}, target, assets = 'embedded', publicDir, prune = true, packageVersion = MACHINE_PACKAGE_VERSION, numerics = 'machine', sdkDirectory: directory,
-	projectRoot, numericWarnings, warningsAsErrors, copyCleanups, dropHandlers = true, expandCalls = true, exactThreads = true, callbackHints = true, fieldRegisters = true, followClasses = true } = {}, closedHelpers, closedCalls = new Set()) {
+	projectRoot, numericWarnings, warningsAsErrors, copyCleanups, dropHandlers = true, expandCalls = true, exactThreads = true, callbackHints = true, fieldRegisters = true, followClasses = true, constantNames } = {}, closedHelpers, closedCalls = new Set()) {
 	if (packageVersion !== MACHINE_PACKAGE_VERSION)
 		throw new Error(`Package version must be ${MACHINE_PACKAGE_VERSION}. Rebuild from source with the current compiler.`);
 	assets = assetMode(assets);
@@ -197,7 +209,12 @@ function compileProgram(source, { fileName = 'app.tsx', files = {}, target, asse
 	const sdkFiles = ts.sys.readDirectory(sdkDirectory, ['.d.ts']).filter(file =>
 		path.dirname(path.resolve(file)) === sdkDirectory ||
 		['lib/silicts.d.ts', 'hardware/definitions.d.ts'].includes(path.relative(sdkDirectory, file).replaceAll('\\', '/')));
-	const exported = defaultExports(ts.createProgram([fileName, ...sdkFiles], options, host), options, host);
+	let exported = defaultExports(ts.createProgram([fileName, ...sdkFiles], options, host), options, host);
+	const named = constantNames && constantKeys(exported.program, options, exported.host);
+	if (named) {
+		constantNames.hasNames = true;
+		exported = named;
+	}
 	const program = scriptProgram(exported.program, options, exported.host);
 	const diagnostics = filterBigIntDiagnostics(program, sourceErrors(program, exported.program, ts.getPreEmitDiagnostics(program)));
 	// Include machine diagnostics alongside TypeScript semantic errors.

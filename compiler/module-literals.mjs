@@ -151,16 +151,9 @@ function closedReads(compiler, candidates, initialized, literals) {
 						else {
 							// An initialized scalar binding has no getter and cannot change
 							// between startup and a later use. Never guess a computed key.
-							const ref = moduleReference(compiler, unparen(index));
-							if (initialized.has(ref)) {
-								const literal = literals.get(ref);
-								if (typeof literal === 'string') key = literal;
-								else if (literal?.primitive <= 8) {
-									const width = 8 << ((literal.primitive - 1) >> 1);
-									const bits = BigInt(literal.bits);
-									key = String(literal.primitive & 1 ? bits : BigInt.asIntN(width, bits));
-								}
-							}
+							const ref = moduleReference(compiler, unparen(index)), number = Number(compiler.machine.constant(index)?.value);
+							if (Number.isSafeInteger(number)) key = String(number);
+							else if (initialized.has(ref) && typeof literals.get(ref) === 'string') key = literals.get(ref);
 						}
 					}
 				}
