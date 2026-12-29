@@ -21,6 +21,7 @@ import { declaredClassMembers, directMethodSites } from './direct-methods.mjs';
 import { numberCallback } from './number-map.mjs';
 import { containerFlow } from './container-flow.mjs';
 import { instanceFields } from './instance-fields.mjs';
+import { ConstructorRuns } from './constructor-runs.mjs';
 import { returnedValues } from './array-callbacks.mjs';
 import { LocalRecords } from './crowded-records.mjs';
 
@@ -498,6 +499,9 @@ export function machineRecordSites(compiler, classes) {
 	const { machine } = compiler;
 	const localRecords = new LocalRecords(compiler), fieldCalls = new Map(), signatures = new Map(), candidates = [];
 	const fields = new Map(), layouts = new Map(), constructors = new Map(), inputs = new Map(), unrun = new Set();
+	// The constructions that run a constructor on an object with all fields, the
+	// classes of these objects and the stores without a reader (constructor-runs.mjs).
+	const starts = new Map(), running = new Map(), discarded = new Set();
 	const uses = new Map(), classUses = new Map(), roots = new Map(), allocations = [], temporaries = [];
 	function visit(node) {
 		node = compiledNode(compiler, node);
@@ -1048,7 +1052,8 @@ export function machineRecordSites(compiler, classes) {
 			for (const node of literals) sealed.add(node);
 	}
 	const { flow } = compiler.libraryLanguage.machineLists;
-	if (flow) instanceFields(compiler, flow.sites, { classes, planFor, checkField, fields, constructors, inputs, methodSites, erased, unrun,
+	if (flow) instanceFields(compiler, flow.sites, { classes, planFor, checkField, fields, constructors, inputs, methodSites, erased, unrun, starts, running, discarded,
+		runs: new ConstructorRuns(compiler, { records: classes.records, classUses, families: classes.families, kindOf, scalar, validKey, keyOf }),
 		reserve: shape => reserveLayout(compiler, shape), keyOf, outer, unwrap: flow.unwrap, uses });
 	shareConstViews(compiler, candidates, uses, chainRead, outer, modules.share);
 	const heap = { signatures, immediateReads, ...modules.bindings };
@@ -1062,8 +1067,10 @@ export function machineRecordSites(compiler, classes) {
 	// Missing optional roots are explicit undefined values. Keep this
 	// fallback separate from projections whose inputs must all be AST nodes.
 	const defaultedConstructor = site => planFor(site, false, true);
-	const common = commonFields(compiler, flow?.sites ?? [], { fields, constructors, layouts, keyOf });
-	return { fields, common, constructors, inputs, layouts, unrun, methodSites, localRecords, fieldCalls, erased, copiedCaptures, projections,
+	// A field that starts as undefined is no slot that always holds an object.
+	const shapes = new Map([...starts].map(([node, plan]) => [node, plan.fields.map(({ key, kind, isLate }) => [key, isLate ? undefined : kind])]));
+	const common = commonFields(compiler, flow?.sites ?? [], { fields, constructors: new Map([...constructors, ...shapes]), layouts, keyOf });
+	return { fields, common, constructors, inputs, layouts, unrun, starts, running, discarded, methodSites, localRecords, fieldCalls, erased, copiedCaptures, projections,
 		defaultedConstructor,
 		...heap,
 		sealed, fieldMethods, scalarReceivers: receivers, caches: projected.caches, repeatedOwners: repeatedOwners(compiler, uses),

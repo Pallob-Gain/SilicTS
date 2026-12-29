@@ -49,14 +49,17 @@ class Ring {
 }
 ```
 
-The constructor can compute its fields, for example with `this.data = new Float32Array(size)`, `this.name = name ?? 'none'` or `this.id = nextId()`. Each statement must assign one field of `this`, and its value cannot use `this` or contain a function. Parameters can have defaults. The values are computed where the object is created, in the order of the constructor. An error still has the source position in the constructor. A field that can also be null or undefined, or that has the type parameter of the class, has a fixed slot too. A constructor that uses `this` in another way gives the object ordinary properties.
+The constructor can compute its fields, for example with `this.data = new Float32Array(size)`, `this.name = name ?? 'none'` or `this.id = nextId()`. Parameters can have defaults. If each statement only assigns a field and no value uses `this` or contains a function, the values are computed where the object is created, in the order of the constructor. No constructor runs. An error still has the source position in the constructor. A field that can also be null or undefined, or that has the type parameter of the class, has a fixed slot too.
+
+A constructor can also test its arguments, throw, use locals and loops, read its own fields, and call private helpers. The object then gets all its slots first, and the constructor runs as a direct call on it. This costs one more call for each object, but every later access is as fast as before. The compiler follows the constructor and its helpers. If code could read a field before its first value, the field gets a slot that starts as undefined. Reads of such a field check the value.
 
 An exported class has the same layout in every module that imports it by name. If a module also imports it through a namespace (`import * as`), its objects have ordinary properties. The objects of a class keep their direct fields in variables, lists, records, Maps, Sets, results and fields of other objects. A derived class can pass computed arguments to `super(...)`. The compiler looks at all objects that can meet in one place. These uses give the objects in that place ordinary property access:
 
 - `Object.keys`, `for...in`, `JSON.stringify`, an object pattern or a computed key
 - a plain object behind the same interface
 - a method that is read without a call, or a field that is replaced by a value of another kind
-- a class with a decorator, a constructor that does more than set fields or `#private` members that keep their brands
+- a class with a decorator or with `#private` members that keep their brands, a class inside of a function, and a constructor that returns a value
+- a spread argument in `new Name(...)` or `super(...)` of a class whose constructor does more than set fields
 
 The compiler checks all uses before removing a definition. An observable prototype, custom initialization, inheritance, decoration or an escaping instance can keep the class. A class that keeps its definition may still benefit from direct calls.
 

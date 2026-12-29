@@ -13,7 +13,7 @@ export function referenceField(type) {
 	return parts.some(t => t.flags & (ts.TypeFlags.StringLike | ts.TypeFlags.Object)) &&
 		parts.every(t => t.flags & (ts.TypeFlags.StringLike | ts.TypeFlags.Object | ts.TypeFlags.Null | ts.TypeFlags.Undefined));
 }
-const literal = node => ts.isNumericLiteral(node) || ts.isStringLiteralLike(node) || node.kind === K.NullKeyword ||
+export const literal = node => ts.isNumericLiteral(node) || ts.isStringLiteralLike(node) || node.kind === K.NullKeyword ||
 	node.kind === K.TrueKeyword || node.kind === K.FalseKeyword ||
 	ts.isPrefixUnaryExpression(node) && (node.operator === K.MinusToken || node.operator === K.PlusToken) &&
 	ts.isNumericLiteral(node.operand);
@@ -108,7 +108,7 @@ export function namedClasses(compiler, node, found = []) {
 
 // The hidden slots that a construction uses. A private static member belongs to the class.
 const slotMember = (record, slot) => record.members[Number(/\d+$/.exec(slot)[0])];
-const instanceSlots = record => [...record.slots.keys()].filter(slot => slot !== 'base' && !has(slotMember(record, slot), K.StaticKeyword));
+export const instanceSlots = record => [...record.slots.keys()].filter(slot => slot !== 'base' && !has(slotMember(record, slot), K.StaticKeyword));
 
 /** Whether a worker can get a copy of an object of this class. The copy has ordinary properties. */
 export const isCopied = (compiler, node) => !!compiler.callbackContracts?.carries(node);
