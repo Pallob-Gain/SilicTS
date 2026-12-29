@@ -1574,14 +1574,22 @@ general form.
 **Classes with the same members.** TypeScript compares classes by shape and drops one
 where it joins types. `[{ u: new A() }, { u: new B() }]` is a list of `{ u: A }` for it.
 The direct calls of a method trusted this type and ran the method of `A` for both
-records. The older rule for a constant with a class type had the same fault, as in
-`const b = make(0).u` with two `return` statements in `make`.
-`compiler/joined-classes.mjs` now compares each part of such a join with the joined type.
-A class that hides another one keeps the general call and the checked field access. All
-other classes keep their direct calls. The rule covers lists, `?:`, `??`, `||`, `return`,
-`yield`, defaults, spreads, the methods of a union and the ways behind an `instanceof`
-that meet again. The walk needs 14 ms for a program like Smart Hub, which compiles in 5 s,
-and only a program with a call through a class type runs it.
+records. A test drops types in the same way, for example `instanceof`, `===`, `case` and
+the predicate that TypeScript infers for `filter`.
+`compiler/joined-classes.mjs` now compares each part of such a join with the joined type
+and records which classes, records and texts can stand behind a class. The type flow then
+tells which of them can arrive at a call. Only such a call keeps the general form or
+chooses between the classes by a test. All other calls stay direct. A literal in a place
+with a written type hides nothing, and neither does `switch (true)`.
+
+**Bases behind another name.** `class D extends K` with `const K = A` or a base from
+`import * as shapes` counted as a class without a known base, so a call for `A` never
+reached the method of `D`. `compiler/class-families.mjs` resolves these names. If a base can be
+any class, no call relies on the classes below its receiver.
+
+**Effects of hidden members.** The rule that decides what a call can store also counts
+the members of values that stand behind a class. A program is refused if such a member can
+change a tested value before its next read. A read directly behind its test stays valid.
 
 **Tests of a class.** `job.result instanceof Fail` for a field of the type `Fail | Ok` was an
 internal error if `Ok` is a named record or mapped type with all members of the class. For a
