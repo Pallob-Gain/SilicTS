@@ -1951,6 +1951,10 @@ No firmware image was built with this change.
   loop over numbers keeps its window, and `list[i]!.v` opens the record together with the
   element. `map.get(k)!`, a nullable field, a list with `undefined` and an element that got
   into the list before its variable had a value keep the check.
+- The `m` of `({ m }) => m / 2` in a script is an `f64`, although a typed module stores the
+  `1 | 5` of its record as an `i32`. The slot now converts the number once, like `r.m`. Before,
+  a new record, a list or a result took the `i32`, and the program stopped with
+  `typed violation`.
 
 A pattern with a rest element or a computed key and a pattern that stores into a field or
 into an element of a list still make the reads general.

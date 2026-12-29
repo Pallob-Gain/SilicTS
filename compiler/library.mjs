@@ -378,7 +378,8 @@ export class LibraryLanguage {
 		const result = fn.register(node);
 		fn.emit(OP.FIELD_GET, result, object, (field.kind << 16) | this.compiler.constant(field.key, node), node);
 		markField(this.compiler, fn, node);
-		return result;
+		const { machine } = this.compiler, given = machine?.report.either.get(node);
+		return given ? machine.acceptField(fn, node, result, given, field.kind) : result;
 	}
 	readMember(fn, node, type, object, key) {
 		// Projected roots have no accessors and their identity cannot escape.

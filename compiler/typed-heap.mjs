@@ -638,6 +638,19 @@ export function machineRecordSites(compiler, classes) {
 		return true;
 	}
 
+	/**
+	 * Whether this slot of an object pattern can take the field in its place.
+	 * The slot converts a number of another type only if the rules for shared
+	 * numbers ask for it (`either`). Otherwise it needs the type that its uses
+	 * expect. The T of a generic function names none.
+	 */
+	function checkSlot(slot, kind) {
+		const { either, shares, slotKind } = machine.report;
+		if (kind >= 12 || either.has(slot)) return true;
+		const type = slotKind(slot);
+		return type ? (machine.kind(type) || 10) === kind : !shares;
+	}
+
 	function prove(group, factory) {
 		const literal = factory ?? inner(group[0].initializer);
 		const plans = new Map();
@@ -1051,12 +1064,12 @@ export function machineRecordSites(compiler, classes) {
 		for (const node of literals) layouts.set(node, layout);
 		for (const access of direct) fields.set(access, { key: keyOf(access), kind: own.get(keyOf(access)) });
 		const taken = (site.patterns ?? []).flatMap(patternSlots);
-		if (!site.isMixed) for (const [slot, key] of taken) if (own.has(key)) slots.set(slot, { key, kind: own.get(key) });
+		if (!site.isMixed) for (const [slot, key] of taken) if (own.has(key) && checkSlot(slot, own.get(key))) slots.set(slot, { key, kind: own.get(key) });
 		if (!site.general && direct.length === accesses.length && taken.every(([slot]) => slots.has(slot)) && shapes[0].every(([, kind]) => kind !== 13))
 			for (const node of literals) sealed.add(node);
 	}
 	const { flow } = compiler.libraryLanguage.machineLists;
-	if (flow) instanceFields(compiler, flow.sites, { classes, planFor, checkField, fields, slots, constructors, inputs, methodSites, erased,
+	if (flow) instanceFields(compiler, flow.sites, { classes, planFor, checkField, checkSlot, fields, slots, constructors, inputs, methodSites, erased,
 		reserve: shape => reserveLayout(compiler, shape), keyOf, outer, unwrap: flow.unwrap, uses });
 	// The record of these patterns cannot be missing, so nothing tests it first.
 	const present = new Set();

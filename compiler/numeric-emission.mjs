@@ -204,6 +204,12 @@ export class NumericEmission {
 		return result;
 	}
 
+	/** Give the value of a direct field this type. The layout names the type of its number. */
+	acceptField(fn, node, value, type, kind) {
+		if (kind > 12) return this.accept(fn, node, value, type);
+		return kind === 12 || (kind === 10 ? 0 : kind) === this.kind(type) ? value : emit(fn, node, this.kind(type), M.CONVERT, value);
+	}
+
 	// Record argument slots before destructuring or captures can move them.
 	// An optional argument is checked only on its supplied edge. A nullable
 	// union, dynamic initializer or spread remains an ordinary JS binding.
