@@ -1046,13 +1046,16 @@ class SoundValidator {
 		const signature = this.checker.getSignatureFromDeclaration(owner);
 		if (!signature) return;
 		let type = this.checker.getReturnTypeOfSignature(signature);
-		// TypeScript shows only number for the 5 of const f: () => i32 | null = () => 5.
+		// TypeScript shows only number for the 5 of const f: () => i32 | null = () => 5,
+		// and the result of v => v for a (v: string | i32) => string | f64 converts to f64.
 		const place = !owner.type && !owner.asteriskToken && (ts.isArrowFunction(owner) || ts.isFunctionExpression(owner)) && !ts.isInJSFile(owner) && this.checker.getContextualType(owner);
-		const calls = place ? this.checker.getNonNullableType(place).getCallSignatures() : [];
-		const holdsNumbers = (type, depth = 0) => depth < 4 && this.types.parts(type).some(part => this.types.nativeKind(part) || this.checker.isArrayType(part) && holdsNumbers(this.checker.getTypeArguments(part)[0], depth + 1) ||
+		const calls = place ? this.types.parts(place).flatMap(part => part.getCallSignatures()) : [];
+		const delivered = type => hasModifier(owner, ts.SyntaxKind.AsyncKeyword) ? this.checker.getPromisedTypeOfPromise(type) ?? type : type;
+		const holdsNumbers = (type, depth = 0) => depth < 4 && this.types.parts(type).some(part => this.types.nativeKind(part) || part.flags & ts.TypeFlags.Number || this.checker.isArrayType(part) && holdsNumbers(this.checker.getTypeArguments(part)[0], depth + 1) ||
+			part.getCallSignatures().some(call => holdsNumbers(this.checker.getReturnTypeOfSignature(call), depth + 1)) ||
 			!part.isClassOrInterface() && !!(part.objectFlags & ts.ObjectFlags.Anonymous) && part.getProperties().some(field => holdsNumbers(this.checker.getTypeOfSymbol(field), depth + 1)));
-		if (calls.length === 1 && !calls[0].typeParameters && holdsNumbers(this.checker.getReturnTypeOfSignature(calls[0]))) type = this.checker.getReturnTypeOfSignature(calls[0]);
-		if (hasModifier(owner, ts.SyntaxKind.AsyncKeyword)) type = this.checker.getPromisedTypeOfPromise(type) ?? type;
+		if (calls.length === 1 && !calls[0].typeParameters && holdsNumbers(delivered(this.checker.getReturnTypeOfSignature(calls[0])))) type = this.checker.getReturnTypeOfSignature(calls[0]);
+		type = delivered(type);
 		if (owner.asteriskToken && type.objectFlags & ts.ObjectFlags.Reference) type = this.checker.getTypeArguments(type)[1] ?? type;
 		return this.types.type(type);
 	}
