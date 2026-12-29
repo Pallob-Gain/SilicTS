@@ -648,7 +648,7 @@ export function containerFlow(compiler) {
 		const key = ts.isPropertyAccessExpression(node) ? node.name.text :
 			ts.isStringLiteralLike(unwrap(node.argumentExpression)) ? unwrap(node.argumentExpression).text : undefined;
 		if (key === undefined || !member(node, key)) return receiver.setOpen();
-		if (chain || !ts.isPropertyAccessExpression(node)) receiver.setGeneral();
+		if (!ts.isPropertyAccessExpression(node)) receiver.setGeneral();
 		receiver.add('accesses', node);
 	}
 	function visitBinary(node) {

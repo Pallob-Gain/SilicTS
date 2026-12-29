@@ -605,15 +605,17 @@ export function machineRecordSites(compiler, classes) {
 	/**
 	 * Whether this access can use the field in its place. The function of o.f(v)
 	 * gets o as its this. Only a proof that follows each this asks with
-	 * `called`, and only a managed field can hold a function.
+	 * `called`, and only a managed field can hold a function. That proof has
+	 * every value of the receiver, so a step of an optional chain reads the
+	 * field as well. The chain has tested its receiver before. An o.f! checks
+	 * the value after the read.
 	 */
 	function checkField(access, key, kind, called = false) {
-		if (called && kind === 13 && isCallee(access)) return !ts.isOptionalChain(access);
-		if (!kind || chainRead(access)) return false;
-		const prop = outer(access), parent = prop.parent;
-		if (asserted(parent) || ts.isDeleteExpression(parent) ||
+		if (called && kind === 13 && isCallee(access)) return true;
+		if (!kind || !called && chainRead(access)) return false;
+		const prop = outer(access), parent = prop.parent, write = ts.isAssignmentTarget(prop);
+		if (asserted(parent) && !(called && !write && ts.isNonNullExpression(parent)) || ts.isDeleteExpression(parent) ||
 			ts.isCallExpression(parent) && parent.expression === prop) return false;
-		const write = ts.isAssignmentTarget(prop);
 		if (kind !== 13 && (write ? machineFieldKind(compiler, access, false) : machineReadKind(compiler, access)) !== kind) return false;
 		if (write) {
 			if (ts.isBinaryExpression(parent) && parent.left === prop && parent.operatorToken.kind === K.EqualsToken) {

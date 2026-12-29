@@ -86,3 +86,61 @@ for (const [name, source, output, trap] of [
 	['early value', 'interface N { v: i32 } let n: N; const l: N[] = []; function add() { l.push(n); } add(); n = { v: 1 }; console.log(l.length); console.log(l[0]!.v);', ['1'], 'panic: unwrap of null or undefined'],
 	['key of a map', 'const m = new Map<string, i32>([["a", 5]]); console.log(m.get("a")!); console.log(m.get("b")!);', ['5'], 'panic: unwrap of null or undefined'],
 ]) test(`an asserted read stops the program: ${name}`, t => compareTyped(t, source, output, () => {}, trap));
+
+test('each step of an optional chain reads a direct field', () => {
+	const step = (use, name = 'Step_go') => reads(`interface R { v: i32; w: string; list: i32[]; get: (by: i32) => i32; next: R | null }
+		class Step { count: i32 = 1; row: R | null; next: Step | null; constructor(row: R | null, next: Step | null) { this.row = row; this.next = next; }
+			go(l: Step[], r: R): i32 { return ${use}; } }
+		const row = (v: i32, next: R | null): R => ({ v, w: 'a', list: [v], get: by => by + 1, next });
+		const all: Step[] = []; for (let i: i32 = 0; i < 4; i++) all.push(new Step(i % 2 ? null : row(i, row(5, null)), i > 1 ? all[0] : null));
+		for (const step of all) console.log(step.go(all, row(7, null)));`, name);
+	assert.deepEqual(step('r.next?.v ?? 0'), { named: 0, direct: 2, checks: 0 });
+	assert.deepEqual(step('this.row?.v ?? 0'), { named: 0, direct: 2, checks: 0 });
+	assert.deepEqual(step('this.next?.row?.next?.v ?? 0'), { named: 0, direct: 4, checks: 0 });
+	assert.deepEqual(step('l[0].next?.count ?? 0'), { named: 0, direct: 2, checks: 0 });
+	assert.deepEqual(step('this.row?.get(3) ?? 0'), { named: 0, direct: 2, checks: 0 });
+	assert.deepEqual(step('this.row?.list[0] ?? 0'), { named: 0, direct: 2, checks: 0 });
+	assert.deepEqual(step('this.row?.next!.v ?? 0'), { named: 0, direct: 3, checks: 1 });
+	// An assertion checks the value after the direct read.
+	assert.deepEqual(step('this.count > 8 ? r.next!.v : 0'), { named: 0, direct: 3, checks: 1 });
+	assert.deepEqual(step('this.count > 8 ? this.next!.row!.next!.v : 0'), { named: 0, direct: 5, checks: 3 });
+	assert.deepEqual(step('this.count!'), { named: 0, direct: 1, checks: 0 });
+	// Behind the test of a chain.
+	assert.deepEqual(step('r.next?.v ? r.next.v++ : 0'), { named: 0, direct: 4, checks: 0 });
+	// The record has another layout in one place, so the key decides.
+	assert.equal(reads(`interface R { v: i32; w?: i32; next: R | null } const a: R = { v: 1, next: null }, b: R = { v: 2, w: 3, next: a };
+		export function f(r: R): i32 { return r.next?.v ?? 0; } console.log(f(a), f(b));`, 'f').named, 2);
+	// A getter can stand behind the name.
+	assert.equal(reads(`class A { next: A | null = null; get v(): i32 { return 1; } } class B extends A { override get v(): i32 { return 2; } }
+		export function f(a: A): i32 { return a.next?.v ?? 0; } const a = new A(), b = new B(); a.next = b; console.log(f(a), f(b));`, 'f').direct, 1);
+});
+
+test('optional chains keep their results in native code', t => compareAll(t, [
+	['a linked list', `
+		interface N { v: i32; next: N | null }
+		const l: N[] = []; for (let i = 0; i < 4; i++) l.push({ v: i, next: i % 2 ? l[i - 1] : null });
+		let s = 0; for (const n of l) s += (n.next?.v ?? 100) + (n.next?.next?.v ?? 1000);
+		for (let i = 0; i < l.length; i++) { const n = l[i]; if (n.next?.v) n.next.v += 10; }
+		console.log(s, l.map(n => n.v).join());`, '4202 0,1,12,3'],
+	['a record that is missing in a whole loop', `
+		interface N { v: i32; w: { q: i32 }; next: N | null }
+		function f(a: N | null, n: i32) { let s = 0; for (let i = 0; i < n; i++) s += (a?.v ?? 1) + (a?.w.q ?? 2); return s; }
+		function g(a: N, n: i32) { let s = 0; for (let i = 0; i < n; i++) { s += a.next?.v ?? 1; if (i === 2) a.next = null; } return s; }
+		const x: N = { v: 5, w: { q: 7 }, next: null }, y: N = { v: 2, w: { q: 1 }, next: x };
+		console.log(f(null, 3), f(x, 3), f(null, 0), g(x, 5), g(y, 5));`, '9 36 0 5 17'],
+	['functions behind a chain', `
+		interface A { v: i32; f: (x: i32) => i32; g: (() => i32) | null }
+		const l: (A | null)[] = [{ v: 1, f: x => x + 1, g: null }, null, { v: 2, f: x => x * 2, g: () => 9 }];
+		for (const a of l) console.log(a?.f(5) ?? -1, a?.g?.() ?? -2, a?.v ?? -3);`, '6 -2 1', '-1 -2 -3', '10 9 2'],
+	['instances', `
+		class B { cb: ((v: i32) => i32) | null; n: B | null = null; c = 0; constructor(cb: ((v: i32) => i32) | null) { this.cb = cb; }
+			press(v: i32) { this.c++; return this.n?.cb?.(v) ?? this.cb?.(v) ?? -1; } }
+		const a = new B(x => x + 1), b = new B(null); b.n = a;
+		console.log(a.press(1), b.press(2), b.n?.c, a.n?.c ?? 'none', b.n?.press(4), a.n?.press(4) ?? 'none');`, '2 3 1 none 5 none'],
+	['stores between the reads', `
+		interface R { v: i32; s: string; n: R | null }
+		const a: R = { v: 1, s: 'a', n: null }, b: R = { v: 2, s: 'b', n: a };
+		async function f(r: R) { const old = r.n?.v ?? 0; await null; return old + (r.n?.v ?? 0); }
+		const p = f(b); a.v = 5; for (const r of [a, b]) if (r.n?.s !== undefined) r.n.s += 'x';
+		console.log(a.s, b.s, b.n?.s.length, a.n?.s.length ?? 'none'); console.log(await p, await f(a));`, 'ax b 2 none', '6 0'],
+]));

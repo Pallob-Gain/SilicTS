@@ -328,18 +328,18 @@ test('objects needing generic access retain a property table, including aliases 
 		}
 		run();
 	`);
-	// Configuration-only constants fold, also through a mapped type. Populate
-	// ordinary property tables once, retaining dynamic reads and the assignment
-	// helper. The plain read beside the optional one names a field of its only literal.
-	assert.deepEqual(prototypes(result), Array(3).fill(REP.NULL));
-	assert.deepEqual(fields(result.all).map(i => i.op), [OP.FIELD_GET]);
+	// Configuration-only constants fold, also through a mapped type. An optional
+	// read names a field of the only literal like the plain one beside it. Records
+	// of a pattern keep ordinary property tables and the assignment helper.
+	assert.deepEqual(prototypes(result), [REP.NULL, REP.NULL, REP.UNDEFINED]);
+	assert.deepEqual(fields(result.all).map(i => i.op), Array(2).fill(OP.FIELD_GET));
 	assert.equal(result.all.filter(i => i.op === OP.VALUE_OP && i.b === 208).length, 0);
 	assert.equal(accesses(result.body('startup'), VALUE.SET).length, 0);
 	assert.equal(accesses(result.body('run'), VALUE.SET).length, 1);
 	await checkOutput(t, result, ['1 2', '3 5 6 6']);
 });
 
-test('optional chains consume every receiver step but leave independent argument reads direct', async t => {
+test('optional chains and independent argument reads use direct fields', async t => {
 	const result = compile(`
 		const left={x:1}, right={y:2}, arg={n:3}, folded={n:4};
 		const alias=arg;
@@ -347,8 +347,9 @@ test('optional chains consume every receiver step but leave independent argument
 		console.log(left?.x, right?.['y'], read?.(alias.n), read?.(folded.n), alias===arg);
 	`);
 	assert.equal(result.all.filter(i => i.op === OP.VALUE_OP && i.b === 208).length, 0);
-	assert.deepEqual(prototypes(result), [REP.NULL, REP.NULL, REP.UNDEFINED]);
-	assert.deepEqual(fields(result.all).map(i => i.op), [OP.FIELD_GET]);
+	// A key in brackets keeps the property table.
+	assert.deepEqual(prototypes(result), [REP.UNDEFINED, REP.NULL, REP.UNDEFINED]);
+	assert.deepEqual(fields(result.all).map(i => i.op), Array(3).fill(OP.FIELD_GET));
 	await checkOutput(t, result, ['1 2 3 4 true']);
 	const text = compile(`
 		const left={x:'abc'}, right={y:'XYZ'}, folded={n:4};

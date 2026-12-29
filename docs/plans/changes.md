@@ -1935,8 +1935,13 @@ No firmware image was built with this change.
   accessor and reads one of its own fields there (`compiler/constructor-overrides.mjs`).
   Before, the program read a field that had no value.
 
-### Direct reads in assertions (2026-12-29)
+### Direct reads in optional chains and assertions (2026-12-29)
 
+`o.x` read a direct field, but other ways to write the same read did not.
+
+- Each step of `a.next?.v`, `this.n?.v`, `list[0].next?.v` and `a.next?.f()` is a direct read,
+  and so is the read before `!` in `this.next!.v`. Only the proof over all values of the
+  program does this. The proofs for single variables still refuse a chain.
 - `list[i]!` has no check of its own if the read already stops for a missing element. So a
   loop over numbers keeps its window, and `list[i]!.v` opens the record together with the
   element. `map.get(k)!`, a nullable field, a list with `undefined` and an element that got
