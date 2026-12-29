@@ -20,7 +20,7 @@ const helper = name => /^uvm_(?:aot_|machine_|kernel_|str_|sref_|sview_|fnv1a)/.
 function classify(name) {
 	const op = name.replace(/^uvm_aot_/, '');
 	if (/^uvm_machine_/.test(name)) return ['native', 'Native floating-point library'];
-	if (/^(?:checkpoint|tick|account|call_depth(?:_trap)?|panic|throw|catch)$/.test(op))
+	if (/^(?:checkpoint|tick|account|call_depth(?:_trap)?|attend|panic|throw|catch)$/.test(op))
 		return ['control', 'Checkpoint, depth limit or exceptional control flow'];
 	if (/^(?:abi2_\d+|gpio_\w+|serial_\w+|clock_i64|monotonic_us|date_now|log(?:_error)?|native_call)$/.test(op))
 		return ['boundary', 'Platform interaction or native binding'];

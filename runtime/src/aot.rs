@@ -2062,6 +2062,18 @@ pub unsafe extern "C" fn uvm_aot_call_depth_trap(ctx: *mut Context, function: u3
     unsafe { machine(ctx).call_depth_trap(function as usize, pc as usize) }
 }
 
+/// A native function without a frame cannot go on by itself. `deep` states
+/// that its call at `pc` exceeds the depth limit. Otherwise it has seen a
+/// request at its first instruction, which does not have to end it.
+/// # Safety
+/// `function` and `pc` must name an instruction of the package. See the
+/// module's native execution contract.
+#[no_mangle]
+#[cold]
+pub unsafe extern "C" fn uvm_aot_attend(ctx: *mut Context, function: u32, pc: u32, deep: u32) -> i32 {
+    machine(ctx).attend(function as usize, pc as usize, deep != 0)
+}
+
 /// Account for completed pure instructions and poll control before `next_pc`.
 /// This never charges a pending effect or feeds an application watchdog.
 /// # Safety

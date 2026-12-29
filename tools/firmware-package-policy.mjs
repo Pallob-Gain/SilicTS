@@ -176,6 +176,10 @@ export function firmwareAotHelpers(llvm, symbols) {
  * `uvm_aot_closures` names the bodies that a call of a function value enters.
  * Where such a body takes native arguments, `uvm_aot_fn_N_closure` reads them
  * from the frame and does nothing else.
+ * `uvm_aot_fn_N_bare` is the form of a small function on scalars that a direct
+ * call enters without a frame. It can call others of its kind, scalar kernels
+ * and the runtime for the depth limit or a stop request. A function that is
+ * entered only in this way has no other form.
  * The registration declares `CompiledProgram::fast_only`, so
  * the runtime rejects mounting with an explicit instruction budget.
  */
@@ -211,11 +215,19 @@ export function validateFirmwareNativeDispatch(dispatch, mode, {
 	if (/@uvm_aot_(?:try_get_\w+|enter_strict)\b/.test(llvm) ||
 		/^\s*[0-9a-fA-F]+\s+[TtWw]\s+uvm_aot_(?:try_get_\w+|enter_strict|fn_\d+_(?:strict|fast|budgeted))\s*$/m.test(symbols))
 		throw new Error(`Fixed AOT ABI v${TYPED_AOT_ABI_VERSION} retained a speculative frame load or strict transfer`);
-	const exported = new Map(), bodies = new Set(), closures = new Set();
+	const exported = new Map(), bodies = new Set(), closures = new Set(), bare = new Set();
 	for (const body of llvm.split(/^(?=define )/m)) {
-		const header = /^define (internal )?i32 @uvm_aot_fn_(\d+)(_strict|_fast|_budgeted|_body|_closure)?\(/.exec(body);
+		const header = /^define (internal )?(i32|\{ i32, \w+ \}) @uvm_aot_fn_(\d+)(_strict|_fast|_budgeted|_body|_closure|_bare)?\(/.exec(body);
 		if (!header) continue;
-		const [, internal, id, suffix] = header, own = suffix === '_body';
+		const [, internal, type, id, suffix] = header, own = suffix === '_body';
+		if (suffix === '_bare') {
+			const called = [...body.slice(0, body.search(/^\}/m)).matchAll(/@(uvm_\w+)/g)].map(match => match[1]);
+			if (!internal || bare.has(id) || called.some(name => !/^uvm_aot_(?:fn_\d+_bare|scalar_kernel_\d+|attend|account|scale_slow_\w+)$/.test(name)))
+				throw new Error(`Invalid native form without a frame for function ${id}`);
+			bare.add(id);
+			continue;
+		}
+		if (type !== 'i32') throw new Error(`Invalid native form for function ${id}`);
 		if (suffix === '_closure') {
 			const called = [...body.slice(0, body.search(/^\}/m)).matchAll(/@(uvm_\w+)/g)].map(match => match[1]).filter(name => name !== `uvm_aot_fn_${id}_closure`);
 			if (!internal || closures.has(id) || called.join() !== `uvm_aot_fn_${id}_body`)
@@ -245,8 +257,8 @@ export function validateFirmwareNativeDispatch(dispatch, mode, {
 		(entries.length !== 0 || /^@uvm_aot_closures = /m.test(llvm)) !== /^ {4}let compiled = unsafe \{ compiled\.with_closures\(&uvm_aot_closures\) \};$/m.test(registration))
 		throw new Error('Native closure entries disagree with their bodies or registration');
 	const table = [...registration.matchAll(/^ {8}(?:uvm_aot_fn_(\d+),|uvm_direct_only, \/\/ fn (\d+))$/gm)];
-	if (table.length !== new Set([...exported.keys(), ...bodies]).size || table.some(([, body, slot], index) =>
-		(body ?? slot) !== String(index) || !exported.has(String(index)) && (body !== undefined || !bodies.has(slot))))
+	if (table.length !== new Set([...exported.keys(), ...bodies, ...bare]).size || table.some(([, body, slot], index) =>
+		(body ?? slot) !== String(index) || !exported.has(String(index)) && (body !== undefined || !bodies.has(slot) && !bare.has(slot))))
 		throw new Error(`Fixed AOT ABI v${TYPED_AOT_ABI_VERSION} requires one native body per registered function`);
 	// A placeholder is legal only when the checked package proves
 	// every use is a direct call. Keep the full table in checked hosts.

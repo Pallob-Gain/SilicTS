@@ -12,7 +12,7 @@
 // through a function value.
 pub(crate) mod closures;
 
-use super::{spills, strings, Analysis, Function, Kernel, Kind, Operation};
+use super::{bare::Bare, spills, strings, Analysis, Function, Kernel, Kind, Operation};
 use crate::{ir::Program, primitive, values::successors};
 use std::fmt::Write;
 use uvm_runtime::{aot::{self, Constant}, kernel::layout::Layout10};
@@ -38,6 +38,8 @@ pub(crate) struct Body {
     closure: bool,
     /// Only closures do. The frame then holds the scalar parameters as well.
     framed: bool,
+    /// The form of this function that a direct call enters without a frame.
+    bare: Option<Bare>,
 }
 
 /// The status of a body fits the low byte. A body that ended well and holds
@@ -63,7 +65,7 @@ pub(super) fn returns_nothing(program: &Program, f: &Function, pc: usize) -> boo
             })
 }
 
-fn returned(program: &Program, f: &Function) -> (Returned, Option<usize>) {
+pub(super) fn returned(program: &Program, f: &Function) -> (Returned, Option<usize>) {
     let mut reached = vec![false; f.blocks.len()];
     let mut work = vec![0];
     let mut result = None;
@@ -105,7 +107,7 @@ pub(crate) fn lists(out: &mut String, program: &Program, bodies: &[Option<Body>]
 /// The functions of a fixed program that direct calls enter with a frame, or
 /// that a call can enter through a function value. A
 /// kernel has its own native form, and its framed call is only a fallback.
-pub(crate) fn plan(program: &Program, kernels: &[Option<Kernel>]) -> Vec<Option<Body>> {
+pub(crate) fn plan(program: &Program, kernels: &[Option<Kernel>], bare: &[Option<Bare>]) -> Vec<Option<Body>> {
     let mut called = vec![false; program.functions.len()];
     for block in program.functions.iter().flat_map(|f| &f.blocks) {
         if let Operation::Call { target, .. } = block.operation { called[target] = true; }
@@ -121,6 +123,9 @@ pub(crate) fn plan(program: &Program, kernels: &[Option<Kernel>]) -> Vec<Option<
                         super::verified_kind(f, r).filter(|&kind| passes(kind)).map(|kind| (r, kind))
                     }).collect(),
                     returned, source, closure: named[id], framed: !called[id],
+                    // Both forms deliver the same kind. Only the other form
+                    // can know the kind of a result that comes from a call.
+                    bare: bare[id].clone().filter(|bare| returned == bare.delivered() || returned == Returned::Managed && bare.result.is_some()),
                 }
             })
     }).collect()
@@ -162,6 +167,10 @@ pub(super) fn native_arguments(
 ) -> Vec<usize> {
     let Some(body) = at(f, analysis, bodies, pc) else { return Vec::new() };
     let Operation::Call { target, destination, arguments } = f.blocks[pc].operation else { return Vec::new() };
+    if let Some(bare) = body.bare(f, analysis, pc) {
+        return bare.scalars(arguments & 0xffff).filter(|&(register, kind)| analysis.kinds[register] == kind)
+            .map(|(register, _)| register).collect();
+    }
     let window = Window::new(body, f, program.prepared_window(f, target, arguments, pc, destination));
     if window.counted { return Vec::new(); }
     body.parameters.iter().filter(|&&(parameter, kind)| analysis.kinds[window.first + parameter] == kind)
@@ -217,14 +226,68 @@ impl Window {
     }
 }
 
+impl Returned {
+    /// Store a scalar result, whose bits are in `%produced_bits`, or undefined.
+    #[allow(clippy::too_many_arguments)]
+    fn deliver(
+        self, out: &mut String, f: &Function, analysis: &Analysis, pc: usize, destination: usize, next: &str, layout: Layout10,
+    ) {
+        match self {
+            _ if f.bindings.discards(pc) => {}
+            Self::Nothing => {
+                let slot = strings::slot(out, &format!("nothing_{pc}"), destination, layout.pointer_bytes == 4);
+                writeln!(out, "  store i8 {}, ptr {slot}, align 4", layout.tag_undefined).unwrap();
+            }
+            Self::Scalar(kind) if analysis.kinds[destination].native() => {
+                // A read that needed no frame leaves its bits in the same place.
+                writeln!(out, "  br label %return_reload_{pc}\nreturn_reload_{pc}:").unwrap();
+                super::produced_bits(out, pc, destination, kind);
+                writeln!(out, "  store i1 true, ptr %dirty_{destination}").unwrap();
+            }
+            Self::Scalar(kind) => {
+                writeln!(out, "  %produced_raw_{pc} = load i64, ptr %produced_bits").unwrap();
+                let bits = format!("%produced_raw_{pc}");
+                if spills::frame_scalar(f, &analysis.kinds, destination).is_some() {
+                    spills::store_frame_bits(out, kind, destination, &bits, &format!("returned_{pc}"), layout);
+                } else {
+                    // The old value of a shared slot can own something.
+                    let value = native(out, kind, &bits, &format!("returned_{pc}"));
+                    match kind {
+                        Kind::Number => writeln!(out, "  %returned_status_{pc} = call i32 @uvm_aot_set_number(ptr %ctx, i32 {destination}, double {value})").unwrap(),
+                        Kind::Bool => writeln!(out, "  %returned_flag_{pc} = zext i1 {value} to i32\n  %returned_status_{pc} = call i32 @uvm_aot_set_bool(ptr %ctx, i32 {destination}, i32 %returned_flag_{pc})").unwrap(),
+                        Kind::Primitive(k) => writeln!(out, "  %returned_status_{pc} = call i32 @uvm_aot_set_primitive(ptr %ctx, i32 {destination}, i32 {k}, i64 {bits})").unwrap(),
+                        _ => unreachable!(),
+                    }
+                    super::fast_status(out, &format!("returned_status_{pc}"), &format!("returned_{pc}"), next);
+                    return;
+                }
+            }
+            Self::Managed => unreachable!(),
+        }
+        writeln!(out, "  br label %{next}").unwrap();
+    }
+}
+
 impl Body {
     /// Whether the body writes its scalar result to storage of the caller.
     pub(super) fn delivers(&self) -> bool { matches!(self.returned, Returned::Scalar(_)) }
+
+    pub(crate) fn has_bare(&self) -> bool { self.bare.is_some() }
+
+    /// The form without a frame, if the call at `pc` can enter it.
+    pub(super) fn bare(&self, f: &Function, analysis: &Analysis, pc: usize) -> Option<&Bare> {
+        let Operation::Call { arguments, destination, .. } = f.blocks[pc].operation else { return None };
+        self.bare.as_ref().filter(|bare| bare.accepts(&analysis.kinds, arguments & 0xffff)
+            && (self.returned == bare.delivered() || f.bindings.discards(pc) || !analysis.kinds[destination].native()))
+    }
 
     /// Whether the body writes there, a result or the register that holds it.
     pub(super) fn stores(&self) -> bool {
         self.delivers() || self.returned == Returned::Managed && self.source.is_none()
     }
+
+    /// Whether a caller needs that storage.
+    pub(super) fn needs_storage(&self) -> bool { self.stores() || self.bare.as_ref().is_some_and(|bare| bare.result.is_some()) }
 
     /// Whether the body has a parameter for that storage.
     fn has_storage(&self) -> bool { self.framed || self.stores() }
@@ -348,14 +411,57 @@ impl Body {
         writeln!(out, "  %callee_result_{pc} = {}", self.call(target, &values, "%produced_bits")).unwrap();
     }
 
+    /// The whole call of a form without a frame.
+    #[allow(clippy::too_many_arguments)]
+    fn emit_bare(
+        &self, out: &mut String, bare: &Bare, f: &Function, id: usize, analysis: &Analysis, pc: usize, target: usize,
+        destination: usize, arguments: usize, next: &str, layout: Layout10,
+    ) {
+        writeln!(out, "  %fits_{pc} = icmp ult i32 %call_depth, {}
+  br i1 %fits_{pc}, label %call_{pc}, label %deep_{pc}, !prof !3
+deep_{pc}:
+  %deep_status_{pc} = call i32 @uvm_aot_attend(ptr %ctx, i32 {id}, i32 {pc}, i32 1) cold
+  store i32 %deep_status_{pc}, ptr %exit_status
+  br label %exit
+call_{pc}:", uvm_runtime::MAX_CALL_DEPTH).unwrap();
+        bare.enter(out, pc, target, arguments & 0xffff, |out, register, kind, name| {
+            if analysis.kinds[register] == kind {
+                writeln!(out, "  %{name} = load {}, ptr %r{register}", kind.llvm()).unwrap();
+                return format!("%{name}");
+            }
+            let bits = spills::frame_bits(out, kind, register, name, layout);
+            native(out, kind, &bits, name)
+        }, layout);
+        // Only a trap ends it early, and no frame has to go.
+        writeln!(out, "  br i1 %callee_ok_{pc}, label %close_{pc}, label %unwind_{pc}, !prof !3
+unwind_{pc}:\n  store i32 %callee_result_{pc}, ptr %exit_status\n  br label %exit\nclose_{pc}:").unwrap();
+        match bare.delivered() {
+            Returned::Scalar(kind) if !f.bindings.discards(pc) => {
+                if analysis.kinds[destination].native() {
+                    writeln!(out, "  store {} %bare_value_{pc}, ptr %r{destination}\n  store i1 true, ptr %dirty_{destination}\n  br label %{next}", kind.llvm()).unwrap();
+                    return;
+                }
+                let bits = super::scalar_bits(out, kind, &format!("%bare_value_{pc}"), &format!("bare_{pc}"));
+                writeln!(out, "  store i64 {bits}, ptr %produced_bits, align 8").unwrap();
+            }
+            _ => {}
+        }
+        bare.delivered().deliver(out, f, analysis, pc, destination, next, layout);
+    }
+
     /// The whole call, up to `next`. The code that follows continues at
     /// `unwind_{pc}` with every end that this one does not handle. Their
-    /// status, without any charge, is in `%callee_result_{pc}`.
+    /// status, without any charge, is in `%callee_result_{pc}`. False if this
+    /// form handles every end.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn emit(
-        &self, out: &mut String, program: &Program, f: &Function, analysis: &Analysis, pc: usize, target: usize,
+        &self, out: &mut String, program: &Program, f: &Function, id: usize, analysis: &Analysis, pc: usize, target: usize,
         destination: usize, window: usize, next: &str, layout: Layout10,
-    ) {
+    ) -> bool {
+        if let (Some(bare), Operation::Call { arguments, .. }) = (self.bare(f, analysis, pc), f.blocks[pc].operation) {
+            self.emit_bare(out, bare, f, id, analysis, pc, target, destination, arguments, next, layout);
+            return false;
+        }
         let callee = &program.functions[target];
         let window = Window::new(self, f, window);
         self.enter(out, f, analysis, callee, pc, target, destination, &window, layout);
@@ -368,6 +474,7 @@ close_{pc}:
         let owned = format!("ptr @uvm_{}_{target}", if window.lends_owners(callee) { "locals" } else { "owned" });
         self.close(out, f, analysis, pc, destination, next, &owned, layout);
         writeln!(out, "unwind_{pc}:").unwrap();
+        true
     }
 
     /// Close the frame and store the result.
@@ -394,39 +501,7 @@ close_{pc}:
             return;
         }
         writeln!(out, "  call void @uvm_aot_close_call(ptr %ctx, i32 %callee_count_{pc}, {owned})").unwrap();
-        match self.returned {
-            _ if f.bindings.discards(pc) => {}
-            Returned::Nothing => {
-                let slot = strings::slot(out, &format!("nothing_{pc}"), destination, layout.pointer_bytes == 4);
-                writeln!(out, "  store i8 {}, ptr {slot}, align 4", layout.tag_undefined).unwrap();
-            }
-            Returned::Scalar(kind) if analysis.kinds[destination].native() => {
-                // A read that needed no frame leaves its bits in the same place.
-                writeln!(out, "  br label %return_reload_{pc}\nreturn_reload_{pc}:").unwrap();
-                super::produced_bits(out, pc, destination, kind);
-                writeln!(out, "  store i1 true, ptr %dirty_{destination}").unwrap();
-            }
-            Returned::Scalar(kind) => {
-                writeln!(out, "  %produced_raw_{pc} = load i64, ptr %produced_bits").unwrap();
-                let bits = format!("%produced_raw_{pc}");
-                if spills::frame_scalar(f, &analysis.kinds, destination).is_some() {
-                    spills::store_frame_bits(out, kind, destination, &bits, &format!("returned_{pc}"), layout);
-                } else {
-                    // The old value of a shared slot can own something.
-                    let value = native(out, kind, &bits, &format!("returned_{pc}"));
-                    match kind {
-                        Kind::Number => writeln!(out, "  %returned_status_{pc} = call i32 @uvm_aot_set_number(ptr %ctx, i32 {destination}, double {value})").unwrap(),
-                        Kind::Bool => writeln!(out, "  %returned_flag_{pc} = zext i1 {value} to i32\n  %returned_status_{pc} = call i32 @uvm_aot_set_bool(ptr %ctx, i32 {destination}, i32 %returned_flag_{pc})").unwrap(),
-                        Kind::Primitive(k) => writeln!(out, "  %returned_status_{pc} = call i32 @uvm_aot_set_primitive(ptr %ctx, i32 {destination}, i32 {k}, i64 {bits})").unwrap(),
-                        _ => unreachable!(),
-                    }
-                    super::fast_status(out, &format!("returned_status_{pc}"), &format!("returned_{pc}"), next);
-                    return;
-                }
-            }
-            Returned::Managed => unreachable!(),
-        }
-        writeln!(out, "  br label %{next}").unwrap();
+        self.returned.deliver(out, f, analysis, pc, destination, next, layout);
     }
 
     /// The exported entry for hosts, closures and the general call.

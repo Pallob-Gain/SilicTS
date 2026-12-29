@@ -50,7 +50,7 @@ const readsText = new Set([66, 69, 70, 71, 72, 236]);
 // `layout` the value is the one that a record access reads or stores.
 const rules = [
 	[/^(?:checkpoint|tick|account|call_depth|collect_if_due|list_pair_room2)$/, () => ({ reason: 'polls' })],
-	[/^(?:throw|catch|panic|call_depth_trap)$/, () => ({ reason: 'traps' })],
+	[/^(?:throw|catch|panic|call_depth_trap|attend)$/, () => ({ reason: 'traps' })],
 	[/^(?:abi2_\d+|gpio_\w+|serial_\w+|clock_i64|monotonic_us|date_now|log(?:_error)?|native_call)$/, () => ({ reason: 'native-import' })],
 	[/^(?:move)$/, (dst, src) => ({ value: [src], target: dst })],
 	[/^(?:const|set_primitive|set_number|set_bool)$/, dst => ({ value: [dst] })],

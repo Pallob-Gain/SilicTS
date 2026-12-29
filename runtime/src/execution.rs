@@ -284,6 +284,16 @@ impl Machine<'_> {
         self.trap(crate::typed::panic::CALL_DEPTH)
     }
 
+    /// See `uvm_aot_attend`. The function has no frame, so the position goes
+    /// back to the one below it.
+    pub(super) fn attend(&mut self, function: usize, pc: usize, deep: bool) -> i32 {
+        self.set_failure(function, pc);
+        if deep { return self.trap(typed::panic::CALL_DEPTH); }
+        let status = self.check_control();
+        if status == OK { self.reclaim_position(); }
+        status
+    }
+
     pub(super) fn checkpoint(&mut self, function: usize, pc: usize, executed: u32) -> i32 {
         self.checkpoint_as::<FIXED_FIRMWARE>(function, pc, executed)
     }

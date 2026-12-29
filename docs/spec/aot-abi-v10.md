@@ -1464,6 +1464,47 @@ A new way to end a body must go through `deliver`, `settle` or `leave` in
 A native form that reads its arguments from the frame of the caller must publish
 them in `Analysis::late`.
 
+### Calls without a frame
+
+```c
+int32_t uvm_aot_attend(Context *ctx, uint32_t function, uint32_t pc, uint32_t deep);
+```
+
+Some functions work on scalars and captured scalar variables alone and have no
+loop. Nothing can observe the frame of such a function, so a direct call can
+leave it out. `aot/src/scalar/bare.rs` proves this for each function:
+
+* It is synchronous, has no rest list, handler or suspension, and at most 256
+  instructions, including those of the scalar kernels that it calls.
+* Each instruction is native scalar work, a direct access of a closed captured
+  variable, a copy of the address of one, a scalar kernel of depth one, or a
+  call of another function of this kind. The function can call itself.
+* It returns undefined on each path, or a scalar of one kind.
+  In `return walk(n - 1)` the value comes from the last call of the chain. So
+  such an end has the kind that all other ends share.
+
+Only three things can then end the function early: the depth limit, a stop
+request, and one of these in a function that it calls. All of them are fatal.
+
+The private form `uvm_aot_fn_N_bare` gets the context, the control word, the
+depth of its call and one native argument for each parameter in use. A captured
+variable arrives as the address of its cell. A register of a caller owns the
+cell, and no instruction of these functions releases or moves anything, so the
+address stays valid for the whole call. The form returns its status, together
+with the value if it has one. A call compares the depth with the limit
+before it enters the callee. At its first instruction the form reads the control
+word, as `uvm_aot_open_call` does. It hands its charges to the runtime at each end.
+
+`uvm_aot_attend` serves both cold cases. It names the function and the
+instruction in the position record. With `deep` it reports the depth limit.
+Otherwise it checks the request and succeeds if nothing has to stop. The record
+then names the function of the current frame again.
+
+A parameter without a verified kind can still have the same check in front of
+each use. The caller can enter this form only if it holds the value in a native
+local of that kind. Every other call uses the frame. A function that all its
+callers enter without a frame has no other native form in the module.
+
 ### Known functions of a callback
 
 `FUNCTION_TEST` and `CLOSURE_CAPTURE` ([package rules](package-v40.md#known-functions-of-a-callback))

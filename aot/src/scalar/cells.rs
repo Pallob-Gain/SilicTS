@@ -11,7 +11,7 @@ use std::fmt::Write;
 use uvm_runtime::kernel::layout::Layout10;
 
 /// The kind of the variable whose cell this register holds.
-fn closed(function: &Function, cell: usize) -> Option<Kind> {
+pub(super) fn closed(function: &Function, cell: usize) -> Option<Kind> {
     let kind = rep_kind(usize::from((*function.bindings.cell_tags.get(cell)?)?));
     matches!(kind, Kind::Number | Kind::Bool | Kind::Primitive(1..=9)).then_some(kind)
 }
@@ -54,7 +54,7 @@ pub(super) fn present(function: &Function) -> bool {
     })
 }
 
-fn cell(operation: Operation) -> Option<usize> {
+pub(super) fn cell(operation: Operation) -> Option<usize> {
     match operation {
         Operation::Value { opcode: 38, b: cell, .. } | Operation::Value { opcode: 39, a: cell, .. } => Some(cell),
         _ => None,
@@ -103,47 +103,51 @@ impl Handles {
     /// Emit an access that `direct` accepted.
     pub(super) fn emit(&self, out: &mut String, function: &Function, operation: Operation, kinds: &[Kind], pc: usize, layout: Layout10) -> bool {
         let Some(register) = cell(operation) else { return false };
-        let kind = closed(function, register).expect("direct captured variable");
         writeln!(out, "  ; silicts-pc {pc}").unwrap();
-        let base = if self.0.contains(&register) { format!("captured_{register}") } else {
-            handle(out, &format!("captured_at_{pc}"), register, layout);
-            format!("captured_at_{pc}")
+        let base = if self.0.contains(&register) { format!("%captured_{register}") } else {
+            handle(out, &format!("captured_at_{pc}"), register, layout)
         };
-        // The low bytes of a primitive hold its value at every width. The
-        // bytes above are zero for its kind and stay so.
-        let (offset, ty, align) = match kind {
-            Kind::Number => (layout.number_offset, "double", 4),
-            Kind::Bool => (layout.bool_offset, "i8", 1),
-            _ => (layout.primitive_bits, kind.llvm(), 4),
-        };
-        writeln!(out, "  %variable_{pc} = getelementptr i8, ptr %{base}, i32 {}", layout.cell_value + offset).unwrap();
-        match operation {
-            Operation::Value { opcode: 38, a, .. } => {
-                writeln!(out, "  %held_{pc} = load {ty}, ptr %variable_{pc}, align {align}, !noalias !2").unwrap();
-                let value = if kind == Kind::Bool {
-                    writeln!(out, "  %flag_{pc} = trunc i8 %held_{pc} to i1").unwrap();
-                    format!("%flag_{pc}")
-                } else {
-                    format!("%held_{pc}")
-                };
-                writeln!(out, "  store {} {value}, ptr %r{a}\n  store i1 true, ptr %dirty_{a}", kind.llvm()).unwrap();
-            }
-            Operation::Value { opcode: 39, b, .. } => {
-                writeln!(out, "  %given_{pc} = load {}, ptr %r{b}", kinds[b].llvm()).unwrap();
-                let value = if kind == Kind::Bool {
-                    writeln!(out, "  %byte_{pc} = zext i1 %given_{pc} to i8").unwrap();
-                    format!("%byte_{pc}")
-                } else if kinds[b] == Kind::UInt32 {
-                    writeln!(out, "  %number_{pc} = uitofp i32 %given_{pc} to double").unwrap();
-                    format!("%number_{pc}")
-                } else {
-                    format!("%given_{pc}")
-                };
-                writeln!(out, "  store {ty} {value}, ptr %variable_{pc}, align {align}, !noalias !2").unwrap();
-            }
-            _ => unreachable!(),
-        }
+        access(out, function, operation, kinds, pc, &base, layout);
         true
+    }
+}
+
+/// Read or write the variable behind the handle `base`.
+pub(super) fn access(out: &mut String, function: &Function, operation: Operation, kinds: &[Kind], pc: usize, base: &str, layout: Layout10) {
+    let kind = cell(operation).and_then(|register| closed(function, register)).expect("direct captured variable");
+    // The low bytes of a primitive hold its value at every width. The
+    // bytes above are zero for its kind and stay so.
+    let (offset, ty, align) = match kind {
+        Kind::Number => (layout.number_offset, "double", 4),
+        Kind::Bool => (layout.bool_offset, "i8", 1),
+        _ => (layout.primitive_bits, kind.llvm(), 4),
+    };
+    writeln!(out, "  %variable_{pc} = getelementptr i8, ptr {base}, i32 {}", layout.cell_value + offset).unwrap();
+    match operation {
+        Operation::Value { opcode: 38, a, .. } => {
+            writeln!(out, "  %held_{pc} = load {ty}, ptr %variable_{pc}, align {align}, !noalias !2").unwrap();
+            let value = if kind == Kind::Bool {
+                writeln!(out, "  %flag_{pc} = trunc i8 %held_{pc} to i1").unwrap();
+                format!("%flag_{pc}")
+            } else {
+                format!("%held_{pc}")
+            };
+            writeln!(out, "  store {} {value}, ptr %r{a}\n  store i1 true, ptr %dirty_{a}", kind.llvm()).unwrap();
+        }
+        Operation::Value { opcode: 39, b, .. } => {
+            writeln!(out, "  %given_{pc} = load {}, ptr %r{b}", kinds[b].llvm()).unwrap();
+            let value = if kind == Kind::Bool {
+                writeln!(out, "  %byte_{pc} = zext i1 %given_{pc} to i8").unwrap();
+                format!("%byte_{pc}")
+            } else if kinds[b] == Kind::UInt32 {
+                writeln!(out, "  %number_{pc} = uitofp i32 %given_{pc} to double").unwrap();
+                format!("%number_{pc}")
+            } else {
+                format!("%given_{pc}")
+            };
+            writeln!(out, "  store {ty} {value}, ptr %variable_{pc}, align {align}, !noalias !2").unwrap();
+        }
+        _ => unreachable!(),
     }
 }
 

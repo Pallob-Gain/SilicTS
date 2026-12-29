@@ -188,7 +188,8 @@ function closureAdapterBytes(llvm, frames) {
 /**
  * The physical calls between the emitted functions. A direct call enters the
  * private body `uvm_aot_fn_N_body` of its callee and leaves the managed entry
- * `uvm_aot_fn_N` out, so each of the two is a node of its own. The host,
+ * `uvm_aot_fn_N` out, so each of the two is a node of its own. So is the form
+ * `uvm_aot_fn_N_bare` that a call enters without a frame. The host,
  * callbacks and general calls know only the entries: the registration has a
  * placeholder that traps for a function without one, and nothing takes the
  * address of a body.
@@ -198,7 +199,7 @@ function applicationGraph(llvm, frames, mode) {
 	// LLVM attribute groups) between the parameter list and opening brace. They
 	// do not change frame identity; omitting those definitions loses call edges.
 	const nodes = new Map();
-	for (const match of llvm.matchAll(/^define[ \t]+(?:internal[ \t]+)?i32[ \t]+@(uvm_aot_fn_(\d+)(?:_[A-Za-z0-9_]+)?)\([^\n]*\)[^\n{]*\{([\s\S]*?)^\}/gm)) {
+	for (const match of llvm.matchAll(/^define[ \t]+(?:internal[ \t]+)?(?:i32|\{ i32, \w+ \})[ \t]+@(uvm_aot_fn_(\d+)(?:_[A-Za-z0-9_]+)?)\([^\n]*\)[^\n{]*\{([\s\S]*?)^\}/gm)) {
 		if (nodes.has(match[1])) throw new Error(`Duplicate generated application function ${match[1]}`);
 		nodes.set(match[1], { id: Number(match[2]), body: match[3] });
 	}
@@ -209,7 +210,8 @@ function applicationGraph(llvm, frames, mode) {
 	}
 	const ids = [...new Set([...nodes.values()].map(node => node.id))].sort((left, right) => left - right);
 	const functions = ids.map((id, index) => {
-		const entry = `uvm_aot_fn_${id}`, managed = nodes.has(entry), symbol = managed ? entry : entry + '_body';
+		const entry = `uvm_aot_fn_${id}`, managed = nodes.has(entry);
+		const symbol = managed ? entry : entry + (nodes.has(entry + '_body') ? '_body' : '_bare');
 		// LLVM can inline a private body. Its frame is then part of the caller.
 		if (id !== index || !nodes.has(symbol) || managed && !frames.has(symbol)) throw new Error(`Missing or unordered target stack frame for ${symbol}`);
 		return { id, symbol, managed };
@@ -223,8 +225,8 @@ function applicationGraph(llvm, frames, mode) {
 		// open the frame of another one.
 		const parts = new Set(), calls = new Set();
 		for (const [, before, callee, id, suffix] of node.body.matchAll(/^([^;\n]*)@(uvm_aot_fn_(\d+)(_\w+)?)/gm)) {
-			if (!/\bcall\s+i32\s+$/.test(before)) throw new Error(`Unsupported use of ${callee} in ${symbol}`);
-			const inside = suffix && (suffix !== '_body' || symbol + suffix === callee);
+			if (!/\bcall\s+(?:i32|\{ i32, \w+ \})\s+$/.test(before)) throw new Error(`Unsupported use of ${callee} in ${symbol}`);
+			const inside = suffix && suffix !== '_bare' && (suffix !== '_body' || symbol + suffix === callee);
 			if (!nodes.has(callee) || inside && Number(id) !== node.id) throw new Error(`Missing native implementation ${callee} for ${symbol}`);
 			(inside ? parts : calls).add(callee);
 		}
@@ -256,7 +258,7 @@ function applicationGraph(llvm, frames, mode) {
  * the code, or an operand that this cannot read, counts it like any function.
  */
 function startupIsCallable(llvm, { nodes }, startup) {
-	const symbols = ['', '_body'].map(suffix => `uvm_aot_fn_${startup}${suffix}`);
+	const symbols = ['', '_body', '_bare'].map(suffix => `uvm_aot_fn_${startup}${suffix}`);
 	if ([...nodes.values()].some(({ calls }) => symbols.some(symbol => calls.has(symbol)))) return true;
 	for (const [, operands] of llvm.matchAll(/\bcall\s+i32\s+@uvm_aot_(?:closure|async_call|generator_call)\w*\(([^\n]*)/g)) {
 		// The two highest bits of an async call select how the callee starts.

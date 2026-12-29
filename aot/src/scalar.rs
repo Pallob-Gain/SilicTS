@@ -23,6 +23,7 @@ mod resume_slots;
 mod spills;
 mod cells;
 pub(crate) mod calls;
+pub(crate) mod bare;
 pub(crate) use cells::empty as empty_variable;
 mod states;
 mod stack_pair;
@@ -4500,6 +4501,8 @@ pub(super) fn emit(
         analysis.pure[pc] && matches!(block.operation,
             Operation::Call { target, .. } if !fits_depth(kernels[target].as_ref().unwrap()))
     });
+    let enters_bare = (0..function.blocks.len()).any(|pc| entered(pc).is_some_and(|(body, _)| body.bare(function, analysis, pc).is_some()));
+    let needs_depth = needs_depth || enters_bare;
     if needs_depth {
         out.push_str("  %call_depth = call i32 @uvm_aot_call_depth(ptr %ctx)\n");
     }
@@ -4664,7 +4667,7 @@ pub(super) fn emit(
     // can use the same scratch slot, even on the slow path through a getter.
     let mut scalar_output = analysis.property_reads.iter().any(|&read| read)
         || single && function.blocks.iter().any(|block| function.clock_binding(block.operation).is_some())
-        || (0..function.blocks.len()).any(|pc| entered(pc).is_some_and(|(body, _)| body.stores()))
+        || (0..function.blocks.len()).any(|pc| entered(pc).is_some_and(|(body, _)| body.needs_storage()))
         || invokes_bodies
         || function.blocks.iter().any(|block| match block.operation {
             Operation::Value { opcode: 54, a, b, .. } =>
@@ -4848,6 +4851,7 @@ pub(super) fn emit(
     }
     out.push_str("  %position_pc = getelementptr inbounds i8, ptr %position, i32 4\n");
     if let Some(target) = native_layout { captured.entry(out, target); }
+    if enters_bare { bare::entry(out); }
     if analysis.suspends {
         out.push_str("  br i1 %fresh, label %fresh_entry, label %restore_entry\nfresh_entry:\n");
     }
@@ -5839,7 +5843,7 @@ class_ready_{pc}:
                 }
                 let arguments = program.prepared_window(function, target, arguments, pc, destination);
                 if let Some((body, layout)) = entered(pc) {
-                    body.emit(out, program, function, analysis, pc, target, destination, arguments, &next, layout);
+                    if !body.emit(out, program, function, id, analysis, pc, target, destination, arguments, &next, layout) { continue; }
                     if body.returned != calls::Returned::Managed {
                         writeln!(out, "  %finish_{pc} = call i32 @uvm_aot_finish_call(ptr %ctx, i32 %callee_result_{pc})").unwrap();
                         unwind.status(out, pc, &format!("finish_{pc}"), block.catch, None);
