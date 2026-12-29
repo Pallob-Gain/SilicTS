@@ -176,3 +176,106 @@ for (const [free, stops] of [[7287, true], [7335, true], [7407, true], [7478, tr
 		console.log(found);
 	`, stops ? [] : ['51'], () => {}, stops ? limit : undefined));
 }
+
+test('pieces, searches and parsed integers of a loop call nothing general', { timeout: 600000 }, t => compare(t, `
+	function find(text: string): i32 { let n = 1001, at = text.indexOf(' '); while (at >= 0) { n += at; at = text.indexOf(' ', at + 1); } return n; }
+	function tests(text: string): i32 {
+		let n = 1002;
+		for (let i = 0; i < 9; i++) { if (text.startsWith('ab', i)) n += 3; if (text.endsWith('ab', i)) n += 50; if (text.includes('b a', i)) n += 700; }
+		return n;
+	}
+	function cut(text: string): i32 { let n = 1003; for (let i = 0; i < 9; i++) if (text.slice(i, i + 4) === 'ab a' || text.substring(2, i) === '') n += i + 1; return n; }
+	function sum(parts: string[]): i32 { let n = 1004; for (const part of parts) n += i32(parseInt(part)) + part.length; return n; }
+	for (const text of ['ab abab ab', '', ' ', 'ab ä ab', 'abababababababab ab']) console.log(find(text), tests(text), cut(text));
+	console.log(sum('1,-22,333,4x,000005,999999'.split(',')), sum([]));
+`, ir => {
+	const direct = ['uvm_str_find', 'uvm_str_fits', 'uvm_str_cut', 'uvm_str_whole'];
+	for (const [i, name] of direct.entries()) {
+		const body = ir.split(/^(?=define )/m).find(part => new RegExp(`^  store i32 ${1001 + i}, `, 'm').test(part));
+		// The general operation stands on the slow path of each direct one.
+		const general = (body.match(/call i32 @uvm_aot_(?:value_op|math_parse_int)\(/g) ?? []).length;
+		const own = direct.reduce((count, other) => count + body.split(`call i32 @${other}(`).length - 1, 0);
+		assert.ok(body.includes(`call i32 @${name}(`) && general === own + (i ? 0 : 1), `${name} ${general} ${own}`);
+	}
+}, { expandCalls: false }));
+
+test('pieces and searches follow the rules of UTF-16 and of missing places', { timeout: 600000 }, t => compare(t, `
+	const texts: string[] = ['', 'a', 'abcdef', 'abcdefg', 'the quick brown fox', 'aü', 'üa', 'grün und blau', 'x\\u{1F600}y', 'a\\0b'], words: string[] = ['', 'a', 'ab', 'fox', 'ü', 'y', '\\0', 'a longer word than all'];
+	for (const text of texts) {
+		let line = '';
+		for (const word of words) for (let from = -3; from < 21; from += 4)
+			line += text.indexOf(word, from) + (text.includes(word, from) ? 'i' : '-') + (text.startsWith(word, from) ? 's' : '-') + (text.endsWith(word, from) ? 'e' : '-') + (text.endsWith(word) ? 'E ' : '- ');
+		console.log(line);
+	}
+	for (const text of texts) if (text.length !== 4) {
+		let line = '';
+		for (let a = -9; a < 21; a += 3) { line += text.slice(a) + '|' + text.substring(a) + '|'; for (let b = -8; b < 28; b += 5) line += text.slice(a, b) + '|' + text.substring(a, b) + ';'; }
+		console.log(line);
+	}
+`));
+
+test('a piece can replace its own text and stays with others', { timeout: 600000 }, t => compare(t, `
+	let text = 'one,two,three,four,five,six,seven thousand,eight', kept = '';
+	const all: string[] = [];
+	let at = text.indexOf(',');
+	while (at >= 0) { all.push(text.slice(0, at)); text = text.slice(at + 1); if (all.length === 3) kept = text; at = text.indexOf(','); }
+	console.log(all.join('+'), text, kept);
+	let own = 'abcdefghijklmnopqrst';
+	for (let i = 0; i < 8; i++) { own = own.slice(1, -1); if (own === 'efghijklmnop') console.log(i, own.length); }
+	function* parts(t: string): Generator<string, void, void> { for (let i = 0; i < t.length; i += 7) yield t.slice(i, i + 7); }
+	for (const part of parts('a generator keeps its pieces')) if (part.endsWith('s') || part.startsWith('a')) console.log(part);
+	async function walk(t: string): Promise<i32> { let n = 0; for (let i = 0; i < 6; i++) { const p = t.slice(i, i + 2); await Promise.resolve(); if (p === 'cd') n += 10; if (t.startsWith(p, i)) n++; } return n; }
+	walk('abcdab').then(n => console.log(n));
+	function caught(t: string): i32 { let n = 0; try { for (let k = 0; k < 5; k++) { const p = t.slice(k, k + 2); if (p === 'cd') throw new Error(p + p); n += p.length; } } catch (e) { n += e.message.length * 100; } return n; }
+	console.log(caught('abcdef'), caught('ab'));
+`));
+
+test('texts and lists behind one type have the right length', { timeout: 600000 }, t => compare(t, `
+	interface Box { name: string; list: i32[] }
+	const boxes: Box[] = [{ name: 'ab', list: [1] }, { name: '', list: [] }, { name: 'größer als', list: [1, 2, 3] }];
+	let n = 0;
+	for (let i = 0; i < 9; i++) { const box = boxes[i % 3]; n += box.name.length * 10 + box.list.length; box.list.push(i); box.name += 'é'; }
+	function size(v: string | i32[]): i32 { let all = 0; for (let i = 0; i < 3; i++) { all += v.length; if (typeof v !== 'string') v.push(i); } return all; }
+	console.log(n, size('abc'), size([1, 2]), size(''), size('a longer text'));
+	const list: i32[] = [3, 1, 4, 1, 5], text = 'the cat sat on the mat';
+	for (let i = 0; i < list.length; i++) { n += list[i] * text.indexOf('at', i * 4); if (text.slice(i, i + 3) === 'cat') list.push(9); if (i > 4 && text.toUpperCase().startsWith('THE')) list.pop(); }
+	console.log(n, list.join());
+`));
+
+test('a switch reads characters and variables themselves', { timeout: 600000 }, t => compare(t, `
+	let mode: string = 'idle';
+	function count(text: string): i32 {
+		let n = 1001;
+		for (const c of text) switch (c) { case '+': n += 1; break; case '-': n -= 1; break; case '*': n *= 2; break; case '/': n += 7; break; case 'ä': n += 50; break; case ' ': break; default: n += 3; }
+		return n;
+	}
+	function steps(count: i32): i32 {
+		let n = 1002;
+		for (let i = 0; i < count; i++) switch (mode) { case 'idle': mode = 'run'; break; case 'run': mode = 'stop'; n++; break; case 'stop': mode = 'maintenance'; break; case 'maintenance': mode = 'x'; break; default: mode = 'idle'; n += 100; }
+		return n;
+	}
+	function words(all: (string | i32 | undefined)[]): i32 { let n = 1003; for (const w of all) switch (w) { case 'on': n++; break; case 'off': n--; break; case 'toggle': n += 20; break; case 'hold': n += 500; break; default: n += 7000; } return n; }
+	for (const text of ['a + b - c * d / e', '', 'ä\\u{1F600}ä+', '\\0-']) console.log(count(text));
+	for (let i = 0; i < 6; i++) console.log(steps(3 + i), mode);
+	console.log(words(['on', 5, 'toggle', undefined, 'hold', 'off', '', 'onn']), words([]));
+	const kept: string[] = [];
+	function keeps(text: string): string {
+		let last = '';
+		for (const c of text) { switch (c) { case 'a': kept.push(c); break; case 'b': last = c; break; case 'c': last += c; break; case 'd': return last + kept.length; } if (c === 'c') kept.push(c + c); }
+		return last;
+	}
+	console.log(keeps('abcabd'), keeps('äcb'), keeps(''), kept.join());
+	async function slow(text: string): Promise<i32> {
+		let n = 0;
+		for (const c of text) { switch (c) { case 'a': n++; break; case 'b': await Promise.resolve(); n += 2; break; case 'c': n += 10; break; case 'd': n += 20; await Promise.resolve(); if (c === 'd') n += 500; break; } if (c !== 'a') n += c.length; }
+		return n;
+	}
+	slow('abcdädb').then(n => console.log(n));
+`, ir => {
+	for (const [n, there, gone] of [[1001, /switch i32 %text_\d+_code/, /uvm_aot_switch_string|uvm_str_(?:store|assign)\(/],
+		[1002, /call i32 @uvm_str_get\(/, /uvm_aot_switch_string|uvm_aot_cell_[gs]et|uvm_str_(?:store|assign)\(/], [1003, /%sw_\d+_text = icmp eq i8/, /uvm_aot_switch_string/]]) {
+		const body = ir.split(/^(?=define )/m).find(part => new RegExp(`^  store i32 ${n}, `, 'm').test(part));
+		assert.match(body, there);
+		assert.doesNotMatch(body, gone);
+	}
+}, { expandCalls: false }));

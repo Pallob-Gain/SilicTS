@@ -787,11 +787,12 @@ impl<'a> Plan<'a> {
 /// a Set, a cell and a record store references to lists, never their elements,
 /// and releasing a value runs no application code. Neither does an operator,
 /// a conversion to text or a property read, whatever the types of its operands.
+/// The operations of a text and the Math functions make new values only.
 pub(in crate::scalar) fn keeps_lists(p: &Program, operation: Operation) -> bool {
     use Operation::Value as V;
     call(p, operation).lists || matches!(operation,
         V { opcode: 0..=13 | 17 | 37..=39 | 48 | 49 | 60 | 67..=70 | 72..=74 | 81 | 83 | 85 | 86, .. } | V { opcode: 84, c: 0, .. }
-        | V { opcode: 55, b: 1 | 3 | 5 | 32..=44 | 160..=173 | 175..=177 | 214..=217, .. }
+        | V { opcode: 55, b: 1 | 3 | 5 | 32..=44 | 64..=79 | 96..=115 | 160..=173 | 175..=177 | 211 | 214..=217 | 236 | 237, .. }
         | V { opcode: 54, b: 3 | 4 | 27 | 37 | 47..=55 | 57..=77, .. }
         | Operation::Branch { .. } | Operation::Jump { .. } | Operation::Poll
         | Operation::ProvenUnwrap | Operation::KnownTagTest { .. } | Operation::Return { .. })

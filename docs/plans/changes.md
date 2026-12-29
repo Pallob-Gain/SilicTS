@@ -2003,7 +2003,10 @@ now compares a literal with constants of its length and first bytes, reads ASCII
 through a window on the text and keeps the character in a native local. A literal that nothing
 else reads is not stored. The frame still accounts for its length, so the storage limit stops
 a program at the same instruction. A variable that only gets literals is read and assigned in
-its cell. The rules are in the [ABI](../spec/aot-abi-v10.md#texts-of-a-loop).
+its cell. `slice`, `substring`, `indexOf`, `includes`, `startsWith`, `endsWith` and `parseInt`
+read the bytes of the text themselves. A `switch` over characters or over a module variable
+copies no text. Text operations and `Math` functions no longer close
+the windows on lists. The rules are in the [ABI](../spec/aot-abi-v10.md#texts-of-a-loop).
 
 **Ownership audit.** `node tools/check-ownership-asan.mjs` stopped, because the compiler now
 removes the copies that D7 lends. The compiler option `keepCopies` keeps them for this tool

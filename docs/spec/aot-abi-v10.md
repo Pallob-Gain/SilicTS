@@ -187,6 +187,31 @@ bytes and only checks a store that can raise it. `covered` is the length of
 the longest text of this variable that the bound surely includes, because the
 variable had it since `room` was set. A longer literal takes the checked store.
 
+**Pieces and searches.** In a loop, `slice` and `substring` call `uvm_str_cut`,
+`indexOf` and `includes` call `uvm_str_find`, and `startsWith` and `endsWith`
+call `uvm_str_fits`. These functions take the addresses of the texts and native
+places. Nothing stores or frees a text while they read. `uvm_str_cut` copies a
+piece of at most six bytes into the slot and joins a longer one like `ADD`,
+with the same storage check. If the slot of the result has the text itself, the
+piece gets a record of its own before the old one is released. A search counts
+UTF-16 units. A place inside of a text with other characters than ASCII takes
+the checked operation, and so does each value that is no text. Both forms poll
+the collector first.
+
+`uvm_str_whole` reads the value of `parseInt` for a decimal integer with at most
+nine digits. Every other text, also `-0` and a hexadecimal one, takes the checked
+conversion. The radix has to be a literal ten or missing.
+
+The `length` of a register without a proven type tests its tag first in a loop.
+A text then needs no call.
+
+**Switches.** A `switch` with a table reads a waiting character from its local.
+Each one-character case is a case of the native `switch`, because the table has
+one possible place for each such text. A copy of the character for the arguments
+of the switch stays in a local as well. The switch reads a captured variable in
+its cell, under the same rule as a comparison. An input without a proven type
+tests its tag, and another value takes the default case.
+
 If another lowering takes over an instruction of this plan, the emitter plans
 the body again and leaves this instruction alone.
 

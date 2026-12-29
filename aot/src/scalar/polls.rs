@@ -24,11 +24,13 @@ impl Polls {
                 // cannot grow storage. A skipped poll already implies freshness.
                 _ if f.clock_binding(op).is_some() => true,
                 Operation::Value { opcode: 55, b: 215 | 218, .. } => true,
-                // Text lengths, code units and searches. Their direct forms
+                // Text lengths, code units, searches and switches. Their direct forms
                 // poll as well, and no result can own storage.
-                Operation::Value { opcode: 55, b: 64 | 66 | 69..=72 | 236, a, .. } if f.storage_free(a) => true,
-                // A character is no node of the collector either.
-                Operation::Value { opcode: 55, b: 65 | 237, a, .. } if text(a) => true,
+                Operation::Value { opcode: 55, b: 64 | 66 | 69..=72 | 211 | 236, a, .. } if f.storage_free(a) => true,
+                // So does the direct form of parseInt.
+                Operation::Value { opcode: 55, b: 114, a, .. } if f.storage_free(a) => true,
+                // A character or a piece is no node of the collector either.
+                Operation::Value { opcode: 55, b: 65 | 67 | 68 | 237, a, .. } if text(a) => true,
                 Operation::Value { opcode: 81, a, b, .. } if text(a) && text(b) => true,
                 Operation::Value { opcode: 84, a, b, c: 0 } if f.storage_free(a) && text(b) => incoming,
                 // A text replaces another text.

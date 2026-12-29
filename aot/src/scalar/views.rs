@@ -118,7 +118,7 @@ impl State {
 /// a property of an object that already exists.
 pub(super) fn keeps_bodies(p: &Program, operation: Operation) -> bool {
     match operation {
-        Operation::Value { opcode: 55, b: selector, .. } => matches!(selector, 1 | 3 | 5..=7 | 32..=44 | 160..=172),
+        Operation::Value { opcode: 55, b: selector, .. } => matches!(selector, 1 | 3 | 5..=7 | 32..=44 | 64..=79 | 96..=115 | 160..=172 | 211 | 236 | 237),
         Operation::Value { opcode, .. } => matches!(opcode,
             0..=13 | 17 | 30..=32 | 37..=39 | 54 | 60 | 67..=70 | 72..=74 | 81..=86),
         Operation::Call { .. } => keeps::call(p, operation).bodies,

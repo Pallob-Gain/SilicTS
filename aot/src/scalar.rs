@@ -2839,7 +2839,8 @@ impl Analysis {
         let calls = calls::results(function, bodies);
         if program.abi_version == uvm_runtime::aot::TYPED_ABI_VERSION
             && (states::present(function) || cells::present(function) || calls.contains(&true)
-                || function.blocks.iter().any(|b| strings::read(function, b.operation).is_some()))
+                || function.blocks.iter().any(|b| strings::read(function, b.operation).is_some()
+                    || matches!(b.operation, Operation::Value { opcode: 55, b: 211, .. })))
         {
             if let Some(updated) = self.with_contracts(program, function, kernels, true, calls) {
                 *self = updated;
@@ -3219,6 +3220,7 @@ impl Analysis {
         // Clocks can trap, so retain the original pre-call flush. Only a
         // successful sample defines a new scalar local on the normal edge.
         let mut deferred = property_reads.clone();
+        let repeats = texts::loops(function);
         let native_results: Vec<_> = function.blocks.iter().map(|block| {
             calls.get(block.pc) == Some(&true) && !pure[block.pc] && !property_reads[block.pc]
                 && matches!(block.operation, Operation::Call { destination, .. }
@@ -3230,7 +3232,11 @@ impl Analysis {
                 deferred[block.pc] |= kinds[a] == clock_kind(function, opcode)
                     && function.clock_binding(block.operation).is_some();
                 deferred[block.pc] |= native_strings && kinds[a].native() && !pure[block.pc]
-                    && strings::read(function, block.operation).is_some_and(strings::Read::defers);
+                    && (strings::read(function, block.operation).is_some_and(strings::Read::defers)
+                        || repeats[block.pc] && texts::defers(function, block.operation));
+                // The number of a case.
+                deferred[block.pc] |= native_strings && kinds[a] == Kind::Primitive(1) && !pure[block.pc]
+                    && matches!(block.operation, Operation::Value { opcode: 55, b: 211, .. });
             }
         }
         let mut dirty_at = dirty_flow(function, &pure, &deferred, &ready_awaits);
@@ -4381,8 +4387,9 @@ fn emit_body(
     let invokes_bodies = single && calls::closures::present(bodies) && function.blocks.iter().any(|block|
         matches!(block.operation, Operation::Value { opcode: 40 | 57, .. }));
     let direct_strings = single && native_layout.is_some();
+    let switches = string_switch::Switches::plan(program, function, direct_strings);
     let mut texts = texts::Texts::plan(program, function, analysis,
-        direct_strings && !mixed_reads && dispatch == crate::Dispatch::FastOnly, direct_texts);
+        direct_strings && !mixed_reads && dispatch == crate::Dispatch::FastOnly, direct_texts, &switches);
     let staged = if single {
         refs::Staged::plan_native(program, function, analysis, direct_strings, &texts.dead_copies())
     } else {
@@ -4487,7 +4494,6 @@ fn emit_body(
     writeln!(out, "\n; native lowering: unlimited budget, stored positions, deferred charges\ndefine {} {{\nentry:\n  %pending = alloca i32\n  store i32 0, ptr %pending\n  %exit_status = alloca i32",
         own.map_or_else(|| format!("{definition}(ptr %ctx)"), |body| body.definition(id))).unwrap();
     debug_assert!(!analysis.native_strings || direct_strings);
-    let switches = string_switch::Switches::plan(program, function, direct_strings);
     let string_stores = string_writes::Writes::plan(program, function, direct_strings);
     if !switches.is_empty() {
         out.push_str("  %switch_view = alloca %uvm_sview
@@ -4532,7 +4538,7 @@ fn emit_body(
         &spilled
     } else { dirty_at };
     staged.entry(out);
-    texts.settle(program, function, analysis, dirty_at);
+    texts.settle(program, function, analysis, dirty_at, &switches);
     if let Some(layout) = native_layout { texts.entry(out, layout); }
     constructors.plan_runs(program, function, analysis, &sites, dirty_at, &arithmetic, (&captured, native_layout));
     // Bound expansion across repeated call sites as well as per projection.
@@ -4647,6 +4653,11 @@ fn emit_body(
             publish(out, &analysis.arrivals, &"arrivals");
             out.push_str(&region);
         }
+    };
+    let text_layout = native_layout.filter(|_| direct_strings && !mixed_reads && dispatch == crate::Dispatch::FastOnly);
+    let (repeats, decimals) = match text_layout {
+        Some(_) => (texts::loops(function), texts::decimals(program, function)),
+        None => Default::default(),
     };
     let unit_indices = if analysis.native_strings && single {
         lookup::unit_indices(function, analysis)
@@ -5285,7 +5296,7 @@ fn emit_body(
             } else if !dirty_at[pc].is_empty() {
                 publish(&mut flush, &dirty_at[pc], &format!("{pc}_text"));
             }
-            let input = texts::Context { program, function, kinds: &analysis.kinds, layout, flush: &flush, gc_hint: polls.hint(pc) };
+            let input = texts::Context { program, function, kinds: &analysis.kinds, layout, flush: &flush, gc_hint: polls.hint(pc), switches: &switches };
             texts.emit(out, &input, pc);
             continue;
         }
@@ -5509,7 +5520,7 @@ fn emit_body(
                     }
                 }
                 if opcode == 55 && b == 211 && switches.emit(out, pc, a, gc_hint, xtensa,
-                    needs_copy(pc, a) && analysis.kinds[a] == Kind::Primitive(1), &next)
+                    needs_copy(pc, a) && analysis.kinds[a] == Kind::Primitive(1), analysis.native_strings && analysis.kinds[a] == Kind::Primitive(1), &next)
                 {
                     continue;
                 }
@@ -5666,7 +5677,12 @@ class_ready_{pc}:
                     if let Some(name) = direct_read {
                         writeln!(out, "  %{status} = call i32 @uvm_aot_{name}_scalar(ptr %ctx, i32 {slot}, i32 {c}, i32 {tag}, ptr %produced_bits)").unwrap();
                     } else {
-                        writeln!(out, "  %{status} = call i32 @uvm_aot_{operation}(ptr %ctx, i32 {slot}, i32 {b}, i32 {c}, i32 {tag}, ptr %produced_bits)").unwrap();
+                        let call = |out: &mut String, status: &str|
+                            writeln!(out, "  %{status} = call i32 @uvm_aot_{operation}(ptr %ctx, i32 {slot}, i32 {b}, i32 {c}, i32 {tag}, ptr %produced_bits)").unwrap();
+                        match text_layout.filter(|_| opcode == 84 && kind == Kind::Primitive(6) && repeats[pc]) {
+                            Some(layout) => texts::direct(out, pc, (a, b), &status, layout, call),
+                            None => call(out, &status),
+                        }
                     }
                     fast_status(out, &status, &status, &ready);
                     writeln!(out, "{ready}:").unwrap();
@@ -5775,7 +5791,12 @@ class_ready_{pc}:
                     } else if invokes_bodies && matches!(opcode, 40 | 57) {
                         calls::closures::call(out, pc, name, opcode == 57, function.pauses(), (slot, b, c));
                     } else {
-                        writeln!(out, "  %value_{pc} = call i32 @uvm_aot_{name}(ptr %ctx, i32 {slot}, i32 {b}, i32 {c})").unwrap();
+                        let call = |out: &mut String, status: &str|
+                            writeln!(out, "  %{status} = call i32 @uvm_aot_{name}(ptr %ctx, i32 {slot}, i32 {b}, i32 {c})").unwrap();
+                        if let Some(layout) = text_layout.filter(|_| decimals.contains(&pc)) {
+                            if gc_hint == 0 { out.push_str("  call void @uvm_aot_collect_if_due(ptr %ctx)\n"); }
+                            texts::direct(out, pc, (a, b), &format!("value_{pc}"), layout, call);
+                        } else { call(out, &format!("value_{pc}")); }
                     }
                 }
                 if opcode == 42 && analysis.kinds[a].native() && !in_frame(block) && needs_copy(pc, a) {

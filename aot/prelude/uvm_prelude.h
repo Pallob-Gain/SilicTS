@@ -153,6 +153,10 @@ int32_t uvm_str_hold(void *ctx, uvm_invocation *at, uvm_text_rows *rows, uint32_
 int32_t uvm_str_get(void *ctx, uvm_invocation *at, uvm_text_rows *rows, uint32_t operands);
 int32_t uvm_str_set(void *ctx, uvm_invocation *at, uvm_text_rows *rows, uint32_t operands, const uvm_sref *src);
 void uvm_str_put(uint8_t *dst, uint32_t byte);
+int32_t uvm_str_find(const uvm_sref *a, const uvm_sref *needle, int32_t from);
+int32_t uvm_str_fits(const uvm_sref *a, const uvm_sref *needle, int32_t from, uint32_t ends);
+int32_t uvm_str_whole(const uvm_sref *a);
+int32_t uvm_str_cut(void *ctx, uintptr_t *charge, uint8_t *dst, const uvm_sref *src, int32_t from, int32_t end, uint32_t relative);
 // Write ASCII digits and an optional leading minus. No NUL. Return the byte
 // count. The caller supplies at least 10, 11, 20 or 20 bytes respectively.
 uint32_t uvm_fmt_u32(uint8_t *out, uint32_t value);

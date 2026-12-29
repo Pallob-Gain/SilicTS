@@ -12,6 +12,7 @@
 //! text of this length that owns nothing. The free storage is checked before,
 //! so all owner rules, the exact storage charge and the place of a storage
 //! error stay as they are.
+use super::string_switch::Switches;
 use super::{cells, fast_status, refs, store_bits, strings, Analysis, Constant, Function, Kind, Operation, Program};
 use crate::values::{reads, successors, writes, Definition, Values};
 use std::cell::RefCell;
@@ -42,6 +43,15 @@ enum Text {
     Slot(usize, bool),
 }
 
+/// The first or last place of a piece or search.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Place {
+    Start,
+    End,
+    /// The local of this register, and whether it is an unsigned Number.
+    At(usize, bool),
+}
+
 /// The text that a character or length is read from.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
 enum Owner { Register(usize), Literal(usize) }
@@ -57,6 +67,14 @@ enum Site {
     Unit { to: usize, owner: Owner, at: usize },
     Equal { to: usize, left: Text, right: Text },
     Length { to: usize, text: Text, bytes: bool, poll: bool },
+    /// The slot of the result gets a piece of a text.
+    Cut { to: usize, text: Text, from: Place, end: Place, relative: bool },
+    /// The place of another text, or whether it is there.
+    Find { to: usize, text: Text, needle: Text, at: Place, selector: usize },
+    /// An argument window gets a character.
+    Copy { to: usize, from: usize },
+    /// The number of the case that a text selects.
+    Choice { to: usize, text: Text },
     /// A literal becomes the text of a captured variable.
     /// Its register can be a row.
     Assign { cell: usize, from: usize, constant: usize, waits: bool },
@@ -105,22 +123,112 @@ pub(super) struct Context<'a> {
     /// The writeback of the operands for a checked operation.
     pub flush: &'a str,
     pub gc_hint: usize,
+    pub switches: &'a Switches,
 }
 
 fn tag(f: &Function, r: usize) -> Option<u8> {
     f.verified_tags.get(r).copied().flatten()
 }
 
+/// A text, or a value without a proven type. The first read tests its tag.
+fn readable(f: &Function, r: usize) -> bool {
+    matches!(tag(f, r), Some(3) | None)
+}
+
 /// The text and index registers of a character read, and whether the index is
 /// a byte offset.
 fn character(f: &Function, op: Operation) -> Option<(usize, usize, usize, bool)> {
     let (to, text, at, bytes) = match op {
-        Operation::Value { opcode: 81, a, b, c } => (a, b, c, false),
+        Operation::Value { opcode: 81, a, b, c } if tag(f, b) == Some(3) => (a, b, c, false),
         Operation::Value { opcode: 55, a, b: b @ (65 | 237), c } if c >> 16 == 2 =>
             (a, c & 0xffff, (c & 0xffff) + 1, b == 237),
         _ => return None,
     };
-    (tag(f, to) == Some(3) && tag(f, text) == Some(3) && tag(f, at) == Some(11)).then_some((to, text, at, bytes))
+    (tag(f, to) == Some(3) && readable(f, text) && tag(f, at) == Some(11)).then_some((to, text, at, bytes))
+}
+
+/// The result, text and index of a code unit.
+fn unit(f: &Function, op: Operation) -> Option<(usize, usize, usize)> {
+    let Operation::Value { opcode: 55, a, b: 66, c } = op else { return None };
+    let text = c & 0xffff;
+    (c >> 16 == 2 && tag(f, a) == Some(8) && readable(f, text) && tag(f, text + 1) == Some(11)).then_some((a, text, text + 1))
+}
+
+/// Direct forms in loops whose results can stay out of the frame.
+pub(super) fn defers(f: &Function, op: Operation) -> bool {
+    unit(f, op).is_some() || length(f, op).is_some()
+        || piece(f, op).is_some_and(|(_, selector, _)| selector > 68)
+}
+
+/// The selector and the window of a piece or search.
+fn piece(f: &Function, op: Operation) -> Option<(usize, usize, usize)> {
+    match op {
+        Operation::Value { opcode: 55, a, b: b @ (67 | 68), c } if c >> 16 == 3 && tag(f, a) == Some(3) => Some((a, b, c & 0xffff)),
+        Operation::Value { opcode: 55, a, b: b @ (69..=72), c } if c >> 16 == 3
+            && tag(f, a) == Some(if b == 69 { 11 } else { 2 }) => Some((a, b, c & 0xffff)),
+        _ => None,
+    }
+}
+
+/// The instructions inside of a loop.
+pub(super) fn loops(f: &Function) -> Vec<bool> {
+    let mut loops = vec![false; f.blocks.len()];
+    for block in &f.blocks {
+        if let Operation::Jump { target } | Operation::Branch { when_false: target, .. } = block.operation {
+            if target <= block.pc { loops[target..=block.pc].fill(true); }
+        }
+    }
+    loops
+}
+
+/// Each parseInt in a loop that finds its radix itself, or whose radix is ten.
+pub(super) fn decimals(program: &Program, f: &Function) -> BTreeSet<usize> {
+    let sites: Vec<_> = loops(f).into_iter().enumerate().filter_map(|(pc, repeats)| match f.blocks[pc].operation {
+        Operation::Value { opcode: 55, a, b: 114, c } if repeats && c >> 16 == 2 && tag(f, a) == Some(1) => Some((pc, (c & 0xffff) + 1)),
+        _ => None,
+    }).collect();
+    if sites.is_empty() { return BTreeSet::new(); }
+    let values = Values::new(f);
+    let mut plain = vec![true; values.len()];
+    for (definition, value) in values.definitions(f) {
+        let Some(plain) = plain.get_mut(value) else { continue };
+        *plain &= matches!(definition, Definition::Instruction(pc, 0) if matches!(f.blocks[pc].operation, Operation::Value { opcode: 0, b, .. }
+            if match program.constants.get(b) {
+                Some(Constant::Undefined) => true,
+                Some(&Constant::Number(radix)) => radix == 0.0 || radix == 10.0,
+                _ => false,
+            }));
+    }
+    sites.into_iter().filter(|&(pc, radix)| values.read(pc, radix).is_some_and(|value| plain[value])).map(|(pc, _)| pc).collect()
+}
+
+/// A length or parsed integer without a call if the register `from` holds a
+/// text. `call` writes the general form, whose status gets another name. Both
+/// leave the result in the slot `to`, and a length also in `%produced_bits`.
+pub(super) fn direct(
+    out: &mut String, pc: usize, (to, from): (usize, usize), status: &str, layout: Layout10, call: impl FnOnce(&mut String, &str),
+) {
+    let (p, xtensa, parses) = (format!("text_or_{pc}"), layout.pointer_bytes == 4, status.starts_with("value"));
+    let slot = strings::slot(out, &p, from, xtensa);
+    writeln!(out, "  %{p}_tag = load i8, ptr {slot}, align 1\n  %{p}_is = icmp eq i8 %{p}_tag, 3
+  br i1 %{p}_is, label %{p}_text, label %{p}_other\n{p}_text:").unwrap();
+    let text = strings::sref(out, &p, &slot, xtensa);
+    if parses {
+        writeln!(out, "  %{p}_whole = call i32 @uvm_str_whole(ptr {text})\n  %{p}_odd = icmp eq i32 %{p}_whole, {}
+  br i1 %{p}_odd, label %{p}_other, label %{p}_number, !prof !4\n{p}_number:\n  %{p}_bits = sitofp i32 %{p}_whole to double", i32::MIN).unwrap();
+    } else {
+        writeln!(out, "  %{p}_count = call i32 @uvm_str_count(ptr {text}, i32 0)\n  %{p}_bits = zext i32 %{p}_count to i64
+  store i64 %{p}_bits, ptr %produced_bits\n  br label %{p}_number\n{p}_number:").unwrap();
+    }
+    let result = strings::slot(out, &format!("{p}_to"), to, xtensa);
+    let (tag, offset, ty) = if parses { (layout.tag_number, layout.number_offset, "double") } else {
+        writeln!(out, "  %{p}_kind = getelementptr i8, ptr {result}, i32 {}\n  store i8 6, ptr %{p}_kind, align 1", layout.primitive_kind).unwrap();
+        (layout.tag_primitive, layout.primitive_bits, "i64")
+    };
+    writeln!(out, "  %{p}_payload = getelementptr i8, ptr {result}, i32 {offset}\n  store {ty} %{p}_bits, ptr %{p}_payload, align 4
+  store i8 {tag}, ptr {result}, align 4\n  br label %{p}_end\n{p}_other:").unwrap();
+    call(out, &format!("{p}_called"));
+    writeln!(out, "  br label %{p}_end\n{p}_end:\n  %{status} = phi i32 [ 0, %{p}_number ], [ %{p}_called, %{p}_other ]").unwrap();
 }
 
 /// Operations that move no frame and run no code of the program.
@@ -131,7 +239,7 @@ fn keeps_windows(f: &Function, analysis: &Analysis, pc: usize) -> bool {
         O::Poll | O::Jump { .. } | O::Branch { .. } | O::KnownTagTest { .. } | O::ProvenUnwrap => true,
         O::Value { opcode: 0 | 3 | 9..=12 | 17 | 38 | 39 | 60 | 68 | 70 | 73 | 74 | 81..=85, .. } => true,
         O::Value { opcode: 4, a, .. } => tag(f, a) == Some(3),
-        O::Value { opcode: 55, b: 32 | 64..=79 | 211 | 236 | 237, .. } => true,
+        O::Value { opcode: 55, b: 32 | 64..=79 | 96..=115 | 211 | 236 | 237, .. } => true,
         _ => false,
     }
 }
@@ -154,7 +262,7 @@ fn keeps_room(f: &Function, analysis: &Analysis, pc: usize) -> bool {
 /// Operations that leave a text in the registers that they read.
 fn keeps_operands(op: Operation) -> bool {
     matches!(op, Operation::Value { opcode: 4 | 9..=12 | 17 | 38 | 39 | 60 | 68 | 70 | 81 | 85, .. }
-        | Operation::Value { opcode: 84, c: 0, .. } | Operation::Value { opcode: 55, b: 32 | 64..=79 | 211 | 236 | 237, .. })
+        | Operation::Value { opcode: 3 | 84, c: 0, .. } | Operation::Value { opcode: 55, b: 32 | 64..=79 | 96..=115 | 211 | 236 | 237, .. })
 }
 
 struct Planner<'a> {
@@ -174,21 +282,21 @@ struct Planner<'a> {
     given: &'a BTreeSet<usize>,
     /// Captured variables with a text that a loop assigns.
     variables: Vec<usize>,
+    switches: &'a Switches,
 }
 
 impl<'a> Planner<'a> {
-    fn new(program: &'a Program, f: &'a Function, analysis: &'a Analysis, given: &'a BTreeSet<usize>) -> Option<Self> {
+    fn new(program: &'a Program, f: &'a Function, analysis: &'a Analysis, given: &'a BTreeSet<usize>, switches: &'a Switches) -> Option<Self> {
         let n = f.blocks.len();
         let values = Values::new(f);
         let (mut definitions, mut uses) = (vec![Vec::new(); values.len()], vec![Vec::new(); values.len()]);
         for (definition, value) in values.definitions(f) { definitions.get_mut(value)?.push(definition); }
         for (pc, _, value) in values.uses() { uses.get_mut(value)?.push(pc); }
-        let (mut loops, mut joins) = (vec![false; n], vec![false; n + 1]);
+        let (loops, mut joins) = (loops(f), vec![false; n + 1]);
         for &pc in &analysis.resumes { joins[pc] = true; }
         for block in &f.blocks {
             if let Operation::Jump { target } | Operation::Branch { when_false: target, .. } = block.operation {
                 joins[target] = true;
-                if target <= block.pc { loops[target..=block.pc].fill(true); }
             }
             if let Some(catch) = block.catch { joins[catch.block] = true; }
         }
@@ -201,7 +309,7 @@ impl<'a> Planner<'a> {
         variables.sort_unstable();
         variables.dedup();
         variables.truncate(MAX_VARIABLES);
-        Some(Self { program, f, analysis, values, definitions, uses, loops, joins, caught, live, given, variables })
+        Some(Self { program, f, analysis, values, definitions, uses, loops, joins, caught, live, given, variables, switches })
     }
 
     fn literal_text(&self, constant: usize) -> Option<&'a str> {
@@ -228,6 +336,19 @@ impl<'a> Planner<'a> {
         found
     }
 
+    /// Where a piece or search starts or ends. None needs the checked form.
+    fn place(&self, pc: usize, register: usize, missing: Place) -> Option<Place> {
+        match self.analysis.kinds[register] {
+            Kind::Primitive(6) => return Some(Place::At(register, false)),
+            Kind::UInt32 => return Some(Place::At(register, true)),
+            _ => {}
+        }
+        let absent = self.definitions[self.values.read(pc, register)?].iter().all(|definition| matches!(*definition,
+            Definition::Instruction(from, 0) if matches!(self.f.blocks[from].operation, Operation::Value { opcode: 0, b, .. }
+                if matches!(self.program.constants.get(b), Some(Constant::Undefined)))));
+        absent.then_some(missing)
+    }
+
     /// The register whose text `reg` copies just before `pc`.
     fn origin(&self, pc: usize, mut reg: usize) -> usize {
         let released = |at: usize, r: usize| self.f.releases_at(at)
@@ -241,7 +362,7 @@ impl<'a> Planner<'a> {
             if matches!(op, Operation::Jump { .. } | Operation::Return { .. } | Operation::Throw { .. } | Operation::Panic { .. }) { break; }
             if !changes(at, reg) { continue; }
             match op {
-                Operation::Value { opcode: 3, a, b, c: 0 } if a == reg && b != reg && tag(self.f, b) == Some(3)
+                Operation::Value { opcode: 3, a, b, c: 0 } if a == reg && b != reg && readable(self.f, b)
                     && (at + 1..pc).all(|between| !changes(between, b))
                     && (at + 1..=pc).all(|between| !released(between, b)) => reg = b,
                 _ => break,
@@ -278,8 +399,19 @@ impl<'a> Planner<'a> {
         match self.f.blocks[pc].operation {
             Operation::Value { opcode: 9, a, b, c } => kinds[a] == Kind::Bool && self.compares(b, c),
             Operation::Value { opcode: 39, a, b, .. } => b == register && self.loops[pc] && self.variables.contains(&a),
+            Operation::Value { opcode: 55, a, b: 211, c } => c & 0xffff == register && kinds[a] == Kind::Primitive(1) && self.switches.contains(pc),
             op => length(self.f, op).is_some_and(|(to, text, ..)| text == register && counted(kinds[to])),
         }
+    }
+
+    /// The register that only gets a character for its direct readers.
+    fn copies(&self, pc: usize, register: usize) -> Option<(usize, usize)> {
+        let Operation::Value { opcode: 3, a, b, c: 0 } = self.f.blocks[pc].operation else { return None };
+        if b != register || a == register || !self.free(a) || !self.loops[pc] || self.given.contains(&pc)
+            || !self.analysis.dirty_at[pc].is_empty() { return None; }
+        let value = self.definitions.iter().position(|all| all[..] == [Definition::Instruction(pc, 0)])?;
+        (self.producers(value)?.len() == 1 && self.uses[value].iter().all(|&at| !self.given.contains(&at) && self.reads_direct(at, a))
+            && self.pending(&[pc], a, |at| !self.suspends(at))).then_some((value, a))
     }
 
     fn compares(&self, b: usize, c: usize) -> bool {
@@ -352,7 +484,10 @@ impl<'a> Planner<'a> {
 
 /// The result, text, unit and collection point of a length.
 fn length(f: &Function, op: Operation) -> Option<(usize, usize, bool, bool)> {
-    let Operation::Value { a, .. } = op else { return None };
+    let Operation::Value { opcode, a, b, c } = op else { return None };
+    if opcode == 55 && matches!(b, 64 | 236) && c >> 16 == 1 && tag(f, c & 0xffff).is_none() && matches!(tag(f, a), Some(1 | 11)) {
+        return Some((a, c & 0xffff, b == 236, true));
+    }
     match strings::read(f, op)? {
         strings::Read::Length { input, poll, machine: true, bytes } => Some((a, input, bytes, poll)),
         _ => None,
@@ -366,14 +501,14 @@ fn counted(kind: Kind) -> bool {
 impl Texts {
     /// `given` has the instructions of other lowerings. Without it nothing gets
     /// a row or a window.
-    pub(super) fn plan(program: &Program, f: &Function, analysis: &Analysis, enabled: bool, given: Option<&BTreeSet<usize>>) -> Self {
+    pub(super) fn plan(program: &Program, f: &Function, analysis: &Analysis, enabled: bool, given: Option<&BTreeSet<usize>>, switches: &Switches) -> Self {
         let mut texts = Self::default();
         let (tables, none) = (given.is_some(), BTreeSet::new());
-        let relevant = |op: Operation| matches!(op, Operation::Value { opcode: 9, .. }) || character(f, op).is_some()
-            || matches!(strings::read(f, op), Some(strings::Read::Length { .. } | strings::Read::Unit { .. }));
+        let relevant = |op: Operation| matches!(op, Operation::Value { opcode: 9, .. } | Operation::Value { opcode: 55, b: 211, .. })
+            || character(f, op).is_some() || piece(f, op).is_some() || length(f, op).is_some() || unit(f, op).is_some();
         if !enabled || !analysis.native_strings || f.is_generator || f.verified_tags.is_empty() || !f.bindings.machine_numbers
             || !f.blocks.iter().any(|block| !analysis.pure[block.pc] && relevant(block.operation)) { return texts; }
-        let Some(p) = Planner::new(program, f, analysis, given.unwrap_or(&none)) else { return texts };
+        let Some(p) = Planner::new(program, f, analysis, given.unwrap_or(&none), switches) else { return texts };
         texts.resumes = !analysis.resumes.is_empty();
         texts.variables.clone_from(&p.variables);
         if tables { texts.values(&p); }
@@ -402,7 +537,13 @@ impl Texts {
             if let Some(characters) = characters {
                 let stays = p.pending(&producers, register, |pc| !p.suspends(pc));
                 let assigned = p.uses[value].iter().any(|&pc| matches!(p.f.blocks[pc].operation, Operation::Value { opcode: 39, .. }));
-                let kept = !direct || assigned || !stays;
+                let copies: Vec<_> = if !stays { Vec::new() } else {
+                    p.uses[value].iter().filter_map(|&pc| p.copies(pc, register).map(|(value, to)| (pc, value, to))).collect()
+                };
+                let room = MAX_ROWS.saturating_sub(self.rows.len() + usize::from(!self.rows.contains(&register)));
+                let copies = if copies.iter().map(|copy| copy.2).collect::<BTreeSet<_>>().len() > room { Vec::new() } else { copies };
+                let kept = assigned || !stays || !direct && !p.uses[value].iter()
+                    .all(|&pc| p.reads_direct(pc, register) || copies.iter().any(|copy| copy.0 == pc));
                 if !characters.iter().all(|&(_, owner, ..)| self.window(owner)) { continue; }
                 for (pc, owner, at, bytes) in characters {
                     self.sites.insert(pc, Site::Character { to: register, owner, at, bytes, kept });
@@ -410,6 +551,11 @@ impl Texts {
                 self.row(register);
                 // A resumed body finds the character in the slot alone.
                 if stays { self.characters.insert(value); }
+                for (pc, value, to) in copies {
+                    self.sites.insert(pc, Site::Copy { to, from: register });
+                    self.row(to);
+                    self.characters.insert(value);
+                }
                 continue;
             }
             if !direct || !producers.iter().all(|&pc| p.analysis.dirty_at[pc].is_empty()) { continue; }
@@ -448,7 +594,25 @@ impl Texts {
         Text::Slot(register, tag(p.f, register) == Some(3))
     }
 
+    fn piece(&self, p: &Planner, pc: usize, to: usize, selector: usize, first: usize) -> Option<Site> {
+        let slot = |register: usize| Text::Slot(register, tag(p.f, register) == Some(3));
+        let text = slot(first);
+        if selector < 69 {
+            let (from, end) = (p.place(pc, first + 1, Place::Start)?, p.place(pc, first + 2, Place::End)?);
+            return (!p.analysis.kinds[to].native()).then_some(Site::Cut { to, text, from, end, relative: selector == 67 });
+        }
+        let at = p.place(pc, first + 2, if selector == 72 { Place::End } else { Place::Start })?;
+        let kind = p.analysis.kinds[to];
+        if !(if selector == 69 { counted(kind) } else { kind == Kind::Bool }) { return None; }
+        let needle = match self.text(p, pc, first + 1) {
+            Text::Literal(constant) => Text::Literal(constant),
+            _ => slot(first + 1),
+        };
+        Some(Site::Find { to, text, needle, at, selector })
+    }
+
     fn readers(&mut self, p: &Planner, tables: bool) {
+        let limit = p.f.share(MAX_SITES);
         let kinds = &p.analysis.kinds;
         for (pc, block) in p.f.blocks.iter().enumerate() {
             if p.analysis.pure[pc] || self.sites.contains_key(&pc) || p.given.contains(&pc) { continue; }
@@ -469,22 +633,30 @@ impl Texts {
                         Definition::Instruction(from, _) if matches!(self.sites.get(&from), Some(Site::Literal { .. })));
                     Site::Assign { cell, from: b, constant, waits }
                 }
+                Operation::Value { opcode: 55, a, b: 211, c } if kinds[a] == Kind::Primitive(1) && p.switches.contains(pc) => {
+                    match self.text(p, pc, c & 0xffff) {
+                        Text::Slot(..) => continue,
+                        text => Site::Choice { to: a, text },
+                    }
+                }
                 op => if let Some((to, text, bytes, poll)) = length(p.f, op) {
                     if !counted(kinds[to]) { continue; }
                     match self.text(p, pc, text) {
                         Text::Slot(..) if !p.loops[pc] => continue,
                         Text::Slot(..) => match p.owner(pc, text) {
                             Some(owner @ Owner::Register(register)) if self.window(owner) =>
-                                Site::Length { to, text: Text::Slot(register, true), bytes, poll },
+                                Site::Length { to, text: Text::Slot(register, tag(p.f, register) == Some(3)), bytes, poll },
                             _ => continue,
                         },
                         text => Site::Length { to, text, bytes, poll },
                     }
-                } else if let Some(strings::Read::Unit { text, index, .. }) = strings::read(p.f, op) {
-                    let Operation::Value { a, .. } = op else { unreachable!() };
+                } else if let Some((a, text, index)) = unit(p.f, op) {
                     if !p.loops[pc] || !kinds[a].native() || kinds[index] != Kind::Primitive(6) { continue; }
                     let Some(owner) = p.owner(pc, text).filter(|&owner| self.window(owner)) else { continue };
                     Site::Unit { to: a, owner, at: index }
+                } else if let Some((to, selector, first)) = piece(p.f, op) {
+                    let Some(site) = self.piece(p, pc, to, selector, first).filter(|_| p.loops[pc] && self.sites.len() < limit) else { continue };
+                    site
                 } else { continue }
             };
             self.sites.insert(pc, site);
@@ -511,7 +683,8 @@ impl Texts {
         let n = p.f.blocks.len();
         let (mut ends, mut starts) = (vec![0u64; n], vec![0u64; n]);
         for (pc, block) in p.f.blocks.iter().enumerate() {
-            let own = self.sites.get(&pc);
+            // A piece writes its slot in the ordinary way.
+            let own = self.sites.get(&pc).filter(|site| !matches!(site, Site::Cut { .. }));
             if !keeps_windows(p.f, p.analysis, pc) { ends[pc] |= self.all_windows(); }
             if own.is_none() && !keeps_room(p.f, p.analysis, pc) { ends[pc] |= self.bit(Fact::Room) | self.bit(Fact::Pending); }
             if p.suspends(pc) { ends[pc] |= self.all_rows(); }
@@ -528,9 +701,9 @@ impl Texts {
                     ends[pc] |= self.bit(Fact::Window(r)) | self.bit(Fact::Row(r));
                 }
             }
-            starts[pc] = match own.copied() {
+            starts[pc] = match self.sites.get(&pc).copied() {
                 None | Some(Site::Equal { .. }) => 0,
-                Some(Site::Literal { to, .. } | Site::Variable { to, .. }) =>
+                Some(Site::Literal { to, .. } | Site::Variable { to, .. } | Site::Copy { to, .. }) =>
                     self.bit(Fact::Room) | self.bit(Fact::Pending) | self.bit(Fact::Row(to)),
                 Some(Site::Character { to, owner, .. }) => self.bit(Fact::Quiet) | self.bit(Fact::Room)
                     | self.bit(Fact::Pending) | self.bit(Fact::Row(to)) | self.opened(owner),
@@ -539,6 +712,7 @@ impl Texts {
                     Text::Slot(register, _) => self.bit(Fact::Window(register)),
                     _ => 0,
                 },
+                Some(Site::Find { .. } | Site::Cut { .. } | Site::Choice { .. }) => self.bit(Fact::Quiet),
                 Some(Site::Assign { from, .. }) => self.bit(Fact::Room) | self.bit(Fact::Pending) | self.bit(Fact::Row(from)),
             };
         }
@@ -580,20 +754,21 @@ impl Texts {
 
     /// Instructions that no other staging may take for an ordinary copy.
     pub(super) fn dead_copies(&self) -> BTreeSet<usize> {
-        self.sites.iter().filter(|(_, site)| matches!(site, Site::Literal { .. } | Site::Variable { .. })).map(|(&pc, _)| pc).collect()
+        self.sites.iter().filter(|(_, site)| matches!(site, Site::Literal { .. } | Site::Variable { .. } | Site::Copy { .. })).map(|(&pc, _)| pc).collect()
     }
 
     /// Accesses that read a native local.
     pub(super) fn consumers(&self) -> impl Iterator<Item = usize> + '_ {
-        self.sites.iter().filter(|(_, site)| matches!(site, Site::Character { .. } | Site::Unit { .. })).map(|(&pc, _)| pc)
+        self.sites.iter().filter(|(_, site)| matches!(site, Site::Character { .. } | Site::Unit { .. } | Site::Cut { .. } | Site::Find { .. }))
+            .map(|(&pc, _)| pc)
     }
 
     /// A direct read of a character takes its index from the local. Any other
     /// reader of that slot must write it back itself.
-    pub(super) fn settle(&mut self, program: &Program, f: &Function, analysis: &Analysis, dirty: &[Vec<usize>]) {
+    pub(super) fn settle(&mut self, program: &Program, f: &Function, analysis: &Analysis, dirty: &[Vec<usize>], switches: &Switches) {
         if !self.sites.keys().any(|&pc| !dirty[pc].is_empty()) { return; }
         let none = BTreeSet::new();
-        let Some(p) = Planner::new(program, f, analysis, &none) else { return };
+        let Some(p) = Planner::new(program, f, analysis, &none, switches) else { return };
         let own: BTreeSet<_> = self.consumers().collect();
         self.flushes = self.sites.keys().copied().filter(|&pc| !dirty[pc].is_empty()
             && (!own.contains(&pc) || !dirty[pc].iter().all(|&r| p.written_back(pc, r, dirty)))).collect();
@@ -744,6 +919,31 @@ impl Context<'_> {
         strings::sref(out, name, &slot, self.xtensa())
     }
 
+    /// The address of a text. Any other value continues in the slow form.
+    fn operand(&self, out: &mut String, p: &str, name: &str, text: Text) -> String {
+        let name = format!("{p}_{name}");
+        let Text::Slot(register, false) = text else { return self.reference(out, &name, text) };
+        let slot = self.slot(out, &name, register);
+        writeln!(out, "  %{name}_tag = load i8, ptr {slot}, align 1\n  %{name}_text = icmp eq i8 %{name}_tag, 3
+  br i1 %{name}_text, label %{name}_is, label %{p}_slow, !prof !3\n{name}_is:").unwrap();
+        strings::sref(out, &name, &slot, self.xtensa())
+    }
+
+    /// Any place behind the end of a text means its end.
+    fn place(&self, out: &mut String, p: &str, name: &str, place: Place) -> String {
+        match place {
+            Place::Start => "0".into(),
+            Place::End => i32::MAX.to_string(),
+            Place::At(register, unsigned) => {
+                writeln!(out, "  %{p}_{name} = load i32, ptr %r{register}").unwrap();
+                if !unsigned { return format!("%{p}_{name}"); }
+                writeln!(out, "  %{p}_{name}_far = icmp slt i32 %{p}_{name}, 0
+  %{p}_{name}_near = select i1 %{p}_{name}_far, i32 {}, i32 %{p}_{name}", i32::MAX).unwrap();
+                format!("%{p}_{name}_near")
+            }
+        }
+    }
+
     fn charge(&self, out: &mut String, name: &str) {
         writeln!(out, "  %{name}_count = load i32, ptr %pending\n  %{name}_counted = add i32 %{name}_count, 1\n  store i32 %{name}_counted, ptr %pending").unwrap();
     }
@@ -830,6 +1030,76 @@ impl Texts {
                 if poll { self.poll(out, &p, cx.gc_hint); }
                 self.length(out, cx, &p, to, text, bytes);
                 writeln!(out, "{p}_set:\n  store i1 true, ptr %dirty_{to}\n  br label %{next}").unwrap();
+                if matches!(text, Text::Slot(_, false)) {
+                    writeln!(out, "{p}_slow:").unwrap();
+                    self.unknown(out, &p, pc);
+                    self.checked(out, cx, pc, "value_op", (a, b, c), &format!("{p}_reload"));
+                    writeln!(out, "{p}_reload:").unwrap();
+                    strings::reload(out, to, cx.kinds[to], &format!("{p}_reload"), cx.xtensa(), &next);
+                }
+            }
+            Site::Cut { to, text, from, end, relative } => {
+                self.poll(out, &p, cx.gc_hint);
+                let source = cx.operand(out, &p, "from", text);
+                let (from, end) = (cx.place(out, &p, "first", from), cx.place(out, &p, "last", end));
+                let slot = cx.slot(out, &format!("{p}_dst"), to);
+                writeln!(out, "  store i32 {pc}, ptr %position_pc, !alias.scope !2
+  %{p}_charge = getelementptr %uvm_invocation, ptr %position, i32 0, i32 5
+  %{p}_cut = call i32 @uvm_str_cut(ptr %ctx, ptr %{p}_charge, ptr {slot}, ptr {source}, i32 {from}, i32 {end}, i32 {})
+  %{p}_wide = icmp eq i32 %{p}_cut, -1\n  br i1 %{p}_wide, label %{p}_slow, label %{p}_done, !prof !4\n{p}_done:", u32::from(relative)).unwrap();
+                fast_status(out, &format!("{p}_cut"), &format!("{p}_cut"), &next);
+                writeln!(out, "{p}_slow:").unwrap();
+                self.unknown(out, &p, pc);
+                self.checked(out, cx, pc, "value_op", (a, b, c), &next);
+            }
+            Site::Find { to, text, needle, at, selector } => {
+                self.poll(out, &p, cx.gc_hint);
+                let source = cx.operand(out, &p, "from", text);
+                let needle = cx.operand(out, &p, "with", needle);
+                let at = cx.place(out, &p, "at", at);
+                let (name, ends) = match selector {
+                    69 | 70 => ("find", ""),
+                    71 => ("fits", ", i32 0"),
+                    _ => ("fits", ", i32 1"),
+                };
+                writeln!(out, "  %{p}_found = call i32 @uvm_str_{name}(ptr {source}, ptr {needle}, i32 {at}{ends})
+  %{p}_wide = icmp eq i32 %{p}_found, -2\n  br i1 %{p}_wide, label %{p}_slow, label %{p}_done, !prof !4\n{p}_done:").unwrap();
+                if selector == 69 {
+                    writeln!(out, "  store i32 %{p}_found, ptr %r{to}").unwrap();
+                } else {
+                    writeln!(out, "  %{p}_there = icmp {} i32 %{p}_found, 0\n  store i1 %{p}_there, ptr %r{to}", if selector == 70 { "sge" } else { "ne" }).unwrap();
+                }
+                writeln!(out, "  store i1 true, ptr %dirty_{to}\n  br label %{next}\n{p}_slow:").unwrap();
+                self.unknown(out, &p, pc);
+                self.checked(out, cx, pc, "value_op", (a, b, c), &format!("{p}_reload"));
+                writeln!(out, "{p}_reload:").unwrap();
+                strings::reload(out, to, cx.kinds[to], &format!("{p}_reload"), cx.xtensa(), &next);
+            }
+            Site::Copy { to, from } => {
+                writeln!(out, "  %{p}_code = load i32, ptr %text_code_{from}\n  store i32 %{p}_code, ptr %text_code_{to}
+  %{p}_plain = icmp sgt i32 %{p}_code, -1\n  br i1 %{p}_plain, label %{p}_one, label %{p}_slow, !prof !3\n{p}_one:").unwrap();
+                self.wait(out, pc, to, 1, None);
+                self.hold(out, pc, to, &next, |_| "null".into());
+                writeln!(out, "{p}_slow:").unwrap();
+                self.leave(out, &p, pc, to);
+                self.checked(out, cx, pc, "move", (a, b, c), &next);
+            }
+            Site::Choice { to, text } => {
+                self.poll(out, &p, cx.gc_hint);
+                if let Text::Character(register) = text {
+                    let cases = cx.switches.characters(cx.program, pc);
+                    writeln!(out, "  %{p}_code = load i32, ptr %text_code_{register}\n  %{p}_plain = icmp sgt i32 %{p}_code, -1
+  br i1 %{p}_plain, label %{p}_one, label %{p}_wide, !prof !3\n{p}_one:\n  switch i32 %{p}_code, label %{p}_none [").unwrap();
+                    for (byte, _) in &cases { writeln!(out, "    i32 {byte}, label %{p}_is_{byte}").unwrap(); }
+                    writeln!(out, "  ]\n{p}_none:\n  store i8 -1, ptr %r{to}\n  br label %{p}_set").unwrap();
+                    for (byte, ordinal) in &cases {
+                        writeln!(out, "{p}_is_{byte}:\n  store i8 {ordinal}, ptr %r{to}\n  br label %{p}_set").unwrap();
+                    }
+                    writeln!(out, "{p}_wide:").unwrap();
+                }
+                let source = cx.reference(out, &format!("{p}_from"), text);
+                cx.switches.select(out, pc, &format!("{p}_sw"), &source, cx.xtensa());
+                writeln!(out, "  store i8 %{p}_sw_result8, ptr %r{to}\n  br label %{p}_set\n{p}_set:\n  store i1 true, ptr %dirty_{to}\n  br label %{next}").unwrap();
             }
             Site::Assign { cell, from, constant, waits } => {
                 let number = self.variables.iter().position(|&own| own == cell).expect("a planned variable");
@@ -904,9 +1174,9 @@ impl Texts {
         writeln!(out, "  br label %{p}_polled\n{p}_polled:").unwrap();
     }
 
+    /// Another value than a text continues in the slow form.
     fn open(&self, out: &mut String, cx: &Context, p: &str, register: usize) {
-        let slot = cx.slot(out, &format!("{p}_from"), register);
-        let text = strings::sref(out, &format!("{p}_from"), &slot, cx.xtensa());
+        let text = cx.operand(out, p, "from", Text::Slot(register, tag(cx.function, register) == Some(3)));
         writeln!(out, "  call void @uvm_sview_of(ptr %text_view, ptr {text})\n  %{p}_view_data = load ptr, ptr %text_view
   %{p}_view_bytes_ptr = getelementptr %uvm_sview, ptr %text_view, i32 0, i32 1\n  %{p}_view_bytes = load i32, ptr %{p}_view_bytes_ptr
   %{p}_view_units_ptr = getelementptr %uvm_sview, ptr %text_view, i32 0, i32 2\n  %{p}_view_units = load i32, ptr %{p}_view_units_ptr

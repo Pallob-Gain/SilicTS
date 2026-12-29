@@ -1,6 +1,7 @@
 // SilicTS native string switch lowering. Project license not selected.
-// Only fixed, host-verified functions can read slot payloads directly. Keep
-// the selector helper for dynamic operands and untrusted table contents.
+// Only fixed, host-verified functions can read slot payloads directly. An
+// input without a proven type tests its tag first. Keep the selector helper
+// for untrusted table contents.
 use super::{strings, Function, Operation, Program};
 use crate::values::{Definition, Values};
 use std::collections::BTreeMap;
@@ -12,6 +13,8 @@ pub(super) struct Switches(BTreeMap<usize, Plan>);
 
 struct Plan {
     input: usize,
+    /// The input can be another value, which no case has.
+    open: bool,
     table: usize,
     mode: u8,
     mask: u8,
@@ -62,13 +65,13 @@ impl Switches {
         for (pc, block) in function.blocks.iter().enumerate() {
             let Operation::Value { opcode: 55, a, b: 211, c } = block.operation else { continue };
             let input = c & 0xffff;
-            if c >> 16 != 2 || tag(input) != Some(3) || tag(input + 1) != Some(8) || tag(a) != Some(6) {
+            if c >> 16 != 2 || !matches!(tag(input), Some(3) | None) || tag(input + 1) != Some(8) || tag(a) != Some(6) {
                 continue;
             }
             let Some(table) = id(pc, input + 1) else { continue };
             let Some(Constant::String(text)) = program.constants.get(table) else { continue };
             if let Some(plan) = Plan::decode(input, table, text.as_bytes()) {
-                result.0.insert(pc, plan);
+                result.0.insert(pc, Plan { open: tag(input).is_none(), ..plan });
             }
         }
         result
@@ -78,17 +81,46 @@ impl Switches {
         self.0.is_empty()
     }
 
+    pub(super) fn contains(&self, pc: usize) -> bool {
+        self.0.contains_key(&pc)
+    }
+
+    /// The one-character cases of this switch and their ordinals.
+    pub(super) fn characters(&self, program: &Program, pc: usize) -> Vec<(u8, u8)> {
+        let plan = &self.0[&pc];
+        let Some(Constant::String(table)) = program.constants.get(plan.table) else { unreachable!("a planned table is a text") };
+        plan.characters(table.as_bytes())
+    }
+
+    /// `native` keeps the result out of its slot.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn emit(
         &self, out: &mut String, pc: usize, dst: usize, gc_hint: usize, xtensa: bool,
-        copy: bool, next: &str,
+        copy: bool, native: bool, next: &str,
     ) -> bool {
         let Some(plan) = self.0.get(&pc) else { return false };
         if gc_hint == 0 {
             writeln!(out, "  call void @uvm_aot_collect_if_due(ptr %ctx)").unwrap();
         }
-        plan.emit(out, &format!("sw_{pc}"), dst, xtensa, copy, next);
+        let p = format!("sw_{pc}");
+        let input = strings::slot(out, &format!("{p}_src"), plan.input, xtensa);
+        if plan.open {
+            writeln!(out, "  %{p}_tag = load i8, ptr {input}, align 1\n  %{p}_text = icmp eq i8 %{p}_tag, 3
+  br i1 %{p}_text, label %{p}_is, label %{p}_miss, !prof !3\n{p}_is:").unwrap();
+        }
+        let source = strings::sref(out, &p, &input, xtensa);
+        plan.select(out, &p, &source, xtensa);
+        if native {
+            writeln!(out, "  store i8 %{p}_result8, ptr %r{dst}\n  store i1 true, ptr %dirty_{dst}\n  br label %{next}").unwrap();
+        } else {
+            plan.publish(out, &p, dst, xtensa, copy, next);
+        }
         true
+    }
+
+    /// Leave the ordinal of the text at `source` in `%{p}_result8`.
+    pub(super) fn select(&self, out: &mut String, pc: usize, p: &str, source: &str, xtensa: bool) {
+        self.0[&pc].select(out, p, source, xtensa);
     }
 }
 
@@ -129,13 +161,26 @@ impl Plan {
             candidates.push((slot, packed));
         }
         (!candidates.is_empty()).then_some(Self {
-            input, table, mode, mask: slots - 1, probe, weight, candidates,
+            input, open: false, table, mode, mask: slots - 1, probe, weight, candidates,
         })
     }
 
-    fn emit(&self, out: &mut String, p: &str, dst: usize, xtensa: bool, copy: bool, next: &str) {
-        let input = strings::slot(out, &format!("{p}_src"), self.input, xtensa);
-        let source = strings::sref(out, p, &input, xtensa);
+    /// Each text of one ASCII character has one possible slot.
+    fn characters(&self, table: &[u8]) -> Vec<(u8, u8)> {
+        self.candidates.iter().filter_map(|&(slot, packed)| {
+            if packed >> 16 & 255 != 1 { return None; }
+            let byte = table[(packed & 0xffff) as usize - 20];
+            let projected = if self.mode == 1 {
+                u32::from(if self.probe == 0 { byte } else { 0 }) + u32::from(self.weight)
+            } else {
+                let hash = (2_166_136_261 ^ u32::from(byte)).wrapping_mul(16_777_619);
+                (hash ^ hash >> self.probe) >> self.weight
+            };
+            ((projected & u32::from(self.mask)) as usize == slot).then_some((byte, (packed >> 24) as u8))
+        }).collect()
+    }
+
+    fn select(&self, out: &mut String, p: &str, source: &str, xtensa: bool) {
         writeln!(out, "  call void @uvm_sview_of(ptr %switch_view, ptr {source})
   %{p}_data = load ptr, ptr %switch_view
   %{p}_lenptr = getelementptr %uvm_sview, ptr %switch_view, i32 0, i32 1
@@ -211,6 +256,9 @@ impl Plan {
   br label %{p}_result
 {p}_result:
   %{p}_result8 = phi i8 [ -1, %{p}_miss ], [ %{p}_candidate, %{p}_compare ]").unwrap();
+    }
+
+    fn publish(&self, out: &mut String, p: &str, dst: usize, xtensa: bool, copy: bool, next: &str) {
         // The result slot is verified u8 (or still empty), never an owner.
         // Publish the complete ABI representation, just like the old helper.
         let result = strings::slot(out, &format!("{p}_dst"), dst, xtensa);
@@ -277,6 +325,8 @@ mod tests {
             assert!(!ir.contains("call i32 @uvm_fnv1a"));
             assert!(!crate::emit_fixed_llvm(&p, triple).unwrap().contains("call void @uvm_sview_of"));
             p.functions[0].verified_tags[0] = None;
+            assert!(emit(&p).contains("br i1 %sw_1_text, label %sw_1_is, label %sw_1_miss"));
+            p.functions[0].verified_tags[0] = Some(11);
             assert!(emit(&p).contains("call i32 @uvm_aot_switch_string_scalar"));
             p.functions[0].verified_tags[0] = Some(3);
             p.constants[6] = Constant::Primitive { kind: 3, bits: 4 };
@@ -288,6 +338,24 @@ mod tests {
             assert!(ir.contains("lshr i32 %sw_1_hash, 23"));
             assert!(ir.contains("lshr i32 %sw_1_folded, 3"));
             assert!(!ir.contains("call i32 @uvm_aot_switch_string"));
+        }
+    }
+
+    #[test]
+    fn a_character_finds_the_case_that_the_table_finds() {
+        assert_eq!(Plan::decode(0, 3, TABLE).unwrap().characters(TABLE), [(b'd', 0), (b'a', 1), (b'b', 2), (b'c', 3)]);
+        // The probe looks behind each character, so all of them share a slot.
+        let mut far = TABLE.to_vec();
+        far[2] = 1;
+        assert!(Plan::decode(0, 3, &far).unwrap().characters(&far).is_empty());
+        far[3] = 2;
+        assert_eq!(Plan::decode(0, 3, &far).unwrap().characters(&far), [(b'b', 2)]);
+        let mut hashed = TABLE.to_vec();
+        hashed[..4].copy_from_slice(&[2, 4, 23, 3]);
+        for (byte, _) in Plan::decode(0, 3, &hashed).unwrap().characters(&hashed) {
+            let hash = (2_166_136_261 ^ u32::from(byte)).wrapping_mul(16_777_619);
+            let at = 5 + 4 * ((hash ^ hash >> 23) >> 3 & 3) as usize;
+            assert_eq!(hashed[21 + usize::from(hashed[at + 1])], byte);
         }
     }
 

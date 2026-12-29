@@ -465,6 +465,79 @@ static void literals(void) {
 	assert(uvm_str_light(&fixed) == 5);
 }
 
+// Every piece and search of short texts against a plain reference.
+static void pieces(void) {
+	const char *samples[] = {"", "a", "ab", "aab", "abcab", "ababab", "abcabcabcabcab", "xxxxxxxxxxxxxxxxxxxxaab"};
+	const char *needles[] = {"", "a", "ab", "b", "abc", "bcabcabca", "xxxxxxxxxxxxxxxxxxxxaabx"};
+	for (uint32_t i = 0; i < sizeof(samples) / sizeof(*samples); i++) for (uint32_t full = 0; full < 2; full++) {
+		const char *text = samples[i];
+		int32_t len = (int32_t)strlen(text);
+		if (!full && len > 6) continue;
+		uint32_t hash = uvm_fnv1a(SEED, (const uint8_t *)text, (uint32_t)len);
+		uvm_sref a = full ? record((const uint8_t *)text, (uint32_t)len, (uint32_t)len, hash, 0) : small((const uint8_t *)text, (uint32_t)len, (uint32_t)len, hash);
+		for (int32_t from = -26; from < 27; from++) {
+			int32_t at = from < 0 ? 0 : from > len ? len : from;
+			for (uint32_t k = 0; k < sizeof(needles) / sizeof(*needles); k++) {
+				int32_t n = (int32_t)strlen(needles[k]);
+				uvm_sref needle = record((const uint8_t *)needles[k], (uint32_t)n, (uint32_t)n, 0, UVM_HASH_PENDING);
+				const char *found = strstr(text + at, needles[k]);
+				assert(uvm_str_find(&a, &needle, from) == (found ? (int32_t)(found - text) : -1));
+				assert(uvm_str_fits(&a, &needle, from, 0) == !strncmp(text + at, needles[k], (size_t)n));
+				assert(uvm_str_fits(&a, &needle, from, 1) == (n <= at && !strncmp(text + at - n, needles[k], (size_t)n)));
+				drop(&needle);
+			}
+			for (int32_t end = -26; end < 27; end++) for (uint32_t relative = 0; relative < 2; relative++) {
+				int32_t first = relative && from < 0 ? from + len < 0 ? 0 : from + len : at, last = end > len ? len : end;
+				if (last < 0) last = relative && last + len > 0 ? last + len : 0;
+				if (!relative && first > last) { int32_t other = first; first = last; last = other; }
+				if (first > last) first = last;
+				char expected[32] = {0};
+				memcpy(expected, text + first, (size_t)(last - first));
+				test_slot dst = {0};
+				uintptr_t charge = 7;
+				assert(uvm_str_cut(&charge, &charge, (uint8_t *)&dst, &a, from, end, relative) == 0);
+				assert(charge == 7 + (uintptr_t)(last - first));
+				check_join(&dst, expected, (uint32_t)(last - first));
+				if (last - first == len && full) uvm_release((uvm_header *)a.word);
+				else if (last - first > 6) drop(&dst.payload);
+			}
+		}
+		if (full) drop(&a);
+	}
+	// A slot with the only owner of its text gets a piece of it.
+	const uint8_t *whole = (const uint8_t *)"0123456789abcdef";
+	test_slot own = {3, record(whole, 16, 16, uvm_fnv1a(SEED, whole, 16), 0)};
+	uintptr_t charge = 16;
+	expected_free = (void *)own.payload.word;
+	expected_flags = ((uvm_str *)own.payload.word)->header.flags;
+	assert(uvm_str_cut(&charge, &charge, (uint8_t *)&own, &own.payload, 1, -1, 1) == 0 && charge == 14 && !expected_free);
+	check_join(&own, "123456789abcde", 14);
+	fail_allocation = 1;
+	assert(uvm_str_cut(&charge, &charge, (uint8_t *)&own, &own.payload, 1, -1, 1) == -1 && charge == 14);
+	fail_allocation = 0;
+	expected_free = (void *)own.payload.word;
+	expected_flags = ((uvm_str *)own.payload.word)->header.flags;
+	assert(uvm_str_cut(&charge, &charge, (uint8_t *)&own, &own.payload, -4, INT32_MAX, 1) == 0 && charge == 4 && !expected_free);
+	check_join(&own, "bcde", 4);
+	// A search counts UTF-16 units. A place inside of such a text declines.
+	const uint8_t *wide = (const uint8_t *)"\xc3\xa9\xf0\x9f\x98\x80xyx";
+	uvm_sref odd = record(wide, 9, 6, 0, UVM_HASH_PENDING), x = small((const uint8_t *)"x", 1, 1, 0), smile = small(wide + 2, 4, 2, 0);
+	assert(uvm_str_find(&odd, &x, 0) == 3 && uvm_str_find(&odd, &smile, -1) == 1 && uvm_str_find(&odd, &x, 1) == -2);
+	assert(uvm_str_find(&odd, &x, 6) == -1 && uvm_str_fits(&odd, &x, INT32_MAX, 1) == 1 && uvm_str_fits(&odd, &x, 5, 1) == -2);
+	assert(uvm_str_fits(&odd, &smile, 0, 0) == 0 && uvm_str_cut(&charge, &charge, (uint8_t *)&own, &odd, 0, 1, 1) == -1 && charge == 4);
+	drop(&odd);
+	const struct { const char *text; int32_t value; } numbers[] = {{"0", 0}, {"7x", 7}, {"-12", -12}, {"000123", 123}, {"999999999", 999999999},
+		{"-999999999 ", -999999999}, {"1.5", 1}, {"0b1", 0}, {"", INT32_MIN}, {"-", INT32_MIN}, {"-0", INT32_MIN}, {"+1", INT32_MIN}, {" 1", INT32_MIN},
+		{"0x1", INT32_MIN}, {"-0X1", INT32_MIN}, {"1234567890", INT32_MIN}, {"0000000001", INT32_MIN}, {"x", INT32_MIN}};
+	for (uint32_t i = 0; i < sizeof(numbers) / sizeof(*numbers); i++) {
+		uint32_t n = (uint32_t)strlen(numbers[i].text);
+		uvm_sref text = record((const uint8_t *)numbers[i].text, n, n, 0, UVM_HASH_PENDING);
+		assert(uvm_str_whole(&text) == numbers[i].value);
+		drop(&text);
+	}
+	allocations = 0;
+}
+
 typedef struct test_frame {
 	uint8_t slots[4][32];
 } test_frame;
@@ -560,6 +633,7 @@ int main(void) {
 	stores();
 	literals();
 	waits();
+	pieces();
 	additions();
 	integer_text();
 	char line[64];
