@@ -61,6 +61,12 @@ test('statements in a constructor leave the direct fields', () => {
 	const box = operations(`class Box<T> { reads: i32 = 0; value: T; constructor(value: T, times: i32) { for (let i: i32 = 0; i < times; i++) this.reads++; this.value = value; } get(): T { this.reads++; return this.value; } }
 		const items = [new Box<f64>(2.5, 1), new Box<f64>(1, 2)]; function run(count: i32): f64 { let all: f64 = 0; for (let i: i32 = 0; i < count; i++) for (const item of items) all += item.get(); return all; } console.log(run(5), new Box("a", 1).get());`, 'run');
 	assert.deepEqual([box.named, box.direct > 2], [0, true]);
+	// The planned code of `new V` stands in the constructor of Item, but the parameters of V are no variables of it.
+	const nested = operations(`let made: i32 = 0; class V { x: f64; y: f64; constructor(x: f64, y: f64) { this.x = x * 0.5; this.y = y * 0.5; } }
+		class Item { at: V = new V(2, 4); by: V; n: i32; constructor(n: i32) { if (n > 9) n = 9; made++; this.n = n; this.by = new V(n, 1); } step(): void { this.at.x += this.by.x; this.at.y += this.by.y; } }
+		const items: Item[] = []; function add(n: i32): void { items.push(new Item(n)); } for (let i: i32 = 0; i < 4; i++) add(i);
+		function run(count: i32): f64 { let all: f64 = 0; for (let i: i32 = 0; i < count; i++) for (const item of items) { item.step(); all += item.at.x * item.n; } return all; } console.log(run(5), made);`, 'run');
+	assert.deepEqual([nested.named, nested.direct > 4], [0, true]);
 });
 
 test('an object keeps its direct fields although the program lists its keys', () => {
@@ -84,6 +90,14 @@ test('a function without registers for these constructions still compiles', () =
 	operations(`class Item { ${fields.map(name => `${name}: i32;`).join(' ')} constructor(n: i32) { let v = n; if (v > 9) v = 9; ${fields.map((name, i) => `this.${name} = v + ${i};`).join(' ')} } } const items: Item[] = [];
 		function run(x: i32): i32 { ${names.map((name, i) => `let ${name}: i32 = x * ${i};`).join(' ')} for (let i: i32 = 0; i < 3; i++) { ${names.map((name, i) => `${name} += i ^ ${i};`).join(' ')} items.push(new Item(i)); } return ${names.join(' + ')}; } console.log(run(3), items[1].f3);`);
 });
+
+// Each of these stores in a constructor runs a setter that reads a field of a subclass.
+const stores = ['this.acc += a;', 'this.acc++;', '--this.acc;', '(this.acc) *= 3;', 'this["acc"] -= a;', 'this.#sub(a);', 'this.zero ||= a;', 'this.none ??= a;', 'this.acc &&= a;'];
+const setters = `const log: string[] = []; ${stores.map((store, i) => `
+	class A${i} { n: i32 = 3; constructor(a: i32) { if (a > 5) a = 5; ${store} } get acc(): i32 { return this.n; } set acc(v: i32) { this.n = v; log.push(this.name() ?? 'none'); } get zero(): i32 { return 0; } set zero(v: i32) { this.acc = v; }
+		get none(): i32 | null { return null; } set none(v: i32 | null) { this.acc = v ?? 0; } #sub(a: i32): void { this.acc -= a; } name(): string | undefined { return 'A'; } }
+	class D${i} extends A${i} { z?: string = 'late'; override name(): string | undefined { return this.z; } more(): i32 { this.n++; return this.n; } }
+	const list${i} = [new D${i}(1), new D${i}(2)]; for (let i: i32 = 0; i < 3; i++) for (const d of list${i}) log.push(d.more() + (d.z ?? ''));`).join('')} console.log(log.join());`;
 
 const programs = {
 	'a constructor keeps its order and its errors': [
@@ -111,6 +125,7 @@ const programs = {
 			const list: A[] = [new A(3), new B()]; let s: i32 = 0; for (let i: i32 = 0; i < 3; i++) for (const a of list) { a.n++; s += a.use(); } console.log(s);`],
 		['an accessor that a subclass overrides', `class A { v: i32 = 3; seen: i32 = 0; constructor() { this.seen = this.size; } get size(): i32 { return this.v; } } class B extends A { override get size(): i32 { return 40; } }
 			const list: A[] = [new A(), new B()]; let s: i32 = 0; for (let i: i32 = 0; i < 3; i++) for (const a of list) { a.v += a.seen; s += a.size; } console.log(s, list.map(a => a.seen).join());`],
+		['setters that a store with an operator calls', setters],
 		['an async private method', `class A { v: i32 = 1; w: i32 = 0; done: Promise<i32> | null = null; constructor(k: i32) { this.done = this.load(k); this.w = k; } private async load(k: i32): Promise<i32> { this.v += k; await Promise.resolve(); return this.v + this.w; } }
 			const list = [new A(2), new A(5)]; for (const a of list) a.v++; console.log(list[0].v, list[1].w);`],
 	],

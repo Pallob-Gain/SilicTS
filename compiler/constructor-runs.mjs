@@ -12,9 +12,15 @@ const isWrapper = node => ts.isParenthesizedExpression(node) || ts.isAsExpressio
 const inner = node => { while (isWrapper(node)) node = node.expression; return node; };
 const isThis = node => inner(node).kind === K.ThisKeyword;
 const isAccess = node => ts.isPropertyAccessExpression(node) || ts.isElementAccessExpression(node);
+/** Whether this is a member of the object itself. */
+const isOwn = node => isAccess(node) && isThis(node.expression);
 const isSuperCall = node => ts.isCallExpression(node) && node.expression.kind === K.SuperKeyword;
 const isLogical = kind => kind === K.AmpersandAmpersandToken || kind === K.BarBarToken || kind === K.QuestionQuestionToken;
 const isLogicalStore = kind => kind === K.AmpersandAmpersandEqualsToken || kind === K.BarBarEqualsToken || kind === K.QuestionQuestionEqualsToken;
+const isStore = kind => kind >= K.FirstAssignment && kind <= K.LastAssignment;
+const isUpdate = node => (ts.isPrefixUnaryExpression(node) || ts.isPostfixUnaryExpression(node)) &&
+	(node.operator === K.PlusPlusToken || node.operator === K.MinusMinusToken);
+const isPattern = node => ts.isArrayLiteralExpression(node) || ts.isObjectLiteralExpression(node);
 const isField = member => ts.isPropertyDeclaration(member) && !has(member, K.StaticKeyword);
 /** Whether the code uses the `this` or `super` around it. */
 const usesThis = node => node.kind === K.ThisKeyword || node.kind === K.SuperKeyword ||
@@ -191,7 +197,7 @@ class Walk {
 	#findFunctions(node) {
 		const { keyOf } = this.plans, visit = item => {
 			const target = ts.isPropertyDeclaration(item) && item.initializer ? [this.plans.key(item), item.initializer] :
-				ts.isBinaryExpression(item) && item.operatorToken.kind === K.EqualsToken && isAccess(item.left) && isThis(item.left.expression) ? [keyOf(item.left), item.right] : [];
+				ts.isBinaryExpression(item) && item.operatorToken.kind === K.EqualsToken && isOwn(inner(item.left)) ? [keyOf(inner(item.left)), item.right] : [];
 			if (target[1] && this.#isOwnFunction(target[1])) this.#functions.add(target[0]);
 			ts.forEachChild(item, visit);
 		};
@@ -206,8 +212,9 @@ class Walk {
 		const all = (nodes, from = state) => { for (const item of nodes) from = this.#visit(item, from); return from; };
 		if (node.kind === K.ThisKeyword || node.kind === K.SuperKeyword) return this.#escape(state);
 		if (ts.isFunctionLike(node)) return ts.isArrowFunction(node) && usesThis(node) ? this.#escape(state) : this.#visit(node.name, state);
-		if (isAccess(node) && isThis(node.expression)) return this.#read(node, ts.isElementAccessExpression(node) ? this.#visit(node.argumentExpression, state) : state);
+		if (isOwn(node)) return this.#read(node, ts.isElementAccessExpression(node) ? this.#visit(node.argumentExpression, state) : state);
 		if (ts.isBinaryExpression(node)) return this.#binary(node, state);
+		if (isUpdate(node)) return this.#change(node.operand, this.#visit(node.operand, state));
 		if (ts.isConditionalExpression(node)) {
 			state = this.#visit(node.condition, state);
 			return both(this.#visit(node.whenTrue, state), this.#visit(node.whenFalse, state));
@@ -233,7 +240,8 @@ class Walk {
 		}
 		if (ts.isForInStatement(node) || ts.isForOfStatement(node)) {
 			state = this.#visit(node.expression, state);
-			maybe(node.initializer);
+			if (ts.isVariableDeclarationList(node.initializer)) maybe(node.initializer);
+			else this.#store(node.initializer, state);
 			return maybe(node.statement);
 		}
 		if (ts.isWhileStatement(node)) { state = this.#visit(node.expression, state); return maybe(node.statement); }
@@ -255,16 +263,42 @@ class Walk {
 	}
 
 	#binary(node, state) {
-		const { left, right, operatorToken: { kind } } = node, isOwn = isAccess(left) && isThis(left.expression);
+		const { left, right, operatorToken: { kind } } = node, target = inner(left);
 		if (kind === K.EqualsToken) {
-			if (!isOwn) return this.#visit(right, this.#visit(left, state));
-			const key = this.plans.keyOf(left), isKnown = this.keys.has(key);
-			if (!(isKnown && this.#isOwnFunction(right))) state = this.#visit(right, state);
-			return isKnown ? added(state, key) : state && this.#follow(left, ts.isSetAccessorDeclaration, state);
+			// A pattern gets its value first.
+			if (isPattern(target)) return this.#store(target, this.#visit(right, state));
+			if (!isOwn(target)) return this.#visit(right, this.#visit(target, state));
+			if (!(this.keys.has(this.plans.keyOf(target)) && this.#isOwnFunction(right))) state = this.#visit(right, state);
+			return this.#store(target, state);
 		}
 		state = this.#visit(left, state);
-		if (isLogical(kind) || isLogicalStore(kind)) { this.#visit(right, state); return state; }
-		return this.#visit(right, state);
+		const end = this.#visit(right, state);
+		if (isLogical(kind)) return state;
+		if (isLogicalStore(kind)) { this.#change(target, end); return state; }
+		return isStore(kind) ? this.#change(target, end) : end;
+	}
+
+	// The store of a compound assignment, ++ or --, whose target is already read.
+	#change(target, state) { return isOwn(inner(target)) ? this.#store(target, state) : state; }
+
+	// A store into a target or a pattern, whose value is already there. A setter runs.
+	#store(node, state) {
+		if (!state) return;
+		node = inner(node);
+		if (isOwn(node)) {
+			const key = this.plans.keyOf(node);
+			return this.keys.has(key) ? added(state, key) : this.#follow(node, ts.isSetAccessorDeclaration, state);
+		}
+		if (ts.isSpreadElement(node)) return this.#store(node.expression, state);
+		// A default may not run.
+		if (ts.isBinaryExpression(node)) { this.#visit(node.right, state); return this.#store(node.left, state); }
+		if (!isPattern(node)) return this.#visit(node, state);
+		for (const item of node.elements ?? node.properties) {
+			if (ts.isShorthandPropertyAssignment(item)) this.#visit(item.objectAssignmentInitializer, state);
+			else if (ts.isPropertyAssignment(item)) state = this.#store(item.initializer, this.#visit(item.name, state));
+			else state = this.#store(ts.isSpreadAssignment(item) ? item.expression : item, state);
+		}
+		return state;
 	}
 
 	#read(node, state) {
@@ -276,15 +310,14 @@ class Walk {
 	}
 
 	#call(node, state) {
-		const callee = inner(node.expression), isOwn = isAccess(callee) && isThis(callee.expression);
-		const field = isOwn && this.keys.has(this.plans.keyOf(callee));
-		if (!isOwn || field || ts.isOptionalChain(node)) state = this.#visit(callee, state);
+		const callee = inner(node.expression), isMember = isOwn(callee), field = isMember && this.keys.has(this.plans.keyOf(callee));
+		if (!isMember || field || ts.isOptionalChain(node)) state = this.#visit(callee, state);
 		for (const argument of node.arguments) {
 			const next = this.#visit(argument, state);
 			// The arguments behind ?. may not run.
 			if (!ts.isOptionalChain(node)) state = next;
 		}
-		if (!state || !isOwn) return state;
+		if (!state || !isMember) return state;
 		// The function in a field gets the object as its this.
 		return field ? this.#escape(state) : this.#follow(callee, ts.isMethodDeclaration, state);
 	}

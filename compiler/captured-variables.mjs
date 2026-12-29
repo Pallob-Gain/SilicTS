@@ -149,7 +149,11 @@ export class Captures {
 
 	#scan(unit) {
 		const { compiler } = this, { node } = unit, { graph, asyncLanguage, classes } = compiler, { directCalls } = asyncLanguage;
-		const read = variable => { if (variable && !this.#isBound(unit, variable)) unit.items.push({ variable }); };
+		// The code of a planned construction runs here, not in its class. The
+		// parameters of that constructor are registers of this function.
+		let isPlanned = false;
+		const isRegister = ({ declaration }) => isPlanned && !!declaration && ts.isParameter(declaration);
+		const read = variable => { if (variable && !isRegister(variable) && !this.#isBound(unit, variable)) unit.items.push({ variable }); };
 		const enter = (target, options) => {
 			const edge = { from: unit, to: this.#unit(target, options?.isInstance), ...options };
 			if (unit.edges.some(other => other.to === edge.to && other.key === edge.key)) return;
@@ -157,8 +161,6 @@ export class Captures {
 			edge.to.callers.push(edge);
 			if (edge.isOnlyCalled) (edge.object.calls ??= []).push(edge);
 		};
-		// The code of a planned construction runs here, not in its class.
-		let isPlanned = false;
 		const visit = item => {
 			item = compiledNode(compiler, item);
 			if (!item || isType(item) && !ts.isExpressionWithTypeArguments(item) || graph.namespaces.has(item)) return;
