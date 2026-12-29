@@ -4,7 +4,7 @@ import { WINDOWS, awaitedOnce, catchable, reads, rename, window } from './operan
 import { followTable } from './reachability.mjs';
 import { REP } from './types.mjs';
 import { provenTypes } from './absent-operands.mjs';
-import { registerPeak, scalarBodies } from './registers.mjs';
+import { loopRegisters, registerPeak, scalarBodies } from './registers.mjs';
 import { expansionKey } from './crowded-records.mjs';
 
 const BODY_LIMIT = 80, GROWTH_LIMIT = 600, REGISTER_LIMIT = 224, DEPTH_LIMIT = 4;
@@ -12,6 +12,9 @@ const BODY_LIMIT = 80, GROWTH_LIMIT = 600, REGISTER_LIMIT = 224, DEPTH_LIMIT = 4
 const SMALL_LIMIT = 24, SMALL_GROWTH_LIMIT = 300;
 // The allocation can share registers. Then only those that hold a value at the same time count.
 const PEAK_LIMIT = 144;
+// The same with all registers of the loops that can have a fast form. A loop that shares them loses that form, which
+// costs more than the calls that stay.
+const LOOPED_LIMIT = 160;
 const HANDLER_LIMIT = 4096, NESTED_HANDLERS = 32;
 // These operations belong to the activation they run in.
 const ACTIVATION = new Set([OP.AWAIT, OP.GENERATOR_START, OP.GENERATOR_YIELD]);
@@ -127,6 +130,8 @@ export function inlineCalls(compiler) {
 	const uses = countUses(functions), loops = originals.map(body => !!body && loopPCs(body.code).some(Boolean));
 	// A call costs little beside the loop of its body. The loop gains nothing here.
 	const isSmall = target => !loops[target] && originals[target].code.length <= (uses[target] === 1 ? BODY_LIMIT : SMALL_LIMIT);
+	const count = flags => flags.reduce((sum, flag) => sum + flag, 0);
+	const looped = [], bodyLooped = target => looped[target] ??= count(loopRegisters(originals[target].code, originals[target].registers));
 	const peaks = [], bodyPeak = target => peaks[target] ??= registerPeak(originals[target].code, originals[target].registers, originals[target].handlers);
 	const shares = process.env.SILICTS_REGISTER_ALLOCATION !== '0';
 	for (const fn of functions) {
@@ -137,9 +142,13 @@ export function inlineCalls(compiler) {
 		let growth = 0, smallGrowth = 0;
 		// A function that found no room for more keeps its other calls.
 		const isNarrow = !shares || !!compiler.closedHelpers?.has(expansionKey(compiler, fn));
-		let peak;
+		let peak, inLoops;
+		const keepsLoops = target => {
+			const held = bodyLooped(target) + (inLoops ??= count(loopRegisters(fn.instructions, fn.registers)));
+			return !held || peak + held <= LOOPED_LIMIT;
+		};
 		const fits = target => fn.registers + originals[target].registers + 2 <= REGISTER_LIMIT ||
-			!isNarrow && (peak ??= registerPeak(fn.instructions, fn.registers, own)) + bodyPeak(target) + 2 <= PEAK_LIMIT;
+			!isNarrow && (peak ??= registerPeak(fn.instructions, fn.registers, own)) + bodyPeak(target) + 2 <= PEAK_LIMIT && keepsLoops(target);
 		// The functions an instruction came from. A body never enters itself.
 		let origin = fn.instructions.map(() => []);
 		for (;;) {
@@ -162,7 +171,7 @@ export function inlineCalls(compiler) {
 			expanded = fn.expanded = true;
 			origin = expand(compiler, fn, pc, body, own, origin);
 			if (fn.registers > REGISTER_LIMIT) fn.sharesExpansions = true;
-			peak = undefined;
+			peak = inLoops = undefined;
 		}
 	}
 	return expanded;

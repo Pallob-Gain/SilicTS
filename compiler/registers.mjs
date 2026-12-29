@@ -177,6 +177,19 @@ export function registerPeak(code, registers, handlers) {
 	return peak;
 }
 
+/** The registers that the code accesses in innermost loops without a call. Only such a loop can have a fast form. */
+export function loopRegisters(code, registers) {
+	const loops = [], used = new Uint8Array(registers);
+	for (const [pc, [op, , , target]] of code.entries()) if ((op === OP.JUMP || op === OP.JUMP_FALSE) && target <= pc) loops.push([target, pc + 1]);
+	for (const [start, end] of loops) {
+		if (loops.some(([from, to]) => from > start && to <= end)) continue;
+		const body = code.slice(start, end);
+		if (body.some(([op]) => op === OP.CALL)) continue;
+		for (const instruction of body) for (const list of [reads(instruction), writes(instruction)]) for (const register of list) used[register] = 1;
+	}
+	return used;
+}
+
 function information(compiler) {
 	const arity = new Map();
 	for (const callable of compiler.callables ?? []) arity.set(callable.fn, Math.max(arity.get(callable.fn) ?? 0, callable.arity));
@@ -623,10 +636,11 @@ export function allocateFunction(fn, compiler, info = information(compiler), pro
 	if (best.count > MAX_REGISTERS && reps) {
 		// Give up as few separate slots as the limit allows: straight-line
 		// code first, then the last loops, so the other loops keep their facts.
-		const depths = accessDepths(code, registers), ranked = units.filter(unit => unit.kind !== unit.joined);
+		// At one depth the loops that can have a fast form come last.
+		const depths = accessDepths(code, registers), fast = loopRegisters(code, registers), ranked = units.filter(unit => unit.kind !== unit.joined);
 		for (const unit of ranked) {
 			unit.depth = 0;
-			for (let i = 0; i < unit.size; i++) unit.depth = Math.max(unit.depth, depths[unit.start + i]);
+			for (let i = unit.start; i < unit.start + unit.size; i++) unit.depth = Math.max(unit.depth, depths[i] * 2 + fast[i]);
 		}
 		ranked.sort((left, right) => left.depth - right.depth || right.low - left.low || right.start - left.start);
 		ranked.forEach((unit, rank) => { unit.rank = rank; });

@@ -360,8 +360,9 @@ test('rows with text and objects take one call and give every owner back', { tim
 	console.log(last(names, ''), items.size, named.size);
 	`;
 	// One step per loop. Every loop keeps its separate operations as well. The
-	// program itself has another copy of the seven loops that run in each pass.
-	for (const [expandCalls, count] of [[false, 10], [true, 17]]) await compareTyped(t, { source, expandCalls, checkExpanded: false }, model(source), ir => {
+	// program itself has another copy of two loops that run in each pass. It
+	// calls the other functions, because it has no registers left for their loops.
+	for (const [expandCalls, count] of [[false, 10], [true, 12]]) await compareTyped(t, { source, expandCalls, checkExpanded: false }, model(source), ir => {
 		assert.equal(lent(ir).length, 0);
 		assert.equal([...ir.matchAll(/call i32 @uvm_aot_cursor_row\(/g)].length, count);
 	});
