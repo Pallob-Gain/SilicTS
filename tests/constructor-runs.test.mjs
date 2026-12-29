@@ -85,6 +85,14 @@ test('a function without registers for these constructions still compiles', () =
 		function run(x: i32): i32 { ${names.map((name, i) => `let ${name}: i32 = x * ${i};`).join(' ')} for (let i: i32 = 0; i < 3; i++) { ${names.map((name, i) => `${name} += i ^ ${i};`).join(' ')} items.push(new Item(i)); } return ${names.join(' + ')}; } console.log(run(3), items[1].f3);`);
 });
 
+// Each of these stores in a constructor runs a setter that reads a field of a subclass.
+const stores = ['this.acc += a;', 'this.acc++;', '--this.acc;', '(this.acc) *= 3;', 'this["acc"] -= a;', 'this.#sub(a);', 'this.zero ||= a;', 'this.none ??= a;', 'this.acc &&= a;'];
+const setters = `const log: string[] = []; ${stores.map((store, i) => `
+	class A${i} { n: i32 = 3; constructor(a: i32) { if (a > 5) a = 5; ${store} } get acc(): i32 { return this.n; } set acc(v: i32) { this.n = v; log.push(this.name() ?? 'none'); } get zero(): i32 { return 0; } set zero(v: i32) { this.acc = v; }
+		get none(): i32 | null { return null; } set none(v: i32 | null) { this.acc = v ?? 0; } #sub(a: i32): void { this.acc -= a; } name(): string | undefined { return 'A'; } }
+	class D${i} extends A${i} { z?: string = 'late'; override name(): string | undefined { return this.z; } more(): i32 { this.n++; return this.n; } }
+	const list${i} = [new D${i}(1), new D${i}(2)]; for (let i: i32 = 0; i < 3; i++) for (const d of list${i}) log.push(d.more() + (d.z ?? ''));`).join('')} console.log(log.join());`;
+
 const programs = {
 	'a constructor keeps its order and its errors': [
 		['errors between the stores', `class P { x: i32 = 0; y: i32 = 0; name: string = ''; constructor(x: i32, y: i32) { this.x = x; if (y > 3) throw new Error('y ' + this.x); this.y = y; this.name = 'p' + this.x; if (x === 2) throw new Error(this.name); } }
@@ -111,6 +119,7 @@ const programs = {
 			const list: A[] = [new A(3), new B()]; let s: i32 = 0; for (let i: i32 = 0; i < 3; i++) for (const a of list) { a.n++; s += a.use(); } console.log(s);`],
 		['an accessor that a subclass overrides', `class A { v: i32 = 3; seen: i32 = 0; constructor() { this.seen = this.size; } get size(): i32 { return this.v; } } class B extends A { override get size(): i32 { return 40; } }
 			const list: A[] = [new A(), new B()]; let s: i32 = 0; for (let i: i32 = 0; i < 3; i++) for (const a of list) { a.v += a.seen; s += a.size; } console.log(s, list.map(a => a.seen).join());`],
+		['setters that a store with an operator calls', setters],
 		['an async private method', `class A { v: i32 = 1; w: i32 = 0; done: Promise<i32> | null = null; constructor(k: i32) { this.done = this.load(k); this.w = k; } private async load(k: i32): Promise<i32> { this.v += k; await Promise.resolve(); return this.v + this.w; } }
 			const list = [new A(2), new A(5)]; for (const a of list) a.v++; console.log(list[0].v, list[1].w);`],
 	],

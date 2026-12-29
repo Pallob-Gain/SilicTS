@@ -1996,6 +1996,8 @@ call of a private helper, took the direct fields from all instances of the class
   accesses instead of 1,106 and shrink from 217 to 195 KB. Their functions use a third more
   registers. In three programs at the register limit the largest function that still compiles
   is the same.
+- A setter counts for each form of a store: `=`, `+=`, `??=`, `++`, a pattern and a loop
+  variable. A setter that reads a field of a subclass finds undefined there, as in Node.
 
 Native times on a busy desktop, with the start of the program. "Before" is the version
 without this change and the next one:
