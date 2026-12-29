@@ -445,7 +445,7 @@ console.log(acts.get('k')?.('w') ?? 'gone', acts.get('m')?.('w') ?? 'gone');`));
 
 // The kept texts leave less and less room: for the result, for the work of
 // the callee, for its arguments and for those of the caller.
-for (const [kept, lines] of [[42, 6], [43, 4], [44, 1], [45, 1], [46, 1], [47, 1], [48, 0], [49, 0], [53, 0], [56, 0]]) {
+for (const [kept, lines] of [[44, 6], [45, 4], [46, 1], [47, 1], [48, 1], [49, 0], [53, 0], [56, 0]]) {
 	test(`text at the storage limit fails at the same instruction with ${kept} kept texts`, async t => {
 		const source = `
 type Use = (a: string, b: string, c: string, d: string) => string;
@@ -457,7 +457,10 @@ const uses: Use[] = [
 	(a, b, c, d) => { held += a.length + d.length; return b; },
 	(a, b, c, d) => { const e = c + 'z'; held += e.length + d.length; return extra; },
 	(a, b, c, d) => { held++; return a + 'w'; },
+	a => a, (a, b) => b,
 ];
+// The compiler compares at most four known functions. These calls stay calls of a value.
+uses.splice(3);
 for (let i = 0; i < ${kept}; i++) list.push(text(i));
 function run(): void {
 	const a = list[0], b = list[1], c = list[2], d = list[3];
@@ -472,7 +475,7 @@ run();`;
 }
 
 // A function value holds texts of its own, and each frame counts its values again.
-for (const [kept, lines] of [[31, 9], [35, 8], [39, 4], [41, 1]]) {
+for (const [kept, lines] of [[35, 12], [39, 9], [41, 5], [43, 4]]) {
 	test(`captured texts count at the storage limit with ${kept} kept texts`, async t => {
 		const source = `
 type Use = (a: string, b?: string) => string;
@@ -486,7 +489,10 @@ function build(seed: i32): Use[] {
 	return [(a, b) => { count++; return one; }, (a, b = three) => { count++; return b; }, (a, b) => { count += a.length; return a + (b ?? two).slice(0, 4000); }, (a, b) => { const c = one.slice(1) + count; count++; return c.length > 3 ? a : b ?? c; }];
 }
 const visits: Visit[] = [(use, a) => use(a).length, (use, a) => { const r = use(a, a); return r.length + use(r, a).length; }];
-const uses = build(5), boxes = uses.map(use => new Box(use, uses[0]('q')));
+const uses = build(5);
+uses.push(a => a);
+uses.pop();
+const boxes = uses.map(use => new Box(use, uses[0]('q')));
 for (let i = 0; i < ${kept}; i++) list.push(text(i));
 let total = 0;
 function run(a: string, b: string): void {

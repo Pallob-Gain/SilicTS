@@ -38,12 +38,14 @@ function helpers(source, ir, options) {
 
 // Each handler takes the error, releases what the function still held and passes the error on.
 const HANDLER = /^(catch|const|throw\w*|return\w*|enter\w*|release\w*|account)$/;
-function sameHelpers(plain, guarded, names) {
+// The `await tick()` in front of the code can stay a call in a long function without room for it.
+const ENTRY = /^(open_call|fn|close_value|finish_call)$/;
+function sameHelpers(plain, guarded, names, waits = false) {
 	for (const name of names) {
 		const before = plain.get(name), after = guarded.get(name), more = [];
 		// A handler can move the error before it passes it on.
 		const handlers = Math.max(after.get('catch') ?? 0, (after.get('throw') ?? 0) - (before.get('throw') ?? 0));
-		for (const [helper, count] of after) if (!HANDLER.test(helper) && count > (before.get(helper) ?? 0) + (helper === 'move' ? handlers : 0)) more.push(`${helper} ${before.get(helper) ?? 0} > ${count}`);
+		for (const [helper, count] of after) if (!HANDLER.test(helper) && count > (before.get(helper) ?? 0) + (helper === 'move' ? handlers : 0) + (waits && ENTRY.test(helper) ? 1 : 0)) more.push(`${helper} ${before.get(helper) ?? 0} > ${count}`);
 		assert.deepEqual(more, [], name);
 	}
 }
@@ -55,7 +57,7 @@ for (const [title, form] of [['ordinary functions', 'plain'], ['async functions 
 		const source = guard(paritySource(form));
 		return compareTyped(t, source, expected, ir => {
 			// The helpers of `also` can be part of their callers here.
-			sameHelpers(plain, helpers(source, ir), Object.keys(cases));
+			sameHelpers(plain, helpers(source, ir), Object.keys(cases), form === 'waits');
 		});
 	});
 	// Each function then has its own code.

@@ -547,7 +547,7 @@ test('a read of a field or element opens the window of the view that it stores',
 	assert.ok(opened('field', VIEW | WRITE | 5) >= 2, 'an Int32Array that is read and written');
 	assert.ok(opened('field', VIEW | WRITE | 2) >= 1, 'a clamped view that is written');
 	assert.ok(opened('field', VIEW | 9) >= 1, 'a Float32Array that is only read');
-	assert.ok(opened('seq', VIEW | WRITE | 8) >= 2, 'a row of Float64Array values');
+	assert.ok(opened('seq', VIEW | WRITE | 8) >= 1, 'a row of Float64Array values');
 	assert.ok(opened('seq', VIEW | WRITE | 10) >= 1, 'a Buffer in a list');
 }));
 

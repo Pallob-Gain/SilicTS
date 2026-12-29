@@ -59,7 +59,8 @@ const OPERANDS = new Set([OP.MOVE, OP.ADD, OP.EQ, OP.TEXT, OP.CELL_SET, OP.TAG_T
 	OP.FIELD_GET, OP.FIELD_SET, OP.SEQ_GET, OP.SEQ_SET, OP.SEQ_AT, OP.SEQ_OP, OP.FUNCTION_TEST, OP.CLOSURE_CAPTURE]);
 const readsOperand = ([op, , selector, last]) => op === OP.VALUE_OP ? selector === VALUE.TRUTHY || selector === VALUE.NULLISH : OPERANDS.has(op) && !(op === OP.MOVE && last);
 const SUSPENDS = new Set([OP.AWAIT, OP.GENERATOR_START, OP.GENERATOR_YIELD]);
-const LEAVES = new Set([OP.JUMP, OP.RETURN, OP.THROW, OP.PANIC]);
+/** Control never falls out of these instructions. */
+export const LEAVES = new Set([OP.JUMP, OP.RETURN, OP.THROW, OP.PANIC]);
 const FORWARD_LIMIT = 48;
 
 // A managed value copied only for one later operand costs a retain and a

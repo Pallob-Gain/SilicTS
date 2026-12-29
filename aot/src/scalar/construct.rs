@@ -406,6 +406,7 @@ fallback_store_{pc}:", place.record).unwrap();
         dst: usize,
         layout: usize,
         next: &str,
+        skip_group: impl Fn(&mut String, usize, usize),
     ) -> bool {
         if self.markers.contains(&pc) {
             // The load or copy still occupies its PC and instruction charge.
@@ -429,7 +430,7 @@ reserve_{pc}:").unwrap();
         if let Some(array) = self.emplaced.get(&(pc + 1)) {
             let (index, _) = self.indexed_stores[&(pc + 1)];
             if let Some(run) = self.runs.get(&pc) {
-                run.emit(out, pc, fields, dst, layout, *array, index);
+                run.emit(out, pc, fields, dst, layout, *array, index, skip_group);
             }
             writeln!(out, "  %at_{pc} = load i32, ptr %r{index}
   %direct_{pc} = call ptr @uvm_aot_try_emplace_scalar(ptr %ctx, i32 {dst}, i32 {layout}, i32 {array}, i32 %at_{pc})

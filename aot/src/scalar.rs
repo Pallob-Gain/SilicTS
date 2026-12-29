@@ -4694,6 +4694,15 @@ pub(super) fn emit(
         byte_loops.replace(out, pc);
         views.replace(out, register);
     };
+    // Code that jumps past a group leaves behind what its start would clear.
+    let skip_group = |out: &mut String, start: usize, end: usize| {
+        dense_lookups.reset(out, start);
+        public_windows.reset(out, start);
+        byte_loops.reset(out, start);
+        staged.invalidate(out, start, end);
+        views.reset(out, start);
+        for pc in start..end { forget(out, pc); }
+    };
     // One word for each await that is reached again both directly and after
     // other work. Every entry of this body starts with a full cleanup.
     let mut work_ends = BTreeMap::<usize, Vec<usize>>::new();
@@ -5346,14 +5355,7 @@ pub(super) fn emit(
         if let Some(step) = cursor_steps.get(&pc) {
             step.emit(out, pc, gc_hint);
         } else if let Some(rows) = pc.checked_sub(1).and_then(|poll| row_loops.get(&poll).or_else(|| row_steps.get(&poll))) {
-            rows.fuse(out, gc_hint, analysis, |out, start, end| {
-                dense_lookups.reset(out, start);
-                public_windows.reset(out, start);
-                byte_loops.reset(out, start);
-                staged.invalidate(out, start, end);
-                views.reset(out, start);
-                for pc in start..end { forget(out, pc); }
-            });
+            rows.fuse(out, gc_hint, analysis, &skip_group);
         }
         writeln!(out, "  %count_{pc} = load i32, ptr %pending\n  %counted_{pc} = add i32 %count_{pc}, 1\n  store i32 %counted_{pc}, ptr %pending").unwrap();
         writeln!(out, "  ; silicts-pc {pc}").unwrap();
@@ -5383,7 +5385,7 @@ pub(super) fn emit(
                     byte_loops.replace(out, pc);
                     views.replace(out, a);
                 }
-                if matches!(opcode, 0 | 3 | 72) && constructors.emit(out, function, pc, a, b, &next) {
+                if matches!(opcode, 0 | 3 | 72) && constructors.emit(out, function, pc, a, b, &next, &skip_group) {
                     continue;
                 }
                 let next = constructors.skip_placed(out, pc, next);

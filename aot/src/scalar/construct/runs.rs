@@ -316,6 +316,7 @@ impl Run {
         layout: usize,
         array: usize,
         index: usize,
+        skip_group: impl Fn(&mut String, usize, usize),
     ) {
         let Self { limit, stride, advance, max_pending, cost } = self;
         // Negative subscripts must never wrap into the legal range. Compare
@@ -372,14 +373,21 @@ run_body_{pc}:
 run_step_{pc}:
 {advance}  %lane_next_{pc} = add i32 %lane_{pc}, 1
   br label %run_body_{pc}
-run_done_{pc}:
-  store i32 {}, ptr %position_pc, !alias.scope !2
+run_done_{pc}:",
+            LANES - 1
+        )
+        .unwrap();
+        // The run also did the store of the first record, so it passes the
+        // start of that group. An earlier load of this element is outdated.
+        skip_group(out, pc + 1, pc + 2);
+        writeln!(
+            out,
+            "  store i32 {}, ptr %position_pc, !alias.scope !2
   %run_old_{pc} = load i32, ptr %pending
   %run_new_{pc} = add i32 %run_old_{pc}, {cost}
   store i32 %run_new_{pc}, ptr %pending
   br label %pc_{}
 single_{pc}:",
-            LANES - 1,
             pc + 1,
             pc + 2
         )

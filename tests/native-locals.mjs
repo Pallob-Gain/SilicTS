@@ -130,3 +130,16 @@ export function unwrittenLocals(ir) {
 	}
 	return [...found];
 }
+
+// A run of record stores jumps past the start of the group that holds the first
+// store. Returns each flag that this start clears and the run does not. The
+// desktop runtime never grants a run, so no comparison of results can see it.
+export function skippedResets(ir) {
+	const found = [];
+	for (const [, name, body] of ir.matchAll(/^define [^\n]*@([\w.]+)\([^\n]*\{\n([\s\S]*?)^\}/gm))
+		for (const [, pc, done] of body.matchAll(/^run_done_(\d+):\n([\s\S]*?)^  br label/gm)) {
+			const start = body.match(new RegExp(`^pc_${Number(pc) + 1}:\\n((?:  (?:;|store ).*\\n)*)`, 'm'))?.[1] ?? '';
+			for (const [reset] of start.matchAll(/^  store (?:i1 false|i32 0|ptr null), ptr %.*$/gm)) if (!done.includes(reset)) found.push(`${name} run_done_${pc}:${reset}`);
+		}
+	return found;
+}

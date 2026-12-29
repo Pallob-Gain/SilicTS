@@ -6,7 +6,7 @@ import { dirname, join, resolve } from 'node:path';
 import { compileSource } from '../compiler/index.mjs';
 import { buildAot, findClang, parseAot } from '../tools/aot.mjs';
 import { decodeOutput } from '../tools/protocol.mjs';
-import { unwrittenLocals } from './native-locals.mjs';
+import { skippedResets, unwrittenLocals } from './native-locals.mjs';
 
 function check(executable, args, expected, trap) {
 	const result = spawnSync(executable, args, { input: 'reset\nquit\n', encoding: 'latin1', windowsHide: true, timeout: 15000 });
@@ -54,6 +54,7 @@ export async function compareTyped(t, fixture, expected, inspect, trap, afterBud
 	assert.deepEqual(check(output, [], expected, trap), interpreted, 'fixed AOT vs interpreter');
 	const ir = await readFile(emitIr, 'utf8');
 	assert.deepEqual(unwrittenLocals(ir), []);
+	assert.deepEqual(skippedResets(ir), []);
 	inspect(ir, interpreted[0].failure ?? undefined);
 	await buildAot({ input, output, clang }, { quiet: true, build: false });
 	assert.deepEqual(check(output, ['--budget', '1000000'], expected, trap), interpreted, 'budgeted AOT vs interpreter');

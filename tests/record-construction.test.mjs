@@ -236,3 +236,24 @@ child.extra[0] = 1;
 console.log(child.last(), child.extra.join(), new Child(9).extra.join());
 `, ['made 2', 'made 2', '9 6 1,2,5,9 1,2,6', 'made 2', 'made 2', '8 1,5 4,5'], () => {});
 });
+
+// The board stores eight records in one run. The next read of the list needs the new one.
+test('a run of stores ends an earlier load of an element', { timeout: 300000 }, t => compareTyped(t, `
+type P = { x: i32, y: i32 };
+class Rows { rows: P[] = []; constructor(n: i32) { for (let i: i32 = 0; i < n; i++) this.rows.push({ x: i, y: 0 }); } }
+function work(rows: P[], turns: i32): i32 {
+	let sum: i32 = 0;
+	for (let t: i32 = 0; t < turns; t++) {
+		const r = rows[0];
+		sum = sum * 3 + r.x;
+		for (let i: i32 = 0; i < 8; i++) rows[i] = { x: i + t * 10 + 1, y: t };
+	}
+	return sum;
+}
+const some = new Rows(8), rows = some.rows;
+console.log(work(rows, 6));
+console.log(rows[0].x, rows[7].x);
+`, ['701', '51 58'], ir => {
+	assert.ok(runs(ir) > 0, 'a run');
+	assert.match(ir, /^run_done_\d+:\n(?:  .*\n)*?  store i1 false, ptr %staged_\d+\n/m);
+}));

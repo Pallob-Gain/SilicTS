@@ -1616,6 +1616,57 @@ five points were correct. The first three were already in the version of 2026-12
   the block, and a new record passed one more than a text. `forwardOperands` in
   `compiler/scalar-copies.mjs` follows the jump over the handlers and knows records.
 
+### Calls of ordinary functions (2026-12-28)
+
+A call that writes a variable of its module or a field of an object without direct
+fields made a managed frame. It cost 1,250 to 1,520 cycles in the board simulator, and
+most calls of methods used the general lookup. Four changes remove most of this.
+
+**Direct calls.** A function or arrow constant that the program only calls needs no
+object. Its captured variables go in front of the arguments of the call
+(`compiler/direct-calls.mjs`). A method or accessor of an object literal that nothing
+replaces is called the same way (`compiler/object-calls.mjs`), and so is a method of a
+class if every class that the receiver can have shares it (`compiler/class-calls.mjs`).
+A function that also has other uses keeps its object, and only its plain calls are
+direct. A call has 32 slots for captured variables, `this` and arguments. If they are
+not enough, the widest call uses the object again.
+
+**Expansion.** A small function is copied into its caller
+(`compiler/method-inlining.mjs`). A call in a loop may bring at most 80 instructions
+and all copies together at most 600. Outside of loops the limits are 24 and 300, and a
+function with a loop keeps its call there, because the loop costs more than the call.
+An expanded function has no name of its own in an error report: `failure.function`
+names the caller, and the source position is still that of the function.
+
+**Native calls.** Each function has a private native body that takes numbers and
+booleans in CPU registers and borrows its managed arguments from the caller. A call
+opens a small frame record, runs the body and closes the record. It does not touch the
+reference counts of borrowed arguments. The rules are in the
+[ABI](../spec/aot-abi-v10.md#direct-native-calls).
+
+**Registers.** An expansion shares the registers of its caller. Copies that are never
+live at the same time need no more registers than the widest of them, so the limit now
+counts the registers that are live together (`registerPeak` in
+`compiler/registers.mjs`), not all that the copies name. If a function still needs more
+than 256, the program compiles again without the copies in that function
+(`compiler/crowded-records.mjs`).
+
+Cycles for one call in the board simulator, with the loop around it:
+
+| The function | Before | Now |
+|---|---:|---:|
+| adds to a module variable, small | 1,414 | 24 |
+| adds to a module variable, too large to copy | 1,620 | 454 |
+| the same without a result | 1,336 | 422 |
+| works with a float | 1,959 | 654 |
+| reads fields of a record argument | 2,206 | 1,021 |
+| returns a text | 2,311 | 1,115 |
+| returns a new record | 2,334 | 1,204 |
+| calls itself (`fib`) | 1,461 | 348 |
+| method of an object, small | 5,152 | 34 |
+| method of an object, too large to copy | 5,451 | 50 |
+| async function that does not wait | 2,837 | 247 |
+
 **Callbacks with known functions.** A call through a list, a field, a Map, a parameter or
 a returned function was always a general `INVOKE`, with a frame and a machine of its own.
 Now the compiler asks its flows which functions the callback can be. In a loop it compares
@@ -1775,6 +1826,7 @@ because startup was in its figure, and the owner thread with 65,536 B had the sa
 of a worker. The planner matches the frames of the runtime by a part of their name, so
 the chain of a callback also contains iterators that have `perform` in their type. No
 firmware image was built and no board was measured.
+
 ### Limits of expanded calls and results of threads (2026-12-28)
 
 - Calls that run in place could make a function longer than the package allows
@@ -1799,6 +1851,7 @@ firmware image was built and no board was measured.
   a second time and they deliver an `f64` (`exactThreads`). A 64-bit integer never does.
 - `list.map(() => Thread.spawn(...).join())` was an error for a text or a number type such
   as `i32`.
+
 ### Calls of function values (2026-12-28)
 
 **Fields of the class.** A class lost its direct fields if the field and the parameter
@@ -1851,7 +1904,8 @@ the new helpers.
 
 **Limits.** A function with a written `this` parameter keeps the slow read of its field.
 No firmware image was built with this change.
-## Captured variables of direct calls (2026-12-28)
+
+### Captured variables of direct calls (2026-12-28)
 
 A direct call of a function, method or accessor passes the captured variables of its
 callee as leading arguments. The caller therefore captures them too. Several walks through
@@ -1925,6 +1979,7 @@ change a tested value before its next read. A read directly behind its test stay
 internal error if `Ok` is a named record or mapped type with all members of the class. For a
 class without members, a scalar, function or enumeration beside it had the same effect.
 These programs are valid now (`extendsClass` in `compiler/narrowing.mjs`).
+
 ### Private names as ordinary members (2026-12-28)
 
 A loop that called `this.#add(i)` read the brand of the method, checked it, called the
@@ -1963,6 +2018,7 @@ before still compile and print the same as Node.
 hands on keeps its brands, because the container flow does not follow it there. So
 does a class inside of a function and every class of a program with a script. Public
 methods of a class with brands keep the general call if they read a private field.
+
 ### Stores that resize a list (2026-12-28)
 
 - `function resize(data: i32[], key: 0 | 'length') { data[key] = 20000; }` made a list

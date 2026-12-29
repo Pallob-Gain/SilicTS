@@ -41,7 +41,10 @@ test('a loop reads its element into the variable', () => {
 	assert.deepEqual(steps('for (const node of nodes) sum += node.v * k;'), direct);
 	assert.deepEqual(steps('for (const row of rows) sum += row.v * k;', "const rows = [{ v: 1, tag: 'x' }, { v: 2, tag: 'y' }];"), direct);
 	assert.deepEqual(steps('for (const step of calls) sum += step(k);', 'const calls: ((n: i32) => i32)[] = [n => n + 1, n => n * 2];'),
-		{ ...direct, copies: 1 }, 'only the operand of the call');
+		direct, 'the known functions are compared where the element is');
+	// More functions than the compiler compares. The call of a value reads the element where it is.
+	assert.deepEqual(steps('for (const step of calls) sum += step(k);', 'const calls: ((n: i32) => i32)[] = [n => n + 1, n => n * 2, n => n * 3, n => n - 1, n => n - 2];'),
+		direct);
 	assert.deepEqual(steps('for (const node of set) if (node === null) sum += k;', 'const set = new Set<Node | null>([new Node(1), null]);'), direct);
 	assert.deepEqual(steps('for (const [key, node] of map) if (node === null) sum += key.length;',
 		"const map = new Map<string, Node | null>([['a', null]]);"), { ...direct, reads: 2 });

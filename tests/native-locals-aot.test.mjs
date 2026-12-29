@@ -1,7 +1,7 @@
 // SilicTS operands from every producer in every native reader. Project license not selected.
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { unwrittenLocals } from './native-locals.mjs';
+import { skippedResets, unwrittenLocals } from './native-locals.mjs';
 import { compareTyped } from './typed-executors.mjs';
 
 // Each producer yields 1, 2, 3 for k = 0, 1, 2. compareTyped rejects a build
@@ -124,4 +124,10 @@ test('the check finds a local that one path leaves unwritten', () => {
 		'  br i1 %initialized_1, label %restore_1, label %restored_1\nrestore_1:\n' + store + '  br label %restored_1\nrestored_1:\n';
 	assert.deepEqual(unwrittenLocals(frame('', only(4))), []);
 	assert.equal(unwrittenLocals(frame('', only(9))).length, 1);
+});
+
+test('the check finds a load that a run of stores leaves marked as done', () => {
+	const ir = done => `define i32 @f(ptr %ctx) {\nentry:\nrun_done_7:\n${done}  br label %pc_9\nsingle_7:\n  br label %pc_8\npc_8:\n  ; silicts-internal\n  store i1 false, ptr %staged_2\n  %x = load i32, ptr %pending\n}\n`;
+	assert.deepEqual(skippedResets(ir('  store i1 false, ptr %staged_2\n')), []);
+	assert.equal(skippedResets(ir('  store i32 8, ptr %position_pc\n')).length, 1);
 });
