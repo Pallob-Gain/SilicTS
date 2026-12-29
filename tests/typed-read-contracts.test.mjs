@@ -241,7 +241,8 @@ test('UVM40 checks required reads and checks nullable scalar defaults only on th
 	const tests = loop.filter(i => i.op === OP.TAG_TEST), texts = loop.filter(i => i.op === OP.TEXT);
 	assert.deepEqual([tests.length, texts.length], [1, 1]);
 	assert.ok(counts[0].pc < tests[0].pc && tests[0].pc < counts[1].pc && counts[1].pc < texts[0].pc);
-	assert.notEqual(texts[0].b, tests[0].b);
+	// The text reads what the second getter wrote, one value for each of its two ways.
+	assert.equal(loop.filter(i => i.a === texts[0].b && [OP.CONST, OP.BOX].includes(i.op) && i.pc > counts[1].pc && i.pc < texts[0].pc).length, 2);
 	assert.ok(loop.filter(i => i.op === OP.UNBOX).every(i => i.c === REP.I32), 'only the counter has a declared kind');
 	assert.throws(() => compile(37), /Package version must be 40/);
 });

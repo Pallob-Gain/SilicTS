@@ -933,12 +933,13 @@ console.log(change(),signedZero(false),signedZero(true),wrap(),alias(),optional(
 test('projected methods keep replacements, getter selection, signed zero and exact primitive arithmetic', { timeout: 180000 }, async t => {
 	const { body } = inspect(replacement);
 	// A chain following a scalar result also uses the receiver during chain lowering.
-	const chain = inspect(`
+	const chain = `
 		class Name { constructor(public text: string) {} read() { return this.text; } }
 		function optional() { const p = new Name('ab'); return p.read()?.length; }
 		console.log(optional());
-	`);
-	assert.ok(chain.body('optional').some(i => i.op === OP.STRUCT_NEW || i.op === OP.CALL));
+	`;
+	assert.ok(!inspect(chain).body('optional').some(i => i.op === OP.STRUCT_NEW || i.op === OP.CALL));
+	await compareTyped(t, chain, ['2'], () => {});
 	for (const name of ['change', 'signedZero', 'wrap', 'select', 'branches'])
 		assert.ok(!body(name).some(i => [OP.CALL, OP.STRUCT_NEW, OP.INVOKE_METHOD, OP.FIELD_GET].includes(i.op)), name);
 	assert.ok(body('wrap').some(intOp(MACHINE_OP.ADD)));

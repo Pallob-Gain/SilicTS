@@ -28,12 +28,13 @@ import { fieldWriters, holdLoopFields } from './loop-fields.mjs';
 import { insertPolls } from './polls.mjs';
 import { fuseStringJoins, joinNumbers, keepsTypes, sharedTypes } from './string-joins.mjs';
 import { foldRecordCopies, forwardOperands } from './scalar-copies.mjs';
+import { aimResults } from './aimed-results.mjs';
 import { argumentSources, checkCopies, shareArgumentWindows } from './collection-keys.mjs';
 import { cellView } from './cells.mjs';
 import { checkOperands, checkResults } from './checked-operands.mjs';
 import { provenTypes } from './absent-operands.mjs';
 import { dropUnreadStarts } from './unread-starts.mjs';
-import { callbacksKey, cleanupKey, expansionKey, functionKey, loadsKey, recordsInRegisters, resultsKey } from './crowded-records.mjs';
+import { callbacksKey, cleanupKey, expansionKey, fieldsKey, functionKey, loadsKey, recordsInRegisters, resultsKey } from './crowded-records.mjs';
 import { scalarRoles } from './scalar-roles.mjs';
 
 export const MAX_REGISTERS = 256;
@@ -1157,7 +1158,7 @@ function crowdedFunction(compiler, fn, allocated) {
 	} catch (error) {
 		return { key: functionKey(compiler, fn), excess: fn.registers - MAX_REGISTERS, error,
 			helpers: [...fn.directHelpers ?? [], ...fn.copiedCleanups ? [cleanupKey(compiler, fn)] : [], ...fn.sharesExpansions ? [expansionKey(compiler, fn)] : [], ...fn.callbackCalls ? [callbacksKey(compiler, fn)] : [],
-				...fn.holdsLoads ? [loadsKey(compiler, fn)] : [], ...fn.checksResults ? [resultsKey(compiler, fn)] : [], ...compiler.functions.some(each => each.checksResults) ? [resultsKey(compiler)] : []], records: recordsInRegisters(compiler, fn) };
+				...fn.recordFields ? [fieldsKey(compiler, fn)] : [], ...fn.holdsLoads ? [loadsKey(compiler, fn)] : [], ...fn.checksResults ? [resultsKey(compiler, fn)] : [], ...compiler.functions.some(each => each.checksResults) ? [resultsKey(compiler)] : []], records: recordsInRegisters(compiler, fn) };
 	}
 }
 
@@ -1263,6 +1264,7 @@ export function allocateRegisters(compiler, { enabled = process.env.SILICTS_REGI
 		let edited = dropInlineChecks(compiler, proof, () => programTypes(compiler, { lowerOrdering }));
 		for (const fn of compiler.functions) {
 			const before = fn.instructions;
+			aimResults(compiler, fn, proof.registers[fn.id], info, boundaries[fn.id]);
 			foldRecordCopies(compiler, fn, proof.registers[fn.id], info, boundaries[fn.id], reads);
 			forwardOperands(compiler, fn, proof.registers[fn.id], info, boundaries[fn.id], reads, rename);
 			simplifyLeaf(fn, compiler, info);

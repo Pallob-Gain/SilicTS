@@ -19,6 +19,9 @@ export const resultsKey = (compiler, fn) => fn ? 'results ' + functionKey(compil
 /** The choice to call every callback of a function through its object. */
 export const callbacksKey = (compiler, fn) => 'callbacks ' + functionKey(compiler, fn);
 
+/** The choice to keep the records that only bytecode shows as new on the heap. */
+export const fieldsKey = (compiler, fn) => 'fields ' + functionKey(compiler, fn);
+
 /** Whether a record stays on the heap because its function found no room for it. */
 export const refusedRecord = (compiler, root) => !!compiler.closedHelpers?.has(recordKey(root));
 
@@ -112,7 +115,11 @@ export class Crowding {
 			this.error = state.error;
 			return false;
 		}
-		this.refused = new Set([...states.values()].flatMap(({ kept, trial }) => [...kept, ...trial.flat()]));
+		// A record on the heap must not return to registers as a new object of the bytecode.
+		this.refused = new Set([...states].flatMap(([key, { kept, trial }]) => {
+			const choices = [...kept, ...trial.flat()];
+			return choices.some(choice => choice.startsWith('record ')) ? [...choices, 'fields ' + key] : choices;
+		}));
 		return true;
 	}
 
@@ -137,9 +144,10 @@ export class Crowding {
 		state.next = [];
 		while (!fresh(trial) && state.trials < TRIALS) {
 			trial = offers.filter(({ key, size }) => !size && !tried.has(key) && !kept.has(key)).map(({ key }) => [key]);
-			// A load in the loop or a check at each use costs less than a call, and
-			// a call less than what the other choices give up.
-			for (const kind of [/^loads /, /^results /, /^(?:expansions|callbacks) /]) {
+			// A load in the loop or a check at each use costs less than a new
+			// record, that less than a call, and a call less than what the
+			// other choices give up.
+			for (const kind of [/^loads /, /^results /, /^fields /, /^(?:expansions|callbacks) /]) {
 				const chosen = trial.filter(([key]) => kind.test(key));
 				if (chosen.length) { trial = chosen; break; }
 			}

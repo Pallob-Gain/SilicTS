@@ -11,7 +11,7 @@ test('records pushed onto an array ask for a page and a local record does not', 
 	await compareTyped(t, `
 class Point { x: int; y: int; constructor(x: int, y: int) { this.x = x; this.y = y; } }
 class Tint { r: f32; on: boolean; constructor(r: f32, on: boolean) { this.r = r; this.on = on; } }
-function make(x: int): Point { const made = new Point(x, 6); if (x > 100) made.y += x; return made; }
+function make(x: int): Point { if (x > 1000) return make(x - 1); const made = new Point(x, 6); if (x > 100) made.y += x; return made; }
 function run(count: int): void {
 	const points: Point[] = [], tints: Tint[] = [];
 	for (let i = 0; i < count; i++) {

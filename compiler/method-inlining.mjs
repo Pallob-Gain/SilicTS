@@ -234,12 +234,15 @@ function expand(compiler, fn, call, body, handlers, origin) {
 	const used = code.some((instruction, pc) => pc !== call && reads(instruction).includes(result));
 	const inlined = [], from = [], reached = [];
 	const first = call + prefix.length;
-	// A return leaves the body. Its last one simply continues.
-	const start = [];
+	// A return leaves the body. Its last one simply continues. If it is the only
+	// one, the variable of its value goes straight to the result.
+	const returns = body.code.filter(([op]) => op === OP.RETURN);
+	const single = returns.length === 1 && body.code.at(-1) === returns[0] && map[returns[0][1]] !== result ? map[returns[0][1]] : undefined;
+	const joins = used && single === undefined, start = [];
 	let size = 0;
 	for (const [pc, instruction] of body.code.entries()) {
 		start.push(size);
-		size += instruction[0] === OP.RETURN ? Number(used) + Number(pc !== body.code.length - 1) : 1;
+		size += instruction[0] === OP.RETURN ? Number(joins) + Number(pc !== body.code.length - 1) : 1;
 	}
 	start.push(size);
 	const end = first + size;
@@ -247,7 +250,7 @@ function expand(compiler, fn, call, body, handlers, origin) {
 		const [op, value] = instruction;
 		const emit = next => { inlined.push(next); from.push(pc); };
 		if (op === OP.RETURN) {
-			if (used) emit([OP.MOVE, joined, map[value], 0]);
+			if (joins) emit([OP.MOVE, joined, map[value], 0]);
 			if (pc !== body.code.length - 1) emit([OP.JUMP, 0, 0, end]);
 			continue;
 		}
@@ -257,7 +260,7 @@ function expand(compiler, fn, call, body, handlers, origin) {
 		reached.push([pc, next]);
 		emit(next);
 	}
-	const tail = used ? [[OP.MOVE, result, joined, 0]] : [];
+	const tail = used ? [[OP.MOVE, result, single ?? joined, 0]] : [];
 	const added = [...prefix, ...inlined, ...tail], shift = added.length - 1;
 	const position = pc => pc <= call ? pc : pc + shift;
 	for (const [at, instruction] of code.entries()) if (jumps(instruction[0]) && at !== call) instruction[3] = position(instruction[3]);

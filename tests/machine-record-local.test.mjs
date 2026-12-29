@@ -65,7 +65,7 @@ test('private scalar records remove containers and retain exact machine tags', (
 test('passing, capturing, returning and traced data keep the original owner', () => {
 	const code = instructions(`
 interface Pair {x:i32;y:i32}
-function change(p:Pair){p.x++;}
+function change(p:Pair):void{p.x++;if(p.x>90)change(p);}
 function explicit(x:i32){
 	const p:Pair={x,y:2};
 	change(p);

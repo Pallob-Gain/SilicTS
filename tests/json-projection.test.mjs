@@ -224,7 +224,8 @@ test('dynamic projections span 256 fields and leave literal construction and inv
 		assert.deepEqual(code(name).filter(i => i.op === OP.VALUE_OP).map(i => i.b), [209]);
 	assert.equal(schemas.filter(schema => schema[0] === 1).length, 1);
 	assert.equal(schemas.length, 5);
-	assert.ok(code('literal').some(i => i.op === OP.STRUCT_NEW));
+	// The compiler parses a literal text. The record that it makes needs no memory.
+	assert.ok(!code('literal').some(i => [OP.STRUCT_NEW, OP.VALUE_OP].includes(i.op)));
 	assert.ok(code('invalid').some(i => i.op === OP.VALUE_OP && i.b === 209));
 });
 

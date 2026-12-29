@@ -298,6 +298,12 @@ export class ClassLanguage {
 		fn.emit(OP.VALUE_OP, result, operation, window.range);
 		return result;
 	}
+	/** The prototype of a class for a new instance. It is a data property, so a read without a reader can go. */
+	prototypeOf(fn, constructor, node) {
+		const prototype = this.windowOp(fn, VALUE.GET, [constructor, { constant: 'prototype' }], node);
+		(this.compiler.prototypeReads ??= new WeakSet()).add(fn.instructions.at(-1));
+		return prototype;
+	}
 	/** A one-operand value operation reading its operand in place: a single register is a complete window. */
 	direct(fn, operation, register, node) {
 		this.lib.use(fn, node, operation < 32);
@@ -1203,7 +1209,7 @@ export class ClassLanguage {
 			if (layout) {
 				// Retain the class prototype for instanceof and inherited members.
 				// The body only copies the arguments in source order.
-				const prototype = this.windowOp(fn, VALUE.GET, [constructor, { constant: 'prototype' }], node);
+				const prototype = this.prototypeOf(fn, constructor, node);
 				const inputs = defaults?.inputs ?? heap.inputs.get(node);
 				return this.lib.struct(fn, node, layout, prototype, inputValues(fn, inputs, arg =>
 					arg === undefined ? this.undef(fn, node) : fn.expression(arg)));
@@ -1211,7 +1217,7 @@ export class ClassLanguage {
 			const copies = record?.inlineCopies;
 			const inline = copies && node.arguments?.length === copies.length && !node.arguments.some(ts.isSpreadElement);
 			const initializer = inline ? undefined : this.direct(fn, 27, constructor, node);
-			const prototype = this.windowOp(fn, VALUE.GET, [constructor, { constant: 'prototype' }], node);
+			const prototype = this.prototypeOf(fn, constructor, node);
 			const instance = this.direct(fn, VALUE.OBJECT, prototype, node);
 			if (inline) {
 				record.inlineCopies = undefined;

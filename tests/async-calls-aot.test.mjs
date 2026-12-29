@@ -177,7 +177,7 @@ async function waited(pid: Pid, list: f32[], scale: f32, on: boolean): Promise<f
 	if (on) await 0;
 	return on ? total : -total;
 }
-async function make(k: f32): Promise<Pid> { return new Pid(k, 0.5); }
+async function make(k: f32): Promise<Pid> { if (k > 5) await 0; return new Pid(k, 0.5); }
 async function range(n: i32): Promise<Range> { if (n > 2) await 0; return { low: -n, high: n * 2 }; }
 async function received(list: f32[]): Promise<f32> {
 	const pid = await make(2);

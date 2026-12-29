@@ -854,6 +854,31 @@ A set of 781 generated programs near the limit has 273 that compiled before and 
 that compile now. None is lost, and all 492 give the result of Node. The packages of
 all 63 examples that build without private settings are identical.
 
+### New objects without memory (2026-12-28)
+
+A small object that a function creates only to hand on its fields costs nothing in
+the caller any more. In the test loops, `point(i).y`, `const { x, y } = point(i)`,
+`const [a, b] = two(i)`, `p = step(p, i)` and `v.plus(a).len()` have no allocation
+and call the runtime only for the checkpoint. `const { x } = await p(i)` has no
+allocation either. Its calls belong to the `await`.
+
+- A managed result goes directly into the variable that takes it
+  (`compiler/aimed-results.mjs`). Before, a copy retained and released one reference.
+  An expanded body with one `return` at its end leaves no copy of its result.
+- `compiler/register-records.mjs` keeps the fields of new records, class instances,
+  tuples and lists of up to eight elements in registers. It runs after the expansion
+  of calls and reads bytecode. It follows values, not registers
+  (`compiler/value-webs.mjs`), and what each name can hold on every path. A value that
+  can be null or undefined gets one more register that says whether it is there.
+  [The guide](../object-layout-guide.md#new-objects-that-need-no-memory) lists the uses
+  that keep an object in memory.
+- A function above 256 registers gives up these fields before anything else. A
+  function that returns a record to the heap gives them up too.
+- `[a, b] = [b, a]` still creates its list, because the pattern of an assignment uses
+  an iterator. An instance stays in memory if one of its methods keeps its own call.
+
+No board or simulator timing exists yet for this change.
+
 ### Async functions at the speed of ordinary functions (2026-12-23)
 
 The rule of this change: the word `async` costs nothing. Only an `await` may take

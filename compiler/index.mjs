@@ -18,6 +18,7 @@ import { compileAgain } from './direct-calls.mjs';
 import { captureValues } from './captures.mjs';
 import { dropIdleHandlers } from './idle-handlers.mjs';
 import { inlineCalls } from './method-inlining.mjs';
+import { registerRecords } from './register-records.mjs';
 import { reads, rename } from './operands.mjs';
 import { allocateRegisters, MAX_VIRTUAL_REGISTERS } from './registers.mjs';
 import { followTable, pruneLoweredProgram } from './reachability.mjs';
@@ -108,13 +109,14 @@ export function compileSourceArtifact(source, options) {
 	const crowding = new Crowding(), closedCalls = new Set();
 	// A list can hold a thread with an i32 and one with an f64. Then both deliver an f64.
 	let mixedThreads;
-	for (let copyCleanups = true, dropHandlers = true, expandCalls = options?.expandCalls ?? true;;) {
-		try { return compileProgram(source, { ...options, copyCleanups, dropHandlers, expandCalls, exactThreads: !mixedThreads }, crowding.refused, closedCalls); }
+	for (let copyCleanups = true, dropHandlers = true, expandCalls = options?.expandCalls ?? true, fieldRegisters = options?.fieldRegisters ?? true;;) {
+		try { return compileProgram(source, { ...options, copyCleanups, dropHandlers, expandCalls, fieldRegisters, exactThreads: !mixedThreads }, crowding.refused, closedCalls); }
 		catch (error) {
 			if (mixedThreads && error.isSource) throw mixedThreads;
 			if (error.exactThreads) { mixedThreads = error; continue; }
 			if (error.closedCalls) continue;
 			if (error.copiedCleanups && copyCleanups) copyCleanups = false;
+			else if (error.fieldRegisters && fieldRegisters) fieldRegisters = false;
 			else if (error.droppedHandlers && dropHandlers) dropHandlers = false;
 			else if (error.expandedCalls && expandCalls) expandCalls = false;
 			else if (!crowding.retry(error)) throw crowding.error ?? error;
@@ -123,7 +125,7 @@ export function compileSourceArtifact(source, options) {
 }
 
 function compileProgram(source, { fileName = 'app.tsx', files = {}, target, assets = 'embedded', publicDir, prune = true, packageVersion = MACHINE_PACKAGE_VERSION, numerics = 'machine', sdkDirectory: directory,
-	projectRoot, numericWarnings, warningsAsErrors, copyCleanups, dropHandlers = true, expandCalls = true, exactThreads = true, callbackHints = true } = {}, closedHelpers, closedCalls = new Set()) {
+	projectRoot, numericWarnings, warningsAsErrors, copyCleanups, dropHandlers = true, expandCalls = true, exactThreads = true, callbackHints = true, fieldRegisters = true } = {}, closedHelpers, closedCalls = new Set()) {
 	if (packageVersion !== MACHINE_PACKAGE_VERSION)
 		throw new Error(`Package version must be ${MACHINE_PACKAGE_VERSION}. Rebuild from source with the current compiler.`);
 	assets = assetMode(assets);
@@ -230,6 +232,7 @@ function compileProgram(source, { fileName = 'app.tsx', files = {}, target, asse
 	compiler.dropHandlers = dropHandlers;
 	compiler.expandCalls = expandCalls;
 	compiler.callbackHints = callbackHints;
+	compiler.fieldRegisters = fieldRegisters;
 	compiler.resources = publicResources(publicDir, assets);
 	const binary = compiler.compile();
 	const warnings = [...referenceCycleWarnings(compiler, sdkDirectory), ...promiseWarnings(compiler, sdkDirectory)];
@@ -976,13 +979,19 @@ class BootstrapCompiler extends Compiler {
 		if (directProperties(this)) pruneLoweredProgram(this);
 		callbackTargets(this);
 		captureValues(this);
+		let hasFields = false;
 		try {
 			// An expanded function can lose its last call.
 			if (this.expandCalls && inlineCalls(this)) { this.expandedCalls = true; pruneLoweredProgram(this); }
+			// So can one that only a new record named.
+			hasFields = this.fieldRegisters && registerRecords(this);
+			if (hasFields) pruneLoweredProgram(this);
 			shareCaptures(this);
 			allocateRegisters(this);
 		} catch (error) {
 			if (error.operand && refuseTargets(this, error.operand.id)) throw compileAgain(this, 'An unlikely callback has other types');
+			// Without the records, the function can show another type.
+			if (error.operand && hasFields) throw Object.assign(error, { fieldRegisters: true });
 			// The proof found a width that the source rules did not. The only
 			// store of the right type can lie in a handler that is gone. An
 			// expanded call has no signature that could help the proof.
