@@ -1599,7 +1599,11 @@ export class SoundTypes {
 		const operation = this.operation(source, target);
 		if (operation) return path + operation;
 		if (source.kind !== 'object' || target.kind !== 'object') {
-			if (source.type && target.type && this.checker.isTypeAssignableTo(source.type, target.type)) return;
+			if (source.type && target.type && this.checker.isTypeAssignableTo(source.type, target.type)) {
+				// A type without members, such as {}, accepts a text.
+				if (source.kind === 'string' && target.kind === 'object' && this.machine) this.machine.hidesText = true;
+				return;
+			}
 			if (source.kind === target.kind && (target.literal === undefined || source.literal === target.literal)) return;
 			return path + this.label(source) + ' is not assignable to ' + this.label(target);
 		}

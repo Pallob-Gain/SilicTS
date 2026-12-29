@@ -1969,6 +1969,10 @@ measured them.
   (`compiler/literal-records.mjs`). If the program lists the keys, each record keeps its own
   ones. A loop with 5 reads, 1 write and 3 checks of such a field has no general operation
   left (1,358 to 1,231 bytes).
+- **Other values behind the type of a record.** A class with static members fits
+  `interface Shape { size: i32 }`, and a text fits an `interface Empty {}`. A direct read of
+  such a value stopped the program. An access whose type fits a class object, a tuple or a
+  text of the same place now stays general.
 - **Map and Set.** Records keep their direct fields as values and as keys. A loop over a
   `Map` with 7 reads and 1 write has none left (1,986 to 1,796 bytes).
 - **Tuples and cursors.** Each slot of a tuple is a member of its own. `new Map(pairs)`,

@@ -13,6 +13,23 @@ const STORES = new Set([K.EqualsToken, K.QuestionQuestionEqualsToken, K.BarBarEq
 const isPlainStore = access => isWrite(access) && !(ts.isPrefixUnaryExpression(access.parent) || ts.isPostfixUnaryExpression(access.parent) ||
 	ts.isBinaryExpression(access.parent) && access.parent.left === access && !STORES.has(access.parent.operatorToken.kind));
 const isKey = key => !!key && key.isWellFormed() && key !== '__proto__';
+/**
+ * Whether the type of the receiver leaves out each class object, tuple and
+ * text that can meet the records. An ordinary read finds a member in these,
+ * and a direct one stops the program. Each value has all required members of
+ * every type that shows it.
+ */
+function showsRecord(compiler, site, access) {
+	const { checker } = compiler, owners = (site.classObjects ?? []).map(decl => {
+		const type = checker.getTypeOfSymbolAtLocation(compiler.resolveSymbol(decl.name), decl);
+		return name => !!checker.getPropertyOfType(type, name);
+	});
+	if (site.hasTuple) owners.push(name => name in [] || /^\d+$/.test(name));
+	if (compiler.machine.report.hidesText) owners.push(name => name in String.prototype);
+	const isOther = type => type.isUnion() ? type.types.some(isOther) : owners.some(owns =>
+		checker.getPropertiesOfType(checker.getApparentType(type)).every(member => member.flags & ts.SymbolFlags.Optional || owns(member.name)));
+	return !owners.length || !isOther(checker.getNonNullableType(checker.getTypeAtLocation(access.expression)));
+}
 const isScript = node => (node.flags & ts.NodeFlags.JavaScriptFile) !== 0;
 
 /**
@@ -34,7 +51,7 @@ const isScript = node => (node.flags & ts.NodeFlags.JavaScriptFile) !== 0;
  * layout which property of the literal it holds, or -1 for a missing one. It
  * is undefined if the layout has exactly the properties.
  */
-export function literalRecords(compiler, sites, { fields, layouts, orders, sealed, isTaken, checkField, reserve, keyOf, outer }) {
+export function literalRecords(compiler, sites, { fields, layouts, orders, sealed, isTaken, checkField: check, reserve, keyOf, outer }) {
 	for (const site of sites) {
 		const { records, accesses = [] } = site;
 		if (!records || site.open || site.instances || site.literals || site.results || site.typed || isTaken(records, accesses) ||
@@ -47,6 +64,8 @@ export function literalRecords(compiler, sites, { fields, layouts, orders, seale
 		for (const [key, kind] of shapes.flat()) keys.set(key, [...keys.get(key) ?? [], kind]);
 		// A store can add a key that no literal has.
 		for (const [key, found] of uses) if (!keys.has(key) && found.some(access => isWrite(outer(access)))) keys.set(key, []);
+		const others = new Set(accesses.filter(access => !showsRecord(compiler, site, access)));
+		const checkField = (access, ...field) => !others.has(access) && check(access, ...field);
 		const kinds = new Map(), direct = new Map(), wanted = [], missing = new Set(), scripts = records.some(isScript) || accesses.some(isScript);
 		for (const [key, found] of keys) {
 			const all = uses.get(key) ?? [], fits = kind => all.filter(access => checkField(access, key, kind, true));

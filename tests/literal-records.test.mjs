@@ -170,6 +170,40 @@ test('a missing key stays missing', t => compareAll(t, [
 	'405'],
 ]));
 
+test('another value behind the type of a record keeps the ordinary access', async t => {
+	await compareAll(t, [
+		['static-fields', `interface N { size: i32 | null; label?: string } class A { static size: i32 | null = 3; static label?: string; } class B extends A {} const l: N[] = [{ size: null }, A, { size: 4, label: 'x' }, B];
+			for (const n of l) { console.log(n.size ?? -1, n.label ?? '-'); n.size = 9; } console.log(A.size, B.size);`,
+		'-1 -', '3 -', '4 x', '9 -', '9 9'],
+		['static-objects', `interface P { x: i32 } interface N { p: P; make: () => i32 } class A { static p: P = { x: 3 }; static make: () => i32 = () => 4; } const l: N[] = [{ p: { x: 1 }, make: () => 5 }, A];
+			for (const n of l) { n.p.x++; console.log(n.p.x, n.make()); n.p = { x: 9 }; } console.log(A.p.x);`,
+		'2 5', '4 4', '9'],
+		['static-name', `interface N { readonly name: string } class A { static readonly name: string = 'own'; } const l: N[] = [{ name: 'a' }, A]; for (const n of l) console.log(n.name);`,
+		'a', 'own'],
+		['empty-options', `interface N { size?: i32 } class A { static size?: i32; } class H { n: N; constructor(n: N = {}) { this.n = n; } grow(): i32 { this.n.size = (this.n.size ?? 0) + 1; return this.n.size; } }
+			function grow(n: N = {}): i32 { n.size = (n.size ?? 0) + 1; return n.size; } console.log(grow(), grow({ size: 4 }), grow(A), new H().grow(), new H(A).grow(), A.size ?? 0);`,
+		'1 5 1 1 2 2'],
+		['texts', `interface E {} interface N { readonly tag?: string } const e: E = 'abc', es: E[] = ['abc', { tag: 'x' }, {}], l: N[] = [{ tag: 'x' }, {}], n: N = e, ns: readonly N[] = es; l.push(n);
+			for (const x of l) console.log(x.tag ?? '-'); for (const x of ns) console.log(x.tag ?? '-');`,
+		'x', '-', '-', '-', 'x', '-'],
+		['joined-texts', `interface E {} interface N { readonly tag?: string } function count(e: E): i32 { const list = ['abc', e]; const ns: readonly N[] = list; let c: i32 = 0; for (const x of ns) c += x.tag ? 1 : 2; return c; }
+			function either(b: boolean, e: E): E { return b ? 'abc' : e; } const m: N = either(true, {}), n: N = either(false, { tag: 'y' }); console.log(count({}), count({ tag: 'x' }), m.tag ?? '-', n.tag ?? '-');`,
+		'4 3 - y'],
+		['tuples-and-lists', `interface E {} interface N { readonly tag?: string } const pair: [i32, i32] = [1, 2], list: i32[] = [1]; list.push(3); const p: E = pair, q: E = list; const l: N[] = [{ tag: 'x' }, {}], a: N = p, b: N = q; l.push(a); l.push(b);
+			for (const x of l) console.log(x.tag ?? '-'); console.log(pair[1] + list.length);`,
+		'x', '-', '-', '-', '4'],
+		['script', { main: `import { mk, Shape } from './lib.js'; interface N { readonly tag?: string } interface S { size: f64 } const l: readonly N[] = [mk(1), mk(2), {}, { tag: 'z' }]; for (const x of l) console.log(x.tag ?? '-');
+				const s: S[] = [{ size: 1 }, Shape]; for (const x of s) { x.size++; console.log(x.size); }`,
+			lib: `/** @param {number} i @returns {{}} */ export function mk(i) { return i === 1 ? 'abc' : { tag: 'x' }; }
+				export class Shape { static size = 4; }` },
+		'-', 'x', '-', 'z', '2', '5'],
+	]);
+	// A type that leaves out the other values keeps the direct fields.
+	assert.equal(generalAccesses(`interface P { x?: i32; y: string } type U = P | (() => P); const f = (): P => ({ y: 'f', x: 5 }); const l: U[] = [{ y: 'a' }, f, { x: 1, y: 'b' }];
+		for (const u of l) { const p = typeof u === 'function' ? u() : u; p.x = (p.x ?? 0) + 1; console.log(p.x, p.y); }`), 0);
+	assert.equal(generalAccesses(`interface E {} interface P { x: i32; tag?: string } const e: E = 'abc', l: P[] = [{ x: 1 }, { x: 2, tag: 'a' }]; for (const p of l) { p.x++; console.log(p.x, p.tag ?? '-', e === l); }`), 0);
+});
+
 test('the members of a union share a layout', t => compareAll(t, [
 	['tagged', `type E = { kind: 'key'; code: i32 } | { kind: 'move'; x: i32; y: i32 }; const l: E[] = [{ kind: 'key', code: 3 }, { kind: 'move', x: 1, y: 2 }]; let s: i32 = 0;
 		for (const e of l) if (e.kind === 'key') s += e.code; else s += e.x * e.y; console.log(s);`,
