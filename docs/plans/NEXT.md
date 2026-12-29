@@ -72,8 +72,7 @@ What is left:
 3. Work that the compiler can take from the device. [design/compiler-first.md](design/compiler-first.md)
    ranks 23 checked ideas. Direct fields for more classes belong to its item 3. A constructor with one
    statement beside `this.x = value`, such as a test of an argument, a local or a loop,
-   takes the direct fields from all instances. So does a field of the type `T` of a
-   generic class. In one example 200,000 pushes then take 1,401 ms instead of 3 ms on the
+   takes the direct fields from all instances. In one example 200,000 pushes then take 1,401 ms instead of 3 ms on the
    desktop. `compiler/class-layouts.mjs` refuses these classes. One way is to build the
    record from the plan and to run the other statements as an expanded method on the new
    instance.

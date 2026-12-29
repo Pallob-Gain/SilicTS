@@ -113,14 +113,8 @@ test('a constructor computes fields from its parameters', { timeout: 600000 }, t
 		try { console.log(ratio(4)); console.log(ratio(5)); console.log(ratio(6)); console.log(ratio(7)); } catch (error) { console.log(error.message); }
 	`;
 	return compareTyped(t, source, model(source), ir => {
-		// Only the three constructor functions write by key. Nothing calls them.
-		const bodies = functions(ir), keyed = bodies.filter(body => calls(body, 'property_get_scalar') + calls(body, 'property_set'));
-		assert.equal(keyed.length, 3);
-		for (const body of keyed) {
-			const [name, id] = /@uvm_aot_fn_(\d+)(?:_body)?\(/.exec(body);
-			// The exported function of a body only opens its frame.
-			assert(bodies.every(other => other === body || other.includes(`@uvm_aot_fn_${id}(ptr %ctx) {`) || !other.includes(name)));
-		}
+		// The package has no constructor functions, so nothing writes by key.
+		assert(!functions(ir).some(body => calls(body, 'property_get_scalar') || calls(body, 'property_set')));
 	}, undefined, result => compareCountdown(result, model(source)));
 });
 

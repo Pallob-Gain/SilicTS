@@ -1976,6 +1976,26 @@ then found these points:
 - `x.length` gets the number conversion of a list only if the type of `x` has no other
   member. A match result behind a record type keeps the conversion.
 
+### Ordinary values in constructors (2026-12-29)
+
+A class got direct fields only if its constructor copied parameters, numbers and new
+containers. One enum member or one `i32 | null` made each field access of the class general
+in the whole program.
+
+- The plan of a construction accepts any expression that does not read the new object and
+  creates no function. Examples are module constants, enum members, calls, texts,
+  templates, `a ?? b`, records, seeded maps and `next++`. The `new` evaluates them in the
+  order of the constructor, together with default parameters and `super()` arguments.
+- A field of a type such as `i32 | null`, `boolean | undefined` or the `T` of a generic class
+  has a managed slot. An optional field without a value starts there as undefined.
+- A constructor can store a field twice, and a subclass can declare a field again. The effects
+  of the replaced value stay.
+- The package leaves out constructors that no `new` runs any more. A program with nested
+  constructions shrinks from 10,590 to 6,663 bytes and one with many fields from calls from
+  14,764 to 9,505.
+- Each `new` gets a copy of the expressions. A class with large ones and several `new` keeps
+  its constructor.
+
 ### Captured variables of direct calls (2026-12-28)
 
 A direct call of a function, method or accessor passes the captured variables of its

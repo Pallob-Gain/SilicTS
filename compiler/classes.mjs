@@ -3,7 +3,7 @@ import ts from 'typescript';
 import { compiledNode } from './reachability.mjs';
 import { OP } from './bytecode.mjs';
 import { callOp, REP } from './opcodes.mjs';
-import { innerConstructions, inputOrder, inputValues } from './class-layouts.mjs';
+import { inputOrder, inputValue, inputValues, namedClasses, plannedCode } from './class-layouts.mjs';
 import { VALUE, unwrapValue } from './library.mjs';
 import { emitReceiverChoice, dispatchChoice, dispatchBranches } from './class-choices.mjs';
 import { prepareReceiverTables } from './receiver-tables.mjs';
@@ -12,7 +12,7 @@ import { emitReceiver } from './scalar-dispatch.mjs';
 import { selectorArms } from './field-dispatch.mjs';
 import { machineRecordSites } from './typed-heap.mjs';
 import { machineFieldKind, reserveLayout } from './records.mjs';
-import { noteLayout, refusedRecord } from './crowded-records.mjs';
+import { noteLayout, refusedRecord, runConstructor } from './crowded-records.mjs';
 import { helperKey } from './module-owners.mjs';
 import { CALL_SLOTS, isSingle } from './direct-calls.mjs';
 import { classCalls } from './class-calls.mjs';
@@ -115,11 +115,11 @@ export class ClassLanguage {
 		if (this.compiler.machine) {
 			this.families = new ClassFamilies(this.compiler, this.records);
 			this.compiler.machineFields = machineRecordSites(this.compiler, this);
-			// A planned construction in a function creates these there too.
+			// A planned construction in a function names these there too.
 			for (const node of this.compiler.machineFields.inputs.keys())
-				for (const { expression } of innerConstructions(this.compiler, node))
-					if (!ts.isSourceFile(this.compiler.asyncLanguage.owner(node)))
-						this.compiler.asyncLanguage.captured.add(this.compiler.resolveSymbol(expression));
+				if (!ts.isSourceFile(this.compiler.asyncLanguage.owner(node)))
+					for (const code of plannedCode(this.compiler, node))
+						for (const symbol of namedClasses(this.compiler, code)) this.compiler.asyncLanguage.captured.add(symbol);
 			for (const decl of this.compiler.machineFields.erased)
 				this.compiler.asyncLanguage.captured.delete(this.compiler.resolveSymbol(decl.name));
 			this.directSites = this.compiler.machineFields.methodSites;
@@ -912,7 +912,8 @@ export class ClassLanguage {
 		// instantiate it. Type flow propagates derived instances to bases.
 		const flow = this.compiler.typeFlow;
 		if (this.compiler.prune && record.plain &&
-			!record.constructor && flow.definedClasses.has(record.node) && !flow.instantiated.has(record.node))
+			!record.constructor && flow.definedClasses.has(record.node) && !flow.instantiated.has(record.node) ||
+			this.compiler.machineFields?.unrun.has(record.node))
 			return owner.loadConstant(null, record.node);
 		const node = record.constructor ?? record.node, environment = !record.plain || record.table;
 		// Two explicit internal parameters: allocated receiver and original argument array.
@@ -1068,10 +1069,10 @@ export class ClassLanguage {
 		for (const index of literal ? keys.keys() : inputOrder(fn, heap.inputs.get(node))) {
 			const key = keys[index], source = literal ? node.properties[index] : heap.inputs.get(node)[index];
 			const value = literal && ts.isShorthandPropertyAssignment(source)
-				? this.lib.shorthand(fn, source) : fn.expression(literal ? source.initializer : source);
+				? this.lib.shorthand(fn, source) : literal ? fn.expression(source.initializer) : inputValue(fn, source, node);
 			if (!used.has(key)) continue; // Preserve even an unread initializer's effects.
-			const slot = fn.register(source);
-			fn.emit(OP.MOVE, slot, value, 0, source);
+			const slot = fn.register(source ?? node);
+			fn.emit(OP.MOVE, slot, value, 0, source ?? node);
 			slots.set(key, slot);
 		}
 		fn.recordSlots ??= new Map();
@@ -1171,7 +1172,7 @@ export class ClassLanguage {
 			if (closed) {
 				const sealed = proven.sealed.has(node);
 				const prototype = fn.loadConstant(sealed ? undefined : null, node);
-				const values = inputValues(fn, proven.inputs.get(node) ?? node.arguments, arg => fn.expression(arg));
+				const values = inputValues(fn, proven.inputs.get(node) ?? node.arguments, node);
 				noteLayout(this.compiler, node, closed);
 				return this.lib.struct(fn, node, closed, prototype, values);
 			}
@@ -1195,10 +1196,12 @@ export class ClassLanguage {
 				// The body only copies the arguments in source order.
 				const prototype = this.prototypeOf(fn, constructor, node);
 				const inputs = defaults?.inputs ?? heap.inputs.get(node);
-				const values = inputValues(fn, inputs, arg => arg === undefined ? this.undef(fn, node) : fn.expression(arg));
+				const values = inputValues(fn, inputs, node);
 				noteLayout(this.compiler, node, layout);
 				return this.lib.struct(fn, node, layout, prototype, values);
 			}
+			const constructed = ts.isIdentifier(node.expression) && this.compiler.resolveSymbol(node.expression)?.valueDeclaration;
+			if (this.compiler.machineFields?.unrun.has(constructed)) runConstructor(this.compiler, constructed);
 			const copies = record?.inlineCopies;
 			const inline = copies && node.arguments?.length === copies.length && !node.arguments.some(ts.isSpreadElement);
 			const initializer = inline ? undefined : this.direct(fn, 27, constructor, node);

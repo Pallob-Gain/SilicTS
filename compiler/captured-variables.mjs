@@ -1,7 +1,7 @@
 // SilicTS captured variables of functions and classes. Project license not selected.
 import ts from 'typescript';
 import { compiledNode } from './reachability.mjs';
-import { innerConstructions } from './class-layouts.mjs';
+import { plannedCode } from './class-layouts.mjs';
 import { helperKey } from './module-owners.mjs';
 import { memberKey } from './private-names.mjs';
 import { MAX_REGISTERS } from './registers.mjs';
@@ -168,11 +168,11 @@ export class Captures {
 			if (compiler.classGuards?.has(item)) return visit(item.left);
 			const cell = compiler.numericAdapters?.nodes.get(item)?.cell;
 			if (cell) read(this.#variable(cell));
-			const constructions = innerConstructions(compiler, item);
-			if (constructions.length) {
+			const code = plannedCode(compiler, item);
+			if (code.length) {
 				const wasPlanned = isPlanned;
 				isPlanned = true;
-				constructions.forEach(visit);
+				code.forEach(visit);
 				isPlanned = wasPlanned;
 			}
 			if (item !== node && ts.isClassLike(item)) return enter(item);
@@ -206,6 +206,7 @@ export class Captures {
 	#scanClass({ node, isInstance }, visit, enter) {
 		const { compiler } = this, isField = member => ts.isPropertyDeclaration(member) && !isStatic(member);
 		if (isInstance) {
+			if (compiler.machineFields?.unrun.has(node)) return;
 			for (const member of node.members) {
 				if (!compiledNode(compiler, member)) continue;
 				if (ts.isConstructorDeclaration(member)) { member.parameters.forEach(visit); visit(member.body); }

@@ -43,10 +43,10 @@ test('a constructor can write out the type of a managed field again', () => {
 			go(by: i32): i32 { this.count += by; return this.count; } }
 		const steps = [new Step(v => v + 1, 1), new Step(v => v - 1, 2)];
 		for (let i: i32 = 0; i < 4; i++) for (const step of steps) { console.log(step.go(2)); step.kept = null; }`, 'Step_go').named, 0);
-	// The number of a union has another storage than the field.
-	assert(reads(`class Step { kept: i32 | null; count: i32 = 0; constructor(kept: 1 | 5) { this.kept = kept; }
+	// A field that can also hold null takes the number of a union.
+	assert.equal(reads(`class Step { kept: i32 | null; count: i32 = 0; constructor(kept: 1 | 5) { this.kept = kept; }
 		go(by: i32): i32 { this.count += by; return this.count + (this.kept ?? 0); } }
-		const steps = [new Step(1), new Step(5)]; for (let i: i32 = 0; i < 4; i++) for (const step of steps) console.log(step.go(2));`, 'Step_go').named > 0);
+		const steps = [new Step(1), new Step(5)]; for (let i: i32 = 0; i < 4; i++) for (const step of steps) console.log(step.go(2));`, 'Step_go').named, 0);
 });
 
 test('a call reads its function from the field directly', () => {

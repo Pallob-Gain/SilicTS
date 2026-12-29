@@ -24,7 +24,8 @@ test('shadowed static and instance literals disappear without losing the inherit
 	const { binary, typeFlow } = build(simple);
 	const control = build(simple, false);
 	for (const side of ['INSTANCE', 'STATIC']) {
-		assert.ok(control.binary.includes('SILICTS_BASE_' + side));
+		// A construction computes only the last value of each field.
+		assert.equal(control.binary.includes('SILICTS_BASE_' + side), side === 'STATIC');
 		assert.ok(!binary.includes('SILICTS_BASE_' + side));
 		assert.ok(binary.includes('SILICTS_CHILD_' + side));
 	}
@@ -169,7 +170,8 @@ test('ordered replacement groups survive intermediate classes without retaining 
 	const { binary } = build(separated);
 	const control = build(separated, false);
 	for (const value of ['HIDDEN_STATIC','HIDDEN_FIRST','HIDDEN_SECOND','UNREAD']) {
-		assert.ok(control.binary.includes(value), value);
+		// A construction computes only the last value of each field.
+		assert.equal(control.binary.includes(value), !/FIRST|SECOND/.test(value), value);
 		assert.ok(!binary.includes(value), value);
 	}
 	await compareTyped(t, separated, ['one prefixA1 two prefixB2'], () => {});
@@ -189,8 +191,8 @@ test('conflicting key order on one branch cancels grouped pruning for every shar
 		separated.replace("override first='B';\n\t\toverride second='2';", "override second='2'; override first='B';"),
 		separated + 'console.log(new B2().scratch);',
 	]) {
-		const { binary } = build(source);
-		assert.ok(binary.includes('HIDDEN_FIRST') && binary.includes('HIDDEN_SECOND'));
+		const { binary, typeFlow } = build(source), unused = new Set([...typeFlow.unusedMembers].map(m => m.parent.name.text + '.' + m.name.text));
+		assert.ok(!unused.has('Reader.first') && !unused.has('Reader.second') && unused.has('Reader.key'));
 		assert.ok(!binary.includes('HIDDEN_STATIC'));
 	}
 });
@@ -221,7 +223,7 @@ test('both branches of a deep family replace consecutive fields without discardi
 	const current = build(levels);
 	const control = build(levels, false);
 	for (const marker of levels.match(/hidden_\w+/g)) {
-		assert.ok(control.binary.includes(marker));
+		assert.equal(control.binary.includes(marker), marker.endsWith('static'), marker);
 		assert.ok(!current.binary.includes(marker), marker);
 	}
 	await compareTyped(t, levels, ['A a B b'], () => {});

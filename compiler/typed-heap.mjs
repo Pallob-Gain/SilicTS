@@ -497,7 +497,7 @@ function copiedScalarCaptures(compiler, uses, scalar) {
 export function machineRecordSites(compiler, classes) {
 	const { machine } = compiler;
 	const localRecords = new LocalRecords(compiler), fieldCalls = new Map(), signatures = new Map(), candidates = [];
-	const fields = new Map(), layouts = new Map(), constructors = new Map(), inputs = new Map();
+	const fields = new Map(), layouts = new Map(), constructors = new Map(), inputs = new Map(), unrun = new Set();
 	const uses = new Map(), classUses = new Map(), roots = new Map(), allocations = [], temporaries = [];
 	function visit(node) {
 		node = compiledNode(compiler, node);
@@ -619,10 +619,8 @@ export function machineRecordSites(compiler, classes) {
 			if (ts.isBinaryExpression(parent) && parent.left === prop && parent.operatorToken.kind === K.EqualsToken) {
 				if (kind !== 13 && scalar(parent.right) !== kind) return false;
 			} else if (kind === 13) {
-				// Text keeps its slot when it grows. The field holds what the
-				// ordinary addition returns.
-				return ts.isBinaryExpression(parent) && parent.left === prop && parent.operatorToken.kind === K.PlusEqualsToken &&
-					!!(compiler.checker.getTypeAtLocation(prop).flags & ts.TypeFlags.StringLike);
+				// A managed field holds what the ordinary operation returns.
+				return update(parent) || ts.isBinaryExpression(parent) && parent.left === prop;
 			} else {
 				// An enclosing expression can replace the result conversion.
 				// The machine store still targets the original lvalue width.
@@ -1050,7 +1048,7 @@ export function machineRecordSites(compiler, classes) {
 			for (const node of literals) sealed.add(node);
 	}
 	const { flow } = compiler.libraryLanguage.machineLists;
-	if (flow) instanceFields(compiler, flow.sites, { classes, planFor, checkField, fields, constructors, inputs, methodSites, erased,
+	if (flow) instanceFields(compiler, flow.sites, { classes, planFor, checkField, fields, constructors, inputs, methodSites, erased, unrun,
 		reserve: shape => reserveLayout(compiler, shape), keyOf, outer, unwrap: flow.unwrap, uses });
 	shareConstViews(compiler, candidates, uses, chainRead, outer, modules.share);
 	const heap = { signatures, immediateReads, ...modules.bindings };
@@ -1065,7 +1063,7 @@ export function machineRecordSites(compiler, classes) {
 	// fallback separate from projections whose inputs must all be AST nodes.
 	const defaultedConstructor = site => planFor(site, false, true);
 	const common = commonFields(compiler, flow?.sites ?? [], { fields, constructors, layouts, keyOf });
-	return { fields, common, constructors, inputs, layouts, methodSites, localRecords, fieldCalls, erased, copiedCaptures, projections,
+	return { fields, common, constructors, inputs, layouts, unrun, methodSites, localRecords, fieldCalls, erased, copiedCaptures, projections,
 		defaultedConstructor,
 		...heap,
 		sealed, fieldMethods, scalarReceivers: receivers, caches: projected.caches, repeatedOwners: repeatedOwners(compiler, uses),

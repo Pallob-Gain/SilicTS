@@ -3,7 +3,7 @@ import ts from 'typescript';
 import { numericRepresentation } from './numeric-representation.mjs';
 import { recordLayout, machineFieldKind, sameLiteralRecord } from './records.mjs';
 import { bindReceiver } from './scalar-dispatch.mjs';
-import { inputOrder, inputValues } from './class-layouts.mjs';
+import { inputOrder, inputValue, inputValues } from './class-layouts.mjs';
 import { bindCarried } from './carried-classes.mjs';
 import { jsonSchema, literalJsonRecord, projectJsonSchema, requestSchema } from './json-schema.mjs';
 import { typedParse } from './json-projection.mjs';
@@ -222,9 +222,9 @@ export class LibraryLanguage {
 		for (const index of literal ? keys.keys() : inputOrder(fn, inputs)) {
 			const key = keys[index], field = inputs[index];
 			const value = literal && ts.isShorthandPropertyAssignment(field)
-				? this.shorthand(fn, field) : fn.expression(literal ? field.initializer : field);
-			const slot = fn.register(field);
-			fn.emit(OP.MOVE, slot, value, 0, field);
+				? this.shorthand(fn, field) : literal ? fn.expression(field.initializer) : inputValue(fn, field, node);
+			const slot = fn.register(field ?? node);
+			fn.emit(OP.MOVE, slot, value, 0, field ?? node);
 			slots.set(key, slot);
 		}
 		return slots;
@@ -365,6 +365,8 @@ export class LibraryLanguage {
 				const result = fn.register(node);
 				fn.emit(OP.FIELD_GET, result, object, descriptor, node);
 				markField(this.compiler, fn, node);
+				// A field without a machine type can still show one here, as the T of Box<i32>.
+				if (field.kind === 13) fn.checkScalarRead(node, result, this.compiler.checker.getTypeAtLocation(receiver));
 				return result;
 			},
 			set: value => fn.emit(OP.FIELD_SET, value, object, descriptor, node),
@@ -435,7 +437,7 @@ export class LibraryLanguage {
 			// unused siblings. Only the selected reference needs a root here.
 			const { site, index, shape } = plan;
 			const inputs = ts.isObjectLiteralExpression(site) ? this.literalInputs(fn, site) :
-				inputValues(fn, heap.inputs.get(site), arg => fn.expression(arg));
+				inputValues(fn, heap.inputs.get(site), site);
 			let result;
 			for (const [i, value] of inputs.entries()) {
 				const tag = shape[i][1];

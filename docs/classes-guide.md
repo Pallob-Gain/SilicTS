@@ -49,7 +49,7 @@ class Ring {
 }
 ```
 
-The constructor can compute a field from its parameters, for example `this.data = new Float32Array(size)` or `this.last = size - 1`. Each statement must assign one field of `this` once, and its value can use only parameters, literals, numeric operators, numeric conversions, `Math`, a new container and a new object of another class. The values are computed where the object is created, after the arguments. An error still has the source position in the constructor. A constructor that reads other variables, calls a function or uses `this` in another way gives the object ordinary properties.
+The constructor can compute its fields, for example with `this.data = new Float32Array(size)`, `this.name = name ?? 'none'` or `this.id = nextId()`. Each statement must assign one field of `this`, and its value cannot use `this` or contain a function. Parameters can have defaults. The values are computed where the object is created, in the order of the constructor. An error still has the source position in the constructor. A field that can also be null or undefined, or that has the type parameter of the class, has a fixed slot too. A constructor that uses `this` in another way gives the object ordinary properties.
 
 An exported class has the same layout in every module that imports it by name. If a module also imports it through a namespace (`import * as`), its objects have ordinary properties. The objects of a class keep their direct fields in variables, lists, records, Maps, Sets, results and fields of other objects. A derived class can pass computed arguments to `super(...)`. The compiler looks at all objects that can meet in one place. These uses give the objects in that place ordinary property access:
 

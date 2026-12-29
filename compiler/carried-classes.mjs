@@ -1,7 +1,7 @@
 // SilicTS scalar replacement of loop-carried class instances. Project license not selected.
 import ts from 'typescript';
 import { OP } from './bytecode.mjs';
-import { inputOrder } from './class-layouts.mjs';
+import { inputOrder, inputValue } from './class-layouts.mjs';
 
 const K = ts.SyntaxKind;
 const arithmetic = new Set([K.PlusToken, K.MinusToken, K.AsteriskToken, K.SlashToken, K.PercentToken]);
@@ -77,10 +77,10 @@ function storeFields(fn, heap, slots, node) {
 		const [key] = heap.constructors.get(node)[index], field = inputs[index], slot = slots.get(key);
 		// Unobserved arguments can still throw, mutate shared state or
 		// perform conversions. Elide only plain constants and local reads.
-		if (slot === undefined && (ts.isNumericLiteral(field) || field.kind === K.TrueKeyword ||
+		if (slot === undefined && (!field || ts.isNumericLiteral(field) || field.kind === K.TrueKeyword ||
 			field.kind === K.FalseKeyword || ts.isIdentifier(field) && fn.local(field)?.cell === false)) continue;
-		const value = fn.expression(field);
-		if (slot !== undefined) values.push({ slot, value, field });
+		const value = inputValue(fn, field, node);
+		if (slot !== undefined) values.push({ slot, value, field: field ?? node });
 	}
 	// Keep the previous values live until the entire RHS has completed. A
 	// handler in the scope of the variable still sees them after an error.

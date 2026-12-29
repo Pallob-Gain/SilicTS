@@ -19,7 +19,7 @@ const K = ts.SyntaxKind;
  * class behind the shown one, so such a class counts as well.
  */
 export function instanceFields(compiler, sites, state) {
-	const { checker } = compiler, { classes, planFor, checkField, fields, constructors, inputs, methodSites, erased, reserve, keyOf, outer, unwrap, uses } = state;
+	const { checker } = compiler, { classes, planFor, checkField, fields, constructors, inputs, methodSites, erased, unrun, reserve, keyOf, outer, unwrap, uses } = state;
 	const scripts = compiler.graph.files.some(file => file.flags & ts.NodeFlags.JavaScriptFile);
 	const families = new Map();
 	// The class of a declaration with its base classes, or undefined.
@@ -120,6 +120,8 @@ export function instanceFields(compiler, sites, state) {
 			constructors.set(node, plan.fields);
 			inputs.set(node, plan.inputs);
 		}
+		// Every construction of these classes and their subclasses has a plan.
+		for (const own of shapes.keys()) for (const decl of own.chain) unrun.add(decl);
 		for (const [access, field] of direct) if (!fields.has(access)) fields.set(access, field);
 		for (const [access, slot] of members) if (!methodSites.has(access) && !compiler.methodChoices?.has(access)) methodSites.set(access, slot);
 	}
