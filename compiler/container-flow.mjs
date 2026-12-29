@@ -52,7 +52,7 @@ const isHeld = key => key.startsWith('.') || key === '[]';
  * `open`: code outside this analysis can hold the value or supply another
  * one. Everything reachable from it is open too.
  * `general`: some use needs an ordinary Array or a property table.
- * `stored`: a Map or a Set can hold the value.
+ * `stored`: a Map or a Set can hold the value, so a list is an ordinary one.
  * `late`: a read can find undefined although no type says so.
  * `visible`: something lists the keys of the value or tests for one, so their
  * order and a missing key count. Nothing can change the value that way.
@@ -331,8 +331,7 @@ export function containerFlow(compiler) {
 			return site;
 		}
 		if (ts.isNewExpression(node)) {
-			if (!node.arguments?.length && ts.isIdentifier(node.expression) && collection(node) &&
-				compiler.builtins.isGlobal(node.expression, collection(node) === 'map' ? 'Map' : 'Set')) return mixed();
+			if (isCollection(node)) return mixed();
 			const target = value(node.expression) ?? opened();
 			const site = target.member('prototype');
 			site.add('instances', node);
@@ -578,8 +577,24 @@ export function containerFlow(compiler) {
 		// A log line shows [object Object] for each object.
 		if (is('console') && (name === 'log' || name === 'error')) return 'none';
 	}
+	/** Whether `new Map` or `new Set` makes the object from nothing or from a source that visitSeed follows. */
+	function isCollection(node) {
+		const kind = ts.isNewExpression(node) && ts.isIdentifier(node.expression) && collection(node), [seed, ...others] = node.arguments ?? [];
+		return !!kind && compiler.builtins.isGlobal(node.expression, kind === 'map' ? 'Map' : 'Set') && !others.length &&
+			(!seed || seed.kind === K.NullKeyword || collection(seed) === kind || kind === 'set' && !ts.isSpreadElement(seed) && !!arrayType(typeOf(seed)));
+	}
+	/** The new Map or Set holds the same values as its source. */
+	function visitSeed(node, seed) {
+		const site = value(node), source = value(seed), isCopy = !!collection(seed);
+		if (!source) return;
+		if (compiler.machine.report.conversions.get(seed)?.mode === 'copy') return source.add('copies', seed);
+		if (!isCopy) source.setGeneral();
+		join(site.collected('key'), isCopy ? source.collected('key') : source.element);
+		if (collection(node) === 'map') join(site.collected('value'), source.collected('value'));
+	}
 	function visitCall(node) {
 		const args = node.arguments ?? [];
+		if (isCollection(node)) return args.length ? visitSeed(node, args[0]) : void value(node);
 		const method = ts.isCallExpression(node) && arrayMethod(node);
 		if (method) return visitMethod(node, method);
 		const part = reader(node);
@@ -830,10 +845,9 @@ export function containerFlow(compiler) {
 		sites.add(site);
 		pending.push(...site.children?.values() ?? []);
 	}
-	// Only class instances keep their proof inside a Map or a Set. The code
-	// for lists and records does not read them from there.
 	const known = new Set([...functions.values()].map(site => site.find()).filter(site => !site.open));
-	for (const site of sites) if (site.stored && !site.instances) site.setOpen();
+	// A list in a Map or a Set is an ordinary one. Its records keep their proof.
+	for (const site of sites) if (site.stored && (site.literals || site.results || site.typed)) site.general = true;
 	const members = new Map();
 	for (const [decl, own] of functions) {
 		if (!members.has(own.find())) members.set(own.find(), []);
