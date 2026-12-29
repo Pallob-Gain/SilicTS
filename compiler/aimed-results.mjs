@@ -2,7 +2,7 @@
 import { OP, REP, writes } from './opcodes.mjs';
 import { catchable, reads } from './operands.mjs';
 import { RECORD_REP } from './numeric-bytecode.mjs';
-import { LEAVES, removeCopies } from './scalar-copies.mjs';
+import { FORWARD_LIMIT, LEAVES, removeCopies, SUSPENDS } from './scalar-copies.mjs';
 import { aimsKey } from './crowded-records.mjs';
 
 // Operations that write one managed result after they have read all operands.
@@ -22,7 +22,9 @@ const holds = (to, from) => to === from ? to === REP.STRING || to === REP.DYN ||
  * variable and nothing can fail for a handler, which could still see its old
  * value. An operation that fails has not written its result yet. The copy can
  * also stand behind the handlers of a `try` block if only the jump from the end
- * of the block leads there.
+ * of the block leads there. A copy of a register that still has the same value
+ * stays: `forwardOperands` lets the second copy read that register, so the
+ * operands of an access stay next to it, as native code expects them.
  */
 export function aimResults(compiler, fn, reps, info, boundary) {
 	const code = fn.instructions;
@@ -51,11 +53,13 @@ export function aimResults(compiler, fn, reps, info, boundary) {
 		const [op, variable, result, transfer] = copy;
 		if (op !== OP.MOVE || transfer || variable === result || result < arity || defs[result] !== 1 || uses[result] !== 1 ||
 			named.has(result) || checked.has(copy) || !holds(reps[variable], reps[result])) continue;
-		for (let at = before(pc), left = DISTANCE; at >= 0 && left > 0; at = before(at), left--) {
+		const written = new Set();
+		for (let at = before(pc), left = DISTANCE, near = FORWARD_LIMIT; at >= 0 && left > 0; at = before(at), left--, near--) {
 			const instruction = code[at];
 			if (remove.has(at)) continue;
 			if (writes(instruction).includes(result)) {
-				if (PRODUCERS.has(instruction[0]) && !(instruction[0] === OP.MOVE && instruction[3]) && !checked.has(instruction) &&
+				const isKept = instruction[0] === OP.MOVE && near > 0 && !written.has(instruction[2]) && reps[instruction[2]] === reps[result];
+				if (!isKept && PRODUCERS.has(instruction[0]) && !(instruction[0] === OP.MOVE && instruction[3]) && !checked.has(instruction) &&
 					(reps[variable] === reps[result] || !TEXTS.has(instruction[0]))) {
 					instruction[1] = variable;
 					remove.add(pc);
@@ -64,6 +68,10 @@ export function aimResults(compiler, fn, reps, info, boundary) {
 			}
 			if (catchable(instruction) || instruction[0] === OP.JUMP || instruction[0] === OP.JUMP_FALSE ||
 				reads(instruction).includes(variable) || writes(instruction).includes(variable)) break;
+			for (const register of writes(instruction)) written.add(register);
+			// A transfer empties its source, and a suspended frame can be read.
+			if (instruction[0] === OP.MOVE && instruction[3]) written.add(instruction[2]);
+			if (SUSPENDS.has(instruction[0])) near = 0;
 		}
 	}
 	if (remove.size) fn.aimsResults = true;

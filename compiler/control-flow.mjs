@@ -488,7 +488,10 @@ export class ControlFlowLanguage {
 		const table = synchronous && !direct && collection.tableLoop(node, target => this.immutableOrigin(target));
 		const fresh = fn.registers;
 		let source=fn.expression(direct?.receiver ?? table?.receiver ?? node.expression);
-		const element = indexed && dense === undefined && !retained && !protocol.protocols ? this.elementRead(node, type) : undefined;
+		const plain = !protocol.protocols || protocol.isBuiltin(node, type);
+		const element = indexed && dense === undefined && !retained && plain ? this.elementRead(node, type) : undefined;
+		const view = !indexed && !isIn && !awaiting && plain && !(node.flags & ts.NodeFlags.JavaScriptFile) &&
+			this.compiler.machine ? this.compiler.bufferLanguage.storage(type, node) : 0;
 		let record,start,value,exits,tail,indexing,pair,ownItem,reduce;
 		const range = !isIn && !direct && this.compiler.generatorLanguage.rangeLoop(fn, node, source);
 		const privateIterator = protocol.privateLoops.get(node);
@@ -527,6 +530,23 @@ export class ControlFlowLanguage {
 					pair = [key, value];
 				}
 			}
+			ownItem = true;
+			counter.advance();
+		} else if (view) {
+			// The length of a view never changes. Each step is view[i].
+			const views = this.compiler.bufferLanguage;
+			if (source < fresh && !this.boundOnce(node.expression)) {
+				const copy = fn.register(node);
+				fn.emit(OP.MOVE, copy, source);
+				source = copy;
+			}
+			const counter = listCounter(fn, node, 6), more = fn.register(node);
+			record = { builtin: true };
+			start = fn.instructions.length;
+			const length = views.op(fn, 3, [source], node);
+			counter.test(more, length);
+			exits = [fn.emit(OP.JUMP_FALSE, more)];
+			value = views.op(fn, 57 + view, [source, counter.index], node);
 			ownItem = true;
 			counter.advance();
 		} else if (!isIn && !awaiting && this.compiler.machine && this.compiler.libraryLanguage.string(type)) {
@@ -723,12 +743,13 @@ export class ControlFlowLanguage {
 	arrayLoop(fn,source,node,type){
 		const collection=this.compiler.collectionLanguage,protocol=collection.protocol,constant=value=>this.compiler.constant(value,node);
 		this.compiler.libraryLanguage.use(fn,node);
+		const isCustom=protocol.protocols&&!protocol.isBuiltin(node,type);
 		const lengthWindow=fn.register(node),lengthKey=fn.register(node),itemWindow=fn.register(node),index=fn.register(node);
 		fn.emit(OP.MOVE,lengthWindow,source);fn.emit(OP.CONST,lengthKey,constant('length'));
 		fn.emit(OP.MOVE,itemWindow,lengthWindow);fn.emit(OP.CONST,index,constant(0));
 		const one=fn.loadConstant(1,node),value=fn.register(node),indexing=fn.register(node);
 		fn.emit(OP.VALUE_OP,indexing,47,(1<<16)|lengthWindow);
-		if(protocol.protocols){
+		if(isCustom){
 			const other=fn.emit(OP.JUMP_FALSE,indexing);
 			const own=this.compiler.libraryLanguage.op(fn,48,[lengthWindow,protocol.symbol(fn,1,node)],node);
 			fn.emit(OP.EQ,indexing,own,fn.loadConstant(false,node));fn.patch(other);
@@ -736,7 +757,7 @@ export class ControlFlowLanguage {
 		// The verifier requires the iterator registers on every path, including an array's.
 		let record;
 		const setup=fn.emit(OP.JUMP_FALSE,indexing);
-		if(protocol.protocols){
+		if(isCustom){
 			const skip=fn.emit(OP.JUMP);fn.patch(setup);record=protocol.prepare(fn,lengthWindow,node,false,type);
 			const ready=fn.emit(OP.JUMP);fn.patch(skip);
 			for(const register of [record.iterator,record.next,record.mode])fn.emit(OP.CONST,register,constant(undefined));
@@ -763,6 +784,6 @@ export class ControlFlowLanguage {
 			fn.emit(OP.MOVE,value,item);fn.emit(OP.JUMP,0,0,body);
 			return [exhausted];
 		};
-		return {record,start,value,exits:[finished],tail,indexing:protocol.protocols?indexing:undefined};
+		return {record,start,value,exits:[finished],tail,indexing:isCustom?indexing:undefined};
 	}
 }

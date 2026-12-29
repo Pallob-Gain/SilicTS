@@ -7,10 +7,15 @@ import { postfixWord, reduceWord } from './iterator-words.mjs';
 // The block of a loop. Its labels do not change what it iterates over.
 const container = loop => ts.isLabeledStatement(loop.parent) ? container(loop.parent) : loop.parent;
 
+// Built-ins that can store a key which no source text names.
+const KEY_WRITERS = new Set(['assign', 'defineProperty', 'defineProperties', 'setPrototypeOf', '__proto__', 'getOwnPropertySymbols', 'getOwnPropertyDescriptors', 'ownKeys']);
+
 export const ITERATION = Object.freeze({ IS_OBJECT:220, IS_CALLABLE:221, TYPE_ERROR:222 });
 export class IteratorLanguage {
 	constructor(compiler) {
 		this.compiler=compiler;this.protocols=false;
+		// Whether a list, table, text or view can have an iterator of its own.
+		this.replaceable = false;
 		this.privateLoops = new WeakMap();
 		this.inlineSources = new WeakMap();
 		this.guardedSources = new WeakMap();
@@ -20,7 +25,11 @@ export class IteratorLanguage {
 			if(ts.isFunctionDeclaration(node)&&!compiler.asyncLanguage.reachableFunctions.has(node))return;
 			if(compiler.unusedClassMembers?.has(node)||compiler.unusedClasses?.has(node))return;
 			if(node.asteriskToken&&(ts.isFunctionDeclaration(node)||ts.isFunctionExpression(node)||ts.isMethodDeclaration(node)))this.protocols=true;
-			if(ts.isPropertyAccessExpression(node)&&['iterator','asyncIterator'].includes(node.name.text)&&compiler.libraryLanguage.global(node.expression,'Symbol'))this.protocols=true;
+			if(ts.isPropertyAccessExpression(node)&&['iterator','asyncIterator'].includes(node.name.text)&&compiler.libraryLanguage.global(node.expression,'Symbol')){
+				this.protocols=true;
+				if (!this.isMember(node)) this.replaceable = true;
+			}
+			if ((ts.isIdentifier(node) || ts.isStringLiteralLike(node)) && KEY_WRITERS.has(node.text)) this.replaceable = true;
 			if (ts.isForOfStatement(node)) {
 				const proof = this.privateIterator(node);
 				if (proof) {
@@ -34,6 +43,21 @@ export class IteratorLanguage {
 		for(const source of compiler.graph.files)visit(source);
 	}
 	get lib(){return this.compiler.libraryLanguage;}
+	/** Whether a Symbol.iterator only names a member of a new object or class, or reads one. */
+	isMember(key) {
+		const owner = key.parent;
+		return ts.isComputedPropertyName(owner) || ts.isElementAccessExpression(owner) && owner.argumentExpression === key &&
+			!ts.isAssignmentTarget(owner) && !ts.isDeleteExpression(owner.parent);
+	}
+	/**
+	 * Whether a value of this type always has its built-in iterator. A script
+	 * can pass anything for its types, and an Iterator can be an object of the
+	 * program.
+	 */
+	isBuiltin(node, type) {
+		return !this.replaceable && !(node.flags & ts.NodeFlags.JavaScriptFile) && this.builtinType(type) &&
+			this.compiler.collectionLanguage.kind(type) !== 'iterator';
+	}
 	use(fn,node){this.lib.use(fn,node);}
 	symbol(fn,id,node){this.use(fn,node);return fn.loadConstant({symbol:id},node);}
 	operation(fn,op,args,node){this.use(fn,node);return this.lib.op(fn,op,args,node,false);}
@@ -507,7 +531,7 @@ export class IteratorLanguage {
 	}
 	prepare(fn,source,node,awaiting=false,type) {
 		const collection=this.compiler.collectionLanguage;
-		if(!this.protocols&&type&&this.builtinType(type))return {iterator:collection.iterator(fn,source,0,node),builtin:true,awaiting};
+		if(type&&(this.protocols?this.isBuiltin(node,type):this.builtinType(type)))return {iterator:collection.iterator(fn,source,0,node),builtin:true,awaiting};
 		this.use(fn,node);
 		const record={iterator:fn.register(node),next:fn.register(node),mode:fn.register(node),awaiting,builtin:false};
 		const missing=this.lib.undefined(fn,node),method=fn.register(node);fn.emit(OP.MOVE,method,missing);

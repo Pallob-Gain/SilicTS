@@ -576,7 +576,8 @@ export class LibraryLanguage {
 	}
 	copyArray(fn, destination, node) {
 		const type = this.compiler.checker.getTypeAtLocation(node.expression);
-		const collections = this.compiler.collectionLanguage, protocols = collections.protocol.protocols;
+		const collections = this.compiler.collectionLanguage;
+		const protocols = collections.protocol.protocols && !collections.protocol.isBuiltin(node, type);
 		const machine = this.compiler.machine, copy = machine?.report.conversions.get(node);
 		const numeric = copy?.mode === 'copy';
 		const put = (item, proven = false) => {
@@ -875,7 +876,8 @@ export class LibraryLanguage {
 			fn.bind(name,{register,cell:captured,mutable:!constant}); return;
 		}
 		if(!ts.isObjectBindingPattern(name)&&!ts.isArrayBindingPattern(name)) fn.fail(name,'Unsupported binding pattern');
-		if(ts.isArrayBindingPattern(name)&&this.compiler.collectionLanguage.protocol.protocols){
+		const { protocol } = this.compiler.collectionLanguage;
+		if (ts.isArrayBindingPattern(name) && protocol.protocols && !protocol.isBuiltin(name, this.compiler.checker.getTypeAtLocation(name))) {
             const predeclare=pattern=>{if(ts.isIdentifier(pattern)){if(fn.local(pattern)?.patternPrebound)return;const captured=this.compiler.asyncLanguage.captured.has(this.compiler.checker.getSymbolAtLocation(pattern)),initial=this.undefined(fn,pattern),register=fn.register(pattern);fn.emit(captured?OP.CELL:OP.MOVE,register,initial);fn.bind(pattern,{register,cell:captured,mutable:!constant,patternPrebound:true});}else for(const item of pattern.elements)if(!ts.isOmittedExpression(item))predeclare(item.name);};predeclare(name);
 			this.compiler.collectionLanguage.protocol.destructure(fn,value,name,(next,rest)=>{for(const item of name.elements){if(ts.isOmittedExpression(item)){next(item,false);continue;}let member=item.dotDotDotToken?rest(item):next(item);if(item.initializer)member=this.defaultValue(fn,member,item.initializer,item,this.compiler.primitiveLanguage.kind(item.name));this.bindPattern(fn,item.name,member,constant,item);}});return;
 		}
@@ -1016,7 +1018,8 @@ export class LibraryLanguage {
 			}
 			return;
 		}
-		if(ts.isArrayLiteralExpression(pattern)&&this.compiler.collectionLanguage.protocol.protocols){
+		const { protocol } = this.compiler.collectionLanguage;
+		if (ts.isArrayLiteralExpression(pattern) && protocol.protocols && !(source && protocol.isBuiltin(pattern, source))) {
 			this.compiler.collectionLanguage.protocol.destructure(fn,value,pattern,(next,rest)=>{for(const item of pattern.elements){if(ts.isOmittedExpression(item)){next(item,false);continue;}if(ts.isSpreadElement(item))this.assignmentElement(fn,item.expression,()=>rest(item));else this.assignmentElement(fn,item,()=>next(item),undefined,element(pattern.elements.indexOf(item)));}});return;
 		}
 		if(ts.isArrayLiteralExpression(pattern)) {

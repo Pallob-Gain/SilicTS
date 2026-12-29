@@ -336,7 +336,8 @@ export class CollectionLanguage {
 		}
 		const input=args[0]?fn.expression(args[0]):this.lib.undefined(fn,node);
 		// A JavaScript copy of machine numbers stores binary64 values.
-		const machine=this.compiler.machine,copies=machine?.report.scriptCopies.get(node)??[],form=['construct',kind,...copies.map(from=>from?.join('+')??'')].join('_');
+		const custom=this.protocol.protocols&&!(args[0]&&this.protocol.isBuiltin(args[0],this.compiler.checker.getTypeAtLocation(args[0])));
+		const machine=this.compiler.machine,copies=machine?.report.scriptCopies.get(node)??[],form=['construct',...(custom?['custom']:[]),kind,...copies.map(from=>from?.join('+')??'')].join('_');
 		const copied=(fn,value,from=[])=>from.reduce((value,kind)=>machine.convertMember(fn,node,value,kind,'f64','optional'),value);
 		let helper=this.helpers.get(form);
 		if(!helper){
@@ -344,7 +345,7 @@ export class CollectionLanguage {
 			const source=helper.register(node);this.compiler.callables.push({fn:helper.id,arity:1});
 			const result=this.op(helper,kind==='map'?COLLECTION.MAP_NEW:COLLECTION.SET_NEW,[],node);
 			const nil=this.lib.op(helper,VALUE.NULLISH,[source],node,false),present=helper.emit(OP.JUMP_FALSE,nil);helper.emit(OP.RETURN,result);helper.patch(present);
-			const record=this.protocol.protocols?this.protocol.prepare(helper,source,node):{iterator:this.iterator(helper,source,0,node),builtin:true};
+			const record=custom?this.protocol.prepare(helper,source,node):{iterator:this.iterator(helper,source,0,node),builtin:true};
 			this.protocol.iterate(helper,record,node,value=>{
 				if(kind==='map'){
 					this.op(helper,COLLECTION.REQUIRE_ENTRY,[value],node);

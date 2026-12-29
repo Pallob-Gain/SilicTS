@@ -34,6 +34,11 @@ export class BufferLanguage {
 		}
 	}
 	kind(type) { return this.types.get(type.getSymbol()); }
+	/** The number type (1..10) that every element of this view has, or 0. */
+	storage(type, node) {
+		const kind = this.kind(type);
+		return kind === 12 ? this.packedKind(type, node) : kind === undefined ? 0 : [2, 1, 1, 4, 3, 6, 5, 9, 10, 0, 1][kind] ?? 0;
+	}
 	packedElement(type) {
 		return type?.flags === ts.TypeFlags.Number
 			? 10 : this.compiler.primitiveLanguage.typeKind(type);

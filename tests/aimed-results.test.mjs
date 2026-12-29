@@ -26,6 +26,17 @@ run(4); console.log(text);`;
 	});
 });
 
+test('a result at the end of a try block needs no other copy than outside of it', t => {
+	const body = 'let row = add(1); for (let i = 0; i < count; i++) { let made: Row; OPEN made = next(row, i); CLOSE row = made; }';
+	const source = HELPERS + ['', 'try {'].map((open, i) => `function run${i}(count: i32): void { ${body.replace('OPEN', open)
+		.replace('CLOSE', open && "} catch (e) { text += e.message; continue; }")} text += row.s; }`).join('\n') + '\nrun0(4); run1(4); console.log(text);';
+	const { functions } = compileSourceArtifact(source, { fileName: 'fixture.ts', expandCalls: false }).sourceMap;
+	return compareTyped(t, { source, expandCalls: false }, ['s5s5'], ir => {
+		const [plain, guarded] = [0, 1].map(i => nativeFunctions(ir).get(functions.find(({ name }) => name === 'run' + i).id).match(/call i32 @uvm_aot_move\(/g).length);
+		assert.equal(guarded, plain);
+	});
+});
+
 test('a variable keeps its old value until the result is complete', t => compareAll(t, [
 	['a call that reads the variable', HELPERS + `function run(count: i32): void { let row = add(1); for (let i = 0; i < count; i++) { row = next(row, i); text += row.s; } }
 run(7); console.log(text);`, 's1s1s2s5s5s10s16'],
