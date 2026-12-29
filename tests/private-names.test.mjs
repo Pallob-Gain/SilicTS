@@ -125,6 +125,11 @@ test('no program can see the key of a private member', async t => {
 			try { throw new E(); } catch (e) { if (e instanceof E) console.log(e.code(), JSON.stringify(e)); }`, '7 {"name":"E","message":"m"}'],
 		['the class as a value', true, 'const c = P; console.log(new c().m(), Object.keys(c).length, P.add());', '11 0 5'],
 		['a text with the same characters', false, `const o = { '#b@0': 5, '#m@0': 6 }; console.log(new P().m(), o['#b@0'], Object.keys(o).join());`, '11 5 #b@0,#m@0'],
+		['a computed static method', true, `const key = \`#x\${'@1'}\` as const; class S { static #x(): i32 { return 1; } static [key](): i32 { return 5; }
+				static run(): i32 { return S.#x(); } }
+			console.log(S.run(), new P().m());`, '1 11'],
+		['a computed static field', true, `const key = '#x' + '@1'; class S { static #x: i32 = 1; static get [key](): i32 { return 5; } static run(): i32 { return ++S.#x; } }
+			console.log(S.run(), S.run(), new P().m());`, '2 3 11'],
 	];
 	for (const [title, isVisible, use] of uses) assert.equal(count(mixed + use).brands > 0, isVisible, title);
 	await compareAll(t, uses.map(([title, , use, ...lines]) => [title, mixed + use, ...lines]));
@@ -160,6 +165,13 @@ console.log(A.run(3)); console.log(B.run(3));`, ['9'], [1, 86]],
 		['an accessor that runs before the fields', `class A { #kind: string = 'a'; constructor() { console.log(this.#kind, this.#read()); } #read(): i32 { return this.v; } get v(): i32 { return 1; } }
 class B extends A { #n: i32 = 5; override get v(): i32 { return this.#n; } }
 console.log(new A().v); console.log(new B().v);`, ['a 1', '1'], [2, 65]],
+		['a private method of an object in a list', `class A { t: i32; constructor() { this.t = 0; this.t = [this][0]!.go(); } go(): i32 { return 1; } }
+class B extends A { #s: i32 = 7; #q(): i32 { this.#s = 3; return 4; } override go(): i32 { return this.#q(); } get s(): i32 { return this.#s; } }
+console.log(new A().t); const b = new B(); console.log(b.t, b.s);`, ['1'], [2, 99]],
+		['a private field behind two overridden members', `class A { t: i32 = 0; constructor() { this.t = this.p; } get p(): i32 { return 2; } }
+class M extends A { override get p(): i32 { return this.q(); } q(): i32 { return 1; } }
+class B extends M { #s: i32 = 9; override q(): i32 { return this.#s; } }
+console.log(new M().t); console.log(new B().t);`, ['1'], [3, 61]],
 	];
 	for (const [, source, lines, position] of failures) {
 		await compareTyped(t, source, lines, (_, failure) => {
@@ -168,6 +180,34 @@ console.log(new A().v); console.log(new B().v);`, ['a 1', '1'], [2, 65]],
 			assert.deepEqual([line, column], position);
 		}, 'private field receiver has the wrong brand');
 	}
+});
+
+test('a private member keeps its brand if a base constructor can use it before it exists', () => {
+	const program = (base, derived = 'override get p(): i32 { return this.#s; }') => `class A { t: i32 = 0; get p(): i32 { return 2; } go(): i32 { return 1; } ${base} }
+		class B extends A { #s: i32 = 9; own(): i32 { return this.#s; } ${derived} } const b = new B(); console.log(b.t, b.p, b.own());`;
+	const early = [
+		'constructor() { this.t = this.p; }',
+		"constructor() { this.t = this['p']; }",
+		'constructor() { this.t = [this][0]!.p; }',
+		'constructor() { const r = { me: this }; this.t = r.me.p; }',
+		'constructor() { this.t = new Map([[1, this]]).get(1)!.p; }',
+		'constructor(k: boolean = true) { this.t = (k ? this : new A(false)).p; }',
+		'constructor() { const x: A = [this][0]!; if (x instanceof B) this.t = x.own(); }',
+		'constructor() { this.#start(); } #start(): void { const l = [this]; this.t = l[0]!.p; }',
+		'f: () => i32; constructor() { this.f = () => this.p; this.t = this.f(); }',
+		'constructor() { this.t = this.first; } get first(): i32 { return this.p; }',
+	];
+	const late = [
+		'constructor() { this.t = 5; this.t += this.t; }',
+		'constructor() { this.#start(); } #start(): void { this.t = this.#twice(3); } #twice(k: i32): i32 { return 2 * k; }',
+		'f = (): i32 => this.p;',
+		'f: () => i32; constructor() { this.f = () => this.p; }',
+		'run(): i32 { const l = [this]; return l[0]!.p; }',
+	];
+	for (const base of early) assert.ok(count(program(base)).brands > 0, base);
+	for (const base of late) assert.equal(count(program(base)).brands, 0, base);
+	// This accessor of the derived class uses no private member.
+	assert.equal(count(program(early[0], 'override get p(): i32 { return 6; }')).brands, 0);
 });
 
 test('equal private names of a base and a derived class are different members', async t => {

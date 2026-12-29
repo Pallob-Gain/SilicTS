@@ -1583,8 +1583,8 @@ operations, if no code can tell the difference.
   expanded calls like any other class, also for accessors, `async` methods and static
   members. It adds no brand to a new object.
 - This needs proof that nobody can list the keys of an object, that each receiver is an
-  object of the class, and that no constructor of a base class runs an accessor of a
-  derived class. The [class guide](../classes-guide.md#classes) lists the uses that
+  object of the class, and that no constructor of a base class runs code that uses a
+  private member of a derived class. The [class guide](../classes-guide.md#classes) lists the uses that
   keep the brands. The members of the instances and the static members are decided
   separately.
 - A private method or accessor with a brand is now a direct call too. The brand check

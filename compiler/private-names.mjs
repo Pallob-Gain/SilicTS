@@ -6,7 +6,6 @@ import { compiledNode } from './reachability.mjs';
 const K = ts.SyntaxKind;
 const has = (node, kind) => !!node.modifiers?.some(modifier => modifier.kind === kind);
 const isStatic = node => has(node, K.StaticKeyword);
-const isAccessor = node => ts.isGetAccessorDeclaration(node) || ts.isSetAccessorDeclaration(node);
 const isDecorated = node => ts.canHaveDecorators(node) && !!ts.getDecorators(node)?.length;
 const isEmpty = type => !!(type.flags & (ts.TypeFlags.Undefined | ts.TypeFlags.Null | ts.TypeFlags.Void));
 const typesOf = type => type.isUnion() ? type.types : [type];
@@ -68,10 +67,9 @@ function returnsObject(node) {
  * reads keys, and no text of the program spells the key. It belongs to one
  * class only: the container flow or the nominal type shows that each receiver
  * is an object of this class. It exists only from the initializers of its
- * class on: no constructor of a base class runs an accessor of a derived
- * class. The source check refuses every other way to use an unfinished object
- * and to take a method out of its class. It does not cover scripts, so a
- * program with a script keeps all brands.
+ * class on: no constructor of a base class runs code that uses one. The source
+ * check refuses to take a method out of its class. It does not cover scripts,
+ * so a program with a script keeps all brands.
  *
  * The private members of the instances of a class qualify only together,
  * because one body serves all of them. The same holds for its static members.
@@ -100,6 +98,8 @@ export function privateKeys(compiler, flow) {
 		if (!(node = compiledNode(compiler, node))) return;
 		if (ts.isTypeNode(node) && !ts.isExpressionWithTypeArguments(node) || ts.isInterfaceDeclaration(node) || ts.isTypeAliasDeclaration(node)) return;
 		if (ts.isStringLiteralLike(node)) texts.add(node.text);
+		// Only a literal shows which key it is.
+		else if (ts.isComputedPropertyName(node) && ts.isClassLike(node.parent.parent) && !ts.isStringLiteralLike(node.expression)) infoOf(node.parent.parent).isClosed = false;
 		else if (ts.isClassLike(node)) infoOf(node);
 		else if (node.kind === K.ThisKeyword) {
 			// A static member can pass its class on as well.
@@ -141,24 +141,59 @@ export function privateKeys(compiler, flow) {
 		return [...found];
 	}
 	const constructorOf = node => node.members.find(member => ts.isConstructorDeclaration(member) && member.body);
-	// An accessor with a computed name can have any name.
-	const accessorNames = node => node.members.filter(member => isAccessor(member) && !isStatic(member) && !ts.isPrivateIdentifier(member.name)).map(({ name }) =>
-		ts.isComputedPropertyName(name) ? undefined : name.text);
-	/** Whether the construction of an object can run one of these accessors, also inside of a method. */
-	function runsAccessor(node, names) {
-		const pending = new Set([constructorOf(node), ...node.members.filter(member => ts.isPropertyDeclaration(member) && !isStatic(member))].filter(Boolean));
-		let isFound = false;
-		function look(child) {
-			if (isFound) return;
-			if ((ts.isPropertyAccessExpression(child) || ts.isElementAccessExpression(child)) && [K.ThisKeyword, K.SuperKeyword].includes(inner(child.expression).kind)) {
-				const key = ts.isPropertyAccessExpression(child) ? child.name : inner(child.argumentExpression);
-				if (names.has(undefined) || names.has(key.text) || ts.isElementAccessExpression(child) && !ts.isStringLiteralLike(key)) isFound = true;
-				for (const declaration of checker.getSymbolAtLocation(key)?.declarations ?? []) if (ts.isFunctionLike(declaration) && declaration.body) pending.add(declaration);
-			}
-			ts.forEachChild(child, look);
+	/**
+	 * Whether the construction of a base class can run code that uses a private
+	 * member of this class, which does not exist yet. Only `this` and `super`
+	 * stand for the unfinished object. An access runs the methods and accessors
+	 * with its name, also those of a derived class. Any other use can hand the
+	 * object on, for example in a list, and then every method can run.
+	 */
+	function isUsedEarly({ node: owner }, family, bases) {
+		const members = new Map(), reached = new Set(), closures = new Set(), used = new Set();
+		// A computed name can be any name.
+		const nameOf = name => ts.isComputedPropertyName(name) ? undefined : name.text;
+		for (const { node } of [...bases, ...family]) for (const member of node.members) {
+			if (!ts.isFunctionLike(member) || !member.body || !member.name || isStatic(member) || ts.isPrivateIdentifier(member.name)) continue;
+			const name = nameOf(member.name);
+			members.set(name, [...members.get(name) ?? [], member]);
 		}
-		for (const item of pending) look(item);
-		return isFound;
+		const methodsOf = key => ts.isPrivateIdentifier(key) ? (checker.getSymbolAtLocation(key)?.declarations ?? []).filter(member => ts.isFunctionLike(member) && member.body) :
+			[...members.get(key.text) ?? [], ...members.get(undefined) ?? []];
+		const outerOf = node => { while (isWrapper(node.parent)) node = node.parent; return node; };
+		const isObject = node => [K.ThisKeyword, K.SuperKeyword].includes(inner(node).kind);
+		let isEarly = false;
+		function access(node) {
+			const { parent } = outerOf(node), isMember = ts.isPropertyAccessExpression(parent) || ts.isElementAccessExpression(parent) && isObject(parent.expression);
+			if (!isMember) return node.kind === K.SuperKeyword && ts.isCallExpression(parent);
+			const key = ts.isPropertyAccessExpression(parent) ? parent.name : inner(parent.argumentExpression);
+			if (!ts.isMemberName(key) && !ts.isStringLiteralLike(key)) return false;
+			if (ts.isPrivateIdentifier(key) && declarationOf(key)?.parent === owner) return false;
+			const methods = methodsOf(key), target = outerOf(parent), call = target.parent;
+			for (const method of methods) reached.add(method);
+			used.add(key.text);
+			// The function in a field can have a `this` of its own.
+			return methods.length > 0 || !(ts.isCallExpression(call) && call.expression === target || ts.isTaggedTemplateExpression(call));
+		}
+		// A closure in a field runs only through this field.
+		function isStored(name, value) {
+			if (!value || !ts.isArrowFunction(inner(value)) || methodsOf(name).length) return false;
+			closures.add(name.text);
+			return true;
+		}
+		function look(node) {
+			if (isEarly || ts.isTypeNode(node) && !ts.isExpressionWithTypeArguments(node)) return;
+			if ([K.ThisKeyword, K.SuperKeyword].includes(node.kind)) { isEarly = !access(node); return; }
+			const store = ts.isExpressionStatement(node) && ts.isBinaryExpression(node.expression) && node.expression.operatorToken.kind === K.EqualsToken && node.expression;
+			if (store && ts.isPropertyAccessExpression(store.left) && isObject(store.left.expression) && isStored(store.left.name, store.right)) return;
+			ts.forEachChild(node, look);
+		}
+		for (const { node } of bases) for (const member of node.members) {
+			if (ts.isConstructorDeclaration(member)) reached.add(member);
+			else if (ts.isPropertyDeclaration(member) && !isStatic(member) && member.initializer &&
+				(ts.isComputedPropertyName(member.name) || !isStored(member.name, member.initializer))) reached.add(member.initializer);
+		}
+		for (const item of reached) look(item);
+		return isEarly || [...closures].some(name => used.has(name));
 	}
 	// The class that a type names. A type parameter stands for its constraint.
 	function namedClass(type) {
@@ -203,8 +238,7 @@ export function privateKeys(compiler, flow) {
 			choose(info, members.filter(isStatic), receiver => isClass(receiver, info));
 		const isHidden = [...family].every(({ made }) => made.every(node => { const site = flow.value(node); return !!site && !site.open && !site.records; }));
 		if (!isHidden || [info, ...bases].some(({ node }) => { const { body } = constructorOf(node) ?? {}; return body && returnsObject(body); })) continue;
-		const names = new Set([...family].flatMap(({ node }) => accessorNames(node)));
-		if (names.size && bases.some(({ node }) => runsAccessor(node, names))) continue;
+		if (isUsedEarly(info, family, bases)) continue;
 		choose(info, members.filter(member => !isStatic(member)), receiver => isInstance(receiver, info, family));
 	}
 	if (!chosen.size) return;
