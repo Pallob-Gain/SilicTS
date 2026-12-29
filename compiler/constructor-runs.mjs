@@ -152,8 +152,9 @@ class Walk {
 	unsafe = new Set();
 	/** Whether unknown code can get the object before the constructor of this class ends. */
 	escapes = false;
-	// The fields with a function that can use the object.
+	// The fields with a function that can use the object, and the functions that go nowhere else.
 	#functions = new Set();
+	#kept = new Set();
 	#active = new Set();
 	#known = new Map();
 	#exits = [];
@@ -175,7 +176,7 @@ class Walk {
 			if (base.escapes) this.#escape(state);
 		}
 		for (const member of members) if (member.initializer) {
-			if (!this.#isOwnFunction(member.initializer)) visit([member.initializer]);
+			visit([member.initializer]);
 			state = added(state, this.plans.key(member));
 		}
 		if (!base) visit(ctor?.parameters ?? []);
@@ -193,15 +194,25 @@ class Walk {
 	}
 
 	// A function in a field of the object can use it as soon as something reads that field.
-	#isOwnFunction(node) { return ts.isArrowFunction(inner(node)) && usesThis(node); }
 	#findFunctions(node) {
-		const { keyOf } = this.plans, visit = item => {
-			const target = ts.isPropertyDeclaration(item) && item.initializer ? [this.plans.key(item), item.initializer] :
-				ts.isBinaryExpression(item) && item.operatorToken.kind === K.EqualsToken && isOwn(inner(item.left)) ? [keyOf(inner(item.left)), item.right] : [];
-			if (target[1] && this.#isOwnFunction(target[1])) this.#functions.add(target[0]);
-			ts.forEachChild(item, visit);
-		};
-		visit(node);
+		const fields = ts.isArrowFunction(node) && usesThis(node) && this.#fieldsWith(node);
+		if (fields) {
+			this.#kept.add(node);
+			fields.forEach(key => this.#functions.add(key));
+		}
+		ts.forEachChild(node, child => this.#findFunctions(child));
+	}
+	// The fields that get this value, or undefined if it also goes elsewhere. In
+	// this.a = this.b = value the inner store hands the value on.
+	#fieldsWith(value) {
+		const { plans, keys } = this, fields = [], add = key => keys.has(key) && fields.push(key);
+		for (let node = value.parent; ; value = node, node = node.parent) {
+			if (isWrapper(node)) continue;
+			if (ts.isExpressionStatement(node)) return fields;
+			if (isField(node)) return add(plans.key(node)) ? fields : undefined;
+			const isStored = ts.isBinaryExpression(node) && node.operatorToken.kind === K.EqualsToken && node.right === value && isOwn(inner(node.left));
+			if (!isStored || !add(plans.keyOf(inner(node.left)))) return;
+		}
 	}
 
 	// The reads of an expression or statement in the order of the execution.
@@ -211,7 +222,7 @@ class Walk {
 		const maybe = item => { this.#visit(item, state); return state; };
 		const all = (nodes, from = state) => { for (const item of nodes) from = this.#visit(item, from); return from; };
 		if (node.kind === K.ThisKeyword || node.kind === K.SuperKeyword) return this.#escape(state);
-		if (ts.isFunctionLike(node)) return ts.isArrowFunction(node) && usesThis(node) ? this.#escape(state) : this.#visit(node.name, state);
+		if (ts.isFunctionLike(node)) return ts.isArrowFunction(node) && usesThis(node) && !this.#kept.has(node) ? this.#escape(state) : this.#visit(node.name, state);
 		if (isOwn(node)) return this.#read(node, ts.isElementAccessExpression(node) ? this.#visit(node.argumentExpression, state) : state);
 		if (ts.isBinaryExpression(node)) return this.#binary(node, state);
 		if (isUpdate(node)) return this.#change(node.operand, this.#visit(node.operand, state));
@@ -268,8 +279,7 @@ class Walk {
 			// A pattern gets its value first.
 			if (isPattern(target)) return this.#store(target, this.#visit(right, state));
 			if (!isOwn(target)) return this.#visit(right, this.#visit(target, state));
-			if (!(this.keys.has(this.plans.keyOf(target)) && this.#isOwnFunction(right))) state = this.#visit(right, state);
-			return this.#store(target, state);
+			return this.#store(target, this.#visit(right, state));
 		}
 		state = this.#visit(left, state);
 		const end = this.#visit(right, state);

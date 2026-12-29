@@ -46,6 +46,7 @@ test('statements in a constructor leave the direct fields', () => {
 		['n: i32 = 1; constructor(n: i32) { if (n > 3) return; this.n = n; }'],
 		['n: i32; constructor({ from, by = 2 }: { from: i32, by?: i32 }, ...rest: i32[]) { let all = from * by; for (const v of rest) all += v; this.n = all; }', '{ from: 3 }, 4, 5'],
 		['n: i32; add: (v: i32) => i32 = v => this.n + v; constructor(n: i32) { const start = n + 1; this.n = start; }'],
+		['n: i32; f: (() => i32) | null = null; g: (() => i32) | null = null; constructor(n: i32) { this.n = n; if (n > 3) this.f = this.g = () => this.n; const f = this.f; if (f) this.n += f(); }', '4', '', 'const h = items[0].g; console.log(h ? h() : 0);'],
 		['static made: i32 = 0; n: i32; constructor(n: i32) { Item.made++; this.n = n + Item.made; }'],
 		['n: i32; constructor(n: i32) { made.push(n); this.n = made.length; }', '4', 'const made: i32[] = [];'],
 		['n: i32; next: Item | null; constructor(n: i32) { let last: Item | null = null; if (n > 0) last = new Item(n - 1); this.next = last; this.n = n; }'],
@@ -123,6 +124,12 @@ const programs = {
 			const list = [new A(1), new A(2, 'abc'), new A(9)]; let s: i32 = 0; for (let i: i32 = 0; i < 3; i++) for (const a of list) { a.v++; s += a.size(); } console.log(s, list[0].note === undefined, list[2].next?.next?.v);`],
 		['functions in fields that use the object', `class A { n: i32 = 1; f: () => i32 = () => this.n; constructor(k: i32) { for (let i: i32 = 0; i < k; i++) this.n += i; } use(): i32 { return this.f() + this.n; } } class B extends A { m: i32 = 5; constructor() { super(4); this.m += this.n; this.f = () => this.m; } }
 			const list: A[] = [new A(3), new B()]; let s: i32 = 0; for (let i: i32 = 0; i < 3; i++) for (const a of list) { a.n++; s += a.use(); } console.log(s);`],
+		['a function that several fields or a setter get at once', `type F = (() => string) | null;
+			class A { f: F = null; g: F = null; first: string = ''; constructor(n: i32) { if (n > 1) this.f = this.g = () => this.text(); const f = this.f; if (f) this.first = f(); } text(): string { return 'a'; } go(): string { const g = this.g; return this.first + ' ' + (g ? g() : 'none'); } }
+			class B extends A { i: i32 = 5; d: f64 = 2.5; on: boolean = true; constructor(n: i32) { super(n); this.i += n; } override text(): string { return \`\${this.i},\${this.d},\${this.on}\`; } }
+			class C { #f: F = null; g: F = null; h: F = null; n: i32; first: string = ''; constructor(n: i32) { if (n > 1) this.#f = (this.g = ((this.h = () => 'c' + this.n))); else this.#f = this.g = null; const g = this.#f; if (g) this.first = g(); this.n = n; } go(): string { const h = this.h; return this.first + ' ' + (h ? h() : 'none') + this.n; } }
+			class D { f: F; n: f64; first: string = ''; constructor(n: f64) { this.last = this.f = () => 'd' + this.n; this.n = n; } set last(f: F) { if (f) this.first = f(); } go(): string { const f = this.f; return this.first + ' ' + (f ? f() : 'none') + this.n; } }
+			const list: (A | C | D)[] = [new A(2), new B(1), new B(3), new C(1), new C(4), new D(1.5)]; for (let i: i32 = 0; i < 2; i++) for (const o of list) console.log(o.go()); const c = new C(6); c.n++; console.log(c.go());`],
 		['an accessor that a subclass overrides', `class A { v: i32 = 3; seen: i32 = 0; constructor() { this.seen = this.size; } get size(): i32 { return this.v; } } class B extends A { override get size(): i32 { return 40; } }
 			const list: A[] = [new A(), new B()]; let s: i32 = 0; for (let i: i32 = 0; i < 3; i++) for (const a of list) { a.v += a.seen; s += a.size; } console.log(s, list.map(a => a.seen).join());`],
 		['setters that a store with an operator calls', setters],
