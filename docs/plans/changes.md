@@ -1605,6 +1605,19 @@ five points were correct. The first three were already in the version of 2026-12
   the block, and a new record passed one more than a text. `forwardOperands` in
   `compiler/scalar-copies.mjs` follows the jump over the handlers and knows records.
 
+**Checks.** The full run of 2026-12-27 at `988c55fc9` passed 527 of 528 parts. The other
+one, `numeric-editor`, works only in the main checkout. The later corrections passed
+117 suites for the compiler, numbers, async functions and loops on 2026-12-28, in 173
+parts without a failure. The next full run covers them together with the direct calls.
+
+The diagram in the main README now shows how a C or C++ library reaches the firmware and
+the simulator.
+
+**Limits.** A called function that contains an `await` always gets a frame of its own,
+also on a path that does not reach it. A method whose result has no proven type is
+called, not expanded. Containers that pass through `Promise.all` or `.then` keep the
+general form.
+
 ### Calls of ordinary functions (2026-12-28)
 
 A call that writes a variable of its module or a field of an object without direct
@@ -1726,11 +1739,6 @@ such as `if (i === 3) return 'at ' + i`. The copy adds `.i` to each name, and
 `aot/src/countdown.rs` did not know the name of the returned status. The audit of the
 native code had the same gap for the checked labels in such a copy
 (`tools/firmware-gap-reasons.mjs`).
-
-**Limits.** A called function that contains an `await` always gets a frame of its own,
-also on a path that does not reach it. A method whose result has no proven type is
-called, not expanded. Containers that pass through `Promise.all` or `.then` keep the
-general form.
 
 ### Worker stacks with direct calls (2026-12-28)
 
