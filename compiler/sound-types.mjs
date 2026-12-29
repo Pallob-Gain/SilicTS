@@ -1142,7 +1142,7 @@ export class SoundTypes {
 			return names;
 		}));
 		return holder === body && ts.isIdentifier(body.name) && !this.overrides.has(body.name.text) && !this.overrides.has('*') &&
-			(!ts.isPropertyAccessExpression(callee) || this.#isInstance(callee.expression) || !this.narrowing.effects.isHidden(body) && !this.narrowing.effects.returning(callee.expression).length);
+			(!ts.isPropertyAccessExpression(callee) || this.#isInstance(callee.expression) || !this.narrowing.effects.isHidden(body) && !this.narrowing.effects.returning(callee.expression, body.name.text).length);
 	}
 	// Whether this value is a class or an instance for sure. TypeScript can show other values as an instance as well.
 	#isInstance(node) {

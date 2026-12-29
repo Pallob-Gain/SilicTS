@@ -150,7 +150,7 @@ export class Effects {
 	#ownerOf(member) { return ts.isParameter(member) ? member.parent.parent : member.parent; }
 	// A record, a value of the SDK or a field of another class can hold the function that a class shows as its method.
 	#runHidden(step, callee, name, call) {
-		const { methods, fields, stored, literals } = this.members(), shown = this.#shownClasses(presentType(this.checker, callee.expression)), returning = this.returning(callee.expression);
+		const { methods, fields, stored, literals } = this.members(), shown = this.#shownClasses(presentType(this.checker, callee.expression)), returning = this.returning(callee.expression, name);
 		if (!shown.length && !returning.length) return;
 		const isHere = (node, isStatic) => shown.some(own => own !== node && this.lookalikes.looksLike(node, own, isStatic)) || returning.some(type => this.lookalikes.belongs(node, type, isStatic));
 		for (const item of [...methods.get(name) ?? [], ...fields.get(name) ?? [], ...fields.get('*') ?? []]) {
@@ -202,18 +202,22 @@ export class Effects {
 		const names = this.names(node), receiver = presentType(this.checker, node.expression);
 		if (numeric && items(receiver).every(item => this.#hasElements(item))) return [];
 		if (names) return names.flatMap(name => [...this.accessors(receiver, name, this.checker.getPropertyOfType(receiver, name) ?? this.sound.memberSymbol(node)),
-			...this.returning(node.expression).flatMap(type => this.accessors(type, name, this.checker.getPropertyOfType(type, name)))]);
+			...this.returning(node.expression, name).flatMap(type => this.accessors(type, name, this.checker.getPropertyOfType(type, name)))]);
 		// device[i] can run `get 0()`, but never a getter with another kind of name.
 		if (numeric) return [...accessors.keys()].filter(name => name === '*' || String(Number(name)) === name)
 			.flatMap(name => this.accessors(receiver, name, this.checker.getPropertyOfType(receiver, name)));
 		// The keys of a record are data. A class or a structural type can hide a getter.
 		return this.checker.getIndexInfosOfType(receiver).length ? [] : [...this.members().accessors.keys()].flatMap(name => this.accessors(receiver, name, this.checker.getPropertyOfType(receiver, name)));
 	}
-	/** The types that a test excludes here although a call or store behind it can bring them back. */
-	returning(node) {
+	/**
+	 * The types with this member that a test excludes here although a call or
+	 * store behind it can bring them back. The source check refuses the read for
+	 * a type without the member.
+	 */
+	returning(node, name) {
 		node = bare(node);
 		if (!isAccess(node) && !(ts.isIdentifier(node) && this.sound.assignments.get(this.#symbol(node))?.length)) return [];
-		const shown = items(this.checker.getTypeAtLocation(node)), types = this.sound.narrowing.declared(node).filter(type => !this.plain(type) && !shown.includes(type));
+		const shown = items(this.checker.getTypeAtLocation(node)), types = this.sound.narrowing.declared(node).filter(type => !this.plain(type) && !shown.includes(type) && this.checker.getPropertyOfType(type, name));
 		return types.length && !this.#isFresh(node) ? types : [];
 	}
 	// Whether nothing has run since `v instanceof A` in `if (v instanceof A) v.go();`.
