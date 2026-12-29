@@ -60,6 +60,12 @@ console.log(aliases());
 console.log(chosen(true), chosen(false));
 console.log(text(rows[1]), text('"a longer text than the inline form"'), text('""'));
 later().then(value => console.log(value));
+function* parsed(): Generator<string> {
+	for (const text of rows) { let row = JSON.parse<Row>(text); yield row.name; row = JSON.parse<Row>(text); yield row.name + row.id; }
+}
+let all = '';
+for (const name of parsed()) all += name;
+console.log(all);
 `;
 const expected = [
 	'1one2two3three'.repeat(4) + 'true',
@@ -67,7 +73,7 @@ const expected = [
 	'[{"id":1,"name":"one","on":true},{"id":12,"name":"two","on":false},{"id":31,"name":"one","on":true}]',
 	'one two',
 	'row two text a longer text than the inline form text ',
-	'2two',
+	'oneone1twotwo2threethree3', '2two',
 ];
 
 test('native code stores a parsed value in its variable without a temporary', { timeout: 600000 }, async t => {
@@ -79,9 +85,8 @@ test('native code stores a parsed value in its variable without a temporary', { 
 			const target = Number(destination) & 0xffff, source = Number(destination) >>> 16 & 0x7fff;
 			assert.notEqual(target, source);
 		}
-		// The value of an arm of the conditional replaces the input text in its
-		// register. Both arms then reach one more MOVE, which stays.
-		assert.equal(calls.length, 10);
-		assert.equal(merged.length, calls.length);
+		// The compiler aims a result at its variable, except in a generator.
+		assert.equal(calls.length, 12);
+		assert.equal(merged.length, 2);
 	});
 });

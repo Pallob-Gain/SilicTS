@@ -553,8 +553,13 @@ test('register allocation preserves native code shape and may eliminate moves', 
 				// A parameter local that its check has typed needs no BOX when a scalar
 				// of the same kind is assigned to it, and neither does a constant that
 				// goes straight to its variable.
-				const kept = op => op !== OP.MOVE && op !== OP.BOX;
-				assert.deepEqual(a.ops.filter(kept), v.ops.filter((op, pc) => kept(op) && !v.joins.has(pc)), label);
+				// Straight code polls after each 256 instructions, so a removed copy
+				// moves such a poll.
+				const kept = code => {
+					const inside = inLoops(code.instructions);
+					return code.ops.filter((op, pc) => op !== OP.MOVE && op !== OP.BOX && (op !== OP.POLL || inside[pc]) && !(code === v && v.joins.has(pc)));
+				};
+				assert.deepEqual(kept(a), kept(v), label);
 				assert.ok(a.ops.filter(op => op === OP.BOX).length <= v.ops.filter(op => op === OP.BOX).length, label);
 				// Each fused TEXT removes exactly one text helper. The original
 				// ADD, its native arithmetic peers and all other helpers stay.
@@ -617,9 +622,11 @@ test('register allocation preserves native code shape and may eliminate moves', 
 				assert.deepEqual(allocated.native, virtual.native, label);
 				assert.deepEqual(allocated.allocas, slots, label);
 				// Copies of one receiver in a shared slot also share its view.
-				const view = 'uvm_aot_record_view', others = calls => calls.filter(call => call !== view);
+				// Without a copy behind it, the read of a field also opens its array.
+				const views = ['uvm_aot_record_view', 'uvm_aot_machine_view_window'], open = 'uvm_aot_field_get_open';
+				const others = calls => calls.filter(call => !views.includes(call)).map(call => call === open ? 'uvm_aot_field_get' : call).sort();
 				assert.deepEqual(others(operations(allocated)), others(expectedCalls), label);
-				assert.ok(count(allocated, view) <= count(virtual, view), label);
+				for (const view of views) assert.ok(count(allocated, view) <= count(virtual, view), label);
 			}
 			for (const call of ['uvm_aot_move', 'uvm_aot_const'])
 				assert.ok(count(allocated, call) <= count(virtual, call), label + ' ' + call);

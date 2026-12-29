@@ -5,7 +5,7 @@ import { decodeOutput } from './protocol.mjs';
 // ES3C28P sources in board-kit-ng3.test.mjs. Reset starts a fresh count.
 // The ready log now appends typed arguments without two intermediate TEXT operations.
 // The timer of the psram program captures each class that failWorker needs.
-const instructions = { internal: 73762, psram: 73915 };
+const instructions = { internal: 73762, psram: 73911 };
 const modes = ['cancel', 'expire', 'race', 'timer'];
 const cancellation = 'application execution cancelled';
 const expiry = 'application watchdog timeout';

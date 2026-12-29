@@ -122,7 +122,7 @@ test('operands read the original value unless it can change first', () => {
 	const compared = classify.filter(i => i.op === OP.EQ).map(i => i.b);
 	assert.equal(compared.length, 2);
 	assert.equal(new Set([...compared, classify.find(i => i.op === OP.SEQ_OP).b]).size, 1);
-	assert.equal(classify.filter(i => i.op === OP.MOVE).length, 1);
+	assert.equal(classify.filter(i => i.op === OP.MOVE).length, 0);
 
 	// `a + (a = b)` and `old` need the value from before the write.
 	const swap = body('swap'), sum = swap.filter(i => i.op === OP.ADD)[2];

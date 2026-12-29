@@ -73,9 +73,9 @@ test('fixed typed map pins independent source and result, preserving conversion 
 		// must still take the checked path.
 		assert.equal((ir.match(/call void @uvm_aot_packed_windows\(/g) ?? []).length, 7);
 		assert.equal((ir.match(/%view_raw_\d+ = load \w+, ptr %view_ptr_\d+, align 1/g) ?? []).length, 7);
-		// The mutating loop writes through a window of its own.
-		assert.equal((ir.match(/%write_ptr_\d+ = getelementptr/g) ?? []).length, 8);
-		assert.equal((ir.match(/call ptr @uvm_aot_numeric_window\(/g) ?? []).length, 1);
+		// The branching and the mutating loop write their new view through a window of its own.
+		assert.equal((ir.match(/%write_ptr_\d+ = getelementptr/g) ?? []).length, 9);
+		assert.equal((ir.match(/call ptr @uvm_aot_numeric_window\(/g) ?? []).length, 2);
 		assert.match(ir, /store float %write_in_/);
 		assert.match(ir, /store i64 %write_in_/);
 		assert.match(ir, /%whole_(\d+) = fptoui float %bounded_\1 to i32/);

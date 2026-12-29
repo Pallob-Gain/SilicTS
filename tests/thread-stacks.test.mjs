@@ -216,7 +216,7 @@ define internal i32 @uvm_aot_fn_1_closure(ptr %ctx, ptr %position, ptr %returned
  ret i32 %status
 }
 `;
-	const make = adapter => firmwareThreadStacks({ llvm: calls, runtimeArchive: archive(elf(frames)),
+	const make = adapter => firmwareThreadStacks({ llvm: calls, startup: 0, runtimeArchive: releases(frames),
 		object: elf([['uvm_aot_fn_0', 32], ['uvm_aot_fn_1', 48], ['uvm_aot_fn_1_body', 200], ...adapter]) });
 	const small = make([['uvm_aot_fn_1_closure', 32]]);
 	assert.deepEqual(small.functions.map(({ frameBytes, indirect }) => [frameBytes, indirect]), [[32, true], [248, false]]);
