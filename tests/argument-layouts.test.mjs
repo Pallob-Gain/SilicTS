@@ -147,8 +147,11 @@ test('an open edge, accessor, dynamic key or leaked alias invalidates the whole 
 		assert.ok((body.includes(OP.VALUE_OP) || body.includes(OP.CALL)) && !body.includes(OP.FIELD_GET), text);
 	};
 	checked(source);
-	checked(source.replace('square(b)', 'square(a)').replace('const a={x:f64(2)};', 'const a={x:f64(2)}; const escaped=new Set<P>([a]); console.log(escaped.size);'));
-	checked(source.replace('square(b)', 'square(a)').replace('const a={x:f64(2)};', 'const a={x:f64(2)}; const escaped=JSON.stringify([a]);'));
+	const used = text => source.replace('square(b)', 'square(a)').replace('const a={x:f64(2)};', 'const a={x:f64(2)}; ' + text);
+	checked(used('Object.assign(a,{});'));
+	// A Set holds the object and JSON.stringify reads it. The form stays the same.
+	for (const text of ['const kept=new Set<P>([a]); console.log(kept.size);', 'console.log(JSON.stringify([a]));'])
+		assert.ok(!instructions(compile(used(text)), 'square').some(i => i.op === OP.VALUE_OP || i.op === OP.CALL), text);
 	checked(source.replace('square(b)', 'square(a)').replace('const a={x:f64(2)};',
 		"const a:{x:f64;[k:string]:f64}={x:2}; const key:string='x'; a[key]=7;"));
 	await compareTyped(t, { expandCalls: false, source }, ['getter','4 16'], () => {});
