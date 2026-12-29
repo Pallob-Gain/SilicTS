@@ -191,6 +191,42 @@ define internal i32 @uvm_aot_fn_1_body(ptr %ctx, ptr %position) {
 	assert.equal(plan([['uvm_aot_fn_0', 32], ['uvm_aot_open_call_slow']], llvm).maximumPathBytes, 32);
 });
 
+test('a call of a function value charges its frame once and never less than the general call', () => {
+	const frames = [
+		['uvm_aot_open_closure', 144], arena('share_callback', 32), machine('reserve_frame', 48), arena('reserve', 64), arena('grow', 96),
+		['uvm_aot_close_closure', 112], machine('end_closure', 48), machine('finish_call', 160), machine('leave_call', 64),
+		machine('assign', 160), machine('assignment_slot', 80), machine('publish_argument', 288), ['uvm_aot_invoke', 32],
+	];
+	const calls = `define i32 @uvm_aot_fn_0(ptr %ctx) {
+ %open = call ptr @uvm_aot_open_closure(ptr %ctx, i32 2, i32 0, i32 1)
+ %end = call i32 %open(ptr %ctx, ptr %position, ptr %bits)
+ %status = call i32 @uvm_aot_close_closure(ptr %ctx, i32 %end, ptr %bits, i32 7)
+ %other = call i32 @uvm_aot_invoke(ptr %ctx, i32 1, i32 2, i32 0)
+ ret i32 %status
+}
+define internal i32 @uvm_aot_fn_1_body(ptr %ctx, ptr %position, i32 %input_0) {
+ ret i32 0
+}
+define i32 @uvm_aot_fn_1(ptr %ctx) {
+ %a = call i32 @uvm_aot_fn_1_body(ptr %ctx, ptr %position, i32 1)
+ ret i32 %a
+}
+define internal i32 @uvm_aot_fn_1_closure(ptr %ctx, ptr %position, ptr %returned) {
+ %status = call i32 @uvm_aot_fn_1_body(ptr %ctx, ptr %position, i32 1)
+ ret i32 %status
+}
+`;
+	const make = adapter => firmwareThreadStacks({ llvm: calls, runtimeArchive: archive(elf(frames)),
+		object: elf([['uvm_aot_fn_0', 32], ['uvm_aot_fn_1', 48], ['uvm_aot_fn_1_body', 200], ...adapter]) });
+	const small = make([['uvm_aot_fn_1_closure', 32]]);
+	assert.deepEqual(small.functions.map(({ frameBytes, indirect }) => [frameBytes, indirect]), [[32, true], [248, false]]);
+	assert.equal(small.callPaths.open_closure, 144 + 48 + 64 + 96);
+	assert.equal(small.callPaths.close_closure, 112 + 48 + 160 + 288 + 160 + 80);
+	assert.equal(small.transitionReserveBytes, 1024);
+	assert.equal(make([['uvm_aot_fn_1_closure', 1040]]).transitionReserveBytes, 1040);
+	assert.throws(() => make([]), /Missing target stack frame for uvm_aot_fn_1_closure/);
+});
+
 test('borrowed call preparation, unwind and returned owner publication charge only the largest live helper chain', () => {
 	const frames = [
 		['uvm_aot_prepare_call', 64], machine('prepare_call', 96), machine('push_frame', 128),

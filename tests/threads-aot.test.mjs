@@ -2,6 +2,7 @@
 // Project license not yet selected.
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { buildAot, findClang } from '../tools/aot.mjs';
 import { fixture, execute, runtime, iteratorWorkerSource, iteratorWorkerLogs } from './thread-fixtures.mjs';
@@ -100,4 +101,33 @@ test('join() delivers the number type of a sum that a thread returns without a w
 			assert.deepEqual((await execute(app.output, [])).logs, expected);
 		} finally { files.close(); }
 	}
+});
+
+test('each worker calls its function values in its own frames', {
+	skip: missing && process.env.UVM_REQUIRE_LLVM !== '1' ? missing : false,
+	timeout: 600000,
+}, async () => {
+	const files = fixture();
+	try {
+		const { file } = files.compile(`
+			type Step=(n:int,tag:string)=>string;
+			function work(seed:int):string{
+				let total=seed,log='';
+				const steps:Step[]=[(n,tag)=>{total+=n;return tag+total;},(n,tag)=>{if(n%4===3)throw new Error(tag);return tag;},(n,tag)=>steps[0](n,tag+'n')];
+				for(let round=0;round<200;round++){log='';for(const step of steps){try{log+=step(round,'w'+seed);}catch(error){log+='!'+error.message;}}}
+				return log+':'+total;
+			}
+			const first=Thread.spawn(()=>work(1)),second=Thread.spawn(async()=>{const before=work(2);await Promise.resolve();return before+work(3);});
+			console.log(work(4));
+			console.log(await first.join(),await second.join());
+			const endless=Thread.spawn(()=>{let n=0;const more:((n:int)=>int)[]=[n=>n+1,n=>n-1];while(true){for(const f of more)n=f(n);}});
+			await new Promise<void>(resolve=>setTimeout(resolve,20));
+			console.log('done');`);
+		const interpreted = await execute(runtime, [file]);
+		assert.deepEqual(interpreted.logs.at(-1), 'done');
+		const app = await buildAot({ input: file, clang, fixedShape: true, emitIr: join(files.directory, 'fixed.ll'),
+			output: join(files.directory, `fixed${process.platform === 'win32' ? '.exe' : '.native'}`) }, { build: false, quiet: true });
+		assert.ok(readFileSync(join(files.directory, 'fixed.ll'), 'utf8').includes('call ptr @uvm_aot_open_closure('));
+		assert.deepEqual((await execute(app.output, [])).logs, interpreted.logs);
+	} finally { files.close(); }
 });

@@ -174,6 +174,17 @@ function scalarStackBytes(llvm, frames) {
 	return maximum;
 }
 
+// The table of function values names a small function for each target that
+// takes its scalars as native arguments. Its frame stays below the body.
+function closureAdapterBytes(llvm, frames) {
+	let maximum = 0;
+	for (const [, symbol] of llvm.matchAll(/^define internal i32 @(uvm_aot_fn_\d+_closure)\(/gm)) {
+		if (!frames.has(symbol)) throw new Error(`Missing target stack frame for ${symbol}`);
+		maximum = Math.max(maximum, frames.get(symbol));
+	}
+	return maximum;
+}
+
 /**
  * The physical calls between the emitted functions. A direct call enters the
  * private body `uvm_aot_fn_N_body` of its callee and leaves the managed entry
@@ -387,6 +398,11 @@ function callHelperPaths(llvm, runtimeFrames, mode, indirect) {
 			size('reserve_frame') + size('reserve') + size('grow'), size('checkpoint'), finish),
 		own_arguments: size('own_arguments') + size('own_argument'),
 		close_call: size('close_call') + size('leave_call') + size('leave_shared'),
+		// A declined call has unwound before the general one starts.
+		open_closure: size('open_closure') + Math.max(size('share_callback'),
+			size('reserve_frame') + size('reserve') + size('grow')),
+		close_closure: size('close_closure') + Math.max(size('end_closure') + finish, size('leave_call') + size('leave_shared'),
+			size('string_headroom'), assign, publish),
 		// The callee has left its frame before the caller stores the result.
 		close_value: size('close_value') + Math.max(size('leave_call') + size('leave_shared'), assign, publish),
 		finish_call: finish,
@@ -407,7 +423,7 @@ function callHelperPaths(llvm, runtimeFrames, mode, indirect) {
 			paths.try_emplace_scalar = scalarAllocationBytes(runtimeFrames, true);
 		if (/\bcall\s+ptr\s+@uvm_aot_try_emplace_run\(/.test(llvm))
 			paths.try_emplace_run = scalarAllocationBytes(runtimeFrames, 'run');
-		for (const [, name] of llvm.matchAll(/\bcall\s+(?:void|i32)\s+@uvm_aot_(\w+)\(/g)) {
+		for (const [, name] of llvm.matchAll(/\bcall\s+(?:void|i32|ptr)\s+@uvm_aot_(\w+)\(/g)) {
 			if (Object.hasOwn(helpers, name)) paths[name] = helpers[name] + (runtimeFrames.get('uvm_aot_' + name) ?? 0);
 		}
 	}
@@ -490,11 +506,14 @@ export function firmwareThreadStacks({ llvm, object, runtimeArchive, startup, mo
 		if (!symbol.includes('Machine') || !symbol.includes('execution')) continue;
 		for (const name of retained) if (symbol.includes(name)) transitionFrames[name] = Math.max(transitionFrames[name], bytes);
 	}
+	// Each call of a function value can take the general path instead, so the
+	// larger of the two lies between any two frames.
+	const adapterBytes = mode === 'aot' ? closureAdapterBytes(llvm, frames) : 0;
 	const measuredTransition = abiFrame + Object.values(transitionFrames).reduce((sum, bytes) => sum + bytes, 0);
 	// Xtensa frames are 16-byte aligned. Only the whole allocated stack needs
 	// coarse allocation rounding; doing that at every call depth wastes RAM.
 	const known = abiFrame || trampolines.some(name => transitionFrames[name]);
-	const transitionReserveBytes = align(Math.max(known ? 1024 : 2048, measuredTransition + 128), 16);
+	const transitionReserveBytes = align(Math.max(known ? 1024 : 2048, measuredTransition + 128, adapterBytes), 16);
 	const indirect = functions.some(fn => fn.indirect);
 	const callPaths = callHelperPaths(llvm, runtimeFrames, mode, indirect);
 	// Any helper and any frame that ends can drop the last owner of a value.

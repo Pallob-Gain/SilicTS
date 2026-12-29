@@ -7,8 +7,11 @@
 // uvm_aot_open_call is uvm_aot_prepare_call followed by the check at the entry
 // of the callee. The caller keeps the owners of the arguments that it lends,
 // and the callee holds plain copies of them. uvm_aot_close_call releases only
-// the registers that can own something. The exported entry remains for hosts,
-// closures and other forms of a call.
+// the registers that can own something. The exported entry remains for hosts
+// and other forms of a call. `calls/closures.rs` enters the same bodies
+// through a function value.
+pub(crate) mod closures;
+
 use super::{spills, strings, Analysis, Function, Kernel, Kind, Operation};
 use crate::{ir::Program, primitive, values::successors};
 use std::fmt::Write;
@@ -31,6 +34,10 @@ pub(crate) struct Body {
     pub(crate) returned: Returned,
     /// The register of a managed result if every RETURN names the same one.
     source: Option<usize>,
+    /// A closure names this function.
+    closure: bool,
+    /// Only closures do. The frame then holds the scalar parameters as well.
+    framed: bool,
 }
 
 /// The status of a body fits the low byte. A body that ended well and holds
@@ -95,15 +102,17 @@ pub(crate) fn lists(out: &mut String, program: &Program, bodies: &[Option<Body>]
     }
 }
 
-/// The functions of a fixed program that direct calls enter with a frame. A
+/// The functions of a fixed program that direct calls enter with a frame, or
+/// that a call can enter through a function value. A
 /// kernel has its own native form, and its framed call is only a fallback.
 pub(crate) fn plan(program: &Program, kernels: &[Option<Kernel>]) -> Vec<Option<Body>> {
     let mut called = vec![false; program.functions.len()];
     for block in program.functions.iter().flat_map(|f| &f.blocks) {
         if let Operation::Call { target, .. } = block.operation { called[target] = true; }
     }
+    let named = closures::named(program);
     program.functions.iter().enumerate().map(|(id, f)| {
-        (called[id] && kernels[id].is_none() && !f.is_async && !f.is_generator && f.rest_index.is_none()
+        ((called[id] || named[id]) && kernels[id].is_none() && !f.is_async && !f.is_generator && f.rest_index.is_none()
             && f.suspensions.is_empty() && f.verified_tags.len() == f.registers && f.registers <= 255)
             .then(|| {
                 let (returned, source) = returned(program, f);
@@ -111,7 +120,7 @@ pub(crate) fn plan(program: &Program, kernels: &[Option<Kernel>]) -> Vec<Option<
                     parameters: (0..f.arity).filter_map(|r| {
                         super::verified_kind(f, r).filter(|&kind| passes(kind)).map(|kind| (r, kind))
                     }).collect(),
-                    returned, source,
+                    returned, source, closure: named[id], framed: !called[id],
                 }
             })
     }).collect()
@@ -217,9 +226,12 @@ impl Body {
         self.delivers() || self.returned == Returned::Managed && self.source.is_none()
     }
 
+    /// Whether the body has a parameter for that storage.
+    fn has_storage(&self) -> bool { self.framed || self.stores() }
+
     /// Whether a parameter can stay in its native local.
     pub(super) fn arrives(&self, analysis: &Analysis, register: usize) -> bool {
-        self.passed(register) == Some(analysis.kinds[register])
+        !self.framed && self.passed(register) == Some(analysis.kinds[register])
             && !analysis.defaults.iter().any(|default| default.register == register)
             && !analysis.checked_defaults.values().any(|default| default.source == register)
             && !analysis.entry_checks.iter().any(|&(checked, _)| checked == register)
@@ -227,7 +239,14 @@ impl Body {
 
     /// Bring the native arguments to where the body reads them.
     pub(super) fn receive(&self, out: &mut String, analysis: &Analysis, layout: Layout10) {
-        for &(r, kind) in &self.parameters {
+        for &(r, kind) in self.parameters.iter().filter(|_| self.framed) {
+            if analysis.kinds[r] != kind { continue; }
+            let name = format!("input_{r}");
+            let bits = spills::frame_bits(out, kind, r, &name, layout);
+            let value = native(out, kind, &bits, &name);
+            writeln!(out, "  store {} {value}, ptr %r{r}\n  store i1 false, ptr %dirty_{r}", kind.llvm()).unwrap();
+        }
+        for &(r, kind) in self.parameters.iter().filter(|_| !self.framed) {
             let arrived = analysis.arrivals.contains(&r);
             if analysis.kinds[r] == kind {
                 writeln!(out, "  store {} %input_{r}, ptr %r{r}\n  store i1 {arrived}, ptr %dirty_{r}", kind.llvm()).unwrap();
@@ -246,8 +265,10 @@ impl Body {
 
     pub(super) fn definition(&self, id: usize) -> String {
         let mut text = format!("internal i32 @uvm_aot_fn_{id}_body(ptr %ctx, ptr %position");
-        for (r, kind) in &self.parameters { write!(text, ", {} %input_{r}", kind.llvm()).unwrap(); }
-        text.push_str(if self.stores() { ", ptr %returned)" } else { ")" });
+        for (r, kind) in self.parameters.iter().filter(|_| !self.framed) {
+            write!(text, ", {} %input_{r}", kind.llvm()).unwrap();
+        }
+        text.push_str(if self.has_storage() { ", ptr %returned)" } else { ")" });
         text
     }
 
@@ -288,7 +309,7 @@ impl Body {
         for ((_, kind), value) in self.parameters.iter().zip(arguments) {
             write!(text, ", {} {value}", kind.llvm()).unwrap();
         }
-        if self.stores() { write!(text, ", ptr {returned}").unwrap(); }
+        if self.has_storage() { write!(text, ", ptr {returned}").unwrap(); }
         text.push(')');
         text
     }
@@ -411,18 +432,14 @@ close_{pc}:
     /// The exported entry for hosts, closures and the general call.
     pub(crate) fn entry(&self, out: &mut String, id: usize, layout: Layout10) {
         writeln!(out, "\n; The managed entry of a function with a native body.\ndefine i32 @uvm_aot_fn_{id}(ptr %ctx) {{\nentry:").unwrap();
-        if self.stores() { out.push_str("  %returned = alloca i64, align 8\n"); }
+        if self.has_storage() { out.push_str("  %returned = alloca i64, align 8\n"); }
         writeln!(out, "  %position = call ptr @uvm_aot_enter(ptr %ctx, i32 {id}, i32 0)
   %entered = icmp ne ptr %position, null
   br i1 %entered, label %enter_ok, label %enter_failed, !prof !3
 enter_failed:
   ret i32 2
 enter_ok:").unwrap();
-        let values: Vec<_> = self.parameters.iter().map(|&(register, kind)| {
-            let name = format!("argument_{register}");
-            let bits = spills::frame_bits(out, kind, register, &name, layout);
-            native(out, kind, &bits, &name)
-        }).collect();
+        let values = if self.framed { Vec::new() } else { self.unframed(out, layout) };
         writeln!(out, "  %status = {}", self.call(id, &values, "%returned")).unwrap();
         let tag = match self.returned {
             Returned::Managed => {

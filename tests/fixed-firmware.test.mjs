@@ -308,3 +308,54 @@ entry:
 	assert.throws(() => validateFirmwareNativeDispatch('dual', 'aot', { llvm, registration, symbols: '' }), /dispatch policy/);
 });
 
+test('the entries of function values agree with their bodies and the registration', () => {
+	const body = id => `define internal i32 @uvm_aot_fn_${id}_body(ptr %ctx, ptr %position, i32 %input_0) {
+entry:
+  ret i32 0
+}
+define i32 @uvm_aot_fn_${id}(ptr %ctx) {
+entry:
+  %status = call i32 @uvm_aot_fn_${id}_body(ptr %ctx, ptr %position, i32 0)
+  ret i32 %status
+}
+`;
+	const entry = id => `define internal i32 @uvm_aot_fn_${id}_closure(ptr %ctx, ptr %position, ptr %returned) {
+entry:
+  %status = call i32 @uvm_aot_fn_${id}_body(ptr %ctx, ptr %position, i32 0)
+  ret i32 %status
+}
+`;
+	const row = (id, kind) => `%uvm_closure { ptr @uvm_aot_fn_${id}_${kind}, ptr @uvm_owned_${id}, i8 3, i8 0, i8 1, i8 0, i8 11, i8 0 }`;
+	const table = rows => `
+%uvm_closure = type { ptr, ptr, i8, i8, i8, i8, i8, i8 }
+@uvm_closure_entries = private unnamed_addr constant [${rows.length} x %uvm_closure] [${rows.join(', ')}]
+@uvm_closure_index = private unnamed_addr constant [2 x i16] [i16 0, i16 1]
+@uvm_aot_closures = constant { ptr, ptr, i32, i32 } { ptr @uvm_closure_entries, ptr @uvm_closure_index, i32 ${rows.length}, i32 2 }
+`;
+	const start = '; AOT ABI 10, program fingerprint 000000000000002a.\n; AOT feature STRINGS\n';
+	const registration = `        uvm_aot_fn_0,
+        uvm_aot_fn_1,
+    let compiled = unsafe { CompiledProgram::new_with_kernels(42u64, functions, scalar_kernels, property_kernels) }.with_typed_features(5)?.fast_only();
+`;
+	const attached = registration + '    let compiled = unsafe { compiled.with_closures(&uvm_aot_closures) };\n';
+	const validate = (llvm, registered = attached) => validateFirmwareNativeDispatch('fast-only', 'aot',
+		{ registration: registered, llvm: start + llvm, symbols: '', packageVersion: 40, aotAbiVersion: 10 });
+	const bodies = body(0) + body(1);
+	assert.equal(validate(bodies + entry(1) + table([row(0, 'body'), row(1, 'closure')])), 'fast-only');
+	assert.equal(validate(bodies + '\n@uvm_aot_closures = constant { ptr, ptr, i32, i32 } { ptr null, ptr null, i32 0, i32 0 }\n'), 'fast-only');
+	assert.equal(validate(bodies, registration), 'fast-only');
+	const wrong = /closure entries disagree/;
+	assert.throws(() => validate(bodies), wrong, 'a registration without a table');
+	assert.throws(() => validate(bodies + table([row(0, 'body')]), registration), wrong, 'a table that nothing attaches');
+	assert.throws(() => validate(bodies + entry(1) + table([row(0, 'body')])), wrong, 'an entry that nothing names');
+	assert.throws(() => validate(bodies + entry(1) + table([row(1, 'body')])), wrong, 'a body that needs its entry');
+	assert.throws(() => validate(bodies + table([row(1, 'closure')])), wrong, 'an entry that does not exist');
+	assert.throws(() => validate(bodies + table([row(0, 'body'), row(0, 'body')])), wrong, 'two rows of one function');
+	assert.throws(() => validate(bodies + table([row(0, 'body').replace('owned_0', 'owned_1')])), wrong, 'the registers of another function');
+	const invalid = /Invalid native closure entry/;
+	assert.throws(() => validate(bodies + entry(1).replace('fn_1_body', 'fn_0_body') + table([row(1, 'closure')])), invalid);
+	assert.throws(() => validate(bodies + entry(1).replace('internal ', '') + table([row(1, 'closure')])), invalid);
+	assert.throws(() => validate(bodies + entry(1) + entry(1) + table([row(1, 'closure')])), invalid);
+	assert.throws(() => validate(bodies + entry(1).replace('  ret', '  call void @uvm_aot_account(ptr %ctx, i32 1)\n  ret') + table([row(1, 'closure')])), invalid);
+});
+

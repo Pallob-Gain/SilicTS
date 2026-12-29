@@ -4722,6 +4722,7 @@ pub(super) fn execute_bound(
 #[cfg(any(not(target_os = "espidf"), feature = "generators"))]
 include!("generator_execution.rs");
 include!("async_execution.rs");
+include!("closure_calls.rs");
 include!("property_execution.rs");
 include!("promise_execution.rs");
 #[cfg(test)]
@@ -4736,6 +4737,9 @@ mod aot_scalar_tests;
 #[cfg(test)]
 #[path = "aot_refs_tests.rs"]
 mod aot_refs_tests;
+#[cfg(test)]
+#[path = "closure_calls_tests.rs"]
+mod closure_calls_tests;
 
 #[cfg(test)]
 mod accounting_tests {

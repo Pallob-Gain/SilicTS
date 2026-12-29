@@ -4327,6 +4327,9 @@ pub(super) fn emit(
     // that this function calls.
     let own = bodies.get(id).and_then(Option::as_ref);
     let entered = |pc: usize| native_layout.and_then(|layout| calls::at(function, analysis, bodies, pc).map(|body| (body, layout)));
+    // A call of a function value can enter the body that the value names.
+    let invokes_bodies = single && calls::closures::present(bodies) && function.blocks.iter().any(|block|
+        matches!(block.operation, Operation::Value { opcode: 40 | 57, .. }));
     let byte_loops = if single && !mixed_reads && function.blocks.iter().any(|b|
         matches!(b.operation, Operation::Value { opcode: 54, b: 26 | 27 | 36..=55 | 57..=77, .. }
             | Operation::Value { opcode: 81..=84, .. })
@@ -4649,6 +4652,7 @@ pub(super) fn emit(
     let mut scalar_output = analysis.property_reads.iter().any(|&read| read)
         || single && function.blocks.iter().any(|block| function.clock_binding(block.operation).is_some())
         || (0..function.blocks.len()).any(|pc| entered(pc).is_some_and(|(body, _)| body.stores()))
+        || invokes_bodies
         || function.blocks.iter().any(|block| match block.operation {
             Operation::Value { opcode: 54, a, b, .. } =>
                 matches!((b, analysis.kinds[a]), (3, Kind::UInt32) | (26, Kind::Number)),
@@ -5667,6 +5671,8 @@ class_ready_{pc}:
                     }
                     if let Some(site) = insert {
                         site.emit(out, pc, staged.insertion_slot(pc, slot), b, c, insertion_runs.get(&pc));
+                    } else if invokes_bodies && matches!(opcode, 40 | 57) {
+                        calls::closures::call(out, pc, name, opcode == 57, function.pauses(), (slot, b, c));
                     } else {
                         writeln!(out, "  %value_{pc} = call i32 @uvm_aot_{name}(ptr %ctx, i32 {slot}, i32 {b}, i32 {c})").unwrap();
                     }

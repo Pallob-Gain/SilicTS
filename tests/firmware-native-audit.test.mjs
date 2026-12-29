@@ -158,6 +158,8 @@ test('a remaining helper call is explained by proven register facts, never by it
 	assert.equal(why('set_primitive', 3, 11, null), 'unproven-kind r3');
 	assert.equal(why('const', 1, 7, 0), 'ownership');
 	assert.equal(why('return_counted', 3, null), 'unproven-kind r3');
+	// The managed entry of a native body has no register facts.
+	assert.equal(gapReason('uvm_aot_return_counted', [3, null]), 'frame');
 	assert.equal(why('cell_get', 0, 2, 0), 'shared-state');
 	assert.equal(why('cell_get', 3, 2, 0), 'unproven-kind r3');
 	// A proven record explains nothing by itself. The value that the access

@@ -86,6 +86,11 @@ export function constructorPlans(compiler, classes, classUses, kindOf, scalar, v
 	// its concrete width on the declaration, not on the private identifier.
 	const inferredInt = name => ts.isPrivateIdentifier(name) &&
 		compiler.machine?.report.bindings.get(name.parent) === 'i32';
+	// Two written function or record types are two type objects. A managed
+	// value needs no conversion between them. A number may need one, so its
+	// types have to be the same object.
+	const copies = (from, to) => from === to ||
+		referenceField(from) && referenceField(to) && checker.isTypeAssignableTo(from, to);
 	const cache = new Map();
 	function describe(id) {
 		if (!ts.isIdentifier(id)) return;
@@ -137,7 +142,7 @@ export function constructorPlans(compiler, classes, classUses, kindOf, scalar, v
 				const parameter = ctor?.parameters[params.length];
 				if (!parameter || !ts.isIdentifier(expression) ||
 					checker.getSymbolAtLocation(expression) !== checker.getSymbolAtLocation(parameter.name) ||
-					(checker.getTypeAtLocation(parameter.name) !== type &&
+					(!copies(checker.getTypeAtLocation(parameter.name), type) &&
 						!(inferredInt(name) && kind === 6 && scalar(parameter.name) === 6 && scalar(expression) === 6))) return false;
 				field.arg = params.length;
 				params.push(type);
@@ -161,7 +166,7 @@ export function constructorPlans(compiler, classes, classUses, kindOf, scalar, v
 					const parameter = ctor.parameters[i];
 					return !parameter || !ts.isIdentifier(arg) ||
 						checker.getSymbolAtLocation(arg) !== checker.getSymbolAtLocation(parameter.name) ||
-						checker.getTypeAtLocation(parameter.name) !== params[i];
+						!copies(checker.getTypeAtLocation(parameter.name), params[i]);
 				})) return;
 			}
 			for (const parameter of classes.parameterPropertyList(record))
@@ -270,7 +275,7 @@ export function constructorPlans(compiler, classes, classUses, kindOf, scalar, v
 		function accepts({ kind, type }, expr) {
 			if (kind !== 13) return pure(expr) && scalar(expr) === kind;
 			return ts.isStringLiteralLike(expr) || expr.kind === K.NullKeyword || freshOwner(compiler, expr, pure, item => literal(item) || pure(item)) ||
-				parameter(expr) && checker.getTypeAtLocation(expr) === type || constructs(expr);
+				parameter(expr) && copies(checker.getTypeAtLocation(expr), type) || constructs(expr);
 		}
 		// Another instance is created at the same point as by the constructor.
 		// Only its own constructor can have effects, and it cannot see this one.

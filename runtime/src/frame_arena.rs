@@ -118,7 +118,9 @@ impl Caller {
     #[inline]
     pub(super) fn source(self, slot: usize) -> usize {
         debug_assert!(self.borrows(slot));
-        self.first as usize + slot
+        // The first argument of a function value follows the captured
+        // variables, so `first` can lie before register 0.
+        usize::from(self.first.wrapping_add(slot as u8))
     }
 
     #[inline(always)]
@@ -256,6 +258,38 @@ impl Registers {
             self.slots.set_len(end + size);
         }
         self.base = end;
+        Some(caller)
+    }
+
+    /// Whether `share` finds room for this frame.
+    #[inline(always)]
+    pub(super) fn fits_shared(&self, size: usize) -> bool { self.clean - self.slots.len() >= size }
+
+    /// `share` for a function value, whose frame starts with its captured
+    /// variables. The slots of `filled` get the values of the caller: slot
+    /// `s` holds register `first + s`, counted in one byte. Those of `lent`
+    /// are copies, and the others have an owner of their own.
+    /// # Safety
+    /// As for `share`. The registers belong to the frame of the caller, and
+    /// the caller of this function writes every other parameter.
+    #[inline(always)]
+    pub(super) unsafe fn share_callback(
+        &mut self, size: usize, first: u8, filled: std::ops::Range<usize>, lent: u8,
+    ) -> Option<Caller> {
+        let mut caller = self.share(size, first, 0)?;
+        let slots = self.slots.as_mut_ptr();
+        let mut mask = MIXED;
+        for slot in filled {
+            let source = slots.add(caller.base() + usize::from(first.wrapping_add(slot as u8)));
+            let target = slots.add(self.base + slot);
+            if slot < crate::aot::CALL_OWNER_BITS && lent & (1 << slot) != 0 {
+                mask |= 1 << slot;
+                std::ptr::copy_nonoverlapping(source, target, 1);
+            } else {
+                target.write((*source).clone());
+            }
+        }
+        caller.borrowed = mask;
         Some(caller)
     }
 
