@@ -6,6 +6,8 @@ This folder tracks SilicTS native performance. It covers the compiler, native ex
 
 **Start with [NEXT.md](NEXT.md#start-here-on-dev_claude)** for the current branch, local changes, verification limits and [integrated measurements](native-integration-results.md#private-insertions-and-json-fields). Since 2026-12-14 the remaining work follows stages NG1 to NG10 of the [native-gap analysis](native-gap-analysis.md), adopted in the [roadmap](roadmap.md#execution-order-from-2026-12-14-ng1-to-ng10) with the external review of the same day. The roadmap's [traceability table](roadmap.md#where-the-s2a-to-s5-work-now-lives) maps every open item of the [S2a to S5 checklist](roadmap.md#completion-checklist-for-s2a-to-s5) and [stage table](roadmap.md#remaining-work-from-s2a-to-s5) to the stage that now carries it. These supersede the old worktree and workflow instructions. See the [host verification](changes.md#verification-for-sessions-78-to-81) and [current board comparison](native-integration-results.md#focused-recheck-in-session-81).
 
+**Taking over the work? Read [handover.md](handover.md) after this page.** It lists the unfinished branches, the open cases and the missing parts of the plan.
+
 Read the files in this order:
 1. **This README:** direction, decisions, rules, and where the work stands.
 2. **[roadmap.md](roadmap.md):** every planned stage, in order, with files, tests and expected wins.

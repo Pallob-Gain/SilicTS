@@ -10,6 +10,8 @@ Since 2026-12-14 the remaining work follows stages NG1 to NG10 of the [native-ga
 
 ## Start here on dev_claude
 
+**New here? Read [handover.md](handover.md) first.** It lists what is open and how to finish it.
+
 `dev_claude` continues from `a4177d444`, the last commit on `dev_pending`. On
 2026-12-28 the user approved a push of `dev_claude` after each finished and tested
 milestone, never forced. Every other branch still needs a yes. The branch completes the
@@ -66,17 +68,12 @@ The old-format inventory is the local file `out/claude/analysis/old-formats.json
 policy versions 1 to 3, JSON schema versions, native binding versions and the external
 C-library ABIs stay, because current builds use them.
 
-In progress since 2026-12-29, each in a branch of its own that starts from the version with
-the fast calls:
+**Handover.** On 2026-12-29 the user passed the remaining work to another contributor.
+[handover.md](handover.md) names the four unfinished branches, the cases above the limit, the
+missing parts of NG1 to NG10 and the order of the work.
 
-- `claude/more-consts`, `more-reads`, `more-plans` and `more-visible`: items 1 to 5, 7 and 9
-  of [compiler-first.md](design/compiler-first.md).
-- `claude/rows`: elements of a list of objects without a runtime call. The loop
-  `for (const p of points) sum += p.x * p.y` takes 316 cycles for each object, and C++
-  takes 8.
-- `claude/texts`: comparisons, characters and stores of texts.
-- `claude/forms`: calls with several possible classes, callbacks from a list and recursive
-  functions.
+`claude/more-consts`, `more-reads`, `more-plans` and `more-visible` are merged: items 1 to 5, 7
+and 9 of [compiler-first.md](design/compiler-first.md).
 
 What is left:
 
@@ -88,7 +85,8 @@ What is left:
    [statements](changes.md#statements-in-constructors-2026-12-29). Still open there: a class
    in a function, a spread argument, and the cost of a `new`. An object with a class takes
    about 4 us to allocate on the desktop, much more than a plain record.
-4. The fixed limit of 256 live Promises, reactions, callbacks, captured variables,
+4. Unfinished on `claude/limits` ([state](handover.md#claudelimits-promises-callbacks-and-timers-without-a-fixed-number)):
+   the fixed limit of 256 live Promises, reactions, callbacks, captured variables,
    suspended tasks and timers. The user wants memory to be the only limit. Nothing is
    reserved for the 256 places, but the runtime reads these lists from start to end:
    each new Promise passes all live ones (`reclaim_promises`). The lists need another
