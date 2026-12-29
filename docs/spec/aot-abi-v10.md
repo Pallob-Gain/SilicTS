@@ -1574,6 +1574,36 @@ to 31 of its last operand hold the index and bits 0 to 15 the function. It traps
 value that is no closure of that function. Verified code reads a captured scalar back
 from the slot.
 
+A list such as `handlers[state](x)` owns its functions, so the tests need no owner of
+their own. Two more helpers ask the list itself:
+
+```c
+uint32_t uvm_aot_list_function(Context *ctx, uint32_t value, uint32_t list, int32_t index);
+int32_t uvm_aot_list_capture(Context *ctx, uint32_t destination, uint32_t list, int32_t index, uint32_t capture);
+```
+
+`uvm_aot_list_function` stands for the `SEQ_GET` that reads the function into the slot
+`value`. It returns the function of the closure at the index and empties the slot. For
+a missing element, a value that is no closure and every other kind of list it returns
+0xFFFFFFFF and changes nothing. The `SEQ_GET` then runs as usual, with its own trap.
+`uvm_aot_list_capture` is the `CLOSURE_CAPTURE` of the same element. It checks the list,
+the index and the function again, so a wrong index can only trap.
+
+`aot/src/scalar/function_loans.rs` proves where a body can use them. No address leaves
+the helpers. The proof only has to show that the list still has the same element at the
+same index:
+
+* No use can read another value of the slot. The body keeps the index in a local of its own.
+* Between the read and each later use of the slot there are only native scalar work,
+  jumps, constants, plain copies, reads of variables and scalar fields, tests and
+  captures. None of them stores in a list or runs application code. An `AWAIT`, a call,
+  an exceptional edge and a release or a new value of the register of the list end the
+  loan. A checkpoint does not, because it frees only values that nothing holds.
+* A use that is no test or capture first takes the element from the list into the slot
+  and ends the loan. This is the general call, or a copy of the function.
+
+If a use can follow the end of the loan without such a step, the read stays as it is.
+
 The direct call after a test is an ordinary `CALL` or `ASYNC_CALL`. It can use a
 scalar kernel, a lent argument window or an expanded body like any other. The
 function also stays reachable through its closure, so its parameters keep the types

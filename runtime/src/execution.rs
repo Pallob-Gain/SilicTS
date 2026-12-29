@@ -365,6 +365,38 @@ impl Machine<'_> {
         }
     }
 
+    /// The closure at an index of an ordinary list. The list keeps it.
+    #[inline]
+    fn listed(&self, list: usize, index: i32) -> Option<&async_state::Callable> {
+        let Some(Value::Array(array)) = self.registers.get(list)? else { return None };
+        // SAFETY: Nothing writes to the array while this shared borrow of the
+        // machine lives.
+        let array = unsafe { array.try_borrow_unguarded() }.ok()?;
+        match array.items.get(usize::try_from(index).ok()?)?.as_ref()? {
+            Value::Callable(callable) => Some(callable),
+            _ => None,
+        }
+    }
+
+    /// The function of that closure. The register that the read would have
+    /// written gives up its old value.
+    pub(super) fn list_function(&mut self, register_id: usize, list: usize, index: i32) -> Option<usize> {
+        let function = self.listed(list, index)?.closed_function()?;
+        if self.registers.get(register_id)?.is_some() { self.release_slots(register_id, 1); }
+        Some(function)
+    }
+
+    /// CLOSURE_CAPTURE of that closure.
+    pub(super) fn list_capture(&mut self, destination: usize, list: usize, index: i32, operand: usize) -> i32 {
+        let value = self.listed(list, index).and_then(|callable| callable.capture(operand & 0xffff, operand >> 16));
+        let Some(value) = value else { return self.trap(typed::panic::BAD_CAPTURES) };
+        // A loop often finds the variable of the turn before.
+        if let (Value::Cell(next), Some(Some(Value::Cell(current)))) = (&value, self.registers.get(destination)) {
+            if variable::CellRef::ptr_eq(next, current) { return OK; }
+        }
+        self.assign(destination, value).map_or_else(|error| self.trap(error), |()| OK)
+    }
+
     #[inline]
     pub(super) fn input_scalar(&self, register_id: usize) -> (u8, u64) {
         self.registers.get(register_id).and_then(Option::as_ref)

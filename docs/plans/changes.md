@@ -2001,6 +2001,49 @@ repository) shows the causes:
 removes the copies that D7 lends. The compiler option `keepCopies` keeps them for this tool
 only. With it the tool passes again, and normal packages do not change.
 
+### Calls chosen at run time (2026-12-29)
+
+Four rows of the call benchmark were still slow: a method of three classes, a function from a
+list, a deep recursion, and a record that a loop replaces. Each of them ran several runtime
+helpers per turn.
+
+- **Class tests.** Code that reads a field behind a class test expected one layout for all
+  classes. No such layout exists, so every read went through the runtime. Each arm now has a
+  view of its own (`Split` in `aot/src/scalar/views.rs`).
+- **Known functions of a callback.** All tests of one value ask the runtime once. The general
+  call gets its references only where it runs (`delayArguments` in
+  `compiler/callback-targets.mjs`), so the direct calls copy nothing.
+- **Functions in a list.** `steps[i](x)` took the function out of the list and gave it back
+  later. The tests and the captured variables now come from the list itself
+  ([rules](../spec/aot-abi-v10.md#known-functions-of-a-callback)).
+- **Calls without a frame.** A function without a loop that only works on scalars and
+  captured scalar variables opens no frame
+  ([rules](../spec/aot-abi-v10.md#calls-without-a-frame)). The recursion of the benchmark
+  calls no helper. The depth limit, a stop request and the count of instructions stay exact.
+- **Replaced records.** A loop that gives a captured variable a new record in each turn keeps
+  the address of the old one, if no other owner exists, and writes the fields there. Reads of
+  such a record need no owner of their own
+  ([rules](../spec/aot-abi-v10.md#records-of-captured-variables)).
+- **Loader.** A loop that can throw and replaces the record of a variable could stop
+  the loader. The plan followed an error edge that the code does not have.
+
+The four rows took 690 to 1,490 cycles on the board. The new object code has these hot paths,
+counted by hand and not measured on a device yet:
+
+| Row | Cycles before | Instructions now | Helpers in the loop now |
+| --- | ---: | ---: | --- |
+| recursive | 690 | about 25 | none |
+| record-kept | 1,151 | about 60 | none |
+| callback-list | 878 | about 115 | `list_function`, `list_capture` for one of four functions |
+| three-classes | 1,490 | about 250 | `seq_get_open`, `class_id`, `record_view` |
+
+The object code of the call benchmark has 46,700 bytes (46,735 before) and that of the
+function benchmark 63,780 (63,849 before).
+
+One idea gave no gain and is not in the code: one helper that returns the class of a record
+and its view together. The class of an ordinary object lies in its prototype and the layout
+in the object, so the helper saves about 20 of 290 instructions.
+
 ### Captured variables of direct calls (2026-12-28)
 
 A direct call of a function, method or accessor passes the captured variables of its

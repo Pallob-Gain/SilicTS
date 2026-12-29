@@ -23,6 +23,7 @@ mod resume_slots;
 mod spills;
 mod cells;
 mod variable_records;
+mod function_loans;
 pub(crate) mod calls;
 pub(crate) mod bare;
 pub(crate) use cells::empty as empty_variable;
@@ -4375,6 +4376,11 @@ pub(super) fn emit(
         !analysis.pure[block.pc] && matches!(block.operation, Operation::Value { opcode: 60 | 73, .. }
             | Operation::Value { opcode: 55, b: 211 | 213 | 218, .. }) || in_frame(block)
     });
+    let function_loans = if single && !mixed_reads && dispatch == crate::Dispatch::FastOnly && native_layout.is_some() {
+        function_loans::Loans::plan(function, analysis, &staged)
+    } else {
+        function_loans::Loans::default()
+    };
     // An immediately settled scalar await reads its operand's native bits
     // after the scheduler checkpoint. Keep these dependencies across loops,
     // preceding managed producers and other suspension entries too.
@@ -4386,7 +4392,7 @@ pub(super) fn emit(
                 consumers[pc] |= matches!(strings::read(function, block.operation), Some(strings::Read::Unit { .. }));
             }
             // An inline range test or window access reads the local as well.
-            for pc in byte_loops.consumers() { consumers[pc] = true; }
+            for pc in byte_loops.consumers().chain(function_loans.consumers()) { consumers[pc] = true; }
             for (pc, store) in direct_stores.iter().enumerate() { consumers[pc] |= store; }
             // A native call takes its scalar arguments from their locals.
             for (pc, native) in consumers.iter_mut().enumerate() { *native |= entered(pc).is_some(); }
@@ -4704,6 +4710,7 @@ pub(super) fn emit(
     let constructors = constructors;
     views.entry(out);
     loans.entry(out);
+    function_loans.entry(out);
     constructors.entry(out);
     // What a load that another lowering replaces leaves behind.
     let forget = |out: &mut String, pc: usize| if let Some(register) = staged.load(pc) {
@@ -5265,6 +5272,11 @@ pub(super) fn emit(
             let dirty: Vec<_> = dirty_at[pc].iter().copied().filter(|&r| !done(r)).collect();
             publish(out, &dirty, &format_args!("leaf_{pc}"));
         });
+        function_loans.emit(out, pc, |out, done| {
+            let dirty: Vec<_> = dirty_at[pc].iter().copied().filter(|&r| !done(r)).collect();
+            publish(out, &dirty, &format_args!("lent_{pc}"));
+        });
+        function_loans.take(out, function, pc);
         let direct_store = match field_loops.at(pc) {
             Some(crate::heap::Access::ScalarStore) => Some(pc),
             Some(crate::heap::Access::SharedStore(slot)) => Some(slot),
@@ -5467,8 +5479,16 @@ pub(super) fn emit(
                             gc_hint, xtensa, &next);
                         continue;
                     }
+                    if function_loans.capture(out, pc, block.operation) {
+                        strings::checked(out, pc, a, analysis.kinds[a], xtensa, &next);
+                        continue;
+                    }
                     if let Some(read) = strings::read(function, block.operation) {
-                        read.at(function, pc).emit(out, pc, a, analysis.kinds[a], gc_hint, xtensa, &next);
+                        let mut read = read.at(function, pc);
+                        if let strings::Read::Function { known: known @ None, .. } = &mut read {
+                            if function_loans.ask(out, pc) { *known = Some(pc); }
+                        }
+                        read.emit(out, pc, a, analysis.kinds[a], gc_hint, xtensa, &next);
                         continue;
                     }
                 }

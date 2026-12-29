@@ -338,7 +338,7 @@ let round: i32 = 1, calls: i32 = 0;
 const steps: ((n: i32) => i32)[] = [n => n + 1, n => n * 2, n => { calls++; return n - 3; }, n => n ^ 5];
 function run(count: i32): i32 { let sum = round; for (let i: i32 = 0; i < count; i++) sum = steps[i & 3](sum) & 0xfff; return sum; }
 console.log(run(37), calls);`, ['511 9'], ir => {
-		const body = ir.split(/^(?=define )/m).find(text => text.includes('@uvm_aot_open_closure('));
+		const body = ir.split(/^(?=define )/m).find(text => text.includes('call ptr @uvm_aot_open_closure('));
 		const at = name => [...body.matchAll(new RegExp(`call [^@\\n]*@uvm_aot_${name}\\(`, 'g'))].map(match => match.index);
 		assert.equal(at('closure_function').length, 1);
 		assert.deepEqual([at('open_closure').length, at('move').length], [1, 1]);

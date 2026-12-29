@@ -349,6 +349,47 @@ fn only_a_closure_with_an_entry_is_opened() {
 }
 
 #[test]
+fn a_list_names_its_functions_and_keeps_them() {
+    let functions = [function(vec![instruction(16, 0, 0, 0)], 1)];
+    let captured = crate::variable::CellRef::new(Value::Number(1.0));
+    with_function_machine(&functions, vec![None; 4], 0, None, |machine| {
+        let closure = |captures: &[Option<Value>]| std::rc::Rc::new(crate::async_state::Callable::closure(7, captures));
+        let held = closure(&[Some(Value::Cell(captured.clone())), Some(Value::Bool(true))]);
+        let list = machine.native.values.new_array(vec![
+            Some(Value::Callable(held.clone())), Some(Value::Number(5.0)), None, Some(Value::Undefined),
+        ], 0).unwrap();
+        machine.registers[0] = Some(list);
+        machine.assign(1, Value::String("old".into())).unwrap();
+        let ctx = (machine as *mut Machine<'_>).cast::<Context>();
+        // SAFETY: the context names this machine, and all registers exist.
+        unsafe {
+            // Everything else leaves the register alone.
+            for (list, index) in [(0, 1), (0, 2), (0, 3), (0, 4), (0, -1), (0, i32::MIN), (1, 0), (2, 0)] {
+                assert_eq!(uvm_aot_list_function(ctx, 1, list, index), u32::MAX);
+            }
+            assert_eq!(machine.registers[1], Some(Value::String("old".into())));
+            let bytes = machine.invocation.register_strings;
+            assert_eq!(uvm_aot_list_function(ctx, 1, 0, 0), 7);
+            assert!(machine.registers[1].is_none() && machine.invocation.register_strings < bytes);
+            assert_eq!(std::rc::Rc::strong_count(&held), 2, "nobody else owns the function");
+            // The second read finds the same variable in the register.
+            for _ in 0..2 {
+                assert_eq!(uvm_aot_list_capture(ctx, 2, 0, 0, 7), OK);
+                assert!(matches!(&machine.registers[2], Some(Value::Cell(cell)) if crate::variable::CellRef::ptr_eq(cell, &captured)));
+                assert_eq!(crate::variable::CellRef::strong_count(&captured), 3);
+            }
+            assert_eq!(uvm_aot_list_capture(ctx, 2, 0, 0, 1 << 16 | 7), OK);
+            assert_eq!(machine.registers[2], Some(Value::Bool(true)));
+            // A wrong element, function or variable traps.
+            for (index, capture) in [(1, 7), (4, 7), (-1, 7), (0, 6), (0, 2 << 16 | 7)] {
+                assert_ne!(uvm_aot_list_capture(ctx, 2, 0, index, capture), OK);
+                assert!(machine.error.take().is_some());
+            }
+        }
+    });
+}
+
+#[test]
 fn a_lent_argument_keeps_its_one_owner() {
     let owner = crate::variable::CellRef::new(Value::Number(1.0));
     let shape = Shape { captures: vec![cell(1.0)], arity: 3, registers: 5, this: false, lend: 0b010 };

@@ -142,6 +142,16 @@ fn first_test(function: &Function, pc: usize) -> Option<usize> {
     (first != pc).then_some(first)
 }
 
+/// The end of a helper with the status `%checked_{pc}`.
+pub(super) fn checked(out: &mut String, pc: usize, dst: usize, kind: Kind, xtensa: bool, next: &str) {
+    let status = format!("checked_{pc}");
+    if !kind.native() { return fast_status(out, &status, &status, next); }
+    let done = format!("checked_reload_{pc}");
+    fast_status(out, &status, &status, &done);
+    writeln!(out, "{done}:").unwrap();
+    reload(out, dst, kind, &done, xtensa, next);
+}
+
 /// A successful helper left a verified scalar in the destination slot.
 fn reload(out: &mut String, dst: usize, kind: Kind, prefix: &str, xtensa: bool, next: &str) {
     let dest = slot(out, prefix, dst, xtensa);
@@ -361,16 +371,8 @@ eq_other_{pc}:
                 writeln!(out, "  store i1 %closure_test_{pc}, ptr %r{dst}").unwrap();
             }
             Self::Checked { name, b, c } => {
-                let status = format!("checked_{pc}");
-                writeln!(out, "  %{status} = call i32 @uvm_aot_{name}(ptr %ctx, i32 {dst}, i32 {b}, i32 {c})").unwrap();
-                if !kind.native() {
-                    fast_status(out, &status, &status, next);
-                    return;
-                }
-                let done = format!("checked_reload_{pc}");
-                fast_status(out, &status, &status, &done);
-                writeln!(out, "{done}:").unwrap();
-                reload(out, dst, kind, &done, xtensa, next);
+                writeln!(out, "  %checked_{pc} = call i32 @uvm_aot_{name}(ptr %ctx, i32 {dst}, i32 {b}, i32 {c})").unwrap();
+                checked(out, pc, dst, kind, xtensa, next);
                 return;
             }
             // `unit` emits this read. It also needs the kind of the index.

@@ -82,7 +82,7 @@ const rules = [
 	[/^property_set$/, (dst, c) => ({ layout: [slot(c)], value: [slot(c, 2)] })],
 	[/^(?:record_view|scalar_field_slot|try_scalar_field)$/, receiver => ({ layout: [receiver], reason: 'resolves' })],
 	[/^(?:try_field_call|try_length_call|try_property_(?:call|scalar))$/, (callee, dst, c) => ({ layout: [slot(c)], value: [slot(dst)] })],
-	[/^seq_(?:(?:get|at|op)(?:_scalar)?|get_open)$/, (dst, receiver) => ({ layout: [receiver], read: true })],
+	[/^(?:seq_(?:(?:get|at|op)(?:_scalar)?|get_open)|list_(?:function|capture))$/, (dst, receiver) => ({ layout: [receiver], read: true })],
 	[/^(?:seq_set|seq_push_bits)$/, receiver => ({ layout: [receiver] })],
 	[/^(?:sequence_read|view_read|dataview_get)(?:_number)?$/, receiver => ({ layout: [receiver] })],
 	// Buffer.byteLength (19) also takes text.

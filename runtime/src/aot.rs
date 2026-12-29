@@ -2143,6 +2143,23 @@ pub unsafe extern "C" fn uvm_aot_closure_function(ctx: *mut Context, register: u
     machine(ctx).closure_function(register as usize).map_or(u32::MAX, |function| function as u32)
 }
 
+/// The function of the closure at an index of an ordinary list, or u32::MAX for
+/// anything else. The list keeps the closure, and the register loses its value.
+/// # Safety
+/// See the module's native execution contract.
+#[no_mangle]
+pub unsafe extern "C" fn uvm_aot_list_function(ctx: *mut Context, register: u32, list: u32, index: i32) -> u32 {
+    machine(ctx).list_function(register as usize, list as usize, index).map_or(u32::MAX, |function| function as u32)
+}
+
+/// CLOSURE_CAPTURE of the closure that `uvm_aot_list_function` has found.
+/// # Safety
+/// See the module's native execution contract.
+#[no_mangle]
+pub unsafe extern "C" fn uvm_aot_list_capture(ctx: *mut Context, destination: u32, list: u32, index: i32, capture: u32) -> i32 {
+    machine(ctx).list_capture(destination as usize, list as usize, index, capture as usize)
+}
+
 /// Nontrapping scalar specialization guard: 1=number copied, 0=not a number.
 /// A failed guard changes no runtime state and leaves `out` untouched. Guards
 /// must precede all effects when failure selects a generic function entry.
