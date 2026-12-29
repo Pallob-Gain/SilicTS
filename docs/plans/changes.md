@@ -1657,17 +1657,37 @@ Cycles for one call in the board simulator, with the loop around it:
 
 | The function | Before | Now |
 |---|---:|---:|
-| adds to a module variable, small | 1,414 | 24 |
-| adds to a module variable, too large to copy | 1,620 | 454 |
-| the same without a result | 1,336 | 422 |
-| works with a float | 1,959 | 654 |
-| reads fields of a record argument | 2,206 | 1,021 |
-| returns a text | 2,311 | 1,115 |
-| returns a new record | 2,334 | 1,204 |
-| calls itself (`fib`) | 1,461 | 348 |
-| method of an object, small | 5,152 | 34 |
-| method of an object, too large to copy | 5,451 | 50 |
-| async function that does not wait | 2,837 | 247 |
+| adds to a module variable, small | 1,414 | 19 |
+| does nothing | 1,169 | 7 |
+| adds to a module variable, too large to copy | 1,620 | 451 |
+| the same without a result | 1,336 | 411 |
+| works with a float | 1,959 | 649 |
+| reads fields of a record argument | 2,206 | 1,012 |
+| returns a text | 2,311 | 1,097 |
+| returns a new record, small | 2,175 | 18 |
+| returns a new record, too large to copy | 2,334 | 1,080 |
+| returns the record that it was given | 2,566 | 1,546 |
+| calls itself (`fib`) | 1,461 | 345 |
+| calls itself and counts the calls | 1,873 | 728 |
+| method of an object, small | 5,152 | 28 |
+| method of an object, too large to copy | 5,451 | 46 |
+| async function that does not wait | 2,837 | 248 |
+
+One function with ten loops and small helpers shows what this means for a program. The
+figures are cycles for one step of each loop:
+
+| One step of the loop | Before | Now |
+|---|---:|---:|
+| reads a typed array | 67 | 37 |
+| two calls that change module variables | 1,843 | 41 |
+| a clamp, a method that writes a view field, a mix | 4,788 | 99 |
+| a method, a getter and a function | 4,321 | 106 |
+| three calls and one more | 3,203 | 88 |
+| compares a text of a list, then calls | 971 | 523 |
+| calls as arguments of calls | 4,808 | 644 |
+| an inner loop with two calls | 7,207 | 199 |
+| two typed arrays in fields | 4,405 | 569 |
+| writes a typed array and a float | 1,238 | 52 |
 
 **Callbacks with known functions.** A call through a list, a field, a Map, a parameter or
 a returned function was always a general `INVOKE`, with a frame and a machine of its own.
