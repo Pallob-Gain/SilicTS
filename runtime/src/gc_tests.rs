@@ -1405,30 +1405,37 @@ fn original_gate(native: &NativeState) -> bool {
     let count = native.tracked_gc_nodes();
     let node_pressure = allocations != native.gc.attempted_at
         && (native.values.container_slots() >= 1008
-            || native.asynchronous.cells.len() >= 248
-            || native.asynchronous.closures.len() >= 248
-            || native.asynchronous.promises.len() >= 248
-            || native.generator_gc_stats().0 >= 248);
-    let pressure = native.values.gc_requested.get()
+            || native.asynchronous.cells.len() >= NODE_PRESSURE
+            || native.asynchronous.closures.len() >= NODE_PRESSURE
+            || native.asynchronous.promises.len() >= NODE_PRESSURE
+            || native.generator_gc_stats().0 >= NODE_PRESSURE);
+    let pressure = (native.values.gc_requested.get()
         || native.asynchronous.gc_requested.get()
         || native.buffers.gc_requested.get()
-        || node_pressure;
+        || node_pressure)
+        && (native.gc.survivors <= MAX_NODES || native.gc.postponed >= native.gc.survivors / 512);
     if count == 0 {
         return false;
     }
     !(!pressure
-        && (count < 64 || allocations.saturating_sub(native.gc.attempted_at) < ALLOCATION_INTERVAL))
+        && (count < 64 || allocations.saturating_sub(native.gc.attempted_at) < native.gc.interval()))
 }
 
 #[test]
 fn gc_gate_fast_path_matches_the_original_rule() {
+    check_gate(0, 40_000);
+    check_gate(MAX_NODES + 1500, 12_000);
+}
+
+fn check_gate(kept: usize, steps: usize) {
     let mut native = NativeState::default();
+    let _kept: Vec<_> = (0..kept).map(|_| native.asynchronous.cell(Value::Undefined).unwrap()).collect();
     let mut random = 0x2545_f491_4f6c_dd1d;
     let mut values = Vec::new();
     let mut captures = Vec::new();
     let mut promises = Vec::new();
     let (mut collections, mut quiet) = (0, 0);
-    for step in 0..40_000 {
+    for step in 0..steps {
         // Long growth phases reach the node thresholds; drops shrink lists.
         let growing = (step / 3000) % 2 == 0;
         match xorshift(&mut random) % 16 {
@@ -1497,8 +1504,79 @@ fn gc_gate_fast_path_matches_the_original_rule() {
         collections += usize::from(expected);
     }
     // Both outcomes occurred, and most refusals took the quiet window.
-    assert!(collections > 100, "{collections}");
-    assert!(quiet > 10_000, "{quiet}");
+    assert!(if kept == 0 { collections > 100 } else { (10..400).contains(&collections) }, "{collections}");
+    assert!(quiet > steps / 4, "{quiet}");
+}
+
+fn captured_cycle(native: &mut NativeState) {
+    let cell = native.asynchronous.cell(Value::Undefined).unwrap();
+    let callback = native.asynchronous.callable(async_state::Callable::Function {
+        function: 0, captures: vec![cell.clone()],
+    }).unwrap();
+    let Value::Cell(cell) = cell else { unreachable!() };
+    *cell.borrow_mut() = callback;
+}
+
+// Neither a long reachable list nor a lot of garbage may cost each new node
+// more than a few old ones.
+#[test]
+fn gc_work_per_allocation_does_not_grow_with_the_heap() {
+    for kept in [100, 3000, 30_000] {
+        let mut native = NativeState::default();
+        let mut roots = Vec::new();
+        let (mut scanned, mut peak) = (0, 0);
+        for step in 0..kept + 40_000 {
+            if step < kept {
+                let cell = native.asynchronous.cell(Value::Undefined).unwrap();
+                roots.push(native.asynchronous.callable(async_state::Callable::Function {
+                    function: 0, captures: vec![cell],
+                }).unwrap());
+            } else {
+                captured_cycle(&mut native);
+            }
+            let attempts = native.gc.attempts;
+            native.collect_cycles_if_needed();
+            if native.gc.attempts != attempts { scanned += native.gc.last.scanned_nodes; }
+            peak = peak.max(native.tracked_gc_nodes());
+        }
+        assert_eq!(native.gc.deferred, 0);
+        assert!(scanned <= 8 * 2 * (kept + 40_000), "{kept} {scanned}");
+        assert!(peak <= 2 * kept + kept / 2 + 200, "{kept} {peak}");
+        assert!(native.gc.reclaimed + native.gc.interval() >= 80_000, "{kept} {}", native.gc.reclaimed);
+        drop(roots);
+        native.release_managed_values();
+    }
+}
+
+// Payload pressure asks for a collection at each allocation. A graph of many
+// nodes answers a part of them, but never fails because of garbage.
+#[test]
+fn gc_pressure_on_a_large_graph_shares_its_collections() {
+    let mut native = NativeState::default();
+    let text = |bytes: usize| Value::String("x".repeat(bytes).into());
+    let mut roots = Vec::new();
+    for _ in 0..12_000 {
+        let cell = native.asynchronous.cell(text(270)).unwrap();
+        roots.push(native.asynchronous.callable(async_state::Callable::Function {
+            function: 0, captures: vec![cell],
+        }).unwrap());
+        native.asynchronous.check_storage().unwrap();
+        native.collect_cycles_if_needed();
+    }
+    let attempts = native.gc.attempts;
+    for _ in 0..4000 {
+        let cell = native.asynchronous.cell(Value::Undefined).unwrap();
+        let callback = native.asynchronous.callable(async_state::Callable::Function {
+            function: 0, captures: vec![cell.clone(), text(3000)],
+        }).unwrap();
+        let Value::Cell(cell) = cell else { unreachable!() };
+        *cell.borrow_mut() = callback;
+        drop(cell);
+        native.asynchronous.check_storage().unwrap();
+        native.collect_cycles_if_needed();
+    }
+    let collections = native.gc.attempts - attempts;
+    assert!((60..200).contains(&collections), "{collections}");
 }
 
 #[test]

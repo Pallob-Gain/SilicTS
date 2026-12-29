@@ -49,6 +49,7 @@ impl Machine<'_> {
 		let mut other=active+self.native.retained_storage_bound(&mut None);
 		// The bound decides like a scan while it leaves this much room.
 		if other>MAX_STRING_STORAGE_BYTES/2{other=active+self.native.retained_storage_bytes();}
+		if other>=MAX_STRING_STORAGE_BYTES*3/4{self.native.asynchronous.gc_requested.set(true);}
 		let other=other-self.native.generators.storage_bound();
 		let owner=self.native.generators.allocate(function,target.registers,other)?;
 		let mut registers=vec![None;target.registers];
