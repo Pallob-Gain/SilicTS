@@ -480,7 +480,6 @@ struct Record {
     obligation: bool,
 }
 #[cfg(not(all(target_os = "espidf", feature = "fixed-no-cycle-collector")))]
-#[derive(Default)]
 struct Graph {
     nodes: Vec<Record>,
     // Owner-local addresses need no keyed hash. Capacity growth, and with it
@@ -488,11 +487,27 @@ struct Graph {
     ids: LocalMap<(u8, usize), usize>,
     edges: Vec<usize>,
     queue: Vec<usize>,
-    // Registered nodes above MAX_NODES.
-    extra: usize,
+    node_limit: usize,
+    edge_limit: usize,
+    scratch_limit: usize,
 }
 #[cfg(not(all(target_os = "espidf", feature = "fixed-no-cycle-collector")))]
 impl Graph {
+    fn new(registered: usize) -> Self {
+        // The registry only changes between collections. Compute the three
+        // bounds once, avoiding an unsupported Xtensa immediate in intern().
+        let extra = registered.saturating_sub(MAX_NODES);
+        Self {
+            nodes: Vec::new(),
+            ids: LocalMap::default(),
+            edges: Vec::new(),
+            queue: Vec::new(),
+            node_limit: MAX_NODES + 2 * extra,
+            edge_limit: MAX_EDGES + extra * (MAX_EDGES / MAX_NODES),
+            scratch_limit: MAX_SCRATCH_BYTES + extra * (MAX_SCRATCH_BYTES / MAX_NODES) * 2,
+        }
+    }
+
     fn scratch_bytes(&self) -> usize {
         self.nodes.capacity() * size_of::<Record>()
             + self.edges.capacity() * size_of::<usize>()
@@ -500,7 +515,7 @@ impl Graph {
             + self.ids.capacity() * (size_of::<((u8, usize), usize)>() + 2)
     }
     fn check_scratch(&self) -> GcResult<()> {
-        if self.scratch_bytes() > MAX_SCRATCH_BYTES + self.extra * (MAX_SCRATCH_BYTES / MAX_NODES) * 2 {
+        if self.scratch_bytes() > self.scratch_limit {
             Err("cycle collector scratch limit")
         } else {
             Ok(())
@@ -512,7 +527,7 @@ impl Graph {
             self.nodes[id].registry_holds += usize::from(registry_hold);
             return Ok(id);
         }
-        if self.nodes.len() >= MAX_NODES + 2 * self.extra {
+        if self.nodes.len() >= self.node_limit {
             return Err("cycle collector node limit");
         }
         if self.nodes.len() == self.nodes.capacity() {
@@ -545,7 +560,7 @@ impl Graph {
         // Leaves cannot retain a candidate. Their ordinary Rc owners
         // determine their lifetime, even when one owner is a dead cycle.
         if target.terminal() { return Ok(()); }
-        if self.edges.len() >= MAX_EDGES + self.extra * (MAX_EDGES / MAX_NODES) {
+        if self.edges.len() >= self.edge_limit {
             return Err("cycle collector edge limit");
         }
         if self.edges.len() == self.edges.capacity() {
@@ -900,7 +915,7 @@ impl NativeState {
         self.clear_gc_requests();
         // Reclaimed cycles lower the exact figure; rescan at the next use.
         self.values.forget_storage_bound();
-        let mut graph = Graph { extra: self.tracked_gc_nodes().saturating_sub(MAX_NODES), ..Graph::default() };
+        let mut graph = Graph::new(self.tracked_gc_nodes());
         let result = graph
             .seed(self)
             .and_then(|_| graph.trace())
