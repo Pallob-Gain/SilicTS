@@ -10,6 +10,7 @@ import { resolveBoardMemory } from '../hardware/board-packages.mjs';
 import { readEspIdfSize, firmwareSizeReport, formatFirmwareSizeReport, staticInternalUsage } from './firmware-size.mjs';
 import { crc32 } from '../compiler/bytecode.mjs';
 import { nativeRegistryForProject, prepareNativeBuild } from './libraries.mjs';
+import { directCallbackArgs, directCallbackEntries } from './firmware-native-callbacks.mjs';
 import { projectLibraryIds } from '../compiler/libraries.mjs';
 import { ensureEspTools } from './setup-esp.mjs';
 import { prepareFirmwareDirectory, readFirmwarePackage, validateFirmwareHardware } from './firmware-validation.mjs';
@@ -341,13 +342,15 @@ export async function buildFirmware(options) {
 	// Pick one counter policy for LLVM and Cargo. readAotLowering verifies
 	// the emitter selected this exact ABI before any firmware is linked.
 	const ownerTurn=firmwareOwnerTurn(expectedLowering,description,native.libraries,consoleInput);
+	const callbackCandidates=fastOnly&&!ownerTurn.instructionCount&&!features.threading&&!options.profile&&description.ownerTurn?.asyncImports===0&&native.plainCallbacks?.size
+		? description.nativeImports.flatMap(({name},id)=>native.plainCallbacks.has(name)?[id]:[]) : [];
 	const inspect=(tool,args)=>run(join(dirname(tools.gcc),basename(tools.gcc).replace(/gcc(\.exe)?$/,tool+'$1')),args,{env:tools.env,capture:true});
 	let lowering,loopReport,prelude,hardwareLoopNames;
 	const typed=expectedLowering?.aotAbiVersion===TYPED_AOT_ABI_VERSION;
 	if(mode==='aot'||features.threading) {
 		run(emitter,[packaged,'--emit-llvm',ir,
 			...(ownershipAudit?['--ownership-proof',ownershipAudit.proof]:[]),
-			...(typed?['--emit-layout',join(directory,layoutHeader)]:[]),...(mode==='aot'?['--emit-registration',app,'--fixed-firmware','--emit-fixed-image',fixedImage,...firmwareInstructionCountArgs(ownerTurn),...(flashLists?['--flash-lists']:[]),...(description.fonts?.length?['--asset-root',fontRoot]:[])]:[]),...(fastOnly?integerLoopArgs({report:loopsFile,enabled:integerLoops,fixed:true}):[]),'--target-triple','xtensa-esp-elf',...nativeArgs]);
+			...(typed?['--emit-layout',join(directory,layoutHeader)]:[]),...(mode==='aot'?['--emit-registration',app,'--fixed-firmware','--emit-fixed-image',fixedImage,...firmwareInstructionCountArgs(ownerTurn),...directCallbackArgs(callbackCandidates),...(flashLists?['--flash-lists']:[]),...(description.fonts?.length?['--asset-root',fontRoot]:[])]:[]),...(fastOnly?integerLoopArgs({report:loopsFile,enabled:integerLoops,fixed:true}):[]),'--target-triple','xtensa-esp-elf',...nativeArgs]);
 		if(mode==='aot')lowering=await readAotLowering(ir,binary);
 		if(fastOnly)loopReport=readLoopReport(await readFile(loopsFile,'utf8'),{llvm:await readLlvmHeader(ir),enabled:integerLoops});
 		await annotateLlvmFile(ir,sourceMap);
@@ -367,6 +370,8 @@ export async function buildFirmware(options) {
 		} else compile([...codeFlags,'-x','ir','-c',ir,'-o',object]);
 	}
 	const llvm=fastOnly?await readFile(ir,'utf8'):'';
+	const directCallbacks=callbackCandidates.length?directCallbackEntries(llvm,callbackCandidates,description.nativeImports):new Map();
+	if(directCallbacks.size)native.specializeCallbacks(directCallbacks);
 	let asyncHot=asyncHotPlacement(options,{fastOnly,llvm,features});
 	const nativeRegistry=await readFile(native.registryTsv,'utf8');
 	const {cargoFeatures,nativeCallbacks,keepsLists,machineLibm,cycleCollector,collectorLeaves,fixedSections,ioSelection,ownerJobs,entryScratch}=firmwareCargoSelection({mode,profile:buildOptions.performance.profile,panicSites,diagnosticFeatures,description,features,guiWidgets,lowering,llvm,ownerTurn,asyncHot,nativeRegistry,nativeLibraries:native.libraries,nativeLibraryNeeds:native.platformNeeds,arduino:native.needsArduino,project:projectRoot,policies:driverPolicies,audioDecoders,videoDecoder});
@@ -485,6 +490,7 @@ export async function buildFirmware(options) {
 	if(ioSelection)manifest.ioSelection=ioSelection;
 	manifest.nativeData=cargoFeatures.includes('native-data');
 	if(nativeCallbacks)manifest.nativeCallbacks=nativeCallbacks;
+	if(directCallbacks.size)manifest.directNativeCallbacks=[...directCallbacks.values()];
 	if(audioSelection)manifest.audioSelection=audioSelection;
 	manifest.audioDecoders={...audioDecoders,...(decoderDependency?{vendorVersion:decoderDependency.version,vendorSha256:decoderDependency.sha256}:{} )};
 	manifest.videoDecoder={...videoDecoder,...(videoDependency?{vendorVersion:videoDependency.version,vendorSha256:videoDependency.sha256}:{})};

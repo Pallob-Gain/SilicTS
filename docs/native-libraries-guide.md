@@ -50,20 +50,21 @@ Run `npm run sim:native-callback` from the repository root to try the
 [complete example](../examples/native-callback/README.md). The same source
 builds for the ES3C28P with `npm run build:native-callback`.
 
-Use `--sync-callback NAME` for a trusted ABI2 free function that calls back
-before it returns. For example, put the following declaration in `demo.h`.
+Use `--sync-callback NAME` for a trusted ABI2 free function that finishes
+all callback invocations before returning. The library can use a plain
+function pointer with no SilicTS headers. Put this declaration in `demo.h`.
 
 ```cpp
 #include <stdint.h>
-int32_t twice(int32_t input, int32_t (*fn)(int32_t, void*), void* context);
+int32_t twice(int32_t input, int32_t (*fn)(int32_t));
 ```
 
-In `demo.cpp`, pass the context back unchanged on each call.
+In `demo.cpp`, call the function pointer directly.
 
 ```cpp
 #include "demo.h"
-int32_t twice(int32_t input, int32_t (*fn)(int32_t, void*), void* context) {
-    return fn(fn(input, context), context);
+int32_t twice(int32_t input, int32_t (*fn)(int32_t)) {
+    return fn(fn(input));
 }
 ```
 
@@ -74,8 +75,8 @@ each eligible export.
 node tools/silicts.mjs bind demo.h --name demo --source demo.cpp --target host --target esp32s3 --sync-callback twice
 ```
 
-The generated declaration combines the final two C parameters into one
-TypeScript function. Captures work like ordinary synchronous calls.
+The TypeScript caller passes a single function. Here the callback captures
+`step` from the enclosing call to `advance`.
 
 ```ts
 import { twice } from '@silicts-libs/demo';
@@ -85,6 +86,18 @@ function advance(input: i32, step: i32): i32 {
 }
 console.log(advance(10, 3)); // 16
 ```
+
+For a plain pointer, the generated wrapper keeps the current callback
+on the call stack and temporarily points to it from the calling thread.
+It restores the previous pointer on exit. The adapter needs no heap
+allocation. A fixed firmware build can use a direct native function
+for a pure `i32` transform when every use of that export has the same
+proven target. Captures and observable side effects keep the scoped adapter.
+
+Existing libraries can also declare the final pair
+`int32_t (*fn)(int32_t, void*), void* context` and call `fn(input, context)`.
+Pass the context back unchanged. This form uses the same TypeScript API and
+needs no thread-local lookup. Both forms also accept a `void` callback result.
 
 - Use a function declaration, inline function or immutable reference. The
   callback takes one `i32` and returns `i32` or `void`. Async functions,

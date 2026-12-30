@@ -1162,6 +1162,27 @@ impl Package {
         bounds
     }
 
+    /// For a fixed, uncounted owner only. No asynchronous producer may
+    /// change the retained quota, cancel a call or expire a watchdog between
+    /// two calls of a pure scalar callback from the same native entry.
+    #[cfg(not(target_os = "espidf"))]
+    pub fn aot_plain_callback_arity(&self, id: usize) -> Option<usize> {
+        use crate::native::{Import, Invoke, Type};
+        if !matches!(self.identity, Identity::Checked(_, true))
+            || self.native_imports.iter().any(|import| {
+                #[cfg(feature = "threading")]
+                if matches!(import, Import::Thread(_)) { return true; }
+                import.is_asynchronous() || matches!(import, Import::WatchdogStart)
+            })
+        {
+            return None;
+        }
+        let Import::External(binding) = self.native_imports.get(id)? else { return None };
+        (matches!(binding.invoke, Invoke::V2(_))
+            && binding.parameters.last() == Some(&Type::CallbackI32I32))
+            .then_some(binding.parameters.len())
+    }
+
     /// Host-only binding selection. Generated Rust resolves these descriptors
     /// again at compile time against the linked registry, never the host stubs.
     #[cfg(not(target_os = "espidf"))]

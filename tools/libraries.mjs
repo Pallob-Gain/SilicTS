@@ -8,7 +8,7 @@ import { spawnSync } from 'node:child_process';
 import { checkPlatformNeeds, libraryPlatformNeeds, nativeLibraries, SDK_LIBRARY_PREFIX } from '../compiler/libraries.mjs';
 import { declarations, discoverBindings, disposeSymbol, nativeType, wrappers } from './bindgen.mjs';
 import { callbackResult, hostWordBits, nativeWordType } from '../compiler/native-signatures.mjs';
-import { primitiveKind } from './native-numerics.mjs';
+import { callbackSignature, primitiveKind } from './native-numerics.mjs';
 
 const root=path.resolve(path.dirname(fileURLToPath(import.meta.url)),'..');
 const digest=data=>createHash('sha256').update(data).digest('hex');
@@ -272,6 +272,22 @@ export async function prepareNativeBuild(project,{target='host',directory,clang,
 	});
 	const inputs=nativeBuildInputs(project,linked,library=>generated.get(library.id)??path.join(library.directory,'wrapper.cpp'));
 	const result={...registries(libraries,directory,imported),objects:[],sources:inputs.sources,includeDirectories:inputs.includeDirectories,defines:inputs.defines,linkLibraries:target==='host'&&libraries.length&&process.platform!=='win32'?[process.platform==='darwin'?'c++':'stdc++']:[],linkArgs:[],needsArduino:inputs.needsArduino,arduinoLibraries:inputs.arduinoLibraries,exclusiveDisplay:inputs.exclusiveDisplay,claimedPins:inputs.claimedPins,claimedControllers:inputs.claimedControllers,libraries:libraries.map(library=>library.id),platformNeeds:libraries.map(libraryPlatformNeeds).sort((a,b)=>a.id<b.id?-1:a.id>b.id?1:0)};
+	// Only fixed linked images can replace an adapter with a verified C entry.
+	// Keep the host wrapper and the installed bindings application-independent.
+	if(target==='esp32s3'&&generated.size) {
+		const candidates=new Set();
+		for(const library of linked)for(const symbol of library.exports) {
+			const last=symbol.parameters.at(-1);
+			if(last?.type==='callback_i32_i32'&&callbackSignature(last.cType)?.context===false)
+				candidates.add(symbol.id);
+		}
+		result.plainCallbacks=candidates;
+		result.specializeCallbacks=direct=>{
+			for(const id of direct.keys())if(!candidates.has(id))throw new Error('Invalid direct native callback');
+			for(const library of linked)if(library.exports.some(symbol=>direct.has(symbol.id)))
+				write(generated.get(library.id),wrappers(library,direct).source);
+		};
+	}
 	if(target==='host'&&result.sources.length){const compiler=await clangPath(clang);for(let index=0;index<result.sources.length;index++){const source=result.sources[index],object=path.join(directory,`native-${index}${process.platform==='win32'?'.obj':'.o'}`);run(compiler,hostCompileArguments(source,object,result));result.objects.push(object);}}
 	return result;
 }

@@ -60,6 +60,13 @@ The final ABI2 argument can be `callback_i32_i32` (32) or
 remaining parameters and result use exact numeric or boolean tags, or void
 for the result. There is no per-mount state slot for this call.
 
+The C/C++ declaration may end in `R (*fn)(int32_t)` or in the pair
+`R (*fn)(int32_t, void*), void* context`, where `R` is `int32_t` or `void`.
+Both forms consume one ABI2 argument and require `--sync-callback NAME`.
+The wrapper preserves the declared C types and rejects mismatched pairs.
+The C++ library itself needs only the ordinary function pointer and, for
+the pair form, the original context passed back unchanged.
+
 `bits` is zero. `data` addresses a `uvm_native_callback_i32_v2` descriptor
 with `len` equal to its native size. It contains an opaque context and
 `int32_t (*invoke)(void*, int32_t, int32_t*)`. Both pointers must be valid
@@ -68,6 +75,22 @@ Zero status indicates success. On failure the adapter latches the error,
 suppresses further invocations and supplies zero to the native caller for
 a value-returning callback. The original callback failure wins when the
 export returns. No exception crosses the C boundary.
+
+For the plain form, the generated wrapper scopes a thread-local pointer
+to a stack record for the duration of the native call. It suspends the
+pointer during reentry into SilicTS and restores it on exit. Only wrappers
+that use this adapter declare the pointer. The pair form passes the stack
+record through the explicit context.
+
+In uncounted fixed firmware the emitter may prove that every use of a
+plain transform passes the same noncapturing, straight-line `i32` scalar
+function. This requires a bounded caller depth and excludes profiling,
+interactive execution, asynchronous imports, threading and watchdog
+starts. The wrapper still validates the descriptor at the ABI boundary
+and gives C++ a direct function pointer for the proven body. The manifest
+lists these import indices in `directNativeCallbacks`. Firmware verification
+repeats the proof and checks the linked symbols. Other cases keep the
+normal callback invocation and error handling.
 
 The descriptor, callback and context are borrowed only on the calling owner
 thread, without concurrent or nested callback registration. Retaining them,

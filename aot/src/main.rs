@@ -42,6 +42,7 @@ struct Options {
     loop_report: Option<PathBuf>,
     integer_loops: bool,
     no_instruction_count: bool,
+    plain_callbacks: Vec<usize>,
     flash_lists: bool,
 }
 
@@ -74,7 +75,7 @@ fn default_triple() -> Result<&'static str, String> {
 }
 
 fn help() {
-    println!("uVM LLVM ahead-of-time compiler\n\n  uvm-aot PACKAGE.uvm --emit-llvm OUTPUT.ll [--emit-layout HEADER.h] [--emit-host OUTPUT.rs]\n          [--emit-registration OUTPUT.rs] [--target-triple TRIPLE]\n          [--host-module MODULE.rs] [--native-registry SIGNATURES.tsv]\n          [--native-module BINDINGS.rs] [--describe | --describe-lifetimes | --describe-collector]\n          [--fixed-firmware | --fixed-shape]\n          [--emit-loop-report OUTPUT.json] [--no-integer-loops] [--no-instruction-count]\n          [--flash-lists] [--emit-fixed-image OUTPUT.fixed] [--validate-fonts] [--asset-root DIRECTORY]\n          [--async-native-registry SIGNATURES.tsv] [--async-native-module BINDINGS.rs]\n\nVerifies the package, lowers all functions into LLVM IR, and optionally emits\na Rust executable host or reusable firmware registration module.\n--describe prints verified package metadata and can be used without --emit-llvm.\n--async-memory adds planner inputs to --describe and requires --target-triple.\n--describe-lifetimes prints proposed UVM40 reference releases as JSON without code generation.\n--describe-collector prints why the package needs a cycle collector, or that it needs none.\n--emit-loop-report writes the integer loop coverage report (silicts-loop-coverage-v1\nJSON) of the fast-only IR; it requires --fixed-firmware or --fixed-shape.\n--no-integer-loops disables integer loop versions of counted loop nests in fast\nbodies (board A/B control); the report then lists every loop nest as disabled.\n--no-instruction-count uses a checkpoint countdown in fixed ABI v10 LLVM IR.\nIt requires --fixed-firmware without a counter reader or --fixed-shape for IR\ninspection only. It excludes --emit-host.\n--flash-lists keeps constant numeric lists that nothing can change in the image.\nIt requires --fixed-firmware or --fixed-shape.\n--validate-fonts also checks every packaged font payload and its supported TTF profile.\n--asset-root selects the directory containing external assets (default: package parent);\nit requires --validate-fonts or --fixed-firmware.\n--fixed-shape emits fast-only firmware code for host tests. It requires --emit-llvm,\nallows --emit-host and excludes firmware registration and image outputs. The host\nkeeps checked package loading and rejects explicit instruction budgets.\n--fixed-firmware requires --emit-registration and excludes --emit-host; static\nhardware checks run on the host for the exact immutable package. The registration\nembeds the stripped fixed-execution image derived from it (no instruction bytes or\nexception records), written to --emit-fixed-image or, by default, next to the\nregistration with the .fixed extension. Every font payload is validated in this\nmode even without --validate-fonts.\n--emit-fixed-image alone verifies the package and writes only that derived image.\nNative library and runtime linking are managed by node tools/silicts.mjs aot or firmware.");
+    println!("uVM LLVM ahead-of-time compiler\n\n  uvm-aot PACKAGE.uvm --emit-llvm OUTPUT.ll [--emit-layout HEADER.h] [--emit-host OUTPUT.rs]\n          [--emit-registration OUTPUT.rs] [--target-triple TRIPLE]\n          [--host-module MODULE.rs] [--native-registry SIGNATURES.tsv]\n          [--native-module BINDINGS.rs] [--describe | --describe-lifetimes | --describe-collector]\n          [--fixed-firmware | --fixed-shape]\n          [--emit-loop-report OUTPUT.json] [--no-integer-loops] [--no-instruction-count]\n          [--flash-lists] [--emit-fixed-image OUTPUT.fixed] [--validate-fonts] [--asset-root DIRECTORY]\n          [--async-native-registry SIGNATURES.tsv] [--async-native-module BINDINGS.rs]\n\nVerifies the package, lowers all functions into LLVM IR, and optionally emits\na Rust executable host or reusable firmware registration module.\n--describe prints verified package metadata and can be used without --emit-llvm.\n--async-memory adds planner inputs to --describe and requires --target-triple.\n--describe-lifetimes prints proposed UVM40 reference releases as JSON without code generation.\n--describe-collector prints why the package needs a cycle collector, or that it needs none.\n--emit-loop-report writes the integer loop coverage report (silicts-loop-coverage-v1\nJSON) of the fast-only IR; it requires --fixed-firmware or --fixed-shape.\n--no-integer-loops disables integer loop versions of counted loop nests in fast\nbodies (board A/B control); the report then lists every loop nest as disabled.\n--plain-callback INDEX requests a proven unary function pointer for a native import.\n--no-instruction-count uses a checkpoint countdown in fixed ABI v10 LLVM IR.\nIt requires --fixed-firmware without a counter reader or --fixed-shape for IR\ninspection only. It excludes --emit-host.\n--flash-lists keeps constant numeric lists that nothing can change in the image.\nIt requires --fixed-firmware or --fixed-shape.\n--validate-fonts also checks every packaged font payload and its supported TTF profile.\n--asset-root selects the directory containing external assets (default: package parent);\nit requires --validate-fonts or --fixed-firmware.\n--fixed-shape emits fast-only firmware code for host tests. It requires --emit-llvm,\nallows --emit-host and excludes firmware registration and image outputs. The host\nkeeps checked package loading and rejects explicit instruction budgets.\n--fixed-firmware requires --emit-registration and excludes --emit-host; static\nhardware checks run on the host for the exact immutable package. The registration\nembeds the stripped fixed-execution image derived from it (no instruction bytes or\nexception records), written to --emit-fixed-image or, by default, next to the\nregistration with the .fixed extension. Every font payload is validated in this\nmode even without --validate-fonts.\n--emit-fixed-image alone verifies the package and writes only that derived image.\nNative library and runtime linking are managed by node tools/silicts.mjs aot or firmware.");
 }
 
 fn parse() -> Result<Option<Options>, String> {
@@ -116,6 +117,7 @@ fn parse() -> Result<Option<Options>, String> {
     let mut loop_report = None;
     let mut integer_loops = true;
     let mut no_instruction_count = false;
+    let mut plain_callbacks = Vec::new();
     let mut flash_lists = false;
     while let Some(option) = args.next() {
         let option = option.to_str().ok_or("option must be UTF-8")?;
@@ -189,6 +191,7 @@ fn parse() -> Result<Option<Options>, String> {
             "--emit-registration",
             "--emit-fixed-image",
             "--native-registry",
+            "--plain-callback",
             "--native-module",
             "--async-native-registry",
             "--async-native-module",
@@ -223,6 +226,14 @@ fn parse() -> Result<Option<Options>, String> {
             }
             "--emit-fixed-image" if fixed_image.is_none() => {
                 fixed_image = Some(PathBuf::from(value))
+            }
+            "--plain-callback" => {
+                let id = value.to_str().and_then(|s| s.parse::<usize>().ok())
+                    .ok_or("expected a native import index after --plain-callback")?;
+                if plain_callbacks.len() >= 256 || plain_callbacks.contains(&id) {
+                    return Err("duplicate or excessive native callback selection".into());
+                }
+                plain_callbacks.push(id);
             }
             "--native-registry" if native_registry.is_none() => {
                 native_registry = Some(PathBuf::from(value))
@@ -263,6 +274,9 @@ fn parse() -> Result<Option<Options>, String> {
         ownership_proof.as_deref().filter(|_| !ownership_trial),
         llvm.is_some() && (fixed_firmware || fixed_shape),
     )?;
+    if !plain_callbacks.is_empty() && !(fixed_firmware && no_instruction_count) {
+        return Err("--plain-callback requires uncounted fixed firmware".into());
+    }
     if no_instruction_count
         && (llvm.is_none() || !(fixed_firmware || fixed_shape) || host.is_some())
     {
@@ -415,6 +429,7 @@ fn parse() -> Result<Option<Options>, String> {
         loop_report,
         integer_loops,
         no_instruction_count,
+        plain_callbacks,
         flash_lists,
         triple: match triple {
             Some(triple) => triple,
@@ -609,7 +624,9 @@ fn run() -> Result<(), String> {
         emit_llvm_configured(&program, &options.triple, integer_loops)?
     };
     let llvm = if options.no_instruction_count {
-        countdown::lower(&llvm)?
+        let mut lowered = countdown::lower(&llvm)?;
+        uvm_aot::emit_plain_callbacks(&mut lowered, &package, &program, &options.plain_callbacks);
+        lowered
     } else {
         llvm
     };

@@ -2,7 +2,7 @@
 // uVM linked-firmware artifact verification. Project license not selected.
 // Inspects files only; this tool never connects to or flashes hardware.
 import { asyncMemoryArgs, validateFirmwareAsyncMemory } from './firmware-async-memory.mjs';
-import { validateFirmwareNativeCallbacks } from './firmware-native-callbacks.mjs';
+import { directCallbackArgs, directCallbackEntries, validateFirmwareNativeCallbacks } from './firmware-native-callbacks.mjs';
 import { selectEmitter } from './ownership-audit.mjs';
 import { emittedFunction, requireCurrentPackage, TYPED_AOT_ABI_VERSION } from './aot-lowering.mjs';
 import { verifyPrelude, layoutHeader } from './aot-layout.mjs';
@@ -161,7 +161,7 @@ export async function verifyIntegerLoops(directory,manifest,description,symbols)
 	const countArgs=firmwareInstructionCountArgs(firmwareManifestOwnerTurn(manifest,description));
 	const emit=(name,enabled)=>run(emitter,[packaged,'--emit-llvm',join(scratch,name+'.ll'),'--emit-layout',join(scratch,name+'.h'),'--emit-registration',join(scratch,name+'.rs'),
 		...(ownershipAudit?['--ownership-proof',ownershipAudit.proof]:[]),
-		'--fixed-firmware','--emit-fixed-image',join(scratch,name+'.fixed'),...countArgs,...(manifest.flashLists?['--flash-lists']:[]),...(description?.fonts?.length?['--asset-root',join(directory,'font-validation')]:[]),
+		'--fixed-firmware','--emit-fixed-image',join(scratch,name+'.fixed'),...countArgs,...directCallbackArgs(manifest.directNativeCallbacks),...(manifest.flashLists?['--flash-lists']:[]),...(description?.fonts?.length?['--asset-root',join(directory,'font-validation')]:[]),
 		...integerLoopArgs({report:join(scratch,name+'.json'),enabled,fixed:true}),'--target-triple','xtensa-esp-elf',
 		'--native-registry',join(directory,'native/native-registry.tsv'),'--native-module',join(directory,'native/native-registry.rs')],process.env);
 	try {
@@ -176,6 +176,9 @@ export async function verifyIntegerLoops(directory,manifest,description,symbols)
 		const map=sourceMap?await readSourceMap(packaged,await readFile(packaged)):null;
 		check(!sourceMap||map,'Firmware source map is missing');
 		const emitted=await readFile(join(scratch,'build.ll'),'utf8');
+		const indices=manifest.directNativeCallbacks??[];
+		check(directCallbackEntries(emitted,indices,description.nativeImports).size===indices.length,
+			'Direct callback selection disagrees with the verified package');
 		return validateFirmwareIntegerLoops(summary,{
 			report:await readFile(await assertFirmwareOutputPath(directory,join(directory,'application.loops.json')),'utf8'),
 			llvm:await readFile(await assertFirmwareOutputPath(directory,join(directory,'application.ll')),'utf8'),

@@ -75,7 +75,7 @@ USB DFU enables an OTG runtime interface for host-requested ROM DFU reboot; use 
 add installs a pinned native library and generates its supported TypeScript/C++ bindings.
 bind generates exact-width ABI2 C/C++ bindings; targets default to host. Use --abi 1 for legacy Number signatures. Repeat --target for fixed-width portable libraries.
 bind --sync-callback NAME opts a free ABI2 export into a same-thread synchronous i32 callback.
-Repeat for each export. Neither the callback nor its context may escape the call.
+Repeat for each export. Use a final function pointer or a callback/context pair. Both are borrowed only during the call.
 bind --sdk binds a std module's library in place beside its header under sdk/ (names start with silicts-, which projects cannot use).
 --assets embedded is the default; external writes image and font sidecars beside the package in assets/.
 --public-dir adds raw web resources at their relative URL paths; --assets also selects their storage.

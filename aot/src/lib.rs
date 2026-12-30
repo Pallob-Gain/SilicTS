@@ -3,6 +3,8 @@
 //! Dynamic value operations use shared runtime services through the AOT ABI;
 //! generated code never fetches bytecode or enters an opcode dispatch loop.
 mod bindings;
+mod plain_callbacks;
+pub use plain_callbacks::emit_plain_callbacks;
 mod heap;
 mod integer;
 mod intloop;

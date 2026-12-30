@@ -13,6 +13,33 @@ This file records every change made in the native-performance work so far and ev
 - Raw evidence that lived in the Claude scratch folder (`C:/Users/pallo/AppData/Local/Temp/claude/s/836346528116/scratchpad`) is temporary. Text copies are in [design/phase1-baseline-evidence/](design/phase1-baseline-evidence/) and [design/board-config-evidence/](design/board-config-evidence/). Anything else from the scratch folder is marked "evidence not preserved" below.
 - Historical references to `out/overnight-report.md` point to a local journal. The current checkout does not include it.
 
+## Plain C/C++ callback pointers on codex_dev
+
+- The [example](../../examples/native-callback/README.md) now uses ordinary
+  unary function pointers for both transforms and visitors. The generated
+  ABI2 binding supplies captures internally for the duration of a synchronous
+  call. The existing explicit-context convention remains available.
+  Both forms require `--sync-callback` and keep the owner-thread lifetime rules.
+- The fixed firmware emitter checks every use of a plain transform before
+  selecting one native `i32` function. The verifier repeats the proof and
+  checks the linked symbols. Captures, side effects, ambiguous targets and
+  unbounded call depth retain the normal callback path. The example's
+  `value + 3` entry in the ES3C28P ELF consists of `entry`, `addi.n` and
+  `retw.n`. This describes the callback body alone. The outer native call
+  still validates and borrows its arguments.
+- The strict type check and 12 focused tests passed with LLVM required.
+  Tests include generated C++ with exceptions enabled and disabled,
+  thread isolation, failure restoration, signed wrapping, invalid descriptors,
+  proof rejection and interpreter/AOT parity. The simulator printed
+  `Result: 16` and `Sample total: 5`.
+- With release LTO off, the verified example used 507,008 B of application
+  flash and 76,279 B of static internal RAM. The same example before direct
+  specialization used 507,168 B and 76,279 B. A verified scalar-only control
+  from a mixed library stayed at 441,008 B and 75,839 B. Its linked code,
+  data and read-only data matched the previous build byte for byte. Only
+  the application descriptor differed among loaded sections. Neither image
+  was flashed and no on-device timing was measured.
+
 ## Synchronous FFI callback example on codex_dev
 
 The [native callback example](../../examples/native-callback/README.md) binds

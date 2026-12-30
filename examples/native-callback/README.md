@@ -6,11 +6,9 @@ Run this example from the repository root with the [host toolchain](../../docs/a
 npm run sim:native-callback
 ```
 
-The headless simulator builds the C++ library and prints a snapshot. Its `logs` array contains these four messages in order.
+The headless simulator builds the C++ library and prints a snapshot. Its `logs` array contains these two messages in order.
 
 ```text
-Transform input: 10
-Transform input: 13
 Result: 16
 Sample total: 5
 ```
@@ -19,10 +17,17 @@ Sample total: 5
 
 Open [main.ts](main.ts) alongside [library.cpp](library.cpp).
 
-1. TypeScript calls `twice(10, transform)`. The callback captures `step` from `demo(3)`. C++ calls it with `10`, gets `13`, then calls it with `13` and returns `16`.
-2. TypeScript calls `visitSamples` with a callback that returns `void`. C++ supplies two signed readings, `-7` and `12`. The callback updates the local `total`, so TypeScript can read `5` as soon as the call returns.
+The [header](library.h) uses ordinary C++ function pointers. Only `<stdint.h>` is needed.
 
-The [header](library.h) ends each C++ signature with a function pointer and a `void* context`. The binding exposes that pair as one TypeScript function. Pass the context back unchanged. Both callbacks run synchronously on the caller's thread. Never save either pointer for later use or call back from a worker or interrupt.
+```cpp
+int32_t twice(int32_t input, int32_t (*transform)(int32_t));
+void visitSamples(void (*visit)(int32_t));
+```
+
+1. `twice(10, value => value + 3)` has no captures. C++ calls `transform(10)`, then `transform(13)`, and returns `16`. For this example the fixed firmware compiler can pass a native arithmetic function directly.
+2. `visitSamples` calls `visit(-7)` and `visit(12)`. The TypeScript function adds both readings to `total` in `sumSamples()`. The generated binding supplies the captured local internally. When C++ returns, `total` is `5`.
+
+Both callbacks run synchronously on the caller's thread. Never save a callback, invoke it from a worker or interrupt, or register another native callback from inside it.
 
 ## Generate the binding
 
@@ -48,4 +53,4 @@ This writes `out/native-callback.uvm` and `out/native-callback-device/`. To flas
 npm run upload:native-callback
 ```
 
-For another port, use `npm run upload:binary -- --directory out/native-callback-device --port COM8` with your port name. Reopen the USB serial monitor to see the same four messages.
+For another port, use `npm run upload:binary -- --directory out/native-callback-device --port COM8` with your port name. Reopen the USB serial monitor to see the same two messages.

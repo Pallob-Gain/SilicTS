@@ -55,12 +55,16 @@ function bindingParameters(declared, numeric, qualify=name=>name, callback=false
 	const parameters=[];
 	const nameOf=(parameter,index)=>identifier.test(parameter.name??'')&&!reserved.has(parameter.name)?parameter.name:`argument${index}`;
 	if(callback) {
-		const cb=declared.at(-2), context=declared.at(-1);
+		const last=declared.at(-1);
+		const context=[last?.type.qualType,last?.type.desugaredQualType].includes('void *');
+		const index=declared.length-(context?2:1), cb=declared[index];
 		const signature=callbackSignature(cb?.type.qualType,cb?.type.desugaredQualType);
-		if(!signature||![context.type.qualType,context.type.desugaredQualType].includes('void *'))
-			throw new Error('expected a final callback (int32_t, void *) returning int32_t or void followed by void *context');
-		const leading=bindingParameters(declared.slice(0,-2),numeric,qualify);
-		return [...leading,{name:nameOf(cb,declared.length-2),type:signature.type,cType:signature.cType,contextName:nameOf(context,declared.length-1)}];
+		if(!signature||signature.context!==context)
+			throw new Error('expected a trailing i32 callback, optionally with a matching void * context pair');
+		const leading=bindingParameters(declared.slice(0,index),numeric,qualify);
+		const parameter={name:nameOf(cb,index),type:signature.type,cType:signature.cType};
+		if(context)parameter.contextName=nameOf(last,index+1);
+		return [...leading,parameter];
 	}
 	for (let index=0;index<declared.length;index++) {
 		const parameter=declared[index], name=nameOf(parameter,index);
@@ -176,10 +180,10 @@ export function disposeSymbol(manifest) {
 	return `uvm_library_${manifest.id.replaceAll('-','_')}_${name}`;
 }
 
-export function wrappers(manifest) {
+export function wrappers(manifest,directCallbacks) {
 	const prefix=`uvm_library_${manifest.id.replaceAll('-','_')}`;
 	if(manifest.className&&!cppName.test(manifest.className))throw new Error('Invalid native class name');
-	if(manifest.abiVersion===2)return exactWrappers(manifest,{prefix,header:includeName(manifest.header),dispose:disposeSymbol(manifest)});
+	if(manifest.abiVersion===2)return exactWrappers(manifest,{prefix,directCallbacks,header:includeName(manifest.header),dispose:disposeSymbol(manifest)});
 	let source=`// uVM generated native wrappers. Project license not yet selected.\n#include "uvm_native.h"\n#include <cmath>\n#include <cstring>\n#include <new>\n#include <string>\n`;
 	if(manifest.language==='c')source+='extern "C" {\n';
 	source+=`#include "${includeName(manifest.header)}"\n`;

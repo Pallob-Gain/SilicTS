@@ -19,6 +19,8 @@ const header = `
 	int32_t echoValue(int32_t value);
 	int32_t twice(int32_t input, int32_t (*fn)(int32_t, void*), void* context);
 	void visit(void (*fn)(int, void*), void* context);
+	int32_t rawTwice(int32_t input, int32_t (*fn)(int32_t));
+	void rawVisit(void (*fn)(int32_t));
 `;
 const implementation = `
 	#include "demo.h"
@@ -29,6 +31,13 @@ const implementation = `
 	void visit(void (*fn)(int, void*), void* context) {
 		fn(-7, context);
 		fn(12, context);
+	}
+	int32_t rawTwice(int32_t input, int32_t (*fn)(int32_t)) {
+		return fn(fn(input));
+	}
+	void rawVisit(void (*fn)(int32_t)) {
+		fn(-7);
+		fn(12);
 	}
 `;
 
@@ -49,7 +58,7 @@ test('native callbacks retain exact signed values, owner captures and error orde
 	writeFileSync(join(projectRoot,'demo.h'),header);
 	writeFileSync(join(projectRoot,'demo.cpp'),implementation);
 	const library = await bindLibrary(projectRoot, {header:'demo.h', sources:['demo.cpp'],
-		clang, syncCallbacks:['twice','visit']});
+		clang, syncCallbacks:['twice','visit','rawTwice','rawVisit']});
 	const host = await buildHostNatives(projectRoot, {usedImports:library.exports.map(binding=>binding.id),
 		clang, cacheRoot:join(projectRoot,'load'), quiet:true});
 	let build = process.env.UVM_TEST_AOT_NO_BUILD !== '1';
@@ -69,7 +78,7 @@ test('native callbacks retain exact signed values, owner captures and error orde
 		return compiled.snapshots;
 	}
 	const frames = await parity('signed', `
-		import {echoValue,twice,visit} from '@silicts-libs/demo';
+		import {echoValue,twice,visit,rawTwice,rawVisit} from '@silicts-libs/demo';
 		function exercise(step:i32):void {
 			let calls:i32 = 0;
 			const next = (v:i32):i32 => {
@@ -81,6 +90,11 @@ test('native callbacks retain exact signed values, owner captures and error orde
 			let total:i32 = 0;
 			visit((v:i32):void => { total += v; });
 			console.log('output',output,calls,total);
+			const scaled = rawTwice(10,(v:i32):i32 => v * 2);
+			const shifted = rawTwice(2147483647,(v:i32):i32 => v + step);
+			let seen:i32 = 0;
+			rawVisit((v:i32):void => { seen = seen * 10 + v * step; });
+			console.log('raw',scaled,shifted,seen);
 		}
 		exercise(1);
 		exercise(-1);
@@ -89,8 +103,8 @@ test('native callbacks retain exact signed values, owner captures and error orde
 	for (const snapshot of frames) {
 		assert.equal(snapshot.faulted,false,JSON.stringify(snapshot.failure));
 		assert.deepEqual(snapshot.logs,[
-			'input 2147483647','input -2147483648','output -2147483647 2 5',
-			'input 2147483647','input 2147483646','output 2147483645 2 5',
+			'input 2147483647','input -2147483648','output -2147483647 2 5','raw 40 -2147483647 -58',
+			'input 2147483647','input 2147483646','output 2147483645 2 5','raw 40 2147483645 58',
 		]);
 	}
 	const [failed] = await parity('nested', `
@@ -104,15 +118,17 @@ test('native callbacks retain exact signed values, owner captures and error orde
 	assert.equal(failed.faulted,true);
 	assert.equal(failed.failure.message,'nested native callback registration is unsupported');
 	assert.deepEqual(failed.logs,['outer 2']);
-	const [thrown] = await parity('throwing', `
-		import {visit} from '@silicts-libs/demo';
-		visit((value:i32):void => {
-			console.log('first',value);
-			throw new Error('callback stopped');
-		});
-		console.log('unreachable');
-	`, 'quit\n');
-	assert.equal(thrown.faulted,true);
-	assert.equal(thrown.failure.message,'native callback threw: Error: callback stopped');
-	assert.deepEqual(thrown.logs,['first -7']);
+	for (const name of ['visit','rawVisit']) {
+		const [thrown] = await parity('throwing-'+name, `
+			import {${name}} from '@silicts-libs/demo';
+			${name}((value:i32):void => {
+				console.log('first',value);
+				throw new Error('callback stopped');
+			});
+			console.log('unreachable');
+		`, 'quit\n');
+		assert.equal(thrown.faulted,true);
+		assert.equal(thrown.failure.message,'native callback threw: Error: callback stopped');
+		assert.deepEqual(thrown.logs,['first -7']);
+	}
 });

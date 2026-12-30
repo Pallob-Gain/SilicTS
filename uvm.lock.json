@@ -13,7 +13,7 @@
 				"esp32s3",
 				"host"
 			],
-			"revision": "e83dd3e23602020629a9686e62329841271168a43741bbcc648c05b24e64577f"
+			"revision": "be17b0f01e2e4f3a67a056ccc7f634978a0c4bdc0d953cfbc598d6b9b569436b"
 		},
 		{
 			"id": "native-example",

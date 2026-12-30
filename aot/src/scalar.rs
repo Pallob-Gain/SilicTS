@@ -266,7 +266,7 @@ pub(crate) struct Kernel {
 impl Kernel {
     // Private, reusable kernels can stay out of line. External adapters
     // retain the stable platform ABI. Tiny calls disappear even at -Os.
-    fn convention(&self) -> &'static str {
+    pub(crate) fn convention(&self) -> &'static str {
         if self.shared { "fastcc " } else { "" }
     }
     /// A counted adapter also needs an unambiguous diagnostic location.

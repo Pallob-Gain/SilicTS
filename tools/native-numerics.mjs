@@ -8,8 +8,8 @@ const spaced=value=>String(value??'').replace(/\s+/g,' ').trim();
 // on the MCU even if both are 32 bits, and function pointers must match exactly.
 export function callbackSignature(cType, desugared) {
 	for (const candidate of [cType,desugared]) {
-		const match = /^(void|(?:std::)?int32_t|int|signed int) \(\*\)\(((?:std::)?int32_t|int|signed int), void \*\)$/.exec(spaced(candidate));
-		if (match) return { cType:match[0], result:match[1], input:match[2],
+		const match = /^(void|(?:std::)?int32_t|int|signed int) \(\*\)\(((?:std::)?int32_t|int|signed int)(, void \*)?\)$/.exec(spaced(candidate));
+		if (match) return { cType:match[0], result:match[1], input:match[2], context:!!match[3],
 			type:match[1]==='void'?'callback_i32_void':'callback_i32_i32' };
 	}
 }
@@ -31,6 +31,24 @@ static Result invoke_callback(Input input, void* context) {
         static_assert(sizeof(Result) == sizeof(int32_t), "Expected a 32-bit callback result");
         return callback.failed ? 0 : static_cast<Result>(output);
     }
+}
+`;
+// The native library only receives a function pointer. The thread borrows
+// the current call's stack descriptor while inside this library, never while
+// reentering the owner. Restore the previous pointer even on a C++ throw.
+const plainCallbackBridge = `static thread_local CallbackState* active_callback = nullptr;
+struct CallbackScope {
+    CallbackState* previous;
+    explicit CallbackScope(CallbackState* current) : previous(active_callback) { active_callback = current; }
+    ~CallbackScope() { active_callback = previous; }
+    CallbackScope(const CallbackScope&) = delete;
+    CallbackScope& operator=(const CallbackScope&) = delete;
+};
+template<class Result, class Input>
+static Result invoke_plain_callback(Input input) {
+    if (!active_callback) return Result();
+    CallbackScope suspend(nullptr);
+    return invoke_callback<Result, Input>(input, suspend.previous);
 }
 `;
 const lengthTypes=new Set(['size_t','uint8_t','uint16_t','uint32_t','uint64_t','unsigned','unsigned int','unsigned long','unsigned long int',
@@ -88,7 +106,7 @@ export function exactNativeType(cType, desugared, {wordBits=64,longBits=process.
 	return type?{type,cType:name,primitive:primitiveKind(type)}:null;
 }
 
-export function exactWrappers(manifest, {prefix,header,dispose}) {
+export function exactWrappers(manifest, {prefix,header,dispose,directCallbacks=new Map()}) {
 	const scalarType=/^[A-Za-z_][A-Za-z0-9_ :]*$/;
 	let source=`// SilicTS generated exact-width wrappers. No project license selected.\n#include "uvm_native.h"\n#include <cstring>\n#include <new>\n#include <string>\n#include <type_traits>\n`;
 	if(manifest.exports.some(binding=>binding.result.type==='buffer'))source+='#include <vector>\n';
@@ -97,10 +115,20 @@ export function exactWrappers(manifest, {prefix,header,dispose}) {
 	if(manifest.language==='c')source+='}\n';
 	source+=`namespace ${prefix}_detail {\nstatic int fail(uvm_native_call_v2* call,const char* text){call->error=reinterpret_cast<const uint8_t*>(text);call->error_len=std::strlen(text);return 2;}\n`;
 	if(manifest.className)source+=`struct State { ::${manifest.className} object; };\nextern "C" void ${dispose}(void* state){\n#if defined(__cpp_exceptions) || defined(_CPPUNWIND)\ntry { delete static_cast<State*>(state); } catch (...) {}\n#else\ndelete static_cast<State*>(state);\n#endif\n}\n`;
-	if(manifest.exports.some(binding=>binding.parameters.some(p=>callbackResult(p.type))))source+=callbackBridge;
+	const bridged=manifest.exports.filter(binding=>!directCallbacks.has(binding.id)&&callbackResult(binding.parameters.at(-1)?.type));
+	if(bridged.length)source+=callbackBridge;
+	if(bridged.some(binding=>callbackSignature(binding.parameters.at(-1).cType)?.context===false))
+		source+=plainCallbackBridge;
 	for(const binding of manifest.exports) {
 		if(!validCallbackBinding(manifest,binding))throw new Error('Invalid synchronous callback signature');
-		const hasCallback=callbackResult(binding.parameters.at(-1)?.type);
+		const direct=directCallbacks.get(binding.id);
+		const hasCallback=direct===undefined&&callbackResult(binding.parameters.at(-1)?.type);
+		if(direct!==undefined) {
+			const signature=callbackSignature(binding.parameters.at(-1)?.cType);
+			if(!Number.isSafeInteger(direct)||direct<0||signature?.context!==false||signature.type!=='callback_i32_i32')
+				throw new Error('Invalid direct callback selection');
+			source+=`extern "C" ${signature.result} silicts_ffi_leaf_${direct}(${signature.input});\n`;
+		}
 		if(!/^[A-Za-z_][A-Za-z0-9_]*$/.test(binding.name)||!/^(?:[A-Za-z_][A-Za-z0-9_]*::)*[A-Za-z_][A-Za-z0-9_]*$/.test(binding.cName))throw new Error('Invalid native symbol');
 		source+=`extern "C" int32_t ${prefix}_${binding.name}(uvm_native_call_v2* call){\nif(!call||call->abi_version!=2||call->argument_count!=${binding.parameters.length}||(${binding.parameters.length}&&!call->arguments))return 2;\n#if defined(__cpp_exceptions) || defined(_CPPUNWIND)\ntry {\n#endif\n`;
 		if(manifest.className)source+=`if(!call->state)return fail(call,"Missing native library state");\nif(!*call->state){*call->state=new(std::nothrow) State();if(!*call->state)return fail(call,"Native library allocation failed");}\nauto* state=static_cast<State*>(*call->state);\n`;
@@ -113,8 +141,22 @@ export function exactWrappers(manifest, {prefix,header,dispose}) {
 			if(callbackResult(p.type)) {
 				const signature=callbackSignature(p.cType);
 				if(signature?.type!==p.type)throw new Error('Invalid synchronous callback C signature');
-				source+=`if(${arg}.bits||!${arg}.data||${arg}.len!=sizeof(uvm_native_callback_i32_v2))return fail(call,"Invalid native callback");\nCallbackState callback{};\nstd::memcpy(&callback.abi,${arg}.data,sizeof(callback.abi));\nif(!callback.abi.context||!callback.abi.invoke)return fail(call,"Invalid native callback");\n`;
-				args.push(`&invoke_callback<${signature.result},${signature.input}>`, '&callback');
+				const abi=direct===undefined?'callback.abi':'descriptor';
+				source+=`if(${arg}.bits||!${arg}.data||${arg}.len!=sizeof(uvm_native_callback_i32_v2))return fail(call,"Invalid native callback");\n`;
+				source+=direct===undefined?'CallbackState callback{};\n':'uvm_native_callback_i32_v2 descriptor{};\n';
+				source+=`std::memcpy(&${abi},${arg}.data,sizeof(${abi}));\nif(!${abi}.context||!${abi}.invoke)return fail(call,"Invalid native callback");\n`;
+				if(direct!==undefined) {
+					// Only the outer ABI boundary needs validation. The user passes
+					// the verified C function address without a runtime lookup.
+					source+=`static_assert(sizeof(${signature.input})==4&&sizeof(${signature.result})==4,"Expected i32 callback");\n`;
+					args.push(`&silicts_ffi_leaf_${direct}`);
+					continue;
+				}
+				if(signature.context)args.push(`&invoke_callback<${signature.result},${signature.input}>`, '&callback');
+				else {
+					source+='CallbackScope scope(&callback);\n';
+					args.push(`&invoke_plain_callback<${signature.result},${signature.input}>`);
+				}
 			} else if(p.type==='string') {
 				source+=`if(${arg}.len>65536||(${arg}.len&&!${arg}.data))return fail(call,"Invalid native string");\nstd::string ${name}(${arg}.len?reinterpret_cast<const char*>(${arg}.data):"",${arg}.len);\nif(${name}.find('\\0')!=std::string::npos)return fail(call,"Native C string cannot contain NUL");\n`;
 				args.push(`${name}.c_str()`);
