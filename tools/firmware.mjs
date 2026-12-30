@@ -17,6 +17,7 @@ import { firmwareFlashLayout, selectFirmwareFlashLayout } from './firmware-layou
 import { firmwareHeapCmake, validateFirmwareHeapCommands, mergeFirmwareSdkconfig, firmwareBoardSdkconfig, validateFirmwareBuildConfig, validateFirmwareMemoryConfig, validateFirmwareProtocolConfig, validateFirmwareFilesystemConfig } from './firmware-config.mjs';
 import { firmwareBoard, firmwareConsole, firmwareBoardHeader } from './firmware-boards.mjs';
 import { withHostLock } from './host-lock.mjs';
+import { asyncMemoryArgs, firmwareAsyncMemory, formatFirmwareAsyncMemory } from './firmware-async-memory.mjs';
 import { asyncHotDumpArgs, asyncHotFragment, asyncHotPlacement, asyncHotRecord, asyncHotRefusal, checkAsyncHotReserve, linkAsyncHot } from './firmware-async-iram.mjs';
 import { CORE_DEBUG_LEVELS, resolveFirmwareOptions, resolveFirmwarePerformance } from './firmware-options.mjs';
 import { ensureUsbDfu } from './setup-usb-dfu.mjs';
@@ -258,7 +259,7 @@ export async function buildFirmware(options) {
 	if(!ownershipAudit)run('cargo',['build','--release','-p','uvm-aot']);
 	const projectRoot=resolve(options.projectRoot??process.cwd());
 	const registry=await nativeRegistryForProject(projectRoot,{directory:join(directory,'all-native')});
-	const description=JSON.parse(run(emitter,[packaged,'--describe','--native-registry',registry.registryTsv],{capture:true}));
+	const {asyncInputs,...description}=JSON.parse(run(emitter,[packaged,'--describe',...asyncMemoryArgs,'--native-registry',registry.registryTsv],{capture:true}));
 	const board=firmwareBoard(description.application),consoleConfig=firmwareConsole(consoleMode,board);
 	const buildOptions=resolveFirmwareOptions({...options,console:consoleMode},board);
 	if(options.target!==undefined&&options.target!==board.id)throw new Error('Firmware --target must match the compiled package target; rebuild the .uvm package for that board');
@@ -496,6 +497,8 @@ export async function buildFirmware(options) {
 		flashSegments:await Promise.all(manifest.flashFiles.map(async item=>({offset:Number(item.offset),bytes:(await stat(resolve(directory,item.file))).size}))),
 	});
 	checkAsyncHotReserve(asyncHot,resolvedConfig,manifest.sizeReport.ram.staticInternal);
+	const asyncMemory=firmwareAsyncMemory({asyncInputs,startup:description.startup,ownerTurn:description.ownerTurn},manifest.memory,manifest.sizeReport.ram.staticInternal,resolvedConfig);
+	if(asyncMemory)manifest.asyncMemory=asyncMemory;
 	await writeFile(join(directory,'firmware.json'),JSON.stringify(manifest,null,'\t')+'\n');
 	console.log(`Built ESP32-S3 ${mode} firmware: ${appBin} (${manifest.applicationBytes} bytes). No device was flashed.`);
 	if(manifest.nativeAudit) {
@@ -513,6 +516,7 @@ export async function buildFirmware(options) {
 	if(audioDecoders.codecs.length)console.log(`Native audio decoding: ${audioDecoders.codecs.join(', ')}; pinned esp_audio_codec ${decoderDependency.version}; software decoder on ESP32-S3`);
 	if(videoDecoder.jpeg)console.log(`Native JPEG decoding: pinned esp_new_jpeg ${videoDependency.version}; software decoder on ESP32-S3`);
 	if(threadStacks)console.log(`Application threads: automatic ${threadStacks.allocationBytes}-byte internal stacks; bounded ${threadStacks.maxCallDepth}-frame analysis with runtime reserve (thread-stacks.json)`);
+	if(asyncMemory)console.log(formatFirmwareAsyncMemory(asyncMemory));
 	console.log(formatFirmwareSizeReport(manifest.sizeReport));
 	return {directory,elf,appBin,mergedBin,manifest};
 	} finally {await lock.close();await unlink(buildLock);}

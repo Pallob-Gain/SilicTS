@@ -216,11 +216,38 @@ The desktop monotonic origin is the process's first clock read and survives appl
 - Packages distinguish `undefined` from `null` and support ordinary objects and arrays. General implicit object coercion and unrestricted module side effects remain unsupported; see [source libraries](modules-guide.md) and [the feature tracker](feature-status.md).
 - Timer/Promise closures can capture lexical variables by reference. Static UI/UART callback roots retain their previous startup-capture restrictions; use scalar `state(...)` for shared application data. A serial callback's own immutable buffer and local variables can survive an await or be captured by its nested timer callback.
 
-The firmware size report covers static RAM. How many jobs can run at once
-depends on their lifetimes and what each one retains. If the scheduler cannot
-reserve storage for a waiting job, it reports `out of memory for another waiting job`
-before dispatching the next queued job. This is a fatal runtime error with
-host cleanup. A Promise rejection handler cannot recover that lost job.
+### Async memory during a firmware build
+
+The firmware command prints the async estimate just before the size summary.
+The builder and verifier use the same target slot width and verified suspension
+masks. For a straight startup prefix the builder counts known buffer lengths,
+counting views of one backing store once. It rejects proven capacity or buffer
+limit violations. It accounts for the internal owner stack separately from
+storage eligible for PSRAM. It cannot predict fragmentation.
+
+See `asyncMemory` in `firmware.json` for the per-function register, capture
+and backing-store figures. A direct acyclic call graph can give an upper
+estimate for dense suspended register slots. The estimate adds overlapping
+children and retires an awaited child before the next call. Indirect calls,
+branches and event sources can leave that bound dynamic. The full heap peak
+is always dynamic. Captured objects, platform requests and scheduler metadata
+can use additional storage. No memory estimation pass runs on the device.
+
+### When a reservation fails
+
+An owner reserves an immutable error when its first Promise registry grows.
+When there is an independent completion and a safe delivery path, a failed
+queue reservation rejects the Promise with `error.name` equal to
+`OutOfMemoryError`. Its message is empty. No new error allocation is needed.
+This applies to reactions, adoption links, ordinary unprotected suspensions
+and thread wait or join reservations. A failed combinator registration removes
+its own pending links and still observes the remaining input rejections.
+
+This is limited to fallible reservations. Creating the result Promise itself,
+exceeding a hard limit, or losing storage for a private continuation or a
+frame that must run a handler cannot always deliver a rejection. An
+undeliverable job stops dispatch with a runtime error and host cleanup.
+This mechanism cannot recover from every physical heap allocation failure.
 
 The number of live Promises, pending Promise reactions, callback values, captured variables, suspended tasks and timers is limited by the memory. A long list costs no more time per operation than a short one. As a last bound each kind can have 65,535 live entries, and the error names this number. If the device has no memory for a longer list, the program stops with an error such as `out of memory for another Promise`. Functions have at most 32 parameters, receivers, and captures combined and 32 active call frames. Retained values participate in the managed payload limit, including callbacks and intermediate combinator results. Limit violations are fatal runtime errors with normal host cleanup. A poll handles a bounded microtask checkpoint so host recovery can run even when async work continually creates more ready jobs. See [UVM10](spec/package-v10.md) for the original async encoding and [UVM13](spec/package-v13.md) for ordinary values, Promise chains, and combinators.
 

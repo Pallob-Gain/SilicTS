@@ -41,7 +41,15 @@ export function validateFirmwareMapEnd(map, symbols) {
 
 // The internal RAM of the ESP32-S3 that a program can link. The larger instruction cache takes 16 KiB from the start of IRAM.
 const DRAM = 'dram0_0_seg 3fc88000 53700', IRAM = ['iram0_0_seg 40374000 57700', 'iram0_0_seg 40378000 53700'];
-const inRam = ({ address }) => address >= 0x3fc88000 && address < 0x3fd00000 || address >= 0x40370000 && address < 0x403e0000;
+const SOC_DRAM_LOW = 0x3fc88000, SOC_DRAM_HIGH = 0x3fd00000;
+const inRam = ({ address }) => address >= SOC_DRAM_LOW && address < SOC_DRAM_HIGH || address >= 0x40370000 && address < 0x403e0000;
+
+// The pinned ESP32-S3 soc/soc.h defines the entire byte-accessible DRAM
+// window. The linker table omits some reclaimable space. Use the larger
+// physical ceiling for refusal, excluding IRAM-only sections entirely.
+export function esp32s3DataCeiling({ regions: { dram, diram } }) {
+	return SOC_DRAM_HIGH - SOC_DRAM_LOW - dram.usedBytes - diram.usedBytes;
+}
 
 const entry = (name, address, size) => ({ name, address: parseInt(address, 16), size: parseInt(size, 16) });
 const usedIn = sections => sections.filter(section => section.size && inRam(section));

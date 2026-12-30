@@ -1025,8 +1025,11 @@ enum Checkpoint {
     Stable,
 }
 
+// Settlement during queue exhaustion must not allocate another string or
+// Error. The name carries the reason. The empty message adds no quota charge.
 #[derive(Debug, Default)]
 pub(super) struct QueueClock {
+    reservation_error: std::cell::OnceCell<Rc<super::ErrorValue>>,
     // Owner-only cells. No callbacks or suspension between word accesses.
     low: std::cell::Cell<u32>,
     high: std::cell::Cell<u32>,
@@ -1091,16 +1094,25 @@ impl QueueClock {
     /// The waiter becomes ready when the Promise settles. Without a Promise it
     /// is ready now.
     #[inline(never)]
-    fn wait_for(&self, promise: Option<&RefCell<Promise>>, waiter: Waiter) {
+    fn try_wait_for(&self, promise: Option<&RefCell<Promise>>, waiter: Waiter) -> bool {
         let waiters = &mut *self.waiters.borrow_mut();
         if let Some(promise) = promise {
             let mut promise = promise.borrow_mut();
             debug_assert!(!promise.ready());
-            promise.order = waiters.append(promise.order as u32, waiter).into();
+            let Some(chain) = waiters.append(promise.order as u32, waiter) else { return false };
+            promise.order = chain.into();
         } else {
-            waiters.ready = waiters.append(waiters.ready, waiter);
+            let Some(chain) = waiters.append(waiters.ready, waiter) else { return false };
+            waiters.ready = chain;
         }
         self.update_waiters(waiters);
+        true
+    }
+
+    #[cold]
+    fn reservation_failure(&self, handled: bool) -> PromiseState {
+        let reason = self.reservation_error.get().expect("registered Promise owns a rejection reason");
+        PromiseState::Rejected { value: Value::Error(reason.clone()), handled }
     }
 
     #[inline]
@@ -1172,6 +1184,12 @@ pub(super) struct Scheduler {
     gc_checked_bytes: std::cell::Cell<usize>,
     gc_checked_allocations: std::cell::Cell<u64>,
     pub tasks: VecDeque<Task>,
+    #[cfg(test)]
+    pub fail_task: bool,
+    #[cfg(test)]
+    pub fail_reaction: bool,
+    #[cfg(test)]
+    pub fail_input: bool,
     // Only verified fixed images may remove the fields and code for a
     // queue. AWAIT and adoption always retain their own state.
     #[cfg(not(all(target_os = "espidf", feature = "fixed-no-timer-jobs")))]
@@ -1307,24 +1325,47 @@ impl Scheduler {
         }
     }
 
+    // The completion already exists and wake() only joins existing rings.
+    // Never settle a shared private owner or bypass a catch/finally block.
+    #[cold]
+    pub(super) fn reject_reservation(&self, completion: &Rc<RefCell<Promise>>) {
+        settle_with(completion, QueueClock::reservation_failure);
+    }
+
+    #[cold]
+    fn lost_task(&self) {
+        let mut waiters = self.clock.waiters.borrow_mut();
+        waiters.lost = true;
+        self.clock.update_waiters(&waiters);
+    }
+
     pub fn enqueue_await(&mut self, task: Task) {
-        self.clock.grow(task.registers.direct_bytes());
-        self.push_task(task);
+        if !self.push_task(task) { self.lost_task(); }
     }
 
     #[inline]
-    fn push_task(&mut self, task: Task) {
-        if self.tasks.len() >= SHORT && task.ready_order == 0 {
-            if let Some(waiting) = task.waiting.clone() {
-                return self.clock.wait_for(Some(&waiting), Waiter::Task(task));
-            }
+    pub(super) fn push_task(&mut self, task: Task) -> bool {
+        let bytes = task.registers.direct_bytes();
+        if self.tasks.len() >= SHORT && task.ready_order == 0 && task.waiting.is_some() {
+            let waiting = task.waiting.clone().unwrap();
+            if !self.clock.try_wait_for(Some(&waiting), Waiter::Task(task)) { return false; }
+        } else {
+            #[cfg(test)]
+            if std::mem::take(&mut self.fail_task) { return false; }
+            if self.tasks.try_reserve(1).is_err() { return false; }
+            self.tasks.push_back(task);
         }
-        if self.tasks.try_reserve(1).is_err() {
-            let mut waiters = self.clock.waiters.borrow_mut();
-            waiters.lost = true;
-            return self.clock.update_waiters(&waiters);
+        self.clock.grow(bytes);
+        true
+    }
+
+    #[cold]
+    pub(super) fn failed_await(&self, completion: &Rc<RefCell<Promise>>, has_handler: bool) {
+        if has_handler || self.has_private_call() {
+            self.lost_task();
+        } else {
+            self.reject_reservation(completion);
         }
-        self.tasks.push_back(task);
     }
 
     pub fn storage_bound(&self) -> usize {
@@ -1728,10 +1769,33 @@ impl Scheduler {
     }
 
     fn register_promise(&mut self, state: PromiseState) -> Result<Rc<RefCell<Promise>>> {
+        self.try_register_promise(state)?.ok_or_else(|| full("out of memory for another Promise"))
+    }
+
+    #[cfg(not(all(target_os = "espidf", feature = "fixed-no-reactions")))]
+    pub(super) fn try_input(&mut self, value: Value) -> Result<Option<Rc<RefCell<Promise>>>> {
+        if let Value::Promise(p) = value { return Ok(Some(p)); }
+        #[cfg(test)]
+        if std::mem::take(&mut self.fail_input) { return Ok(None); }
+        self.try_register_promise(PromiseState::fulfilled(value, false))
+    }
+
+    // Pay for the immutable error only at the first registry growth. Programs
+    // with no Promises need no error object and no new startup allocation.
+    #[cold]
+    fn grow_promises(&mut self) -> bool {
+        if self.promises.try_reserve(1).is_err() { return false; }
+        self.clock.reservation_error.get_or_init(|| Rc::new(super::ErrorValue {
+            name: "OutOfMemoryError", message: String::new(), errors: None,
+        }));
+        true
+    }
+
+    fn try_register_promise(&mut self, state: PromiseState) -> Result<Option<Rc<RefCell<Promise>>>> {
         let spare = self.reclaim_promises(true);
         self.require_promise_slot()?;
-        if self.promises.try_reserve(1).is_err() {
-            return Err(full("out of memory for another Promise"));
+        if self.promises.len() == self.promises.capacity() && !self.grow_promises() {
+            return Ok(None);
         }
         // Preserve the pending-then-settle order and the logical allocation
         // counter used for quota invalidation and GC, even when reusing storage.
@@ -1751,7 +1815,7 @@ impl Scheduler {
         };
         self.promises.push(p.clone());
         self.allocations = self.allocations.saturating_add(1);
-        Ok(p)
+        Ok(Some(p))
     }
 
     // An await registered now would follow every already runnable Promise job.
@@ -2100,11 +2164,18 @@ impl Scheduler {
     }
 
     #[cfg(not(all(target_os = "espidf", feature = "fixed-no-reactions")))]
-    pub fn reaction(
+    #[cfg(test)]
+    pub fn reaction(&mut self, waiting: Rc<RefCell<Promise>>, action: ReactionAction) -> Result<()> {
+        if self.try_reaction(waiting, action)? { Ok(()) } else { Err(full("reaction allocation failed")) }
+    }
+
+    /// False leaves the caller's existing completion available for rejection.
+    #[cfg(not(all(target_os = "espidf", feature = "fixed-no-reactions")))]
+    pub fn try_reaction(
         &mut self,
         waiting: Rc<RefCell<Promise>>,
         action: ReactionAction,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         if self.reaction_count() >= MAX_ASYNC {
             return Err(full("pending Promise reaction limit exceeded (65535)"));
         }
@@ -2116,24 +2187,43 @@ impl Scheduler {
             ready_order,
             action,
         };
-        self.clock.grow(reaction.direct_bytes());
+        let bytes = reaction.direct_bytes();
         // A winner may detach blocked siblings. Keep them out of the queue
         // whose indices the current Microtasks cursor has already cached.
         if ready_order == 0 && (self.reactions.len() >= SHORT ||
             matches!(&reaction.action, ReactionAction::Collect { group, .. } if matches!(group.borrow().kind, 2 | 3 | 5))) {
-            self.clock.wait_for(Some(&promise), Waiter::Reaction(reaction));
-        } else if self.reactions.try_reserve(1).is_ok() {
-            self.reactions.push_back(reaction);
+            if !self.clock.try_wait_for(Some(&promise), Waiter::Reaction(reaction)) {
+                return Ok(false);
+            }
         } else {
-            return Err(full("out of memory for another Promise reaction"));
+            #[cfg(test)]
+            if std::mem::take(&mut self.fail_reaction) { return Ok(false); }
+            if self.reactions.try_reserve(1).is_err() { return Ok(false); }
+            self.reactions.push_back(reaction);
         }
-        Ok(())
+        self.clock.grow(bytes);
+        Ok(true)
     }
 
     #[cfg(not(all(target_os = "espidf", feature = "fixed-no-reactions")))]
     pub fn reaction_count(&self) -> usize {
         self.reactions.len() + if self.has_aside() { self.clock.waiters.borrow().reactions } else { 0 }
     }
+    #[cfg(not(all(target_os = "espidf", feature = "fixed-no-reactions")))]
+    #[cold]
+    pub(super) fn rollback_group(&mut self, group: &Rc<RefCell<Aggregate>>, start: usize) {
+        // Registration runs synchronously. Only this group's entries can
+        // follow start, including the short queue's pending inputs.
+        self.reactions.truncate(start);
+        if group.borrow().kind == 4 && self.has_aside() {
+            let mut waiters = self.clock.waiters.borrow_mut();
+            waiters.rollback(group);
+            self.clock.update_waiters(&waiters);
+        }
+        self.finish_group(group);
+        self.reject_reservation(&group.borrow().completion);
+    }
+
     #[cfg(not(all(target_os = "espidf", feature = "fixed-no-reactions")))]
     pub fn finish_group(&self, group: &Rc<RefCell<Aggregate>>) {
         let links = {
@@ -2167,21 +2257,27 @@ impl Scheduler {
         if !forwarding {
             next.borrow_mut().mark_handled();
             if let PromiseState::Adopt { forwarding, .. } = &mut promise.borrow_mut().state { *forwarding = true; }
-            let waiter = Waiter::Adopter(promise, order);
+            let waiter = Waiter::Adopter(promise.clone(), order);
             let ready = next.borrow().ready();
-            self.clock.wait_for((!ready).then_some(&*next), waiter);
-        } else {
-            // The forwarded value belongs to the source. Whether a rejection
-            // has been observed belongs to this particular adopting promise.
+            if self.clock.try_wait_for((!ready).then_some(&*next), waiter) {
+                return Ok(());
+            }
+        }
+        // The adopted payload belongs to the source, but observation
+        // belongs to the adopting Promise. A failed link is terminal too.
+        let state = if forwarding {
             let mut state = next.borrow().state.clone();
             state.set_handled(handled);
-            if matches!(state, PromiseState::Rejected { .. }) { self.clock.rejected.set(true); }
-            self.clock.charge(&state);
-            let mut promise = promise.borrow_mut();
-            promise.state = state;
-            let chain = std::mem::replace(&mut promise.order, order) as u32;
-            if chain != 0 { self.clock.wake(chain); }
-        }
+            state
+        } else {
+            self.clock.reservation_failure(handled)
+        };
+        if matches!(state, PromiseState::Rejected { handled: false, .. }) { self.clock.rejected.set(true); }
+        self.clock.charge(&state);
+        let mut promise = promise.borrow_mut();
+        promise.state = state;
+        let chain = std::mem::replace(&mut promise.order, order) as u32;
+        if chain != 0 { self.clock.wake(chain); }
         Ok(())
     }
     // A checkpoint may be the last one for a long time, so it sweeps more.
@@ -2298,7 +2394,11 @@ pub(super) fn adopt(p: &Rc<RefCell<Promise>>, next: Rc<RefCell<Promise>>) {
             }
         } else {
             let waiter = Waiter::Adopter(p.clone(), clock.get().saturating_add(1));
-            clock.wait_for(None, waiter);
+            if !clock.try_wait_for(None, waiter) {
+                // The forwarding job will never run to observe this source.
+                next.borrow_mut().mark_handled();
+                return clock.reservation_failure(handled);
+            }
             PromiseState::Adopt {
                 next,
                 forwarding: false,
@@ -3466,6 +3566,115 @@ mod tests {
         assert!(take_checked(&mut s, &mut jobs).is_none());
         assert!(adopters.iter().all(|p| p.borrow().ready()));
         assert_eq!(s.clock.aside.get(), 0);
+    }
+
+    fn assert_reservation_failure(p: &Rc<RefCell<Promise>>) {
+        assert!(matches!(settlement(p), Settlement::Rejected(Value::Error(error))
+            if error.name == "OutOfMemoryError" && error.message.is_empty()));
+    }
+
+    #[test]
+    fn failed_adoption_observes_the_rejected_source_without_a_forwarding_job() {
+        let mut s = Scheduler::default();
+        assert!(s.clock.reservation_error.get().is_none());
+        let source = s.settled_promise(Value::Null, true).unwrap();
+        let completion = s.promise().unwrap();
+        completion.borrow_mut().mark_handled();
+        s.clock.waiters.borrow_mut().fail_next = true;
+        adopt(&completion, source);
+        assert_reservation_failure(&completion);
+        assert!(s.rejected().is_none());
+        assert_eq!(s.clock.waiters.borrow().count, 0);
+    }
+
+    #[test]
+    fn failed_adoption_reservation_wakes_existing_observers_in_order() {
+        for forwarding in [false, true] {
+            let mut s = Scheduler::default();
+            let completion = s.promise().unwrap();
+            let source = s.promise().unwrap();
+            let previous = s.promise().unwrap();
+            let observer = s.promise().unwrap();
+            await_and_react(&mut s, &completion, &observer);
+            adopt(&previous, source.clone());
+            if forwarding {
+                adopt(&completion, source.clone());
+                s.run_adoption().unwrap();
+            }
+            s.clock.waiters.borrow_mut().fail_next = true;
+            if forwarding {
+                s.run_adoption().unwrap();
+            } else {
+                adopt(&completion, source.clone());
+                s.run_adoption().unwrap();
+            }
+            assert_reservation_failure(&completion);
+            assert!(s.rejected().is_none());
+            let mut jobs = Microtasks::default();
+            assert_eq!(take_checked(&mut s, &mut jobs), Some(Job::Resume(0)));
+            assert_eq!(take_checked(&mut s, &mut jobs), Some(Job::Reaction(0)));
+            settle(&source, Value::Null, false);
+            s.run_adoption().unwrap();
+            assert!(matches!(settlement(&previous), Settlement::Fulfilled(Value::Null)));
+            assert_eq!(take_checked(&mut s, &mut jobs), None);
+            assert_eq!(s.storage_bytes(), 0);
+        }
+    }
+
+    #[test]
+    fn failed_group_reservation_unlinks_only_the_partial_group() {
+        for kind in [2, 3, 4, 5] {
+            let mut s = Scheduler::default();
+            let pending = s.promise().unwrap();
+            let earlier = s.promise().unwrap();
+            for _ in 0..SHORT {
+                s.reaction(pending.clone(), ReactionAction::Finally {
+                    callback: Value::Undefined, completion: earlier.clone(),
+                }).unwrap();
+            }
+            let before = s.reactions.len();
+            s.reaction(pending.clone(), ReactionAction::Finally {
+                callback: Value::Undefined, completion: earlier.clone(),
+            }).unwrap();
+            let ready = s.settled_promise(Value::Null, false).unwrap();
+            for _ in 0..200 {
+                let completion = s.promise().unwrap();
+                let group = Rc::new(RefCell::new(Aggregate {
+                    kind, remaining: 4, values: Value::String("payload".into()),
+                    completion: completion.clone(), blocked: vec![],
+                }));
+                let collect = |index| ReactionAction::Collect { group: group.clone(), index };
+                assert!(s.try_reaction(ready.clone(), collect(0)).unwrap());
+                assert!(s.try_reaction(pending.clone(), collect(1)).unwrap());
+                assert!(s.try_reaction(pending.clone(), collect(2)).unwrap());
+                s.clock.waiters.borrow_mut().fail_next = true;
+                assert!(!s.try_reaction(pending.clone(), collect(3)).unwrap());
+                s.rollback_group(&group, before);
+                assert_reservation_failure(&completion);
+                assert!(s.rejected().is_some());
+                assert!(s.rejected().is_none());
+                assert_eq!(Rc::strong_count(&group), 1);
+                assert_eq!(s.reaction_count(), before + 1);
+                assert_eq!(s.storage_bytes(), 0);
+            }
+            settle(&pending, Value::Null, false);
+            let mut jobs = Microtasks::default();
+            for _ in 0..=before { assert!(matches!(take_checked(&mut s, &mut jobs), Some(Job::Reaction(_)))); }
+            assert_eq!(take_checked(&mut s, &mut jobs), None);
+            assert_eq!(s.clock.waiters.borrow().count, 0);
+        }
+    }
+
+    #[test]
+    fn failed_reservation_cannot_skip_an_exception_handler_or_reject_a_shared_parent() {
+        for private in [false, true] {
+            let mut s = Scheduler::default();
+            let completion = s.promise().unwrap();
+            if private { assert!(s.start_private(&completion)); }
+            s.failed_await(&completion, !private);
+            assert!(matches!(settlement(&completion), Settlement::Pending));
+            assert_eq!(Microtasks::default().take(&s), Some(Job::LostWaiter));
+        }
     }
 
     // Simulate the failure of try_reserve without exhausting the test process.

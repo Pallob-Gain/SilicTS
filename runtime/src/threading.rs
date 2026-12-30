@@ -10,8 +10,6 @@ use std::time::{Duration, Instant};
 
 const MAX_THREADS: usize = 8;
 const MAX_HANDLES: usize = 128;
-// Pending Promise waits (Notify.next, Signal.next, SignalQueue.receive/send) per owner.
-const MAX_WAITS: usize = 256;
 const MAX_DATA: usize = 4096;
 const MAX_SHARED_BYTES: usize = 65536;
 const MAX_GRAPH: usize = 512;
@@ -741,7 +739,7 @@ pub(super) struct State {
     control: ExecutionControl,
     children: Vec<Arc<Worker>>,
     joins: Vec<(Arc<Worker>, Rc<RefCell<async_state::Promise>>)>,
-    waits: Vec<Wait>,
+    waits: VecDeque<Wait>,
 }
 /// A Promise wait (Notify.next, Signal.next, SignalQueue.receive/send) that
 /// could not complete at once. The owner retries it without blocking each
@@ -755,12 +753,68 @@ enum WaitKind {
     Notify,
     Signal,
     Receive,
-    /// The value to enqueue; it is charged to the shared quota once queued.
-    Send(Option<Data>),
+    Send(SendPayload),
 }
-/// A completed wait: the value received (undefined for notify and send), or
-/// a rejection when the queue was closed.
-type Completion = std::result::Result<Data, &'static str>;
+/// A blocked sender owns its payload charge until it transfers the message
+/// to the queue. Dropping the wait refunds it even on cancellation or a trap
+/// while poll_threads has temporarily taken the owner's pending waits.
+struct SendPayload {
+    data: Data,
+    reservation: Option<Arc<Group>>,
+}
+impl SendPayload {
+    fn new(data: Data) -> Self {
+        Self {
+            data,
+            reservation: None,
+        }
+    }
+
+    fn hold(&mut self, group: &Arc<Group>) -> Result<()> {
+        if self.reservation.is_none() {
+            let bytes = self.data.bytes();
+            if bytes != 0 {
+                group.resize(0, bytes)?;
+                self.reservation = Some(group.clone());
+            }
+        }
+        Ok(())
+    }
+
+    /// The caller has secured a queue slot. An immediate send charges here
+    /// without taking an extra reference to the group. A waiting send must
+    /// never release and reacquire its bytes while another owner can race it.
+    fn enqueue(&mut self, group: &Group, queue: &mut VecDeque<Data>) -> Result<()> {
+        debug_assert!(queue.len() < queue.capacity());
+        if self.reservation.take().is_none() {
+            let bytes = self.data.bytes();
+            if bytes != 0 {
+                group.resize(0, bytes)?;
+            }
+        }
+        queue.push_back(std::mem::replace(&mut self.data, Data::Undefined));
+        Ok(())
+    }
+}
+impl Drop for SendPayload {
+    fn drop(&mut self) {
+        if let Some(group) = &self.reservation {
+            let _ = group.resize(self.data.bytes(), 0);
+        }
+    }
+}
+enum Completion {
+    Delivered(Data),
+    Closed,
+    ReservationFailed,
+}
+#[inline]
+fn next_slot() -> usize {
+    #[cfg(test)]
+    return tests::NEXT_SLOTS.with(|count| count.replace(1));
+    #[cfg(not(test))]
+    1
+}
 impl Wait {
     /// One non-blocking attempt. `None` means keep waiting.
     fn attempt(&mut self, group: &Group) -> Result<Option<Completion>> {
@@ -774,7 +828,7 @@ impl Wait {
                 resource.pending = false;
                 let data = resource.data.take().unwrap_or(Data::Undefined);
                 group.resize(data.bytes(), 0)?;
-                Ok(Some(Ok(data)))
+                Ok(Some(Completion::Delivered(data)))
             }
             WaitKind::Receive => {
                 if let Some(data) = resource.queue.pop_front() {
@@ -782,26 +836,27 @@ impl Wait {
                     // Room for a blocked or waiting sender.
                     handle.wake.notify_one();
                     group.wake_owner();
-                    Ok(Some(Ok(data)))
+                    Ok(Some(Completion::Delivered(data)))
                 } else if resource.closed {
-                    Ok(Some(Err("SignalQueue is closed")))
+                    Ok(Some(Completion::Closed))
                 } else {
                     Ok(None)
                 }
             }
             WaitKind::Send(value) => {
                 if resource.closed {
-                    return Ok(Some(Err("SignalQueue is closed")));
+                    return Ok(Some(Completion::Closed));
                 }
                 if resource.queue.len() >= resource.capacity {
                     return Ok(None);
                 }
-                let data = value.take().unwrap_or(Data::Undefined);
-                group.resize(0, data.bytes())?;
-                resource.queue.push_back(data);
+                if resource.queue.try_reserve(next_slot()).is_err() {
+                    return Ok(Some(Completion::ReservationFailed));
+                }
+                value.enqueue(group, &mut resource.queue)?;
                 handle.wake.notify_one();
                 group.wake_owner();
-                Ok(Some(Ok(Data::Undefined)))
+                Ok(Some(Completion::Delivered(Data::Undefined)))
             }
         }
     }
@@ -825,11 +880,14 @@ fn settle_wait(
     completion: Completion,
 ) -> Result<()> {
     match completion {
-        Ok(data) => {
+        Completion::Delivered(data) => {
             let value = data.restore(native)?;
             async_state::settle(promise, value, false);
         }
-        Err(message) => async_state::settle(promise, error_value(message.into()), true),
+        Completion::Closed => {
+            async_state::settle(promise, error_value("SignalQueue is closed".into()), true)
+        }
+        Completion::ReservationFailed => native.asynchronous.reject_reservation(promise),
     }
     Ok(())
 }
@@ -1106,8 +1164,9 @@ impl State {
                 }
             }
         }
-        self.joins.clear();
-        self.waits.clear();
+        self.joins = Vec::new();
+        self.waits = VecDeque::new();
+        self.publish_waits();
         self.held.set(0);
         self.group = None;
         self.program = None;
@@ -1511,7 +1570,7 @@ impl Runtime {
             held: Default::default(),
             children: Vec::new(),
             joins: Vec::new(),
-            waits: Vec::new(),
+            waits: VecDeque::new(),
         };
         Ok(())
     }
@@ -1524,49 +1583,37 @@ impl Runtime {
             return true;
         }
         let mut changed = false;
-        let mut remaining = Vec::new();
-        for (worker, promise) in std::mem::take(&mut self.native.threading.joins) {
+        // Keep the reserved join storage and the order of unready workers.
+        // An outcome can arrive before the OS thread has actually exited.
+        let mut joins = std::mem::take(&mut self.native.threading.joins);
+        for (worker, promise) in joins.extract_if(.., |(worker, _)| {
+            worker.reap();
+            worker.finished()
+        }) {
             let outcome = worker
                 .outcome
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .clone();
-            worker.reap();
-            if outcome.is_some()
-                && worker
-                    .native
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .is_some()
-            {
-                remaining.push((worker, promise));
-                continue;
-            }
-            if let Some(outcome) = outcome {
-                let thrown = matches!(&outcome, Outcome::Thrown(_));
-                let (value, rejected) = match outcome {
-                    Outcome::Returned(data) | Outcome::Thrown(data) => {
-                        match data.restore(&mut self.native) {
-                            Ok(value) => (value, thrown),
-                            Err(error) => {
-                                self.platform_failure(error, "thread");
-                                return true;
-                            }
+                .clone()
+                .expect("a finished worker has an outcome");
+            let thrown = matches!(&outcome, Outcome::Thrown(_));
+            let (value, rejected) = match outcome {
+                Outcome::Returned(data) | Outcome::Thrown(data) => {
+                    match data.restore(&mut self.native) {
+                        Ok(value) => (value, thrown),
+                        Err(error) => {
+                            self.platform_failure(error, "thread");
+                            return true;
                         }
                     }
-                    Outcome::Error(message) | Outcome::Fatal(message) => {
-                        (error_value(message), true)
-                    }
-                    Outcome::Stopped => (error_value("Thread was stopped".into()), true),
-                };
-                async_state::settle(&promise, value, rejected);
-                worker.reap();
-                changed = true;
-            } else {
-                remaining.push((worker, promise));
-            }
+                }
+                Outcome::Error(message) | Outcome::Fatal(message) => (error_value(message), true),
+                Outcome::Stopped => (error_value("Thread was stopped".into()), true),
+            };
+            async_state::settle(&promise, value, rejected);
+            changed = true;
         }
-        self.native.threading.joins = remaining;
+        self.native.threading.joins = joins;
         // Promise waits retry in registration order; an unready one keeps its
         // place. Settling only queues reactions, so none is added meanwhile.
         let mut waits = std::mem::take(&mut self.native.threading.waits);
@@ -1575,15 +1622,16 @@ impl Runtime {
             match waits[index].attempt(&group) {
                 Ok(None) => index += 1,
                 Ok(Some(completion)) => {
-                    let wait = waits.remove(index);
+                    let wait = waits.remove(index).expect("current wait");
                     // A settlement can make an earlier, skipped wait on the
                     // same handle ready (a send fills the queue a receive
                     // waits on): retry from that handle's first remaining
                     // wait, so each handle settles in registration order.
-                    index = waits[..index]
-                        .iter()
+                    index = waits
+                        .range(..index)
                         .position(|other| Arc::ptr_eq(&other.handle, &wait.handle))
                         .unwrap_or(index);
+                    drop(wait.kind);
                     if let Err(error) = settle_wait(&mut self.native, &wait.promise, completion) {
                         self.platform_failure(error, "thread");
                         return true;
@@ -1766,7 +1814,7 @@ fn run_worker(program: Arc<Program>, graph: Graph, worker: Arc<Worker>, group: A
         control: control.clone(),
         children: Vec::new(),
         joins: Vec::new(),
-        waits: Vec::new(),
+        waits: VecDeque::new(),
     };
     let outcome = (|| -> std::result::Result<Data, ExecutionError> {
         let callable = graph.restore(&mut runtime.native)?;
@@ -1808,7 +1856,13 @@ fn run_worker(program: Arc<Program>, graph: Graph, worker: Arc<Worker>, group: A
     let outcome = match outcome {
         Ok(data) => Outcome::Returned(data),
         Err(_) if control.is_cancelled() => Outcome::Stopped,
-        Err(ExecutionError::Thrown(Value::Error(error))) => Outcome::Error(error.message.clone()),
+        Err(ExecutionError::Thrown(Value::Error(error))) => {
+            Outcome::Error(if error.message.is_empty() && error.name == "OutOfMemoryError" {
+                error.name.into()
+            } else {
+                error.message.clone()
+            })
+        }
         Err(ExecutionError::Thrown(value)) => Data::from_value(&value)
             .map(Outcome::Thrown)
             .unwrap_or_else(|_| Outcome::Error(value.display())),
@@ -1897,13 +1951,14 @@ pub(super) fn invoke(op: Operation, args: &[Value], native: &mut NativeState) ->
             if worker.id == state.owner {
                 return Err("a thread cannot join itself".into());
             }
-            worker.observed.store(true, Ordering::Release);
-            if state.joins.len() >= 256 {
-                return Err("pending thread joins exceed 256".into());
-            }
             let promise = native.asynchronous.promise()?;
-            state.joins.push((worker.clone(), promise.clone()));
-            state.publish_waits();
+            if state.joins.try_reserve(next_slot()).is_err() {
+                native.asynchronous.reject_reservation(&promise);
+            } else {
+                state.joins.push((worker.clone(), promise.clone()));
+                worker.observed.store(true, Ordering::Release);
+                state.publish_waits();
+            }
             Ok(Value::Promise(promise))
         }
         Operation::RequestStop => {
@@ -2071,7 +2126,7 @@ pub(super) fn invoke(op: Operation, args: &[Value], native: &mut NativeState) ->
         }
         Operation::QueuePush => {
             let h = state.handle(&args[0], Kind::Queue)?;
-            let data = Data::from_value(&args[1])?;
+            let mut payload = SendPayload::new(Data::from_value(&args[1])?);
             let until = deadline(args[2].number()?)?;
             let mut resource = h.resource.lock().unwrap_or_else(|e| e.into_inner());
             loop {
@@ -2080,13 +2135,21 @@ pub(super) fn invoke(op: Operation, args: &[Value], native: &mut NativeState) ->
                 }
                 if resource.queue.len() < resource.capacity {
                     let group = state.group()?;
-                    group.resize(0, data.bytes())?;
-                    resource.queue.push_back(data);
+                    resource
+                        .queue
+                        .try_reserve(next_slot())
+                        .map_err(|_| "thread queue allocation failed")?;
+                    payload.enqueue(&group, &mut resource.queue)?;
                     h.wake.notify_one();
                     drop(resource);
                     group.wake_owner();
                     return Ok(Value::Bool(true));
                 }
+                // A nonblocking push that finds no room retains nothing.
+                if until.is_some_and(|d| Instant::now() >= d) || state.stopped() {
+                    return Ok(Value::Bool(false));
+                }
+                payload.hold(&state.group()?)?;
                 match state.wait(&h, resource, until)? {
                     Some(next) => resource = next,
                     None => return Ok(Value::Bool(false)),
@@ -2111,7 +2174,7 @@ pub(super) fn invoke(op: Operation, args: &[Value], native: &mut NativeState) ->
                 Operation::QueueReceive => (Kind::Queue, WaitKind::Receive),
                 _ => (
                     Kind::Queue,
-                    WaitKind::Send(Some(Data::from_value(&args[1])?)),
+                    WaitKind::Send(SendPayload::new(Data::from_value(&args[1])?)),
                 ),
             };
             let handle = state.handle(&args[0], kind)?;
@@ -2128,11 +2191,26 @@ pub(super) fn invoke(op: Operation, args: &[Value], native: &mut NativeState) ->
                 .any(|other| Arc::ptr_eq(&other.handle, &wait.handle));
             match if queued { None } else { wait.attempt(&group)? } {
                 Some(completion) => settle_wait(native, &promise, completion)?,
+                None if state.waits.try_reserve(next_slot()).is_err() => {
+                    native.asynchronous.reject_reservation(&promise);
+                }
                 None => {
-                    if state.waits.len() >= MAX_WAITS {
-                        return Err("pending thread waits exceed 256".into());
+                    if let WaitKind::Send(payload) = &mut wait.kind {
+                        if queued
+                            && wait
+                                .handle
+                                .resource
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .closed
+                        {
+                            // Preserve FIFO rejection without keeping data a closed queue cannot use.
+                            payload.data = Data::Undefined;
+                        } else {
+                            payload.hold(&group)?;
+                        }
                     }
-                    state.waits.push(wait);
+                    state.waits.push_back(wait);
                     state.publish_waits();
                 }
             }
@@ -2155,6 +2233,11 @@ impl NativeState {
 mod tests {
     use super::*;
 
+    // Force the next thread try_reserve to fail on this test thread only.
+    std::thread_local! {
+        pub(super) static NEXT_SLOTS: std::cell::Cell<usize> = const { std::cell::Cell::new(1) };
+    }
+
     #[test]
     fn a_ready_owner_wait_is_ready_work_without_a_wake() {
         // A send queued behind a pending receive on the same SignalQueue gets
@@ -2171,15 +2254,15 @@ mod tests {
         });
         let mut scheduler = async_state::Scheduler::default();
         let mut state = State::default();
-        state.waits.push(Wait {
+        state.waits.push_back(Wait {
             handle: queue.clone(),
             kind: WaitKind::Receive,
             promise: scheduler.promise().unwrap(),
         });
         assert!(!state.owner_ready());
-        state.waits.push(Wait {
+        state.waits.push_back(Wait {
             handle: queue.clone(),
-            kind: WaitKind::Send(Some(Data::Undefined)),
+            kind: WaitKind::Send(SendPayload::new(Data::Undefined)),
             promise: scheduler.promise().unwrap(),
         });
         assert!(state.owner_ready());
@@ -2524,6 +2607,183 @@ mod tests {
         native.threading.group = Some(group);
         native.threading.owner = id;
         native
+    }
+
+    fn full_queue() -> (Runtime, Arc<Group>, Value) {
+        let mut runtime = Runtime::new(crate::tests::fixture(), 0).unwrap();
+        let group = Arc::new(Group::new());
+        runtime.native.threading.group = Some(group.clone());
+        let queue = invoke(
+            Operation::QueueCreate,
+            &[Value::Number(1.)],
+            &mut runtime.native,
+        )
+        .unwrap();
+        invoke(
+            Operation::QueueSend,
+            &[queue.clone(), Value::Bool(true)],
+            &mut runtime.native,
+        )
+        .unwrap();
+        (runtime, group, queue)
+    }
+
+    fn settlement(value: &Value) -> async_state::Settlement {
+        let Value::Promise(promise) = value else {
+            panic!("expected a Promise")
+        };
+        async_state::settlement(promise)
+    }
+
+    #[test]
+    fn waiting_send_transfers_its_charge_to_the_queue_without_charging_twice() {
+        let (mut runtime, group, queue) = full_queue();
+        let args = [queue.clone(), Value::String("data".into())];
+        let send = invoke(Operation::QueueSend, &args, &mut runtime.native).unwrap();
+        assert_eq!(group.held(), 4);
+        group.resize(0, MAX_SHARED_BYTES - 4).unwrap();
+        let err = invoke(Operation::QueueSend, &args, &mut runtime.native).unwrap_err();
+        assert!(err.contains("shared thread payload"));
+        assert_eq!(runtime.native.threading.waits.len(), 1);
+        assert_eq!(group.held(), MAX_SHARED_BYTES);
+        invoke(
+            Operation::QueuePop,
+            &[queue.clone(), Value::Number(0.)],
+            &mut runtime.native,
+        )
+        .unwrap();
+        assert!(runtime.poll_threads());
+        assert!(matches!(
+            settlement(&send),
+            async_state::Settlement::Fulfilled(Value::Undefined)
+        ));
+        assert_eq!(group.held(), MAX_SHARED_BYTES);
+        group.resize(MAX_SHARED_BYTES - 4, 0).unwrap();
+        let read = invoke(Operation::QueueReceive, &[queue], &mut runtime.native).unwrap();
+        assert!(
+            matches!(settlement(&read), async_state::Settlement::Fulfilled(Value::String(s)) if s.as_str() == "data")
+        );
+        assert_eq!(group.held(), 0);
+    }
+
+    #[test]
+    fn closing_or_cancelling_a_pending_send_releases_its_payload() {
+        let (mut runtime, group, queue) = full_queue();
+        let args = [queue.clone(), Value::String("data".into())];
+        let first = invoke(Operation::QueueSend, &args, &mut runtime.native).unwrap();
+        invoke(Operation::QueueClose, &[queue], &mut runtime.native).unwrap();
+        let second = invoke(Operation::QueueSend, &args, &mut runtime.native).unwrap();
+        assert_eq!(group.held(), 4);
+        assert!(runtime.poll_threads());
+        for send in [&first, &second] {
+            assert!(matches!(
+                settlement(send),
+                async_state::Settlement::Rejected(_)
+            ));
+        }
+        assert_eq!(group.held(), 0);
+
+        let (mut runtime, group, queue) = full_queue();
+        invoke(
+            Operation::QueueSend,
+            &[queue, Value::String("data".into())],
+            &mut runtime.native,
+        )
+        .unwrap();
+        assert_eq!(group.held(), 4);
+        runtime.native.threading.shutdown();
+        assert_eq!(group.held(), 0);
+        assert_eq!(group.owner_waits.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn failed_thread_reservations_never_publish_work_or_observe_a_join() {
+        let (mut runtime, group, queue) = full_queue();
+        let args = [queue.clone(), Value::String("data".into())];
+        NEXT_SLOTS.with(|count| count.set(usize::MAX));
+        let send = invoke(Operation::QueueSend, &args, &mut runtime.native).unwrap();
+        assert!(matches!(
+            settlement(&send),
+            async_state::Settlement::Rejected(_)
+        ));
+        assert!(runtime.native.threading.waits.is_empty());
+        assert_eq!(group.held(), 0);
+        let send = invoke(Operation::QueueSend, &args, &mut runtime.native).unwrap();
+        assert_eq!(group.held(), 4);
+        invoke(
+            Operation::QueuePop,
+            &[queue.clone(), Value::Number(0.)],
+            &mut runtime.native,
+        )
+        .unwrap();
+        NEXT_SLOTS.with(|count| count.set(usize::MAX));
+        assert!(runtime.poll_threads());
+        assert!(matches!(
+            settlement(&send),
+            async_state::Settlement::Rejected(_)
+        ));
+        assert_eq!(group.held(), 0);
+        assert!(handle(&queue).resource.lock().unwrap().queue.is_empty());
+
+        let worker = worker(&group, 1);
+        let h = runtime
+            .native
+            .threading
+            .create(Kind::Worker, Resource::default(), Some(worker.clone()))
+            .unwrap();
+        NEXT_SLOTS.with(|count| count.set(usize::MAX));
+        let join = invoke(Operation::Join, &[h], &mut runtime.native).unwrap();
+        assert!(matches!(
+            settlement(&join),
+            async_state::Settlement::Rejected(_)
+        ));
+        assert!(!worker.observed.load(Ordering::Acquire));
+        assert!(runtime.native.threading.joins.is_empty());
+        assert_eq!(group.owner_waits.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn joins_and_waits_use_the_owners_promise_limit_and_reuse_join_storage() {
+        let (mut runtime, group, queue) = full_queue();
+        let worker = worker(&group, 1);
+        let h = runtime
+            .native
+            .threading
+            .create(Kind::Worker, Resource::default(), Some(worker.clone()))
+            .unwrap();
+        let mut joins = Vec::new();
+        for _ in 0..300 {
+            joins.push(
+                invoke(
+                    Operation::Join,
+                    std::slice::from_ref(&h),
+                    &mut runtime.native,
+                )
+                .unwrap(),
+            );
+            invoke(
+                Operation::QueueSend,
+                &[queue.clone(), Value::String("x".into())],
+                &mut runtime.native,
+            )
+            .unwrap();
+        }
+        assert_eq!(group.held(), 300);
+        assert_eq!(group.owner_waits.load(Ordering::Acquire), 600);
+        let storage = runtime.native.threading.joins.as_ptr();
+        assert!(!runtime.poll_threads());
+        assert_eq!(runtime.native.threading.joins.as_ptr(), storage);
+        worker.finish(Outcome::Returned(Data::Bool(true)), &group);
+        invoke(Operation::QueueClose, &[queue], &mut runtime.native).unwrap();
+        assert!(runtime.poll_threads());
+        assert_eq!(group.owner_waits.load(Ordering::Acquire), 0);
+        assert_eq!(group.held(), 0);
+        for join in joins {
+            assert!(matches!(
+                settlement(&join),
+                async_state::Settlement::Fulfilled(Value::Bool(true))
+            ));
+        }
     }
 
     #[test]

@@ -18,8 +18,9 @@ Leave `dev_claude` unchanged. Under the current timing rule, the outstanding
 case among the 60 stage targets is NG7 `main:array-map-inclusive`. The
 [paired board test](changes.md#numeric-map-construction-and-firmware-reporting-on-codex_dev)
 reduced the time from 1.098 to 0.582 µs per element. Keep the case open.
-Measure the remaining startup and allocation cost before changing the
-element loop. Do not repeat previously accepted optimizations.
+The user has deferred further array benchmarks. Do not repeat previously
+accepted optimizations. The [async guide](../async-guide.md) records the
+new build-time estimates, reservation failure behavior and remaining bounds.
 
 ## Previous milestone on dev_claude
 
@@ -104,9 +105,9 @@ What is left:
    for each kind limit them ([rules](changes.md#lists-of-any-length-in-the-async-runtime-2026-12-29)).
    The containers need the same steps. Many paths still pass all live ones for each new one
    (`room` in `runtime/src/values.rs`), and a request for a collection or for the release of
-   settled Promises starts at a fixed 1,008 (`CONTAINER_PRESSURE`). The 256 pending waits and joins of
-   threads stay as well. Each poll takes the lock of every wait, and a waiting `send`
-   keeps its message outside of the storage quota.
+   settled Promises starts at a fixed 1,008 (`CONTAINER_PRESSURE`). Pending
+   thread sends now count toward the shared quota and waits and joins use
+   the owner Promise limit. Each poll still checks pending waits.
 5. The [missed cycle limits](changes.md#final-es3c28p-session-2026-12-23). Most are first
    uses that read cold code from flash. The user accepts them when the case is faster
    than before.

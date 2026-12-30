@@ -43,16 +43,18 @@ pub(super) struct Waiters {
     pub reactions: usize,
     /// There was no memory for a waiter. The program ends at its next job.
     pub lost: bool,
+    #[cfg(test)]
+    pub fail_next: bool,
 }
 
 impl Waiters {
-    /// The new end of the chain.
-    pub fn append(&mut self, chain: u32, waiter: Waiter) -> u32 {
+    /// On failure neither the chain nor the active counts change. A newly
+    /// allocated free place can be reused if the aggregate index failed.
+    pub fn append(&mut self, chain: u32, waiter: Waiter) -> Option<u32> {
+        #[cfg(test)]
+        if std::mem::take(&mut self.fail_next) { return None; }
         if self.free == 0 {
-            if self.places.try_reserve(1).is_err() {
-                self.lost = true;
-                return chain;
-            }
+            self.places.try_reserve(1).ok()?;
             self.places.push(Place {
                 waiter: None,
                 next: 0,
@@ -65,10 +67,7 @@ impl Waiters {
         if let Waiter::Reaction(Reaction { action: ReactionAction::Collect { group, .. }, .. }) = &waiter {
             let mut group = group.borrow_mut();
             if matches!(group.kind, 2 | 3 | 5) {
-                if group.blocked.try_reserve(1).is_err() {
-                    self.lost = true;
-                    return chain;
-                }
+                group.blocked.try_reserve(1).ok()?;
                 group.blocked.push(self.free);
             }
         }
@@ -81,7 +80,7 @@ impl Waiters {
         #[cfg(not(all(target_os = "espidf", feature = "fixed-no-reactions")))]
         { place.previous = link; }
         self.free = replace(&mut self.place(link).next, link);
-        self.join(chain, link)
+        Some(self.join(chain, link))
     }
 
     fn place(&mut self, link: u32) -> &mut Place { &mut self.places[link as usize - 1] }
@@ -121,7 +120,7 @@ impl Waiters {
     /// Drop only still blocked, internal reactions of a completed group.
     /// An earlier settlement may already have consumed and reused the slot.
     #[cfg(not(all(target_os = "espidf", feature = "fixed-no-reactions")))]
-    pub fn detach(&mut self, group: &Rc<RefCell<Aggregate>>, links: Vec<u32>) {
+    pub fn detach(&mut self, group: &Rc<RefCell<Aggregate>>, links: impl IntoIterator<Item = u32>) {
         for link in links {
             let Some(place) = self.places.get(link as usize - 1) else { continue };
             let Some(Waiter::Reaction(Reaction {
@@ -133,6 +132,14 @@ impl Waiters {
             let (tail, _) = self.unlink(pending.order as u32, place.previous, link);
             pending.order = tail.into();
         }
+    }
+
+    // allSettled does not normally need an index of blocked siblings.
+    // Only an interrupted registration needs to look for them.
+    #[cfg(not(all(target_os = "espidf", feature = "fixed-no-reactions")))]
+    #[cold]
+    pub fn rollback(&mut self, group: &Rc<RefCell<Aggregate>>) {
+        self.detach(group, 1..=self.places.len() as u32);
     }
 
     fn unlink(&mut self, last: u32, previous: u32, link: u32) -> (u32, Option<Waiter>) {

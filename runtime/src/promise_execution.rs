@@ -15,6 +15,15 @@ impl Machine<'_> {
             errors: Some(values),
         }))
     }
+    // Even an aborted registration owns the rejections of its inputs.
+    // Observe the unvisited tail without allocating wrappers or firing jobs.
+    #[cold]
+    fn observe_inputs(array: &std::cell::RefCell<crate::values::Array>, start: usize) {
+        for item in &array.borrow().items[start..] {
+            if let Some(Value::Promise(source)) = item { source.borrow_mut().mark_handled(); }
+        }
+    }
+
     fn promise_operation(
         &mut self,
         kind: usize,
@@ -43,7 +52,9 @@ impl Machine<'_> {
                     completion: completion.clone(),
                 }
             };
-            self.native.asynchronous.reaction(waiting.clone(), action)?;
+            if !self.native.asynchronous.try_reaction(waiting.clone(), action)? {
+                self.native.asynchronous.reject_reservation(&completion);
+            }
         } else {
             let Value::Array(array) = source else {
                 return Err("Promise combinator requires an ordinary array".into());
@@ -60,7 +71,14 @@ impl Machine<'_> {
             let values = if kind == 3 {
                 Value::Undefined
             } else {
-                self.native.values.new_array(vec![None; input_count], other)?
+                let mut items = Vec::new();
+                if items.try_reserve_exact(input_count).is_err() {
+                    Self::observe_inputs(array, 0);
+                    self.native.asynchronous.reject_reservation(&completion);
+                    return Ok(Value::Promise(completion));
+                }
+                items.resize_with(input_count, || None);
+                self.native.values.new_array(items, other)?
             };
             let group = Rc::new(std::cell::RefCell::new(async_state::Aggregate {
                 kind,
@@ -81,6 +99,7 @@ impl Machine<'_> {
             // an immediate input's direct payload can grow the owner total.
             // Recheck concurrent producer queues and refresh near quota.
             let mut owner = None;
+            let start = self.native.asynchronous.reactions.len();
             for index in 0..input_count {
                 let additional = array.borrow().items[index]
                     .as_ref()
@@ -95,15 +114,23 @@ impl Machine<'_> {
                 let value = array.borrow().items[index]
                     .clone()
                     .unwrap_or(Value::Undefined);
-                let waiting = self.native.asynchronous.settled_promise(value, false)?;
+                let Some(waiting) = self.native.asynchronous.try_input(value)? else {
+                    Self::observe_inputs(array, index);
+                    self.native.asynchronous.rollback_group(&group, start);
+                    break;
+                };
                 owner = owner.map(|bytes| bytes + additional);
-                self.native.asynchronous.reaction(
+                if !self.native.asynchronous.try_reaction(
                     waiting,
                     ReactionAction::Collect {
                         group: group.clone(),
                         index,
                     },
-                )?;
+                )? {
+                    Self::observe_inputs(array, index + 1);
+                    self.native.asynchronous.rollback_group(&group, start);
+                    break;
+                }
             }
         }
         Ok(Value::Promise(completion))
@@ -307,14 +334,16 @@ impl Machine<'_> {
                                     self.native.asynchronous.settled_scalar(value)?,
                             };
                             let inner = self.native.asynchronous.promise()?;
-                            self.native.asynchronous.reaction(
+                            if !self.native.asynchronous.try_reaction(
                                 waiting,
                                 ReactionAction::Preserve {
                                     value,
                                     rejected,
                                     completion: inner.clone(),
                                 },
-                            )?;
+                            )? {
+                                self.native.asynchronous.reject_reservation(&inner);
+                            }
                             async_state::adopt(&completion, inner);
                         }
                         Err(ExecutionError::Thrown(error)) => {

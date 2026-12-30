@@ -1184,6 +1184,7 @@ class SoundValidator {
 		return own?.parameters.length < (expression.name.text === 'reduce' ? 4 : 3) && !own.declaration?.parameters.some(item => item.dotDotDotToken) ? this.types.newValues.element(expression.expression) : undefined;
 	}
 	checkCall(node) {
+		if (ts.isNewExpression(node)) this.checkStaticConstruction(node);
 		if(ts.isCallExpression(node))this.checkDecoratorInitialization(node);
 		const intrinsic = this.types.intrinsic(node.expression), signature = this.checker.getResolvedSignature(node);
 		if (intrinsic?.kind === "snapshot-props" && node.arguments?.[intrinsic.argument]) {
@@ -1417,6 +1418,44 @@ class SoundValidator {
 				issue=this.types.assignable(this.typeAt(b),accepted);
 			}
 			if(issue)this.error(overload,SOUND_CODES.overload,'Overload return is not proven by the implementation: '+issue+'; use a generic signature or independently checked branches');
+		}
+	}
+	// A class binding already exists while its static fields run, but its later
+	// fields do not. TypeScript checks an ordinary constructor with the finished
+	// class type, so a missing static value can otherwise enter a native slot.
+	checkStaticConstruction(call) {
+		const part = ts.findAncestor(call, node => isFunction(node) || ts.isClassElement(node));
+		if (!part || !(ts.isClassStaticBlockDeclaration(part) || ts.isPropertyDeclaration(part) && hasModifier(part, ts.SyntaxKind.StaticKeyword))) return;
+		const owner = part.parent, target = ts.skipOuterExpressions(call.expression);
+		if (target.kind !== ts.SyntaxKind.ThisKeyword && this.types.symbol(target)?.valueDeclaration !== owner) return;
+		const missing = this.checker.getUndefinedType();
+		const check = (value, destination) => {
+			const read = unparen(value);
+			if (!ts.isPropertyAccessExpression(read) && !ts.isElementAccessExpression(read)) return;
+			if (this.types.symbol(unparen(read.expression))?.valueDeclaration !== owner) return;
+			const symbol = this.memberSymbol(read), field = symbol?.valueDeclaration;
+			if (field?.parent !== owner || !ts.isPropertyDeclaration(field) || !hasModifier(field, ts.SyntaxKind.StaticKeyword) ||
+				!field.initializer || field.pos < part.pos || this.checker.isTypeAssignableTo(missing, this.checker.getTypeAtLocation(destination))) return;
+			// A derived constructor can still see the base's value until it writes its own.
+			const base = owner.heritageClauses?.find(clause => clause.token === ts.SyntaxKind.ExtendsKeyword)?.types[0];
+			if (base && this.checker.getTypeAtLocation(base.expression).getProperty(symbol.name)) return;
+			this.error(call, SOUND_CODES.initialization, 'This construction can read ' + read.getText() + ' before initialization. Move the static field above this construction or pass an initialized value');
+		};
+		for (const member of owner.members) {
+			if (ts.isPropertyDeclaration(member) && !hasModifier(member, ts.SyntaxKind.StaticKeyword) && member.initializer)
+				check(member.initializer, member.name);
+			if (!ts.isConstructorDeclaration(member) || !member.body) continue;
+			for (const [i, parameter] of member.parameters.entries()) {
+				const arg = call.arguments?.[i];
+				if (arg && ts.isSpreadElement(arg)) break;
+				if (parameter.initializer && (!arg || this.checker.isTypeAssignableTo(missing, this.checker.getTypeAtLocation(arg))))
+					check(parameter.initializer, parameter.name);
+			}
+			for (const statement of member.body.statements) {
+				if (!ts.isExpressionStatement(statement)) break;
+				const expression = unparen(statement.expression);
+				if (isFieldStore(expression)) check(expression.right, expression.left);
+			}
 		}
 	}
 	checkClass(node) {

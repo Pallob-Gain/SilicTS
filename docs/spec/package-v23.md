@@ -13,8 +13,10 @@ namespace. Packages using these operations with an older version are rejected.
 The Promise waits `silicts.thread.notify.next`, `signal.next`, `queue.receive`
 and `queue.send` are further version-1 imports in the same namespace; they keep
 UVM23 and need a runtime that registers them. Each returns a Promise settled on
-the calling owner. A wait that cannot complete yet stays on that owner (at most
-256 per owner) and is retried without blocking, in order per handle.
+the calling owner. A wait that cannot complete yet stays on that owner and is
+retried without blocking, in order per handle. The current runtime grows the
+wait and join lists on demand within the owner's live Promise limit. A pending
+send counts against the same shared payload budget as a queued message.
 
 The native handle is an opaque managed value. It references synchronized owned
 storage and a mount identity; it is never an application-provided pointer. Plain

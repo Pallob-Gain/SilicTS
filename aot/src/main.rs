@@ -11,6 +11,7 @@ use uvm_aot::{
 use uvm_runtime::{AssetStorage, FontStorage, Package, MAX_PACKAGE_BYTES};
 #[path = "../../platforms/common/asset_files.rs"]
 mod asset_files;
+mod async_memory;
 mod countdown;
 use uvm_aot::layout;
 mod registry;
@@ -29,6 +30,7 @@ struct Options {
     async_native_registry: Option<PathBuf>,
     async_native_module: Option<PathBuf>,
     describe: bool,
+    async_memory: bool,
     describe_lifetimes: bool,
     describe_collector: bool,
     fixed_firmware: bool,
@@ -72,7 +74,7 @@ fn default_triple() -> Result<&'static str, String> {
 }
 
 fn help() {
-    println!("uVM LLVM ahead-of-time compiler\n\n  uvm-aot PACKAGE.uvm --emit-llvm OUTPUT.ll [--emit-layout HEADER.h] [--emit-host OUTPUT.rs]\n          [--emit-registration OUTPUT.rs] [--target-triple TRIPLE]\n          [--host-module MODULE.rs] [--native-registry SIGNATURES.tsv]\n          [--native-module BINDINGS.rs] [--describe | --describe-lifetimes | --describe-collector]\n          [--fixed-firmware | --fixed-shape]\n          [--emit-loop-report OUTPUT.json] [--no-integer-loops] [--no-instruction-count]\n          [--flash-lists] [--emit-fixed-image OUTPUT.fixed] [--validate-fonts] [--asset-root DIRECTORY]\n          [--async-native-registry SIGNATURES.tsv] [--async-native-module BINDINGS.rs]\n\nVerifies the package, lowers all functions into LLVM IR, and optionally emits\na Rust executable host or reusable firmware registration module.\n--describe prints verified package metadata and can be used without --emit-llvm.\n--describe-lifetimes prints proposed UVM40 reference releases as JSON without code generation.\n--describe-collector prints why the package needs a cycle collector, or that it needs none.\n--emit-loop-report writes the integer loop coverage report (silicts-loop-coverage-v1\nJSON) of the fast-only IR; it requires --fixed-firmware or --fixed-shape.\n--no-integer-loops disables integer loop versions of counted loop nests in fast\nbodies (board A/B control); the report then lists every loop nest as disabled.\n--no-instruction-count uses a checkpoint countdown in fixed ABI v10 LLVM IR.\nIt requires --fixed-firmware without a counter reader or --fixed-shape for IR\ninspection only. It excludes --emit-host.\n--flash-lists keeps constant numeric lists that nothing can change in the image.\nIt requires --fixed-firmware or --fixed-shape.\n--validate-fonts also checks every packaged font payload and its supported TTF profile.\n--asset-root selects the directory containing external assets (default: package parent);\nit requires --validate-fonts or --fixed-firmware.\n--fixed-shape emits fast-only firmware code for host tests. It requires --emit-llvm,\nallows --emit-host and excludes firmware registration and image outputs. The host\nkeeps checked package loading and rejects explicit instruction budgets.\n--fixed-firmware requires --emit-registration and excludes --emit-host; static\nhardware checks run on the host for the exact immutable package. The registration\nembeds the stripped fixed-execution image derived from it (no instruction bytes or\nexception records), written to --emit-fixed-image or, by default, next to the\nregistration with the .fixed extension. Every font payload is validated in this\nmode even without --validate-fonts.\n--emit-fixed-image alone verifies the package and writes only that derived image.\nNative library and runtime linking are managed by node tools/silicts.mjs aot or firmware.");
+    println!("uVM LLVM ahead-of-time compiler\n\n  uvm-aot PACKAGE.uvm --emit-llvm OUTPUT.ll [--emit-layout HEADER.h] [--emit-host OUTPUT.rs]\n          [--emit-registration OUTPUT.rs] [--target-triple TRIPLE]\n          [--host-module MODULE.rs] [--native-registry SIGNATURES.tsv]\n          [--native-module BINDINGS.rs] [--describe | --describe-lifetimes | --describe-collector]\n          [--fixed-firmware | --fixed-shape]\n          [--emit-loop-report OUTPUT.json] [--no-integer-loops] [--no-instruction-count]\n          [--flash-lists] [--emit-fixed-image OUTPUT.fixed] [--validate-fonts] [--asset-root DIRECTORY]\n          [--async-native-registry SIGNATURES.tsv] [--async-native-module BINDINGS.rs]\n\nVerifies the package, lowers all functions into LLVM IR, and optionally emits\na Rust executable host or reusable firmware registration module.\n--describe prints verified package metadata and can be used without --emit-llvm.\n--async-memory adds planner inputs to --describe and requires --target-triple.\n--describe-lifetimes prints proposed UVM40 reference releases as JSON without code generation.\n--describe-collector prints why the package needs a cycle collector, or that it needs none.\n--emit-loop-report writes the integer loop coverage report (silicts-loop-coverage-v1\nJSON) of the fast-only IR; it requires --fixed-firmware or --fixed-shape.\n--no-integer-loops disables integer loop versions of counted loop nests in fast\nbodies (board A/B control); the report then lists every loop nest as disabled.\n--no-instruction-count uses a checkpoint countdown in fixed ABI v10 LLVM IR.\nIt requires --fixed-firmware without a counter reader or --fixed-shape for IR\ninspection only. It excludes --emit-host.\n--flash-lists keeps constant numeric lists that nothing can change in the image.\nIt requires --fixed-firmware or --fixed-shape.\n--validate-fonts also checks every packaged font payload and its supported TTF profile.\n--asset-root selects the directory containing external assets (default: package parent);\nit requires --validate-fonts or --fixed-firmware.\n--fixed-shape emits fast-only firmware code for host tests. It requires --emit-llvm,\nallows --emit-host and excludes firmware registration and image outputs. The host\nkeeps checked package loading and rejects explicit instruction budgets.\n--fixed-firmware requires --emit-registration and excludes --emit-host; static\nhardware checks run on the host for the exact immutable package. The registration\nembeds the stripped fixed-execution image derived from it (no instruction bytes or\nexception records), written to --emit-fixed-image or, by default, next to the\nregistration with the .fixed extension. Every font payload is validated in this\nmode even without --validate-fonts.\n--emit-fixed-image alone verifies the package and writes only that derived image.\nNative library and runtime linking are managed by node tools/silicts.mjs aot or firmware.");
 }
 
 fn parse() -> Result<Option<Options>, String> {
@@ -103,6 +105,7 @@ fn parse() -> Result<Option<Options>, String> {
     let mut async_native_registry = None;
     let mut async_native_module = None;
     let mut describe = false;
+    let mut async_memory = false;
     let mut describe_lifetimes = false;
     let mut describe_collector = false;
     let mut fixed_firmware = false;
@@ -118,6 +121,10 @@ fn parse() -> Result<Option<Options>, String> {
         let option = option.to_str().ok_or("option must be UTF-8")?;
         if option == "--describe" && !describe {
             describe = true;
+            continue;
+        }
+        if option == "--async-memory" && !async_memory {
+            async_memory = true;
             continue;
         }
         if option == "--describe-lifetimes" {
@@ -291,6 +298,9 @@ fn parse() -> Result<Option<Options>, String> {
     if asset_root.is_some() && !validate_fonts && !fixed_firmware {
         return Err("--asset-root requires --validate-fonts or --fixed-firmware".into());
     }
+    if async_memory && (!describe || triple.is_none()) {
+        return Err("--async-memory requires --describe and --target-triple".into());
+    }
     if layout.is_some() && llvm.is_none() {
         return Err("--emit-layout requires --emit-llvm".into());
     }
@@ -393,6 +403,7 @@ fn parse() -> Result<Option<Options>, String> {
         async_native_registry,
         async_native_module,
         describe,
+        async_memory,
         describe_lifetimes,
         describe_collector,
         fixed_firmware,
@@ -531,7 +542,9 @@ fn run() -> Result<(), String> {
         println!("{}", package.describe_collector());
         return Ok(());
     }
-    if options.describe {
+    if options.async_memory {
+        println!("{}", async_memory::describe(&package, &options.triple)?);
+    } else if options.describe {
         println!("{}", package.description_json());
     }
     if let Some(image) = &fixed_image {

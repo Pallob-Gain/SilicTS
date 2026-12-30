@@ -49,6 +49,18 @@ test('a class keeps a member that the program can use in another way', () => {
 		assert.notDeepEqual(read(`${source} ${write}`), constant, source);
 });
 
+test('eager construction cannot put a missing static value in a required slot', () => {
+	for (const [create, body] of [
+		['new C()', 'constructor(public n: i32 = C.LIMIT) {}'],
+		['new C(undefined)', "constructor(public n: i32 = C['LIMIT']) {}"],
+		['new this()', 'n: i32 = C.LIMIT;'],
+		['new C()', 'n: i32; constructor() { this.n = C.LIMIT; }'],
+	]) {
+		const source = `class C { static readonly one = ${create}; static readonly LIMIT: i32 = 7; ${body} } console.log(C.one.n);`;
+		assert.throws(() => operations(source), /construction can read .*LIMIT.* before initialization/, source);
+	}
+});
+
 test('a constant condition leaves out the code that never runs', () => {
 	const program = operations(`console.log('start');
 		const DEBUG: boolean = false, LEVEL: i32 = 2, BOARD: string = 'es3c';
@@ -65,6 +77,26 @@ test('a constant condition leaves out the code that never runs', () => {
 });
 
 test('static constants keep the values of JavaScript', t => compareAll(t, [
+	['construction only reads the defaults it uses', `class C {
+		static readonly first = new C(3);
+		static readonly make = () => new C();
+		static readonly LIMIT: i32 = 7;
+		static readonly later = new C();
+		constructor(public n: i32 = C.LIMIT) {}
+	}
+	console.log(C.first.n, C.make().n, C.later.n);`, '3 7 7'],
+	['an early default with an allowed value', `class Base { static readonly LIMIT: i32 = 4; }
+		class Derived extends Base {
+			static readonly one = new Derived();
+			static override readonly LIMIT: i32 = 8;
+			constructor(public n: i32 = Derived.LIMIT) { super(); }
+		}
+		class Optional {
+			static readonly one = new Optional();
+			static readonly LIMIT: i32 = 5;
+			constructor(public n: i32 | undefined = Optional.LIMIT) {}
+		}
+		console.log(Derived.one.n, new Derived().n, Optional.one.n, new Optional().n);`, '4 8 undefined 5'],
 	['each machine type', `class K { static readonly B: u8 = 200; static readonly S: i8 = -128; static readonly F: f32 = 16777217; static readonly D: f64 = 0.1;
 		static readonly U: u32 = 4294967295; static readonly L: u64 = 0xffff_ffff_ffff_fff0; static readonly Z: f64 = -0.0; static readonly N: f64 = NaN; }
 		console.log(K.B + 100, K.S - 1, K.F, K.D * 3, K.U, K.L, 1 / K.Z, K.N === K.N);`, '300 -129 16777216 0.30000000000000004 4294967295 18446744073709551600 -Infinity false'],

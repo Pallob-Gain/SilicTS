@@ -6,6 +6,50 @@ use crate::tests::{function, instruction};
 use std::cell::{Cell, RefCell};
 
 #[test]
+fn interrupted_combinators_release_all_links_and_observe_late_rejections() {
+    let f = function(vec![instruction(16, 0, 0, 0)], 1);
+    aot_scalar_tests::with_function_machine(&[f], vec![None], 0, None, |m| {
+        for kind in 2..=5 {
+            let pending = m.native.asynchronous.promise().unwrap();
+            let later = m.native.asynchronous.settled_promise(Value::Null, true).unwrap();
+            m.registers[0] = Some(m.native.values.new_array(vec![
+                Some(Value::Promise(pending.clone())), Some(Value::Bool(true)),
+                Some(Value::Promise(later)),
+            ], 0).unwrap());
+            m.native.asynchronous.fail_input = true;
+            let Value::Promise(output) = m.promise_operation(kind, 1 << 16).unwrap() else { panic!() };
+            output.borrow_mut().mark_handled();
+            assert!(matches!(async_state::settlement(&output),
+                Settlement::Rejected(Value::Error(e)) if e.name == "OutOfMemoryError"));
+            assert_eq!(m.native.asynchronous.reaction_count(), 0);
+            assert_eq!(pending.borrow().order, 0);
+            async_state::settle(&pending, Value::Bool(true), true);
+            assert!(m.native.asynchronous.rejected().is_none());
+        }
+    });
+}
+
+#[test]
+fn failed_reaction_reservation_rejects_without_running_the_callback() {
+    let f = function(vec![instruction(16, 0, 0, 0)], 3);
+    aot_scalar_tests::with_function_machine(&[f], vec![None; 3], 0, None, |m| {
+        let source = m.native.asynchronous.settled_promise(Value::Bool(true), false).unwrap();
+        m.registers[0] = Some(Value::Promise(source));
+        m.registers[1] = Some(Value::Undefined);
+        m.registers[2] = Some(Value::Undefined);
+        for kind in [0, 1] {
+            m.native.asynchronous.fail_reaction = true;
+            let Value::Promise(output) = m.promise_operation(kind, (3 - kind) << 16).unwrap() else { panic!() };
+            assert!(matches!(async_state::settlement(&output),
+                Settlement::Rejected(Value::Error(e)) if e.name == "OutOfMemoryError"));
+            assert_eq!(m.native.asynchronous.reaction_count(), 0);
+            assert!(m.native.asynchronous.rejected().is_some());
+            assert!(m.native.asynchronous.rejected().is_none());
+        }
+    });
+}
+
+#[test]
 fn early_completion_releases_the_result_even_if_an_input_never_settles() {
     let f = function(vec![instruction(16, 0, 0, 0)], 1);
     aot_scalar_tests::with_function_machine(&[f], vec![None], 0, None, |m| {

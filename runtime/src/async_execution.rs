@@ -2056,7 +2056,7 @@ impl Machine<'_> {
                 if let Some(owner) = &mut self.retained_storage {
                     *owner = owner.saturating_add(wrapper_bytes).saturating_add(registers.direct_bytes());
                 }
-                self.native.asynchronous.enqueue_await(async_state::Task {
+                if !self.native.asynchronous.push_task(async_state::Task {
                     function: self.function_id,
                     registers,
                     pc: self.failure_pc() + 1,
@@ -2066,7 +2066,10 @@ impl Machine<'_> {
                     registered_order,
                     waiting,
                     completion,
-                });
+                }) {
+                    let handler = self.functions[self.function_id].exception_handler(pc).is_some();
+                    self.native.asynchronous.failed_await(self.completion.as_ref().unwrap(), handler);
+                }
                 self.invocation.register_strings = 0;
                 return Ok(None);
             }
@@ -2329,6 +2332,37 @@ fn handoff_profile_counts_only_adjacent_resumed_waiters() {
         assert_eq!(count, u64::from(!interrupt));
         assert_eq!(span("handoff-active").1, count);
         assert!(ticks <= span("handoff-active").2 && ticks <= span("pick").2);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn failed_await_reservation_rejects_existing_completion_and_the_next_job_runs() {
+    use crate::tests::{function, instruction};
+    let mut f = function(vec![instruction(42, 1, 0, 0), instruction(16, 1, 0, 0)], 2);
+    f.arity = 2;
+    f.is_async = true;
+    let mut package = crate::tests::fixture();
+    package.functions = vec![f];
+    let mut native = NativeState::default();
+    let mut metrics = Metrics::default();
+    for fail in [true, false] {
+        native.asynchronous.fail_task = fail;
+        execute_arguments(
+            &package.functions, 0, &[Value::Bool(true), Value::String("payload".into())], &[], &[],
+            &mut [], &mut [], 0, &mut metrics, &mut 0, &mut native, &package.assets, None,
+        ).unwrap();
+        if fail {
+            assert!(native.asynchronous.tasks.is_empty());
+            assert_eq!(native.asynchronous.storage_bytes(), 0);
+            assert!(matches!(native.asynchronous.rejected(), Some(Value::Error(e)) if e.name == "OutOfMemoryError"));
+            assert!(native.asynchronous.rejected().is_none());
+        } else {
+            let completion = native.asynchronous.tasks[0].completion.clone();
+            poll(&package, &mut [], &mut [], 0, &mut metrics, &mut 0, &mut native, None).unwrap();
+            assert!(matches!(async_state::settlement(&completion),
+                async_state::Settlement::Fulfilled(Value::Bool(true))));
+        }
     }
 }
 

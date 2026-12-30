@@ -233,6 +233,16 @@ inside their own async code. A wait that nothing can complete (no live worker
 and nothing queued) does not keep a headless runtime alive. Reset and disposal
 drop pending waits with the rest of the application's state.
 
+While a `send` or blocking `push` waits for space, its payload counts toward
+the shared storage budget. On success the queue takes over the same charge.
+A closed queue, timeout or cancellation releases the waiting sender's charge.
+Closing a queue preserves messages that were already enqueued until they are
+received or the last handle is released.
+
+If the runtime already has a result Promise but cannot reserve a wait, join
+or queue slot, it rejects that Promise without publishing the operation.
+The shared payload limit remains a hard runtime limit.
+
 These Promises have no timeout. To give up after a while, race one against a
 timer with `Promise.race`; the wait stays registered and consumes the next
 value when it arrives, so prefer closing the queue to end a conversation.
@@ -260,12 +270,11 @@ Limits apply to a runtime and its worker group:
 | Synchronization/worker handles | 128 live handles |
 | One string or byte payload | 4096 bytes |
 | One structured payload (arrays/objects) | 512 values, 32 levels and 16 KiB, counting 16 bytes per value plus keys, strings and bytes |
-| Retained shared payloads and worker results | 64 KiB total |
+| Retained shared payloads, including waiting sends, and worker results | 64 KiB total |
 | Retained worker results | 128 |
 | Queue capacity | 1–256 entries |
 | Captured graph | 512 nodes and 64 KiB |
-| Pending joins | 256 per owner |
-| Pending Promise waits (`next`, `receive`, `send`) | 256 per owner |
+| Pending joins and Promise waits (`next`, `receive`, `send`) | Available memory and the owner's shared limit of 65,535 live Promises |
 | Forwarded worker console | 256 entries and 64 KiB |
 
 The runtime also enforces its ordinary managed-memory and call-depth limits in

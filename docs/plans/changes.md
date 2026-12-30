@@ -13,6 +13,29 @@ This file records every change made in the native-performance work so far and ev
 - Raw evidence that lived in the Claude scratch folder (`C:/Users/pallo/AppData/Local/Temp/claude/s/836346528116/scratchpad`) is temporary. Text copies are in [design/phase1-baseline-evidence/](design/phase1-baseline-evidence/) and [design/board-config-evidence/](design/board-config-evidence/). Anything else from the scratch folder is marked "evidence not preserved" below.
 - Historical references to `out/overnight-report.md` point to a local journal. The current checkout does not include it.
 
+## Memory admission, waiting senders and eager initialization on codex_dev
+
+- The firmware builder and verifier now derive the same async storage report
+  from verified instructions, suspension masks, target layout and memory
+  regions. A direct, acyclic sequence of calls and awaits has a dense slot
+  estimate. Input-dependent work, captures with unknown contents, driver
+  allocations and the total heap peak remain dynamic.
+- The scheduler provisions one shared error on first Promise registry growth.
+  Failed reservations with an independent completion can reject it without
+  allocating an error or losing older jobs. Partial Promise groups detach
+  their registrations and observe all inputs. A private or protected frame
+  without storage for its continuation still stops safely.
+- Pending thread sends now own their storage charge. Delivery transfers it,
+  and cancellation refunds it. The separate 256 wait and join limits are
+  gone. Waiting joins reuse their storage.
+- The compiler diagnoses direct eager construction that reads a later static
+  field into a required value via a constructor default, field initializer or
+  leading assignment. Indirect calls remain outside this diagnostic.
+- The focused host run passed 110 scheduler, Promise and threading tests,
+  including injected failures. The six static initialization tests passed
+  with LLVM required, and 16 firmware planning and size tests passed. These
+  results do not measure device latency or total heap use.
+
 ## Queue allocation and mixed text assignment review
 
 The scheduler used to represent a failed waiter reservation as an adoption

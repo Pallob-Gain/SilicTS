@@ -20,8 +20,13 @@ prevent allocation. Avoid heap walks, free-memory probes per await and small
 board-specific count limits. Wider targets need wider queue cursors if they
 outgrow the current 16-bit representation.
 
-The firmware report currently measures static memory. Whole-program peak
-async storage analysis is still pending.
+The firmware report includes a startup buffer floor on proven prefixes and
+a dense suspended register estimate for closed direct call graphs. Input
+dependent concurrency, captured payloads, driver allocations and total
+peak heap use remain dynamic. See the [async guide](../async-guide.md).
+The scheduler can reject eligible requests after a failed reservation
+without allocating a fresh error. An unavailable continuation that must
+run a handler still requires controlled shutdown.
 
 Since 2026-12-14 the remaining work follows stages [NG1 to NG10](#execution-order-from-2026-12-14-ng1-to-ng10). The [S2a to S5 tables](#remaining-work-from-s2a-to-s5) record what those stages delivered, and the [traceability table](#where-the-s2a-to-s5-work-now-lives) shows which NG stage now carries each open item. Update the relevant stage status and [change log](changes.md) when work lands. [The design directory](design/) retains the reasoning behind the original plan.
 
