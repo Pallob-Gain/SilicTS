@@ -1,4 +1,4 @@
-// SilicTS owner-thread JPEG publication; worker owns only compressed/native bytes.
+// SilicTS owner-thread video publication; worker owns only compressed/native bytes.
 // Project license not selected.
 use std::ffi::{c_char, CStr};
 use uvm_runtime::native_async::{
@@ -12,6 +12,15 @@ extern "C" {
         width: u32,
         height: u32,
         jpeg: *const u8,
+        length: u32,
+    ) -> i32;
+    #[cfg(uvm_h264)]
+    fn uvm_video_submit_h264(
+        token: u64,
+        widget: u32,
+        width: u32,
+        height: u32,
+        data: *const u8,
         length: u32,
     ) -> i32;
     fn uvm_video_take(
@@ -33,7 +42,7 @@ pub fn prepare() -> Result<(), String> {
     if unsafe { uvm_video_prepare() } == 0 {
         Ok(())
     } else {
-        Err("JPEG decoder worker allocation failed".into())
+        Err("Video worker allocation failed".into())
     }
 }
 struct Frame {
@@ -62,10 +71,14 @@ impl Video {
         unsafe { uvm_video_ready() == 1 }
     }
     pub fn start(&mut self, request: Request, sender: CompletionSender) -> Result<(), StartError> {
-        if request.version != 1
-            || request.operation != "silicts.video.jpeg.present"
-            || request.arguments.len() != 2
-        {
+        let submit: unsafe extern "C" fn(u64, u32, u32, u32, *const u8, u32) -> i32 =
+            match request.operation {
+                "silicts.video.jpeg.present" => uvm_video_submit,
+                #[cfg(uvm_h264)]
+                "silicts.video.h264.present" => uvm_video_submit_h264,
+                _ => return Err(StartError::Rejected("EINVAL: unknown video codec".into())),
+            };
+        if request.version != 1 || request.arguments.len() != 2 {
             return Err(StartError::Rejected(
                 "EINVAL: invalid video operation".into(),
             ));
@@ -92,7 +105,7 @@ impl Video {
             .checked_add(1)
             .ok_or_else(|| StartError::Trap("Video sequence exhausted".into()))?;
         if unsafe {
-            uvm_video_submit(
+            submit(
                 self.next,
                 (h.id - 1) as u32,
                 width,
@@ -181,7 +194,10 @@ impl Video {
             drop(frame);
             return Ok(());
         }
-        self.ready = Some(if let Some(frame) = frame {
+        self.ready = Some(if status == 2 {
+            // Decoder cleanup completes without publishing a new pixel buffer.
+            Outcome::Resolved(OwnedValue::Null)
+        } else if let Some(frame) = frame {
             match unsafe {
                 renderer.set_video_frame(widget as usize, width, height, Box::new(frame))
             } {

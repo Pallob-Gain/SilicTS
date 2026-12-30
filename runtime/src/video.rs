@@ -5,12 +5,20 @@ pub const HANDLE_KIND: u8 = 20;
 #[cfg(feature = "native-widgets")]
 #[path = "video_framing.rs"]
 mod framing;
-pub const BINDINGS: &[Binding] = &[Binding {
-    name: "silicts.video.jpeg.present",
-    version: 1,
-    parameters: &[Type::Handle, Type::Buffer],
-    result: Type::Void,
-}];
+pub const BINDINGS: &[Binding] = &[
+    Binding {
+        name: "silicts.video.jpeg.present",
+        version: 1,
+        parameters: &[Type::Handle, Type::Buffer],
+        result: Type::Void,
+    },
+    Binding {
+        name: "silicts.video.h264.present",
+        version: 1,
+        parameters: &[Type::Handle, Type::Buffer],
+        result: Type::Void,
+    },
+];
 #[cfg(feature = "native-widgets")]
 mod surface {
     use crate::native_async::NativeHandle;

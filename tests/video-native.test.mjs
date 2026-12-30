@@ -21,7 +21,14 @@ int jpeg_dec_open(jpeg_dec_config_t*,jpeg_dec_handle_t*);int jpeg_dec_parse_head
 `);
  writeFileSync(join(dir,'test.c'),String.raw`
 #include <assert.h>
+#define UVM_VIDEO_JPEG 1
+#define UVM_VIDEO_H264 1
 #include "uvm_video.c"
+static int h264_open;
+const char *uvm_h264_decode(uint8_t *data,size_t length,uint16_t *pixels,unsigned width,unsigned height){
+ assert(length==6&&data[5]==42); h264_open=1; pixels[0]=0xabcd;return NULL;
+}
+void uvm_h264_close(void){h264_open=0;}
 static int decodes,fail_decode,cancel_decode,owner_wakes;
 void uvm_owner_notify(void){owner_wakes++;}
 int xTaskCreate(void(*f)(void*),const char*n,unsigned size,void*p,unsigned priority,TaskHandle_t*h){assert(size==8192);*h=(void*)1;return 1;}
@@ -43,7 +50,18 @@ int main(void){
  int wakes=owner_wakes;cancel_decode=1;assert(!uvm_video_submit(6,3,32,16,jpeg,sizeof(jpeg)));worker_step();assert(!job.token&&owner_wakes==wakes);cancel_decode=0;
  assert(uvm_video_submit(7,3,640,480,jpeg,sizeof(jpeg))==-1);assert(uvm_video_submit(7,3,32,16,jpeg,61441)==-1);
  assert(uvm_video_shutdown()==1);worker_step();assert(!frames[first].pixels&&frames[second].pixels);uvm_video_release(second);assert(!frames[second].pixels);assert(uvm_video_ready()==1);
- assert(!uvm_video_submit(8,3,32,16,jpeg,sizeof(jpeg)));worker_step();assert(uvm_video_take(&token,&widget,&width,&height,&pixels,&slot,error,sizeof(error))==1);uvm_video_release(slot);uvm_video_shutdown();worker_step();return 0;
+ assert(!uvm_video_submit(8,3,32,16,jpeg,sizeof(jpeg)));worker_step();assert(uvm_video_take(&token,&widget,&width,&height,&pixels,&slot,error,sizeof(error))==1);uvm_video_release(slot);
+ uint8_t avc[]={0,0,0,1,0x65,42};
+ assert(!uvm_video_submit_h264(9,3,32,16,avc,6));avc[5]=0;worker_step();
+ assert(uvm_video_take(&token,&widget,&width,&height,&pixels,&slot,error,sizeof(error))==1);
+ assert(h264_open&&*(const uint16_t*)pixels==0xabcd);uint32_t shown=slot;
+ assert(!uvm_video_submit_h264(10,3,32,16,NULL,0));worker_step();
+ assert(uvm_video_take(&token,&widget,&width,&height,&pixels,&slot,error,sizeof(error))==2);
+ assert(!h264_open&&!pixels&&frames[shown].leased&&!frames[slot].leased);
+ avc[5]=42;assert(!uvm_video_submit_h264(11,3,32,16,avc,6));worker_step();assert(h264_open);
+ uvm_video_cancel(11);worker_step();assert(!h264_open&&!job.token);
+ assert(!uvm_video_submit_h264(12,3,32,16,avc,6));worker_step();assert(h264_open);
+ uvm_video_release(shown);uvm_video_shutdown();worker_step();assert(!h264_open&&!job.token);return 0;
 }
 `);
  const exe=join(dir,'test.exe');const built=spawnSync(findClang(),['-std=c11','-Wno-unused-parameter','-I',dir,'-I',join(root,'platforms/esp32s3/main'),join(dir,'test.c'),'-o',exe],{encoding:'utf8',windowsHide:true});assert.equal(built.status,0,built.stderr);const ran=spawnSync(exe,[],{encoding:'utf8',windowsHide:true});assert.equal(ran.status,0,ran.stderr);

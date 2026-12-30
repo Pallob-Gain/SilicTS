@@ -15,6 +15,10 @@
 		"paths": {
 			"@silicts/video/mjpeg": ["./sdk/video/mjpeg.ts"],
 			"@uvm/video/mjpeg": ["./sdk/video/mjpeg.ts"],
+			"@silicts/video/mp4": ["./sdk/video/mp4.ts"],
+			"@uvm/video/mp4": ["./sdk/video/mp4.ts"],
+			"@silicts/video/file": ["./sdk/video/file.ts"],
+			"@uvm/video/file": ["./sdk/video/file.ts"],
 			"@silicts/video": ["./sdk/video/index.ts"],
 			"@uvm/video": ["./sdk/video/index.ts"],
 			"@silicts/audio/mp3": ["./sdk/audio/mp3.ts"],

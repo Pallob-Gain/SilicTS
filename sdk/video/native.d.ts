@@ -4,6 +4,9 @@ export declare function acquire(widget: u32): NativeVideoHandle;
 export declare function mounted(handle: NativeVideoHandle): boolean;
 export declare function present(handle: NativeVideoHandle, jpeg: Buffer): Promise<void>;
 
+/** Internal end-of-stream marker is an empty buffer. */
+export declare function presentH264(handle: NativeVideoHandle, annexB: Buffer): Promise<void>;
+
 /** Internal bounded native marker scan; payload copies use Buffer.copy. */
 export declare function findMarker(bytes: Buffer, start: int): int;
 export declare function openFramer(): NativeJpegFramerHandle;

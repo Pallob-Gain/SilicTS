@@ -636,7 +636,11 @@ pub(super) fn start(
         {
             completion
                 .complete(Outcome::Rejected(
-                    "ENOTSUP: JPEG decoding requires the ESP32-S3 native video provider".into(),
+                    if request.operation == "silicts.video.h264.present" {
+                        "ENOTSUP: H.264 decoding requires the ESP32-S3 native video provider"
+                    } else {
+                        "ENOTSUP: JPEG decoding requires the ESP32-S3 native video provider"
+                    }.into(),
                 ))
                 .map_err(|_| StartError::Trap("Video completion queue unavailable".into()))
         }

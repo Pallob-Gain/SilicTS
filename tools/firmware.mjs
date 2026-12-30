@@ -35,6 +35,7 @@ import { firmwareAudioHeader, firmwareAudioSelection, firmwareAudioDriverDefines
 import { firmwareAudioDecoders, prepareAudioDecoders } from './firmware-audio-decoders.mjs';
 import { firmwareVideoDecoder } from './firmware-video.mjs';
 import { prepareVideoCodec } from './video-codec.mjs';
+import { prepareH264Codec } from './h264-codec.mjs';
 import { readSourceMap, annotateLlvmFile, packageHash } from './aot-debug.mjs';
 import { buildPrelude, layoutHeader } from './aot-layout.mjs';
 import { compileHardwareLoops, hardwareLoopFunctions, hardwareLoopsEnabled } from './firmware-hardware-loops.mjs';
@@ -151,7 +152,7 @@ async function files(directory, extension = '.c') {
 		const file=join(directory,entry.name);if(entry.isDirectory())result.push(...await files(file,extension));else if(entry.name.endsWith(extension))result.push(file);
 	}return result;
 }
-async function generateProject(directory,tools,native,rustLibrary,object,features,board,console,buildOptions,usbDfu,storage,storageSelection,guiWidgets,threadStacks,projectRoot,driverPolicies,audio,audioCodec,audioSelection,audioDecoders,decoderDependency,videoDecoder,videoDependency,touchProfileSources,consoleInput,diagnosticFeatures,nativeImports,pathPrefixes=[],asyncHot) {
+async function generateProject(directory,tools,native,rustLibrary,object,features,board,console,buildOptions,usbDfu,storage,storageSelection,guiWidgets,threadStacks,projectRoot,driverPolicies,audio,audioCodec,audioSelection,audioDecoders,decoderDependency,videoDecoder,videoDependency,h264Dependency,touchProfileSources,consoleInput,diagnosticFeatures,nativeImports,pathPrefixes=[],asyncHot) {
 	const {gui,network}=features;
 	const component=firmwareComponents(features,{arduino:native.needsArduino,usbDfu:Boolean(usbDfu),nativeLibraries:projectLibraryIds(native.libraries),nativeImports,project:projectRoot,policies:driverPolicies,audioDecoders,videoDecoder});
 	if(consoleInput)component.defines.push('UVM_CONSOLE_INPUT');
@@ -209,7 +210,8 @@ async function generateProject(directory,tools,native,rustLibrary,object,feature
 			join(tinyTtf,'lv_tiny_ttf.c'));
 		if(guiWidgets?.canvas2d)sources.push(...await files(join(lvgl,'src/libs/thorvg'),'.cpp'));
 	}
-	const includes=[main,join(root,'platforms/esp32s3/main'),...(gui?[join(root,'platforms/lvgl/native'),lvgl]:[]),...native.includeDirectories,...(audioCodec?.includeDirectories??[]),...(decoderDependency?.includeDirectories??[]),...(videoDependency?.includeDirectories??[]),...selectedDrivers.flatMap(({driver,native})=>native.includeDirectories.map(file=>resolve(driver.baseDirectory,file)))];
+	if(h264Dependency)sources.push(...h264Dependency.sources);
+	const includes=[main,join(root,'platforms/esp32s3/main'),...(gui?[join(root,'platforms/lvgl/native'),lvgl]:[]),...native.includeDirectories,...(audioCodec?.includeDirectories??[]),...(decoderDependency?.includeDirectories??[]),...(videoDependency?.includeDirectories??[]),...(h264Dependency?.includeDirectories??[]),...selectedDrivers.flatMap(({driver,native})=>native.includeDirectories.map(file=>resolve(driver.baseDirectory,file)))];
 	if(usbDfu)includes.push(join(root,'platforms/esp32s3/main/usb-dfu'));
 	// Pinned IDF 5.5.1 header enumeration adapter; the C file guards this version.
 	if(component.defines.includes('UVM_WITH_HTTP_SERVER'))includes.push(join(tools.env.IDF_PATH,'components/esp_http_server/src'),join(tools.env.IDF_PATH,'components/esp_http_server/src/port/esp32'));
@@ -218,6 +220,7 @@ async function generateProject(directory,tools,native,rustLibrary,object,feature
 	if(touchProfileSources.length)await appendFile(join(main,'CMakeLists.txt'),`# Touch counters only: preserve selected source fingerprints and omit function instrumentation.\nset_property(SOURCE ${touchProfileSources.map(quote).join(' ')} APPEND PROPERTY COMPILE_DEFINITIONS UVM_PROFILE)\n`);
 	if(decoderDependency)await appendFile(join(main,'CMakeLists.txt'),`# Selected native MP3/AAC only; no registry, simple decoder or whole-archive linkage.\nadd_prebuilt_library(silicts_audio_decoders ${quote(decoderDependency.library)} REQUIRES main)\ntarget_link_libraries(\${COMPONENT_LIB} INTERFACE silicts_audio_decoders)\n`);
 	if(videoDependency)await appendFile(join(main,'CMakeLists.txt'),`# Native JPEG decoder only; section garbage collection omits the encoder.\nadd_prebuilt_library(silicts_video_decoder ${quote(videoDependency.library)} REQUIRES main)\ntarget_link_libraries(\${COMPONENT_LIB} INTERFACE silicts_video_decoder)\n`);
+	if(h264Dependency)await appendFile(join(main,'CMakeLists.txt'),`# H.264 software decoder only.\nadd_prebuilt_library(silicts_h264_decoder ${quote(h264Dependency.library)} REQUIRES main)\ntarget_link_libraries(\${COMPONENT_LIB} INTERFACE silicts_h264_decoder)\n`);
 	if(guiWidgets?.canvas2d)await appendFile(join(main,'CMakeLists.txt'),`# Pinned path rasterizer only; no SVG/Lottie loaders.\nset_source_files_properties(${sources.filter(file=>file.endsWith('.cpp')&&file.includes('thorvg')).map(quote).join(' ')} PROPERTIES COMPILE_OPTIONS "-include;${join(root,'platforms/lvgl/native/thorvg_config.h').replaceAll('\\','/')};-DTVG_STATIC;-fno-exceptions;-fno-rtti")\n`);
 	if(native.sources.length)await appendFile(join(main,'CMakeLists.txt'),`# Upstream TFT busy-wait macros are intentionally followed by another statement.\nset_source_files_properties(${native.sources.map(quote).join(' ')} PROPERTIES COMPILE_OPTIONS "-Wno-error=misleading-indentation")\n`);
 	if(features.threading)await appendFile(join(main,'CMakeLists.txt'),`target_link_options(\${COMPONENT_LIB} INTERFACE "LINKER:-T,${join(main,'uvm_thread_stacks.ld').replaceAll('\\','/')}")\n`);
@@ -291,6 +294,13 @@ export async function buildFirmware(options) {
 		await mkdir(join(directory,'licenses'),{recursive:true});
 		await copyFile(decoderDependency.license,join(directory,'licenses','esp_audio_codec-LICENSE'));
 		await copyFile(decoderDependency.readme,join(directory,'licenses','esp_audio_codec-README.md'));
+	}
+	let h264Dependency;
+	if(videoDecoder.h264){
+		if(!gui)throw new Error('Native H.264 presentation requires a display');
+		h264Dependency=await prepareH264Codec({python:tools.python});
+		await mkdir(join(directory,'licenses'),{recursive:true});
+		await copyFile(h264Dependency.license,join(directory,'licenses','esp_h264-LICENSE'));
 	}
 	let videoDependency;
 	if(videoDecoder.jpeg){
@@ -404,7 +414,7 @@ export async function buildFirmware(options) {
 		threadStacks=firmwareThreadStacks({llvm:await readFile(ir,'utf8'),object:await readFile(object),runtimeArchive:await readFile(rustLibrary),startup:description.startup,mode});
 		await writeFile(join(directory,'thread-stacks.json'),JSON.stringify(threadStacks,null,'\t')+'\n');
 	}
-	const project=await generateProject(directory,tools,native,rustLibrary,mode==='aot'?object:null,features,board,consoleConfig,buildOptions,usbDfu,storage,storageSelection,guiWidgets,threadStacks,projectRoot,driverPolicies,description.application?.audio,audioCodec,audioSelection,audioDecoders,decoderDependency,videoDecoder,videoDependency,touchProfileSources,consoleInput,diagnosticFeatures,description.nativeImports??[],pathPrefixes,asyncHot);
+	const project=await generateProject(directory,tools,native,rustLibrary,mode==='aot'?object:null,features,board,consoleConfig,buildOptions,usbDfu,storage,storageSelection,guiWidgets,threadStacks,projectRoot,driverPolicies,description.application?.audio,audioCodec,audioSelection,audioDecoders,decoderDependency,videoDecoder,videoDependency,h264Dependency,touchProfileSources,consoleInput,diagnosticFeatures,description.nativeImports??[],pathPrefixes,asyncHot);
 	const build=join(directory,'build');
 	// Native source dependencies are pinned by uvm.lock.json. Avoid Arduino's
 	// unrelated optional RainMaker/Zigbee/speech component downloads.
@@ -493,7 +503,7 @@ export async function buildFirmware(options) {
 	if(directCallbacks.size)manifest.directNativeCallbacks=[...directCallbacks.values()];
 	if(audioSelection)manifest.audioSelection=audioSelection;
 	manifest.audioDecoders={...audioDecoders,...(decoderDependency?{vendorVersion:decoderDependency.version,vendorSha256:decoderDependency.sha256}:{} )};
-	manifest.videoDecoder={...videoDecoder,...(videoDependency?{vendorVersion:videoDependency.version,vendorSha256:videoDependency.sha256}:{})};
+	manifest.videoDecoder={...videoDecoder,...(videoDependency?{vendorVersion:videoDependency.version,vendorSha256:videoDependency.sha256}:{}),...(h264Dependency?{h264Version:h264Dependency.version,h264Sha256:h264Dependency.sha256}:{})};
 	if(networkSelection)manifest.networkSelection=networkSelection;
 	manifest.guiWidgets=guiWidgets;
 	manifest.fonts=description.fonts??[];
@@ -528,6 +538,7 @@ export async function buildFirmware(options) {
 	console.log(`Core debug: ${buildOptions.coreDebugLevel}; CPU: ${buildOptions.cpuFrequencyMHz} MHz; USB DFU on boot: ${buildOptions.usbDfuOnBoot?'enabled':'disabled'}`);
 	console.log(`Firmware features: GUI ${gui?'enabled':'omitted'}; networking ${network?`enabled (${features.networkApis.join(', ')}; HTTP server ${networkSelection.httpServer?'linked':'omitted'})`:'omitted'}; filesystem ${features.filesystem?`enabled (${features.filesystemDrivers.join(', ')})`:'omitted'}; audio ${features.audio?`enabled (${features.audioDriver})`:'omitted'}; peripheral drivers: ${features.peripheralDrivers.join(', ')||'omitted'}; native libraries: ${native.libraries.length}`);
 	if(audioDecoders.codecs.length)console.log(`Native audio decoding: ${audioDecoders.codecs.join(', ')}; pinned esp_audio_codec ${decoderDependency.version}; software decoder on ESP32-S3`);
+	if(videoDecoder.h264)console.log('Native H.264 decoding: pinned esp_h264 '+h264Dependency.version+' software decoder');
 	if(videoDecoder.jpeg)console.log(`Native JPEG decoding: pinned esp_new_jpeg ${videoDependency.version}; software decoder on ESP32-S3`);
 	if(threadStacks)console.log(`Application threads: automatic ${threadStacks.allocationBytes}-byte internal stacks; bounded ${threadStacks.maxCallDepth}-frame analysis with runtime reserve (thread-stacks.json)`);
 	if(asyncMemory)console.log(formatFirmwareAsyncMemory(asyncMemory));

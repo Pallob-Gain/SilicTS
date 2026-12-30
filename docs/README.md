@@ -71,7 +71,7 @@ The LLVM AOT path compiles verified packages into native desktop executables or 
 | [Quadrature encoders](encoder-guide.md) | Signed PCNT position, synchronized RMT A/B generation, explicit simulator loopback and selected firmware drivers |
 | [UVM22 encoder resources](spec/package-v22.md) | Two-pin resource metadata, shared PCNT/RMT capacity and compatible native operations |
 | [Buffers and binary data](buffer-guide.md) | ArrayBuffer storage, typed arrays, DataView, Buffer text/packet operations, sharing, copying, UART/native access, and bounds |
-| [Native JPEG and MJPEG](video-guide.md) | Ref-owned video surfaces, native ESP32-S3 software decoding, bounded streaming and frame ownership |
+| [Native video, MP4 and MJPEG](video-guide.md) | Ref-owned video surfaces, native ESP32-S3 software decoding, bounded streaming and frame ownership |
 | [Images and asset storage](assets-guide.md) | PNG imports, embedded/external builds, Image sizing, lazy loading, and cache limits |
 | [Serial and PuTTY guide](serial-guide.md) | UART source API, Windows COM pairs, native Linux PTYs, driver setup, and optional explicit TCP |
 | [Hardware configuration](../hardware/README.md) | Custom reference wiring, chip/board descriptions, buses, validation, and profile changes |

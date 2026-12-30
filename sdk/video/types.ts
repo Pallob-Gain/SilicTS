@@ -8,4 +8,10 @@ export interface VideoElement {
  /** Decode one complete baseline JPEG, then present on the owner UI thread. */
  presentJpeg(jpeg: Buffer): Promise<void>;
 }
-export interface VideoRef { readonly current: VideoElement | null }
+export interface VideoSurface extends VideoElement {
+ /** Present one Annex B access unit. Include SPS and PPS in the first unit. */
+ presentH264(annexB: Buffer): Promise<void>;
+ /** Release reference frames before switching files, including after a failed read. */
+ closeH264(): Promise<void>;
+}
+export interface VideoRef { readonly current: VideoSurface | null }

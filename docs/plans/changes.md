@@ -13,6 +13,29 @@ This file records every change made in the native-performance work so far and ev
 - Raw evidence that lived in the Claude scratch folder (`C:/Users/pallo/AppData/Local/Temp/claude/s/836346528116/scratchpad`) is temporary. Text copies are in [design/phase1-baseline-evidence/](design/phase1-baseline-evidence/) and [design/board-config-evidence/](design/board-config-evidence/). Anything else from the scratch folder is marked "evidence not preserved" below.
 - Historical references to `out/overnight-report.md` point to a local journal. The current checkout does not include it.
 
+## SD video and reusable MP4 playback on codex_dev
+
+[card-video](../../examples/card-video/README.md) mounts `sd`, iterates
+`/sd/video` once, skips unsupported files and closes its handles. The
+new [file playback API](../video-guide.md#playing-video-from-an-sd-card)
+opens MP4 and raw MJPEG files. The seekable MP4 reader uses bounded sample
+table windows, skips audio and submits one picture at a time. ESP32-S3
+firmware can select the pinned single-task esp_h264 1.1.3 software decoder.
+The worker retains reference pictures and converts I420 directly to the
+existing RGB565 surface slots. JPEG-only apps omit the H.264 dependency.
+
+The strict type check and 14 focused video tests passed. The compiled
+SD test used a simulated drive and a test surface. Synthetic FFmpeg clips
+exercised 553 samples across AVC, MJPEG and interleaved audio/video tracks.
+The preparation helper split a 2,100-frame synthetic clip into two MJPEG
+parts within the filesystem limit. Native tests exercised the C worker,
+decoder lifecycle and color conversion using substitute vendor calls.
+
+`npm run build:card-video` and firmware verification passed for ES3C28P.
+The application used 1,517,168 B of flash, 756,072 B of external assets
+and 106,283 B of static internal RAM. These checks do not measure physical
+SD throughput, vendor decoder behavior, peak heap or display frame rate.
+
 ## Streaming directories and paged Music library on codex_dev
 
 The SDK now exposes `opendir`, `Dirent`, `read`, `readBatch` and async

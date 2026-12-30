@@ -1,10 +1,10 @@
-// SilicTS native JPEG video surface. Project license not selected.
+// SilicTS native video surface. Project license not selected.
 import * as native from './native';
-import type { VideoElement, VideoRef, NativeVideoHandle } from './types';
-export type { VideoElement, VideoRef } from './types';
+import type { VideoSurface, VideoRef, NativeVideoHandle } from './types';
+export type { VideoElement, VideoSurface, VideoRef } from './types';
 let construct: (() => VideoRef) | undefined;
 function factory(): () => VideoRef {
- class Element implements VideoElement {
+ class Element implements VideoSurface {
   private busy = false;
   constructor(private readonly handle: NativeVideoHandle, readonly width: u16, readonly height: u16) {}
   __mounted(): boolean { return native.mounted(this.handle); }
@@ -15,10 +15,21 @@ function factory(): () => VideoRef {
    this.busy = true;
    try { await native.present(this.handle, jpeg); } finally { this.busy = false; }
   }
+  private async submitH264(data: Buffer): Promise<void> {
+   if (this.busy) throw new Error('A video frame is already in flight');
+   if (!this.__mounted()) throw new Error('Video surface is not mounted');
+   this.busy = true;
+   try { await native.presentH264(this.handle, data); } finally { this.busy = false; }
+  }
+  async presentH264(annexB: Buffer): Promise<void> {
+   if (annexB.length < 4 || annexB.length > 61440) throw new Error('H.264 unit must contain 4..61440 bytes');
+   await this.submitH264(annexB);
+  }
+  async closeH264(): Promise<void> { await this.submitH264(Buffer.alloc(0)); }
  }
  class Ref implements VideoRef {
   private element: Element | null = null;
-  get current(): VideoElement | null { const element = this.element; return element !== null && element.__mounted() ? element : null; }
+  get current(): VideoSurface | null { const element = this.element; return element !== null && element.__mounted() ? element : null; }
   __attach(widget: u32, width: u16, height: u16): void {
    if (this.element !== null) throw new Error('Video ref is already attached');
    this.element = new Element(native.acquire(widget), width, height);

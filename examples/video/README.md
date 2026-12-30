@@ -1,5 +1,7 @@
 # ESP32-S3 JPEG/MJPEG display example
 
+For playback from an SD card, see the [card-video example](../card-video/README.md).
+
 This example reads 24 generated baseline JPEG frames from a packaged flash resource, decodes them natively into RGB565 and displays them through a ref-owned `<Video>`. It needs a 320x240 display and PSRAM; the ES3C28P profile supplies both. It uses no Wi-Fi, audio or filesystem driver. The included artwork is generated colored bars and a moving circle, with no third-party media.
 
 ```powershell

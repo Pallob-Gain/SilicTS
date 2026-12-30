@@ -1,4 +1,4 @@
-# Native JPEG and MJPEG video
+# Native video playback
 
 SilicTS can decode baseline JPEG frames into a ref-owned native `Video` surface on ESP32-S3. The S3 uses Espressif's **software** `esp_new_jpeg` decoder; it has no hardware JPEG/H.264 video decoder. Compressed bytes cross the async boundary once, and decoded RGB565 pixels stay in native memory. TS never loops over decoded pixels.
 
@@ -21,6 +21,70 @@ await video.current!.presentJpeg(jpegBytes);
 
 Create the ref at module scope. `current` is null before mounting and after disposal. `width` and `height` describe decoded pixels, and each JPEG must match them exactly. Style controls the widget's layout; scaling a video adds native rendering work, so use one source pixel per screen pixel when possible. The surface accepts no TSX children or reactive pixel arrays.
 
+## Playing video from an SD card
+
+The [card-video example](../examples/card-video/README.md) walks `/sd/video`
+with an async directory iterator. To play just one file, mount the drive,
+render a surface and call `playVideoFile`. The caller owns the mount. The
+SDK opens and closes the file, including on read or decode failure.
+
+```tsx
+import { View, render } from '@silicts/ui';
+import { Video } from '@silicts/widgets';
+import { createDisplay } from '@silicts/display';
+import { createVideoRef } from '@silicts/video';
+import { playVideoFile } from '@silicts/video/file';
+import * as fs from '@silicts/fs/promises';
+
+const video = createVideoRef();
+function App() {
+  return <View style={{ width: 320, height: 240 }}>
+    <Video ref={video} width={320} height={240} />
+  </View>;
+}
+render(App, { display: createDisplay() });
+await fs.mount('sd');
+try {
+  const frames = await playVideoFile(video.current!, '/sd/video/demo.mp4');
+  console.log('Frames presented', frames);
+} finally {
+  await fs.unmount('sd');
+}
+```
+
+| Entry point | Use |
+| --- | --- |
+| `@silicts/video/file` | `playVideoFile(surface, path, mjpegFps = 7)` selects by extension. `playMp4File(surface, path)` and `playMjpegFile(surface, path, fps = 7)` are available for known formats. |
+| `@silicts/video/mp4` | `playMp4(surface, reader, size)` plays one video track from a seekable source. `readMp4(reader, size, sink)` delivers compressed samples and relative timestamps to custom `jpeg` and `h264` callbacks. |
+| `@silicts/video/mjpeg` | `playMjpeg(surface, reader, maximumFrames)` reads a sequential MJPEG source at the available display rate. |
+| `@silicts/video` | `createVideoRef()` provides a mounted surface with `presentJpeg`, `presentH264` and `closeH264`. |
+
+### Supported MP4 tracks
+
+The reader selects the first video track of a non-fragmented MP4. It reads
+the sample tables in small windows and seeks within one `mdat` box. Audio
+tracks are ignored. The maximum input is 16 MiB. A reader implements
+`read(maximum: int, position: int): Promise<Buffer>` with absolute byte
+positions. Each request is at most 4 KiB. Short reads are supported.
+The source remains owned by its caller.
+
+- **H.264** uses `avc1` with Constrained Baseline profile and even dimensions
+  up to 640×480. The reader converts length-prefixed NAL units to Annex B
+  and prepends the configuration parameter sets to the first picture.
+  The native worker fits I420 output into the RGB565 surface, preserving
+  aspect ratio with black bars. It uses a fixed limited-range BT.601 conversion.
+- **Motion JPEG** accepts baseline JPEG samples matching the surface size,
+  including FFmpeg's `mp4v` with JPEG object type `0x6c`.
+- Each submitted picture must fit in 60 KiB including any parameter sets.
+  Presentation follows the MP4 sample time deltas. The clock waits only
+  when ahead. If decoding falls behind, frames play more slowly.
+
+Low-level H.264 callers submit one complete Annex B picture at a time
+to `presentH264` and call `closeH264()` in `finally` before starting another
+stream. The high-level player does this automatically. The worker owns
+the decoder's reference pictures across calls, and only the UI owner
+publishes a finished RGB565 frame.
+
 ## Streaming MJPEG
 
 The separate `@silicts/video/mjpeg` entry scans concatenated JPEGs or the JPEG frames inside a multipart MJPEG stream. It honors JPEG marker lengths, so marker-looking bytes inside metadata do not split a frame. A bounded native framer processes each chunk, including marker lengths and entropy escapes; TypeScript does not iterate over bytes or markers. It reads at most 4096 bytes per call, copies complete frames into owned buffers, and awaits each submitted frame before continuing.
@@ -34,7 +98,7 @@ const response = await requestStream({
 });
 try {
   if (response.status !== 200) throw new Error('MJPEG source rejected the request');
-  const reader = { read: (bytes: number) => response.readStream(bytes, 10000) };
+  const reader = { read: (bytes: int) => response.readStream(bytes, 10000) };
   await playMjpeg(video.current!, reader, 300);
 } finally {
   await response.close();
@@ -55,9 +119,16 @@ A reachable `presentJpeg` call selects the JPEG service and pinned decoder depen
 
 The vendor dependency is pinned to `esp_new_jpeg` 1.0.2 with archive SHA-256 `7d80c5f055fc327b588c7b30e4c081f5be42c06e890f705d52657c65c9679f50`. The vendor license permits use on Espressif products, and its notice is copied into the generated firmware directory. See the [component registry](https://components.espressif.com/components/espressif/esp_new_jpeg).
 
+Firmware with reachable H.264 presentation links the single-task software
+decoder from [Espressif esp_h264 1.1.3](https://components.espressif.com/components/espressif/esp_h264/versions/1.1.3).
+The builder checks the archive and individual files and copies the license
+into the firmware output. JPEG-only programs omit this dependency.
+See [the preparation helper](../examples/card-video/README.md#prepare-a-clip-on-the-computer)
+for converting phone videos or splitting long clips on a computer.
+
 ## Current limits and verification
 
-Progressive JPEG, H.264/H.265, MP4 demuxing, synchronized A/V, frame-rate conversion and video encoding are not implemented. JPEG dimensions cannot change during playback. Native firmware requires PSRAM for frame storage. The desktop simulator can mount the Video placeholder but JPEG submission rejects with `ENOTSUP`; it does not pretend to decode or use the Espressif-only library on a PC.
+Progressive JPEG, Main/High profile H.264, H.265, fragmented MP4, synchronized A/V, frame-rate conversion and on-device video encoding are unsupported. JPEG dimensions cannot change during playback. Native firmware requires PSRAM for frame storage. The desktop simulator can mount the Video placeholder and run the MP4 reader with a custom sink. JPEG and H.264 presentation reject with `ENOTSUP`.
 
 Focused tests cover multipart marker boundaries at every chunk split, malformed and oversized input, stale refs, compiler contracts, double-buffer leasing, cancellation, reset and LVGL RGB565 ownership. Measure completed frame playback on the device for an end-to-end rate: a vendor decode-only benchmark excludes TS framing, flash/network reads, LVGL drawing and SPI transfers.
 

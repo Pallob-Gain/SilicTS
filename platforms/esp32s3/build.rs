@@ -59,7 +59,10 @@ fn main() {
     println!("cargo:rustc-check-cfg=cfg(uvm_filesystem)");
     println!("cargo:rustc-check-cfg=cfg(uvm_audio)");
     println!("cargo:rustc-check-cfg=cfg(uvm_video)");
-    if env::var("UVM_FIRMWARE_VIDEO").as_deref()==Ok("1"){println!("cargo:rustc-cfg=uvm_video");}
+    println!("cargo:rustc-check-cfg=cfg(uvm_h264)");
+    let video = env::var("UVM_FIRMWARE_VIDEO").unwrap_or_default();
+    if video == "1" || video == "h264" { println!("cargo:rustc-cfg=uvm_video"); }
+    if video == "h264" { println!("cargo:rustc-cfg=uvm_h264"); }
     println!("cargo:rustc-check-cfg=cfg(uvm_touch)");
     println!("cargo:rustc-check-cfg=cfg(uvm_touch_profile)");
     for key in ["UVM_FIRMWARE_DISPLAY_DRIVER", "UVM_FIRMWARE_TOUCH_DRIVER", "UVM_FIRMWARE_DISPLAY_SELECTOR"] {

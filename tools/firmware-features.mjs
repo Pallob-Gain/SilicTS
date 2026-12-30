@@ -872,7 +872,7 @@ export function firmwareRustSelection({ mode = 'aot', features, videoDecoder, se
 		UVM_FIRMWARE_NETWORK: features.network ? '1' : '0',
 		UVM_FIRMWARE_FILESYSTEM: features.filesystem ? '1' : '0',
 		UVM_FIRMWARE_AUDIO: features.audio ? '1' : '0',
-		UVM_FIRMWARE_VIDEO: videoDecoder?.jpeg ? '1' : '0',
+		UVM_FIRMWARE_VIDEO: videoDecoder?.h264 ? 'h264' : videoDecoder?.jpeg ? '1' : '0',
 		UVM_FIRMWARE_TOUCH_DRIVER: features.touchDriver ?? 'none',
 		UVM_FIRMWARE_DISPLAY_DRIVER: features.displayDriver ?? 'none',
 		UVM_FIRMWARE_DISPLAY_SELECTOR: String(native('display')?.selector ?? 0),
@@ -968,10 +968,17 @@ export function firmwareComponents(features, { arduino = false, usbDfu = false, 
 			defines.push('UVM_AUDIO_DECODE=1', ...codecs.map(codec => `UVM_AUDIO_${codec.toUpperCase()}=1`));
 		}
 	}
-	if (videoDecoder && validateVideoDecoderSelection(videoDecoder).jpeg) {
-		if (!features.gui) throw new Error('Native JPEG presentation requires a display');
+	if (videoDecoder) validateVideoDecoderSelection(videoDecoder);
+	if (videoDecoder?.jpeg || videoDecoder?.h264) {
+		if (!features.gui) throw new Error('Native video presentation requires a display');
 		sources.push('uvm_video.c');
 		defines.push('UVM_WITH_VIDEO=1');
+		if (videoDecoder.jpeg) defines.push('UVM_VIDEO_JPEG=1');
+		if (videoDecoder.h264) {
+			sources.push('uvm_h264.c');
+			defines.push('UVM_VIDEO_H264=1');
+			requires.push('esp_mm');
+		}
 	}
 	if (features.gui) {
 		defines.push('UVM_WITH_GUI', 'UVM_LVGL_FIRMWARE_WIDGETS', 'LV_CONF_INCLUDE_SIMPLE', 'LV_KCONFIG_IGNORE');
