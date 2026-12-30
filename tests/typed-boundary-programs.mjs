@@ -92,11 +92,10 @@ export const source = `
 		initial++;
 		return (n:f64) => snapshot + n;
 	}
-	function makeScaled() {
-		const x = u16(10), y = u16(3);
+	function makeScaled(x: u16, y: u16) {
 		return (z:u16):u16 => x*y+z;
 	}
-	const offset = makeOffset(), scaled = makeScaled();
+	const offset = makeOffset(), scaled = makeScaled(10, 3);
 	console.log(offset(2), scaled(u16(1)), offset === makeOffset());
 	function accumulate(count: f64, positive: boolean) {
 		let total: f64 = 0;

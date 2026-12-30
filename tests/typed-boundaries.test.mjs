@@ -192,7 +192,10 @@ test('UVM40 literal parameter defaults check only supplied values and keep the r
 		function mixed(n = 3, label = '', timeoutMs = 4) { return label ? n : timeoutMs; }
 		function optional(n = 2, position?: f64) { return position ?? n; }
 		function nullable(n: f64 | null = 2) { return n; }
-		function computed(n = 1 + 2) { return n * 2; }
+		// A sum of constants would be a literal.
+		let one = 0;
+		one++;
+		function computed(n = one + 2) { return n * 2; }
 		function rest(n = 3, ...xs: f64[]) { return n + xs.length; }
 		function unpack(n = 2, { value }: { value: f64 }) { return n + value; }
 		function* steps(n = 3): Generator<f64, void, undefined> { yield n; }
