@@ -32,10 +32,10 @@ class OpenFile implements FileHandle {
 		if (this.busy) throw new FsError('EBUSY', 'Await the previous file operation');
 		this.busy = true;
 	}
-	/** Read up to 4096 bytes. Omitted position advances the current file offset. */
+	/** Read up to 4096 bytes. Omit position to advance the cursor. Read-only files can span up to 2147483647 bytes. */
 	async read(maximum: int = 4096, position?: int): Promise<Buffer> {
 		if (!Number.isFinite(maximum) || maximum < 1 || maximum > 4096) throw new FsError('EINVAL', 'File reads must request 1..4096 bytes');
-		const offset = filePosition(position);
+		const offset = filePosition(position, 2147483647);
 		this.begin();
 		try { return Buffer.from(await native.fsRead(this.handle, maximum, offset)); }
 		catch (error) { throw failure(error); }

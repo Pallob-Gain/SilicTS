@@ -134,9 +134,19 @@ fn regular(metadata: &Metadata) -> Result<(), String> {
     }
     Ok(())
 }
-fn file_links(file: &File) -> Result<(), String> {
-    if checked_file_metadata(file)?.len() > MAX_FILE_BYTES {
-        return Err(error("EFBIG", "File exceeds 16 MiB"));
+fn file_limit(writable: bool) -> u64 {
+    if writable {
+        MAX_FILE_BYTES
+    } else {
+        MAX_READ_BYTES
+    }
+}
+fn check_file(file: &File, limit: u64) -> Result<(), String> {
+    if checked_file_metadata(file)?.len() > limit {
+        return Err(error(
+            "EFBIG",
+            "File exceeds the allowed size for this access mode",
+        ));
     }
     Ok(())
 }
@@ -683,7 +693,7 @@ impl Disk {
                 let dir = self.mounted(drive)?;
                 let source_metadata = dir.symlink_metadata(from).map_err(io_error)?;
                 if source_metadata.is_file() {
-                    file_links(&open_read(dir, from)?)?;
+                    check_file(&open_read(dir, from)?, MAX_FILE_BYTES)?;
                 }
                 match dir.symlink_metadata(to) {
                     Ok(_) => return Err(error("EEXIST", "Rename destination already exists")),
@@ -822,10 +832,7 @@ impl Disk {
             .mounted(drive)?
             .open_with(path, &options)
             .map_err(io_error)?;
-        file_links(&file)?;
-        if file.metadata().map_err(io_error)?.len() > MAX_FILE_BYTES {
-            return Err(error("EFBIG", "File exceeds 16 MiB"));
-        }
+        check_file(&file, file_limit(write))?;
         if truncate {
             file.set_len(0).map_err(io_error)?;
         }
@@ -859,7 +866,11 @@ impl Disk {
             .files
             .get(&id)
             .ok_or_else(|| error("EBADF", "File is closed"))?;
-        file_links(&entry.file)?;
+        let limit = file_limit(entry.write);
+        check_file(&entry.file, limit)?;
+        if operation == "silicts.fs.write" && !entry.write {
+            return Err(error("EBADF", "File is not open for writing"));
+        }
         let usage = if operation == "silicts.fs.write" {
             scan(self.mounted(&entry.drive)?, 0, &mut 0)?
         } else {
@@ -870,7 +881,7 @@ impl Disk {
             entry.file.sync_all().map_err(io_error)?;
             return Ok(OwnedValue::Null);
         }
-        let position = number(args, 2, -1, MAX_FILE_BYTES as i64)?;
+        let position = number(args, 2, -1, limit as i64)?;
         if operation == "silicts.fs.write" && entry.append && position >= 0 {
             return Err(error("EINVAL", "Append writes cannot specify a position"));
         }
@@ -888,6 +899,10 @@ impl Disk {
                     Err(error("EBADF", "File is not open for reading"))
                 } else {
                     let count = number(args, 1, 1, MAX_CHUNK as i64)? as usize;
+                    let count = count.min(limit.saturating_sub(offset) as usize);
+                    if count == 0 {
+                        return Ok(OwnedValue::Buffer(Vec::new()));
+                    }
                     entry.file.seek(SeekFrom::Start(offset)).map_err(io_error)?;
                     let mut bytes = vec![0; count];
                     let read = entry.file.read(&mut bytes).map_err(io_error)?;
@@ -895,25 +910,21 @@ impl Disk {
                     Ok(OwnedValue::Buffer(bytes))
                 }
             } else {
-                if !entry.write {
-                    Err(error("EBADF", "File is not open for writing"))
+                let bytes = match args.get(1) {
+                    Some(OwnedValue::Buffer(value)) if value.len() <= MAX_CHUNK => value,
+                    _ => return Err(error("EINVAL", "Write size exceeds 4096 bytes")),
+                };
+                let end = offset + bytes.len() as u64;
+                let before = entry.file.metadata().map_err(io_error)?.len();
+                if end > MAX_FILE_BYTES {
+                    Err(error("EFBIG", "File exceeds 16 MiB"))
+                } else if usage.saturating_add(end.saturating_sub(before)) > MAX_DRIVE_BYTES {
+                    Err(error("ENOSPC", "Simulated drive exceeds 64 MiB"))
                 } else {
-                    let bytes = match args.get(1) {
-                        Some(OwnedValue::Buffer(value)) if value.len() <= MAX_CHUNK => value,
-                        _ => return Err(error("EINVAL", "Write size exceeds 4096 bytes")),
-                    };
-                    let end = offset + bytes.len() as u64;
-                    let before = entry.file.metadata().map_err(io_error)?.len();
-                    if end > MAX_FILE_BYTES {
-                        Err(error("EFBIG", "File exceeds 16 MiB"))
-                    } else if usage.saturating_add(end.saturating_sub(before)) > MAX_DRIVE_BYTES {
-                        Err(error("ENOSPC", "Simulated drive exceeds 64 MiB"))
-                    } else {
-                        entry.file.seek(SeekFrom::Start(offset)).map_err(io_error)?;
-                        Ok(OwnedValue::Number(
-                            entry.file.write(bytes).map_err(io_error)? as f64,
-                        ))
-                    }
+                    entry.file.seek(SeekFrom::Start(offset)).map_err(io_error)?;
+                    Ok(OwnedValue::Number(
+                        entry.file.write(bytes).map_err(io_error)? as f64,
+                    ))
                 }
             }
         })();
@@ -936,7 +947,7 @@ impl Disk {
                 let metadata = dir.symlink_metadata(relative).map_err(io_error)?;
                 regular(&metadata)?;
                 if metadata.is_file() {
-                    file_links(&open_read(dir, relative)?)?;
+                    check_file(&open_read(dir, relative)?, MAX_READ_BYTES)?;
                 }
                 let modified = metadata
                     .modified()
@@ -964,10 +975,7 @@ impl Disk {
                     if names.len() >= MAX_ENTRIES {
                         return Err(error("EOVERFLOW", "Directory exceeds 64 entries"));
                     }
-                    let (name, metadata) = directory_entry(&listing, entry.map_err(io_error)?)?;
-                    if metadata.is_file() && metadata.len() > MAX_FILE_BYTES {
-                        return Err(error("EFBIG", "File exceeds 16 MiB"));
-                    }
+                    let (name, _) = directory_entry(&listing, entry.map_err(io_error)?)?;
                     names.push(name);
                 }
                 names.sort();
@@ -995,7 +1003,7 @@ impl Disk {
                     if !metadata.is_file() {
                         return Err(error("EISDIR", "unlink requires a regular file"));
                     }
-                    file_links(&open_read(dir, path)?)?;
+                    check_file(&open_read(dir, path)?, MAX_FILE_BYTES)?;
                     dir.remove_file(path).map_err(io_error)?;
                 } else {
                     if !metadata.is_dir() {
@@ -1036,7 +1044,7 @@ fn scan(dir: &Dir, depth: usize, total: &mut usize) -> Result<u64, String> {
                 total,
             )?);
         } else {
-            file_links(&open_read(dir, &name)?)?;
+            check_file(&open_read(dir, &name)?, MAX_FILE_BYTES)?;
             if metadata.len() > MAX_FILE_BYTES {
                 return Err(error("EFBIG", "File exceeds 16 MiB"));
             }
@@ -1068,7 +1076,7 @@ fn erase(dir: &Dir, depth: usize, total: &mut usize) -> Result<(), String> {
             )?;
             entry.remove_dir().map_err(io_error)?;
         } else {
-            file_links(&open_read(dir, entry.file_name())?)?;
+            check_file(&open_read(dir, entry.file_name())?, MAX_FILE_BYTES)?;
             entry.remove_file().map_err(io_error)?;
         }
     }
@@ -1553,20 +1561,53 @@ mod tests {
     }
 
     #[test]
-    fn filesystem_directory_can_list_files_beyond_the_file_size_limit() {
+    fn filesystem_large_media_can_be_listed_and_streamed_but_not_written() {
         let mut fixture = Fixture::new();
         fixture.mount();
-        std::fs::File::create(fixture.volume().join("long.mp3"))
-            .unwrap()
-            .set_len(MAX_FILE_BYTES + 1)
-            .unwrap();
+        let path = fixture.volume().join("long.mp3");
+        let offset = MAX_FILE_BYTES + 1;
+        let mut media = std::fs::File::create(&path).unwrap();
+        media.seek(SeekFrom::Start(offset)).unwrap();
+        media.write_all(b"xyz").unwrap();
+        drop(media);
         let dir = fixture.directory("/flash");
         assert_eq!(fixture.batch(dir, 1).len(), 1);
         fixture.call("silicts.fs.closedir", vec![h(dir)]).unwrap();
+        let name = "/flash/long.mp3";
+        fixture
+            .call("silicts.fs.readdir", vec![s("/flash")])
+            .unwrap();
+        fixture.call("silicts.fs.stat", vec![s(name)]).unwrap();
+        for flags in ["r+", "w", "w+", "a", "a+"] {
+            code(
+                fixture.call("silicts.fs.open", vec![s(name), s(flags)]),
+                "EFBIG",
+            );
+        }
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), offset + 3);
+        let file = fixture.open(name, "r");
+        for (pos, data) in [
+            (offset as i64, &b"xyz"[..]),
+            (i32::MAX as i64, &b""[..]),
+            (-1, &b"\0"[..]),
+        ] {
+            let count = if pos < 0 { 1 } else { 4096 };
+            assert_eq!(
+                fixture
+                    .call("silicts.fs.read", vec![h(file), n(count), n(pos)])
+                    .unwrap(),
+                b(data)
+            );
+        }
         code(
-            fixture.call("silicts.fs.open", vec![s("/flash/long.mp3"), s("r")]),
-            "EFBIG",
+            fixture.call("silicts.fs.read", vec![h(file), n(1), n(i32::MAX as i64 + 1)]),
+            "EINVAL",
         );
+        code(
+            fixture.call("silicts.fs.write", vec![h(file), b(b"x"), n(-1)]),
+            "EBADF",
+        );
+        fixture.call("silicts.fs.close", vec![h(file)]).unwrap();
     }
 
     #[test]

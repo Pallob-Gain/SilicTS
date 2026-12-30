@@ -9,9 +9,15 @@ export interface VideoElement {
  presentJpeg(jpeg: Buffer): Promise<void>;
 }
 export interface VideoSurface extends VideoElement {
- /** Present one Annex B access unit. Include SPS and PPS in the first unit. */
+ /** Optional low-overhead AV1 temporal-unit decoder for targets that provide one. */
+ presentAv1?(unit: Buffer): Promise<void>;
+ /** Drain buffered pictures and release AV1 state after the last sample or failure. */
+ closeAv1?(): Promise<void>;
+ /** A platform can reject incompatible AVC tracks before reading any video samples. */
+ checkH264?(width: int, height: int, profile: int): void;
+ /** Submit one Annex B access unit. A decoder may buffer pictures for reordering. Include SPS and PPS in the first unit. */
  presentH264(annexB: Buffer): Promise<void>;
- /** Release reference frames before switching files, including after a failed read. */
+ /** Drain delayed pictures and release reference frames before switching files, including after a failed read. */
  closeH264(): Promise<void>;
 }
 export interface VideoRef { readonly current: VideoSurface | null }

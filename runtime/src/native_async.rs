@@ -482,8 +482,18 @@ impl State {
     }
 }
 
-#[cfg(not(all(target_os = "espidf", feature = "fixed-no-native-async")))]
+#[cfg(test)]
 fn arguments(
+    values: &[&Value],
+    types: &[Type],
+    mount: usize,
+) -> super::Result<(Vec<OwnedValue>, usize)> {
+    request_arguments("", values, types, mount)
+}
+
+#[cfg(not(all(target_os = "espidf", feature = "fixed-no-native-async")))]
+fn request_arguments(
+    operation: &str,
     values: &[&Value],
     types: &[Type],
     mount: usize,
@@ -517,7 +527,14 @@ fn arguments(
             .checked_add(length)
             .ok_or("async native argument size overflow")?;
         if total > MAX_PAYLOAD_BYTES {
-            return Err("async native request exceeds 64 KiB".into());
+            // Only a registered H.264 presentation may carry a large access unit.
+            // This remains charged in full to the mount's pending-byte budget.
+            if !cfg!(feature = "native-widgets") || operation != "silicts.video.h264.present" {
+                return Err("async native request exceeds 64 KiB".into());
+            }
+            if total > 256 * 1024 + HANDLE_BYTES {
+                return Err("H.264 access unit exceeds 256 KiB".into());
+            }
         }
     }
     let mut owned = Vec::with_capacity(values.len());
@@ -528,10 +545,31 @@ fn arguments(
             Value::Bool(v) => OwnedValue::Boolean(*v),
             Value::String(v) => OwnedValue::String(v.as_str().to_owned()),
             Value::NativeHandle(v) => OwnedValue::Handle(v.token),
-            v => OwnedValue::Buffer(super::buffers::bytes(v)?.as_ref().to_vec()),
+            v => {
+                let borrowed = super::buffers::bytes(v)?;
+                let bytes = borrowed.as_ref();
+                let mut copy = Vec::new();
+                copy.try_reserve_exact(bytes.len())
+                    .map_err(|_| "async native buffer allocation failed")?;
+                copy.extend_from_slice(bytes);
+                OwnedValue::Buffer(copy)
+            }
         });
     }
     Ok((owned, total))
+}
+
+#[cfg(all(test, feature = "native-widgets"))]
+#[test]
+fn only_h264_accepts_large_access_units() {
+    let data = Value::Buffer(std::rc::Rc::from(vec![7; 256 * 1024]));
+    let input = [&data];
+    let types = [Type::Buffer];
+    let h264 = "silicts.video.h264.present";
+    assert_eq!(request_arguments(h264, &input, &types, 1).unwrap().1, 256 * 1024);
+    assert!(request_arguments("silicts.video.jpeg.present", &input, &types, 1).is_err());
+    let oversized = Value::Buffer(std::rc::Rc::from(vec![7; 256 * 1024 + HANDLE_BYTES + 1]));
+    assert!(request_arguments(h264, &[&oversized], &types, 1).is_err());
 }
 
 #[cfg(test)]
@@ -554,7 +592,12 @@ pub(super) fn start(
     values: &[&Value],
     native: &mut NativeState,
 ) -> super::Result<Value> {
-    let (arguments, bytes) = arguments(values, binding.parameters, native.native_async.mount)?;
+    let (arguments, bytes) = request_arguments(
+        binding.name,
+        values,
+        binding.parameters,
+        native.native_async.mount,
+    )?;
     let state = &mut native.native_async;
     if state.mount == 0 || state.queue.lock().unwrap_or_else(|e| e.into_inner()).closed {
         return Err("async native mount is closed or its identities are exhausted".into());

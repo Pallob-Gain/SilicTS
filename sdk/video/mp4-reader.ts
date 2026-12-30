@@ -1,14 +1,30 @@
 // SilicTS streaming MP4 sample reader. Project license not selected.
 export interface Mp4Reader { read(maximum: int, position: int): Promise<Buffer>; }
 
-export interface Mp4Sink {
-	jpeg(data: Buffer, atMs: int): Promise<void>;
-	h264(annexB: Buffer, atMs: int): Promise<void>;
+/** Container metadata. Decode support and output limits belong to the selected sink. */
+export interface Mp4Format {
+	codec: string;
+	width: int;
+	height: int;
+	profile: int;
+	level: int;
+	constrainedBaseline: boolean;
 }
 
-const maxFrame = 60 * 1024;
+export interface Mp4Sink {
+	/** Called before any media payload is read. Throw to reject an unsupported format. */
+	configure?(format: Mp4Format): void;
+	/** Bounded output per packet, including any initial codec configuration. */
+	maxSampleBytes?: int;
+	/** A temporal unit in low-overhead OBU format, with initial config OBUs if present. */
+	av1?(data: Buffer, atMs: int): Promise<void>;
+	jpeg?(data: Buffer, atMs: int): Promise<void>;
+	h264?(annexB: Buffer, atMs: int): Promise<void>;
+}
+
+const maxFrame = 1024 * 1024;
 interface Box { kind: string; start: int; end: int }
-interface Codec { nalBytes: int; headers: Buffer }
+interface Codec { format: Mp4Format; nalBytes: int; headers: Buffer }
 
 // A bounded read may end early. Keep the common single-read sample zero-copy.
 async function bytes(file: Mp4Reader, start: int, count: int, end: int): Promise<Buffer> {
@@ -48,6 +64,7 @@ async function boxAt(file: Mp4Reader, at: int, end: int): Promise<Box> {
 }
 
 async function find(file: Mp4Reader, parent: Box, kind: string, skip: int = 0): Promise<Box> {
+	if (skip < 0 || skip > parent.end - parent.start) throw new Error('Invalid MP4 child offset');
 	let pos = parent.start + skip;
 	while (pos < parent.end) {
 		const box = await boxAt(file, pos, parent.end);
@@ -65,6 +82,7 @@ async function videoTrack(file: Mp4Reader, movie: Box): Promise<Box> {
 		if (track.kind !== 'trak') continue;
 		const media = await find(file, track, 'mdia');
 		const handler = await find(file, media, 'hdlr');
+		if (handler.end - handler.start < 12) throw new Error('Truncated MP4 handler');
 		const kind = await bytes(file, handler.start + 8, 4, handler.end);
 		if (kind.toString('latin1') === 'vide') return media;
 	}
@@ -103,9 +121,8 @@ function isMjpeg(data: Buffer): boolean {
 	return config[0] === 108;
 }
 
-function avcConfig(data: Buffer): Codec {
-	if (data.length < 7 || data[0] !== 1 || data[1] !== 66 || !(data[2] & 64))
-		throw new Error('Requires H.264 constrained baseline');
+function avcConfig(data: Buffer, w: int, h: int): Codec {
+	if (data.length < 7 || data[0] !== 1) throw new Error('Invalid MP4 AVC configuration');
 	const width = (data[4] & 3) + 1;
 	if (width === 3) throw new Error('Invalid AVC NAL length');
 	const prefix = Buffer.alloc(data.length * 2);
@@ -117,19 +134,21 @@ function avcConfig(data: Buffer): Codec {
 		at++;
 		if (!count) throw new Error('Missing AVC parameters');
 		for (let i = 0; i < count; i++) {
-			if (at + 2 > data.length) throw new Error('Truncated AVC parameters');
+			if (at + 2 > data.length) throw new Error('Truncated MP4 AVC parameters');
 			const n = data.readUInt16BE(at);
 			at += 2;
 			if (!n || n > data.length - at || (data[at] & 31) !== 7 + list)
 				throw new Error('Invalid AVC parameter set');
-			if (list === 0 && (n < 4 || data[at + 1] !== 66 || !(data[at + 2] & 64)))
-				throw new Error('Requires H.264 constrained baseline');
+			if (list === 0 && (n < 4 || data[at + 1] !== data[1]))
+				throw new Error('Inconsistent MP4 AVC profile');
 			prefix.writeUInt32BE(1, used);
 			used += 4 + data.copy(prefix, used + 4, at, at + n);
 			at += n;
 		}
 	}
-	return { nalBytes: width, headers: prefix.slice(0, used) };
+	return { format: { codec: 'h264', width: w, height: h, profile: int(data[1]), level: int(data[3]),
+		constrainedBaseline: data[1] === 66 && (data[2] & 64) !== 0 },
+		nalBytes: width, headers: prefix.slice(0, used) };
 }
 
 async function codec(file: Mp4Reader, table: Box): Promise<Codec> {
@@ -137,14 +156,25 @@ async function codec(file: Mp4Reader, table: Box): Promise<Codec> {
 	const count = await bytes(file, box.start, 8, box.end);
 	if (word(count, 4) !== 1) throw new Error('Expected a single MP4 video format');
 	const sample = await boxAt(file, box.start + 8, box.end);
+	if (sample.end - sample.start < 78) throw new Error('Truncated MP4 visual sample entry');
 	const dimensions = await bytes(file, sample.start + 24, 4, sample.end);
 	const w = dimensions.readUInt16BE(0);
 	const h = dimensions.readUInt16BE(2);
+	if (!w || !h) throw new Error('Invalid MP4 dimensions');
+	if (sample.kind === 'av01') {
+		const av1 = await find(file, sample, 'av1C', 78);
+		const length = av1.end - av1.start;
+		if (length < 4 || length > 4096) throw new Error('Invalid MP4 AV1 configuration size');
+		const data = await bytes(file, av1.start, length, av1.end);
+		if (data[0] !== 129) throw new Error('Invalid MP4 AV1 configuration version');
+		return { format: { codec: 'av1', width: int(w), height: int(h),
+			profile: int(data[1]) >> 5, level: int(data[1]) & 31, constrainedBaseline: false },
+			nalBytes: 0, headers: data.slice(4) };
+	}
 	if (sample.kind === 'avc1') {
-		if (!w || !h || w > 640 || h > 480 || (w & 1) || (h & 1)) throw new Error('H.264 requires even dimensions up to 640x480');
 		const avc = await find(file, sample, 'avcC', 78);
 		if (avc.end - avc.start > 4096) throw new Error('AVC configuration too large');
-		return avcConfig(await bytes(file, avc.start, avc.end - avc.start, avc.end));
+		return avcConfig(await bytes(file, avc.start, avc.end - avc.start, avc.end), int(w), int(h));
 	}
 	let jpeg = sample.kind === 'jpeg' || sample.kind === 'mjpa';
 	if (sample.kind === 'mp4v') {
@@ -153,24 +183,38 @@ async function codec(file: Mp4Reader, table: Box): Promise<Codec> {
 		jpeg = isMjpeg(await bytes(file, es.start, es.end - es.start, es.end));
 	}
 	if (!jpeg) throw new Error('Unsupported MP4 codec ' + sample.kind);
-	if (!w || !h || w > 640 || h > 480 || int(w) * int(h) > 153600) throw new Error('Unsupported MJPEG dimensions');
-	return { nalBytes: 0, headers: Buffer.alloc(0) };
+	return { format: { codec: 'jpeg', width: int(w), height: int(h), profile: 0, level: 0, constrainedBaseline: false },
+		nalBytes: 0, headers: Buffer.alloc(0) };
 }
 
 // AVCC stores a big-endian size before each NAL. Reuse the sample buffer
 // for ordinary four-byte lengths, except when prepending the initial SPS/PPS.
-function annexB(data: Buffer, config: Codec, first: boolean): Buffer {
+function annexB(data: Buffer, config: Codec, first: boolean, limit: int): Buffer {
 	const width = config.nalBytes;
 	const inPlace = width === 4 && !first;
-	if (first && data.length + config.headers.length > maxFrame) throw new Error('Oversized initial AVC sample');
-	const out = inPlace ? data : Buffer.alloc(width === 4 ? data.length + config.headers.length : maxFrame);
+	let size = data.length + (first ? config.headers.length : 0);
+	// One/two-byte lengths expand. Count only those uncommon packets twice
+	// so a tiny sample never reserves the full decoder budget.
+	if (width !== 4) {
+		let pos = 0;
+		while (pos < data.length) {
+			if (width > data.length - pos) throw new Error('Truncated AVC sample');
+			const n = width === 2 ? int(data.readUInt16BE(pos)) : int(data[pos]);
+			pos += width;
+			size += 4 - width;
+			if (n < 1 || n > data.length - pos || size > limit) throw new Error('Invalid or oversized AVC sample');
+			pos += n;
+		}
+	}
+	if (size > limit) throw new Error('Oversized initial AVC sample');
+	const out = inPlace ? data : Buffer.alloc(size);
 	let used = first ? config.headers.copy(out) : 0;
 	let at = 0;
 	while (at < data.length) {
 		if (width > data.length - at) throw new Error('Truncated AVC sample');
 		const n = width === 4 ? word(data, at) : width === 2 ? int(data.readUInt16BE(at)) : int(data[at]);
 		at += width;
-		if (n < 1 || n > data.length - at || n > maxFrame - used - 4) throw new Error('Invalid or oversized AVC sample');
+		if (n < 1 || n > data.length - at || n > limit - used - 4) throw new Error('Invalid or oversized AVC sample');
 		out.writeUInt32BE(1, used);
 		if (!inPlace) data.copy(out, used + 4, at, at + n);
 		at += n;
@@ -210,26 +254,47 @@ async function readTable(file: Mp4Reader, parent: Box, kind: string, stride: int
 	const start = box.start + length;
 	// Even with a constant sample size, each sample consumes at least one byte.
 	const space = box.end - start;
-	if (!count || count > 16777216 || (fixed ? space !== 0 : space % step !== 0 || count !== space / step))
+	if (!count || (fixed ? space !== 0 : space % step !== 0 || count !== space / step))
 		throw new Error('Unsupported or invalid MP4 table ' + box.kind);
 	return { count, fixed, wide, values: new Words(file, start, box.end) };
 }
 
-/** Read one non-fragmented video track. Await each sink call before the next
- * sample. The caller owns the source and controls timing and presentation. */
-export async function playMp4(file: Mp4Reader, size: int, sink: Mp4Sink): Promise<int> {
-	if (size < 8 || size > 16777216) throw new Error('MP4 file must fit in 16 MiB');
+interface Track { table: Box; scale: int; config: Codec }
+async function trackInfo(file: Mp4Reader, size: int): Promise<Track> {
+	if (size < 8) throw new Error('Invalid MP4 file size');
 	const root = { kind: '', start: 0, end: size };
 	const movie = await find(file, root, 'moov');
 	const media = await videoTrack(file, movie);
 	const mdhd = await find(file, media, 'mdhd');
 	const head = await bytes(file, mdhd.start, 16, mdhd.end);
-	if (head[0] > 1) throw new Error('Invalid MP4 clock version');
+	if (head[0] > 1 || (head[0] === 1 && mdhd.end - mdhd.start < 24)) throw new Error('Invalid MP4 clock version');
 	const scale = head[0] === 0 ? word(head, 12) : word(await bytes(file, mdhd.start + 20, 4, mdhd.end), 0);
 	if (!scale) throw new Error('Invalid MP4 clock');
 	const info = await find(file, media, 'minf');
 	const table = await find(file, info, 'stbl');
-	const config = await codec(file, table);
+	return { table, scale, config: await codec(file, table) };
+}
+
+/** Probe only the track headers. No video decoder, display or media payload needed. */
+export async function probeMp4(file: Mp4Reader, size: int): Promise<Mp4Format> {
+	const info = await trackInfo(file, size);
+	return info.config.format;
+}
+
+/** Deliver in decode order with stts timestamps in milliseconds. A decoder may
+ * buffer pictures for presentation ordering. Await each sink before reading more. */
+export async function playMp4(file: Mp4Reader, size: int, sink: Mp4Sink): Promise<int> {
+	const info = await trackInfo(file, size);
+	const table = info.table;
+	const config = info.config;
+	const scale = info.scale;
+	const root = { kind: '', start: 0, end: size };
+	const av1 = config.format.codec === 'av1';
+	const jpeg = config.format.codec === 'jpeg';
+	const limit = sink.maxSampleBytes ?? (jpeg ? 61440 : 262144);
+	if (limit < 1 || limit > maxFrame) throw new Error('Invalid MP4 sample budget');
+	if (sink.configure) sink.configure(config.format);
+	if (av1 && !sink.av1) throw new Error('AV1 video requires an AV1 decoder on this target');
 	const sizes = await readTable(file, table, 'stsz', 4);
 	const times = await readTable(file, table, 'stts', 8);
 	const chunks = await readTable(file, table, 'stco', 4);
@@ -267,13 +332,26 @@ export async function playMp4(file: Mp4Reader, size: int, sink: Mp4Sink): Promis
 			if (ticks > i64(scale) * 2147483) throw new Error('MP4 duration too long');
 			const atMs = int(ticks * 1000 / scale);
 			const length = sizes.fixed ? sizes.fixed : await sizes.values.next();
+			const prefix = frame === 0 ? config.headers.length : 0;
+			if (length > limit - prefix) throw new Error('MP4 sample exceeds decoder budget');
 			const data = await bytes(file, offset, length, payload.end);
-			if (config.nalBytes === 0) {
+			if (av1) {
+				let unit = data;
+				if (prefix) {
+					unit = Buffer.alloc(prefix + length);
+					config.headers.copy(unit);
+					data.copy(unit, prefix);
+				}
+				if (!sink.av1) throw new Error('Missing AV1 sink');
+				await sink.av1(unit, atMs);
+			} else if (jpeg) {
 				if (length < 4 || data.readUInt16BE(0) !== 65496 || data.readUInt16BE(length - 2) !== 65497)
 					throw new Error('Invalid MP4 JPEG sample');
+				if (!sink.jpeg) throw new Error('Missing MP4 JPEG decoder');
 				await sink.jpeg(data, atMs);
 			} else {
-				await sink.h264(annexB(data, config, frame === 0), atMs);
+				if (!sink.h264) throw new Error('Missing MP4 H.264 decoder');
+				await sink.h264(annexB(data, config, frame === 0, limit), atMs);
 			}
 			offset += length;
 			frame++;
@@ -281,6 +359,6 @@ export async function playMp4(file: Mp4Reader, size: int, sink: Mp4Sink): Promis
 			remaining--;
 		}
 	}
-	if (frame !== sizes.count || timeRow !== times.count) throw new Error('Incomplete MP4 sample table');
+	if (frame !== sizes.count || timeRow !== times.count || remaining !== 0) throw new Error('Incomplete MP4 sample table');
 	return frame;
 }

@@ -6,6 +6,7 @@ pub const FILE_HANDLE: u8 = 17;
 pub const MAX_FILES: usize = 8;
 pub const MAX_CHUNK: usize = 4096;
 pub const MAX_FILE_BYTES: u64 = 16 * 1024 * 1024;
+pub const MAX_READ_BYTES: u64 = i32::MAX as u64;
 pub const MAX_DRIVE_BYTES: u64 = 64 * 1024 * 1024;
 pub const MAX_PATH_BYTES: usize = 256;
 pub const MAX_NAME_BYTES: usize = 128;

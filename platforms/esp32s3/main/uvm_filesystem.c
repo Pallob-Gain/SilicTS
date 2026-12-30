@@ -31,6 +31,7 @@
 #define FS_JOBS 16
 #define FS_CHUNK 4096
 #define FS_FILE_LIMIT (16*1024*1024)
+#define FS_READ_LIMIT INT32_MAX
 #define FS_RESULT_LIMIT 16384
 /* Codes follow FILESYSTEM_OPERATIONS in platforms/esp32s3/src/filesystem.rs. */
 enum { FS_MOUNT=1, FS_UNMOUNT, FS_FORMAT, FS_OPEN, FS_READ, FS_WRITE, FS_SYNC, FS_CLOSE,
@@ -239,7 +240,12 @@ static void open_file(fs_job_t *j) {
     if(root_path(name)){fail(j,"EISDIR","cannot open drive root as a file");return;}
     fs_file_t *file=free_slot(j);if(!file)return;
     int flags;bool readable,writable,append;if(!file_flags(text(j,1),&flags,&readable,&writable,&append)){fail(j,"EINVAL","unsupported file open flags");return;}
-    struct stat metadata;if(stat(name,&metadata)==0&&(S_ISDIR(metadata.st_mode)||metadata.st_size>FS_FILE_LIMIT)){fail(j,S_ISDIR(metadata.st_mode)?"EISDIR":"EFBIG","cannot open this filesystem entry");return;}
+    struct stat metadata;
+    if(stat(name,&metadata)==0){
+        if(S_ISDIR(metadata.st_mode)){fail(j,"EISDIR","cannot open directory as file");return;}
+        /* Casting first also rejects FAT sizes that wrapped a signed 32-bit off_t. */
+        if((uint64_t)metadata.st_size>(writable?FS_FILE_LIMIT:FS_READ_LIMIT)){fail(j,"EFBIG","file too large for access mode");return;}
+    }else if(errno!=ENOENT){fail_errno(j,"file size check failed");return;}
     int fd=open(name,flags,0666);if(fd<0){fail_errno(j,"open failed");return;}
     *file=(fs_file_t){.fd=fd,.drive=drive,.id=next_file++,.used=true,.readable=readable,.writable=writable,.append=append};
     publish_handle(j,file,name);
@@ -249,18 +255,26 @@ static void file_io(fs_job_t *j,bool writing) {
     writing=UVM_FS_LINKED(WRITE) && (!UVM_FS_LINKED(READ) || writing);
     fs_file_t *f=file_handle(j,false);if(!f)return;
     double pos=number(j,2),amount=writing?(double)j->input_length:number(j,1);
-    if(!integer(pos,-1,FS_FILE_LIMIT)||!integer(amount,writing?0:1,FS_CHUNK)){fail(j,"EINVAL","invalid bounded file range");return;}
+    const off_t bound=f->writable?FS_FILE_LIMIT:FS_READ_LIMIT;
+    if(!integer(pos,-1,bound)||!integer(amount,writing?0:1,FS_CHUNK)){fail(j,"EINVAL","invalid bounded file range");return;}
     if(writing?!f->writable:!f->readable){fail(j,"EBADF","file was opened with incompatible access");return;}
     if(writing&&f->append&&pos>=0){fail(j,"EINVAL","append writes cannot specify a position");return;}
     off_t previous=lseek(f->fd,0,SEEK_CUR);if(previous<0){fail_errno(j,"file position failed");return;}
     off_t effective=pos<0?previous:(off_t)pos;
     if(writing&&f->append){struct stat metadata;if(fstat(f->fd,&metadata)!=0){fail_errno(j,"file size failed");return;}effective=metadata.st_size;}
-    if(effective>FS_FILE_LIMIT||(writing&&amount>FS_FILE_LIMIT-effective)){fail(j,"EFBIG","file exceeds 16 MiB");return;}
+    if(effective<0||effective>bound||(writing&&amount>bound-effective)){fail(j,"EFBIG","file exceeds allowed range");return;}
+    if(!writing&&effective==bound){result(j,3,"",0);return;}
+    /* FatFs extends writable files on seek past EOF, even for a positioned read. */
+    if(!writing&&f->writable&&pos>=0){
+        struct stat metadata;if(fstat(f->fd,&metadata)!=0){fail_errno(j,"file size failed");return;}
+        if(metadata.st_size<0||metadata.st_size>bound){fail(j,"EFBIG","file exceeds allowed range");return;}
+        if(effective>=metadata.st_size){result(j,3,"",0);return;}
+    }
     if(pos>=0&&(!writing||!f->append)&&lseek(f->fd,effective,SEEK_SET)<0){fail_errno(j,"file seek failed");return;}
     if(writing){ssize_t count=write(f->fd,j->input,j->input_length);int saved=errno;
         if(pos>=0&&!f->append&&lseek(f->fd,previous,SEEK_SET)<0){fail_errno(j,"file cursor restore failed");return;}
         errno=saved;if(count<0){fail_errno(j,"file write failed");return;}j->kind=1;j->number=count;
-    }else{size_t limit=(size_t)amount;if(limit>FS_FILE_LIMIT-effective)limit=FS_FILE_LIMIT-effective;
+    }else{size_t limit=(size_t)amount;size_t remaining=(size_t)(bound-effective);if(limit>remaining)limit=remaining;
         uint8_t *bytes=malloc(limit?limit:1);if(!bytes){if(pos>=0&&lseek(f->fd,previous,SEEK_SET)<0){fail_errno(j,"file cursor restore failed");return;}fail(j,"ENOMEM","read allocation failed");return;}
         ssize_t count=read(f->fd,bytes,limit);int saved=errno;
         if(pos>=0&&lseek(f->fd,previous,SEEK_SET)<0){free(bytes);fail_errno(j,"file cursor restore failed");return;}
@@ -318,6 +332,7 @@ static void inspect(fs_job_t *j,bool listing) {
     listing=UVM_FS_LINKED(READDIR) && (!UVM_FS_LINKED(STAT) || listing);
     char name[258];int drive;if(!path(j,text(j,0),name,&drive))return;
     if(!listing){struct stat s;if(stat(name,&s)!=0){fail_errno(j,"stat failed");return;}
+        if(!S_ISDIR(s.st_mode)&&(uint64_t)s.st_size>FS_READ_LIMIT){fail(j,"EFBIG","file exceeds signed 32-bit offset range");return;}
         int64_t seconds=(int64_t)s.st_mtime;
         if(seconds>INT64_MAX/1000||seconds<INT64_MIN/1000){fail(j,"EOVERFLOW","timestamp exceeds i64");return;}
         uvm_data_writer w=uvm_data_begin();uvm_data_object(&w,4);

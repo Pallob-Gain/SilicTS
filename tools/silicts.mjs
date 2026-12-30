@@ -26,6 +26,7 @@ function help() {
                          [--performance-profile baseline|speed] [--icache 16k|32k] [--panic-sites device|host]
                          [--async-hot-path flash|iram] [--hardware-loops on|off] [--flash-lists on|off]
                          [--core-debug-level none|error|warn|info|debug|verbose]
+                         [--h264-decoder esp-h264|openh264]
                          [--cpu-frequency highest|80|160|240] [--usb-dfu-on-boot enable|disable]
   node tools/silicts.mjs add arduino TFT_eSPI
   node tools/silicts.mjs add driver PATH_TO_DRIVER_DIRECTORY

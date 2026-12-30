@@ -29,9 +29,26 @@ const char *uvm_h264_decode(uint8_t *data,size_t length,uint16_t *pixels,unsigne
  assert(length==6&&data[5]==42); h264_open=1; pixels[0]=0xabcd;return NULL;
 }
 void uvm_h264_close(void){h264_open=0;}
+#ifdef UVM_VIDEO_OPENH264
+static int queued;
+int uvm_openh264_decode(uint8_t *data,size_t length,uint16_t *pixels,unsigned width,unsigned height,const char **error){
+ if(!length){
+  if(queued){pixels[0]=queued--;return 1;}
+  uvm_h264_close();return 0;
+ }
+ if(data[5]==9){queued++;return 0;}
+ assert(!uvm_h264_decode(data,length,pixels,width,height));return 1;
+}
+#endif
 static int decodes,fail_decode,cancel_decode,owner_wakes;
 void uvm_owner_notify(void){owner_wakes++;}
-int xTaskCreate(void(*f)(void*),const char*n,unsigned size,void*p,unsigned priority,TaskHandle_t*h){assert(size==8192);*h=(void*)1;return 1;}
+int xTaskCreate(void(*f)(void*),const char*n,unsigned size,void*p,unsigned priority,TaskHandle_t*h){
+#ifdef UVM_VIDEO_OPENH264
+ assert(size==32768);
+#else
+ assert(size==8192);
+#endif
+ *h=(void*)1;return 1;}
 void xTaskNotifyGive(TaskHandle_t h){}void ulTaskNotifyTake(int a,unsigned b){}
 int jpeg_dec_open(jpeg_dec_config_t*c,jpeg_dec_handle_t*h){assert(c->output_type==JPEG_PIXEL_FORMAT_RGB565_LE);*h=(void*)1;return 0;}
 int jpeg_dec_parse_header(jpeg_dec_handle_t d,jpeg_dec_io_t*i,jpeg_dec_header_info_t*h){assert(i->inbuf[0]==255);h->width=32;h->height=16;return 0;}
@@ -58,11 +75,30 @@ int main(void){
  assert(!uvm_video_submit_h264(10,3,32,16,NULL,0));worker_step();
  assert(uvm_video_take(&token,&widget,&width,&height,&pixels,&slot,error,sizeof(error))==2);
  assert(!h264_open&&!pixels&&frames[shown].leased&&!frames[slot].leased);
+#ifdef UVM_VIDEO_OPENH264
+ avc[5]=9;
+ for(int i=0;i<2;i++){
+  assert(!uvm_video_submit_h264(13+i,3,32,16,avc,6));worker_step();
+  assert(uvm_video_take(&token,&widget,&width,&height,&pixels,&slot,error,sizeof(error))==2);
+  assert(!pixels&&!frames[slot].leased);
+ }
+ for(int i=2;i>0;i--){
+  assert(!uvm_video_submit_h264(15,3,32,16,NULL,0));worker_step();
+  assert(uvm_video_take(&token,&widget,&width,&height,&pixels,&slot,error,sizeof(error))==3);
+  assert(token==15&&pixels&&*(const uint16_t*)pixels==i&&frames[slot].leased);
+  uvm_video_release(slot);
+ }
+ assert(!uvm_video_submit_h264(15,3,32,16,NULL,0));worker_step();
+ assert(uvm_video_take(&token,&widget,&width,&height,&pixels,&slot,error,sizeof(error))==2);
+ assert(!pixels&&!frames[slot].leased);
+#endif
  avc[5]=42;assert(!uvm_video_submit_h264(11,3,32,16,avc,6));worker_step();assert(h264_open);
  uvm_video_cancel(11);worker_step();assert(!h264_open&&!job.token);
  assert(!uvm_video_submit_h264(12,3,32,16,avc,6));worker_step();assert(h264_open);
  uvm_video_release(shown);uvm_video_shutdown();worker_step();assert(!h264_open&&!job.token);return 0;
 }
 `);
- const exe=join(dir,'test.exe');const built=spawnSync(findClang(),['-std=c11','-Wno-unused-parameter','-I',dir,'-I',join(root,'platforms/esp32s3/main'),join(dir,'test.c'),'-o',exe],{encoding:'utf8',windowsHide:true});assert.equal(built.status,0,built.stderr);const ran=spawnSync(exe,[],{encoding:'utf8',windowsHide:true});assert.equal(ran.status,0,ran.stderr);
+ for(const flags of [[], ['-DUVM_VIDEO_OPENH264=1']]){
+ const exe=join(dir,'test.exe');const built=spawnSync(findClang(),[...flags,'-std=c11','-Wno-unused-parameter','-I',dir,'-I',join(root,'platforms/esp32s3/main'),join(dir,'test.c'),'-o',exe],{encoding:'utf8',windowsHide:true});assert.equal(built.status,0,built.stderr);const ran=spawnSync(exe,[],{encoding:'utf8',windowsHide:true});assert.equal(ran.status,0,ran.stderr);
+ }
 });

@@ -159,12 +159,15 @@ Current bounds are:
 | --- | --- |
 | Native read/write chunk | 4 KiB |
 | Whole-file helper input/output | 64 KiB |
-| File length / explicit position | 16 MiB maximum; writes cannot extend beyond it |
+| Read-only file length and position (open flag `r`) | 2,147,483,647 bytes maximum (signed 32-bit offset). Read in chunks of up to 4,096 bytes. |
+| Writable file length and position (including `r+`) | 16 MiB maximum. Opening an oversized file for writing fails before truncation. |
 | Open files and directories combined | 8 per application filesystem provider |
-| Private simulator volume contents | 64 MiB |
+| Simulator volume quota for writes | 64 MiB |
 | `readdir` listing | 64 names, with a 16 KiB reply budget on ESP32 |
 | `Dir.readBatch` | 1–16 entries requested per call, no cumulative listing cap |
 | UTF-8 path / component | 256 bytes / 128 bytes |
+
+For large media, use `await fs.open(path, 'r')` and read individual chunks. A read at the end returns an empty buffer. In the simulator you can place a larger file directly in the mounted volume's backing folder. Keep that volume for streaming because the simulator's existing write and format checks reject volumes containing files larger than 16 MiB.
 
 Whole-file reads use a bounded 64 KiB scratch buffer and compact the result for small files; they are conveniences, not streaming APIs. FAT timestamp precision and clock availability depend on the device; `mtimeMs` is metadata, not a monotonic timer. Directory ordering is unspecified, and file-name case behavior follows the underlying filesystem.
 

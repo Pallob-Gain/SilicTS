@@ -39,7 +39,7 @@ enum { DT_REG=1, DT_DIR=2 };
 struct dirent {unsigned char d_type;char d_name[256];};
 typedef int wl_handle_t;
 typedef struct {} sdmmc_card_t;
-typedef long long fs_test_offset;
+typedef int32_t fs_test_offset;
 typedef long long fs_test_size;
 #define off_t fs_test_offset
 #define ssize_t fs_test_size
@@ -70,7 +70,7 @@ static int readdir_r(DIR *dir,struct dirent *entry,struct dirent **out){
 static const unsigned char data[]="abcdefghijklmnop";
 static off_t lseek(int fd,off_t position,int origin){assert(fd==42);if(origin==SEEK_SET)cursor=position;else if(origin==SEEK_CUR)cursor+=position;else assert(false);return cursor;}
 static int fstat(int fd,struct stat *s){assert(fd==42);s->st_size=16;return 0;}
-static ssize_t read(int fd,void *bytes,size_t count){assert(fd==42);reads++;if(count>(size_t)(16-cursor))count=16-cursor;memcpy(bytes,data+cursor,count);cursor+=count;return count;}
+static ssize_t read(int fd,void *bytes,size_t count){assert(fd==42);reads++;if(cursor>=FS_FILE_LIMIT){assert(count<=(size_t)(INT32_MAX-cursor));memset(bytes,42,count);cursor+=count;return count;}if(count>(size_t)(16-cursor))count=16-cursor;memcpy(bytes,data+cursor,count);cursor+=count;return count;}
 static ssize_t write(int fd,const void *bytes,size_t count){assert(fd==42);assert(bytes||!count);writes++;if(mock_append)cursor=16;cursor+=count;return count;}
 static int close(int fd){assert(fd==42);closes++;return 0;}
 static void *injected_malloc(size_t size){if(allocation_fail){allocation_fail=false;return NULL;}return malloc(size);}
@@ -160,6 +160,15 @@ int main(void){
     j=operation(0,-1);j.input=(uint8_t*)"ok";j.input_length=2;file_io(&j,true);assert(j.kind==1&&j.number==2&&cursor==18);release(&j);
     files[0].append=false;mock_append=false;cursor=7;j=operation(0,2);j.input=(uint8_t*)"ok";j.input_length=2;file_io(&j,true);assert(j.kind==1&&j.number==2&&cursor==7);release(&j);
     unsigned previous_writes=writes;j=operation(0,FS_FILE_LIMIT);j.input=(uint8_t*)"x";j.input_length=1;file_io(&j,true);assert(j.kind==5&&writes==previous_writes);release(&j);
+    j=operation(1,17);file_io(&j,false);assert(j.kind==3&&!j.output_length&&cursor==7);release(&j);
+    j=operation(1,FS_FILE_LIMIT+1);file_io(&j,false);assert(j.kind==5&&cursor==7);release(&j);
+    files[0].writable=false;
+    j=operation(4096,INT32_MAX-1);file_io(&j,false);assert(j.kind==3&&j.output_length==1&&j.output[0]==42&&cursor==7);release(&j);
+    j=operation(4096,INT32_MAX);file_io(&j,false);assert(j.kind==3&&!j.output_length&&cursor==7);release(&j);
+    cursor=INT32_MAX-2;
+    j=operation(4096,-1);file_io(&j,false);assert(j.kind==3&&j.output_length==2&&cursor==INT32_MAX);release(&j);
+    j=operation(1,-1);file_io(&j,false);assert(j.kind==3&&!j.output_length&&cursor==INT32_MAX);release(&j);
+    files[0].writable=true;cursor=7;
     unsigned previous_reads=reads;j=operation(4097,0);file_io(&j,false);assert(j.kind==5&&reads==previous_reads);release(&j);
     files[0].used=false;j=operation(1,0);file_io(&j,false);assert(j.kind==5&&reads==previous_reads);release(&j);
     files[0].used=true;generation++;j=operation(1,0);file_io(&j,false);assert(j.kind==5&&reads==previous_reads);release(&j);

@@ -13,6 +13,38 @@ This file records every change made in the native-performance work so far and ev
 - Raw evidence that lived in the Claude scratch folder (`C:/Users/pallo/AppData/Local/Temp/claude/s/836346528116/scratchpad`) is temporary. Text copies are in [design/phase1-baseline-evidence/](design/phase1-baseline-evidence/) and [design/board-config-evidence/](design/board-config-evidence/). Anything else from the scratch folder is marked "evidence not preserved" below.
 - Historical references to `out/overnight-report.md` point to a local journal. The current checkout does not include it.
 
+## Portable MP4 input and selectable H.264 decoding on `codex_dev`
+
+[Video playback](../video-guide.md#supported-mp4-tracks) now exposes
+`probeMp4`, per-sink packet budgets, track configuration and AV1 OBU
+delivery. The reader passes Main and High AVC to suitable decoders and
+leaves display dimensions to the selected surface. Read-only filesystem
+positions support signed 32-bit files. Writable files retain the 16 MiB
+limit. H.264 accepts up to 256 KiB per access unit. Other native async
+operations retain their request limits.
+
+The [SD example](../../examples/card-video/README.md) selects a pinned
+OpenH264 decoder with bounded reference-picture allocation and delayed
+frame draining. The compact ESP decoder stays the default elsewhere.
+The example's conversion helper can also prepare Constrained Baseline
+MP4 clips with one reference picture. Native AV1 remains unavailable
+on ESP32-S3. Other targets can supply an AV1 sink or playback surface.
+
+Verification included project type checking, 21 video tests, 39 native
+async tests and focused host and native filesystem checks. The ES3C28P
+build and firmware verifier passed with a 1,674,448-byte application,
+756,072 bytes of assets and 103,291 bytes of static internal RAM.
+No physical playback or frame rate was measured for this build.
+
+The SDK delivered all 300 samples of each of two 360p-class inputs to
+a desktop decoder. A host build of the adapted OpenH264 wrapper decoded
+298 pictures plus two delayed pictures from a 16-reference AVC stream,
+peaking at 13,390,692 tracked decoder bytes. Under an emulated 8 MiB
+budget it rejected that stream at the first access unit. Two 320×240
+one-reference conversions each decoded 100 pictures under a 6 MiB
+budget and ended with zero tracked decoder bytes. These host counts
+exclude the rest of the application and do not predict MCU throughput.
+
 ## SD video and reusable MP4 playback on codex_dev
 
 [card-video](../../examples/card-video/README.md) mounts `sd`, iterates

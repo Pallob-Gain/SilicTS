@@ -1,6 +1,6 @@
 # Native video playback
 
-SilicTS can decode baseline JPEG frames into a ref-owned native `Video` surface on ESP32-S3. The S3 uses Espressif's **software** `esp_new_jpeg` decoder; it has no hardware JPEG/H.264 video decoder. Compressed bytes cross the async boundary once, and decoded RGB565 pixels stay in native memory. TS never loops over decoded pixels.
+SilicTS separates the MP4 reader from video decoding. You can inspect a track, deliver its compressed samples to a custom decoder, or play it on a mounted `Video` surface. The ESP32-S3 uses software decoding. A native worker converts pictures to RGB565 and the UI owner presents them. Decoded pixels stay in native memory.
 
 ```tsx
 import { View, render } from '@silicts/ui';
@@ -55,7 +55,7 @@ try {
 | Entry point | Use |
 | --- | --- |
 | `@silicts/video/file` | `playVideoFile(surface, path, mjpegFps = 7)` selects by extension. `playMp4File(surface, path)` and `playMjpegFile(surface, path, fps = 7)` are available for known formats. |
-| `@silicts/video/mp4` | `playMp4(surface, reader, size)` plays one video track from a seekable source. `readMp4(reader, size, sink)` delivers compressed samples and relative timestamps to custom `jpeg` and `h264` callbacks. |
+| `@silicts/video/mp4` | `playMp4(surface, reader, size)` plays one video track from a seekable source. `probeMp4(reader, size)` inspects track metadata. `readMp4(reader, size, sink)` delivers compressed samples to `jpeg`, `h264` or `av1`. |
 | `@silicts/video/mjpeg` | `playMjpeg(surface, reader, maximumFrames)` reads a sequential MJPEG source at the available display rate. |
 | `@silicts/video` | `createVideoRef()` provides a mounted surface with `presentJpeg`, `presentH264` and `closeH264`. |
 
@@ -63,21 +63,56 @@ try {
 
 The reader selects the first video track of a non-fragmented MP4. It reads
 the sample tables in small windows and seeks within one `mdat` box. Audio
-tracks are ignored. The maximum input is 16 MiB. A reader implements
-`read(maximum: int, position: int): Promise<Buffer>` with absolute byte
-positions. Each request is at most 4 KiB. Short reads are supported.
-The source remains owned by its caller.
+tracks are ignored. A read-only file can occupy up to 2,147,483,647 bytes.
+The caller owns the source. Its `read(maximum: int, position: int)` method
+returns a `Promise<Buffer>` from an absolute byte position. Each request
+is at most 4 KiB. Short reads work.
 
-- **H.264** uses `avc1` with Constrained Baseline profile and even dimensions
-  up to 640×480. The reader converts length-prefixed NAL units to Annex B
-  and prepends the configuration parameter sets to the first picture.
-  The native worker fits I420 output into the RGB565 surface, preserving
-  aspect ratio with black bars. It uses a fixed limited-range BT.601 conversion.
-- **Motion JPEG** accepts baseline JPEG samples matching the surface size,
-  including FFmpeg's `mp4v` with JPEG object type `0x6c`.
-- Each submitted picture must fit in 60 KiB including any parameter sets.
-  Presentation follows the MP4 sample time deltas. The clock waits only
-  when ahead. If decoding falls behind, frames play more slowly.
+```ts
+import { probeMp4, readMp4 } from '@silicts/video/mp4';
+
+// Open the file on an already mounted drive. Read metadata without a decoder.
+const file = await fs.open(path, 'r');
+try {
+  const size = int((await fs.stat(path)).size);
+  const source = { read: (n: int, pos: int) => file.read(n, pos) };
+  const format = await probeMp4(source, size);
+  console.log(format.codec, format.width, format.height, format.profile);
+  if (format.codec === 'av1') {
+    await readMp4(source, size, {
+      async av1(unit: Buffer, atMs: int): Promise<void> {
+        console.log('AV1 temporal unit', atMs, unit.length);
+      },
+    });
+  }
+} finally {
+  await file.close();
+}
+```
+
+- **H.264** (`avc1`) arrives as Annex B, with SPS and PPS prepended to
+  the first access unit. The reader accepts tracks above the ESP32-S3
+  resolution limits. A platform can reject a track in `checkH264`.
+- **AV1** (`av01`) arrives as a low-overhead OBU stream. The reader validates
+  the `av1C` version and prepends any configuration OBUs once. A playback
+  surface can supply `presentAv1` and `closeAv1`. The ESP32-S3 has no AV1
+  backend here. Convert these clips on a computer for that board.
+- **Motion JPEG** accepts JPEG entries and FFmpeg's `mp4v` with object
+  type `0x6c`. The ESP32-S3 requires baseline pictures matching the surface.
+- `Mp4Sink.configure(format)` can check the selected track before the first
+  media sample. `Mp4Format` includes `codec`, `width`, `height`, `profile`,
+  `level` and `constrainedBaseline`. Profile and level are numeric fields from
+  the codec configuration. A custom sink only needs the callbacks it uses.
+- Each callback receives a compressed buffer and a relative decode timestamp
+  in milliseconds from `stts`. Input order follows the bitstream. The native
+  decoder reorders B pictures and drains delayed output at the end. This
+  player does not apply edit lists or `ctts` presentation offsets. Irregular
+  frame timing may differ from a desktop player. Slow decoding extends
+  playback time.
+- Packet budgets include the initial headers. Defaults are 60 KiB for JPEG
+  and 256 KiB for H.264 and AV1. A custom sink can set `maxSampleBytes` up
+  to 1 MiB, subject to the runtime's available buffer storage. This changes
+  only the reader's budget. Hardware backends enforce their own limits.
 
 Low-level H.264 callers submit one complete Annex B picture at a time
 to `presentH264` and call `closeH264()` in `finally` before starting another
@@ -111,7 +146,7 @@ The helper returns the presented frame count. EOF returns normally between frame
 
 ## Memory, ownership and selected builds
 
-The initial limits are one Video surface, 1..640 pixels wide, 1..480 high, at most 153,600 pixels, and **60 KiB per encoded JPEG**. A 320x240 surface uses two reusable 153,600-byte RGB565 buffers in PSRAM (300 KiB total), plus one in-flight encoded copy, decoder working memory and an 8 KiB native task stack. `playMjpeg` additionally owns a native 60 KiB framing buffer and 4 KiB input buffer, charged against retained memory, plus the current completed encoded frame. Its private handle is owner/mount-bound and closes on return or error; reset also drops its storage. Only one MJPEG stream may be framed at a time. Native submission also uses the existing bounded owned async payload transport; these are not a zero-copy compressed-input API.
+The initial limits are one Video surface, 1..640 pixels wide, 1..480 high, at most 153,600 pixels, and **60 KiB per encoded JPEG**. A 320x240 surface uses two reusable 153,600-byte RGB565 buffers in PSRAM (300 KiB total), plus one in-flight encoded copy, decoder working memory and a native task stack of 8 KiB by default or 32 KiB with OpenH264. `playMjpeg` additionally owns a native 60 KiB framing buffer and 4 KiB input buffer, charged against retained memory, plus the current completed encoded frame. Its private handle is owner/mount-bound and closes on return or error; reset also drops its storage. Only one MJPEG stream may be framed at a time. Native submission also uses the existing bounded owned async payload transport; these are not a zero-copy compressed-input API.
 
 The native worker decodes into an unleased buffer. Only the GUI owner installs it in LVGL, and the old frame remains alive until replaced or the renderer is destroyed. There is one in-flight submission; callers await it instead of creating unbounded queues. Cancellation/disposal retire pending work before memory is reused. Pixel buffers never enter snapshots or managed objects.
 
@@ -119,16 +154,37 @@ A reachable `presentJpeg` call selects the JPEG service and pinned decoder depen
 
 The vendor dependency is pinned to `esp_new_jpeg` 1.0.2 with archive SHA-256 `7d80c5f055fc327b588c7b30e4c081f5be42c06e890f705d52657c65c9679f50`. The vendor license permits use on Espressif products, and its notice is copied into the generated firmware directory. See the [component registry](https://components.espressif.com/components/espressif/esp_new_jpeg).
 
-Firmware with reachable H.264 presentation links the single-task software
-decoder from [Espressif esp_h264 1.1.3](https://components.espressif.com/components/espressif/esp_h264/versions/1.1.3).
-The builder checks the archive and individual files and copies the license
-into the firmware output. JPEG-only programs omit this dependency.
+### Selecting an H.264 decoder
+
+The firmware builder accepts `--h264-decoder esp-h264|openh264`. The same
+package works with either backend. Only a reachable H.264 presentation
+selects a dependency. JPEG-only builds omit both H.264 decoders.
+
+| Backend | When to use it |
+| --- | --- |
+| `esp-h264` (default) | Small [Espressif decoder](https://components.espressif.com/components/espressif/esp_h264/versions/1.1.3) for Constrained Baseline clips. |
+| `openh264` | [Pinned OpenH264 port](https://github.com/jonasborn/openh264-esp32/tree/4a7856e61919d2c7b580413151f3cfb1323a3585) for 8-bit 4:2:0 Baseline, Main or High, including B pictures. Select a board with at least 8 MiB of PSRAM. |
+
+Both ESP32-S3 backends use even dimensions up to 640×480 and a 256 KiB
+limit per access unit. The output is fitted and letterboxed to the surface
+with limited-range BT.601 conversion. The native binding charges compressed
+requests against the existing pending-byte budget. Other async operations
+retain their 64 KiB request limit.
+
+The OpenH264 builder checks both the archive and the adapted decoder tree.
+It compiles only common and decoder files, copies the notices into
+`licenses/` and verifies the linked decoder symbols. The port uses PSRAM
+for decoder buffers, checks the reference-picture queue against available
+space on creation and growth, and reuses a row of B-prediction scratch.
+A clip can fit the resolution limit but require too many reference pictures.
+The decoder reports `ENOMEM` instead of silently dropping those references.
+
 See [the preparation helper](../examples/card-video/README.md#prepare-a-clip-on-the-computer)
 for converting phone videos or splitting long clips on a computer.
 
 ## Current limits and verification
 
-Progressive JPEG, Main/High profile H.264, H.265, fragmented MP4, synchronized A/V, frame-rate conversion and on-device video encoding are unsupported. JPEG dimensions cannot change during playback. Native firmware requires PSRAM for frame storage. The desktop simulator can mount the Video placeholder and run the MP4 reader with a custom sink. JPEG and H.264 presentation reject with `ENOTSUP`.
+Progressive JPEG, H.265, fragmented MP4, synchronized A/V, frame-rate conversion and on-device video encoding are unsupported. JPEG dimensions cannot change during playback. Native firmware requires PSRAM for frame storage. The desktop simulator can mount the Video placeholder and run the MP4 reader with a custom sink. JPEG and H.264 presentation reject with `ENOTSUP`.
 
 Focused tests cover multipart marker boundaries at every chunk split, malformed and oversized input, stale refs, compiler contracts, double-buffer leasing, cancellation, reset and LVGL RGB565 ownership. Measure completed frame playback on the device for an end-to-end rate: a vendor decode-only benchmark excludes TS framing, flash/network reads, LVGL drawing and SPI transfers.
 

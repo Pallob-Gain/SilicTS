@@ -9,7 +9,7 @@ import type { VideoElement, VideoSurface } from './types';
 /** Play a classic MP4 file on a mounted drive and release the file on exit. */
 export async function playMp4File(surface: VideoSurface, path: string): Promise<int> {
 	const size = (await fs.stat(path)).size;
-	if (size > 16777216) throw new Error('MP4 file exceeds 16 MiB');
+	if (size > 2147483647) throw new Error('MP4 file exceeds signed 32-bit offsets');
 	const file = await fs.open(path, 'r');
 	try {
 		return await playMp4(surface, { read: (bytes: int, offset: int) => file.read(bytes, offset) }, int(size));

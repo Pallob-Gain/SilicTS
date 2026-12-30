@@ -26,30 +26,48 @@ npm run upload:card-video
 
 | Extension | Video requirements |
 | --- | --- |
-| `.mp4` | Classic MP4 with one media data box and a video track containing H.264 Constrained Baseline (`avc1`, even dimensions up to 640×480) or baseline Motion JPEG (320×240). |
+| `.mp4` | Classic MP4 with a single media data box. H.264 (`avc1`) Baseline, Main or High in 8-bit 4:2:0 with even dimensions up to 640×480, or baseline Motion JPEG at 320×240. |
 | `.mjpeg`, `.mjpg` | Consecutive baseline 320×240 JPEG frames at 7 fps. |
 
-The current filesystem supports files up to **16 MiB**. Each compressed
-picture must fit in **60 KiB**, including the first H.264 picture's parameter
-sets. H.264 pictures are fitted to the display with black bars as needed.
-The player uses MP4 sample timing. High frame rates can play more slowly
-when decoding and display transfers take longer than a frame interval.
+The example selects `--h264-decoder openh264`. The general firmware
+default remains `esp-h264` for smaller Constrained Baseline builds. The
+first build downloads the selected decoder and checks its pinned source.
+No codec download or network connection is needed on the board.
+
+Read-only files can be up to 2,147,483,647 bytes. Each H.264 access unit
+including initial headers must fit in 256 KiB. Each JPEG must fit in 60 KiB.
+The decoder fits H.264 pictures to the screen with black bars as needed.
+The sample clock controls pacing. High frame rates may play more slowly.
+
+### Why a clip might be skipped
+
+- **AV1** (`av01`) requires a decoder that this board does not provide.
+- **Insufficient PSRAM** can happen even with 360p H.264. One 640×360
+  sample requested 16 reference pictures, exceeding the board's 8 MiB.
+  Reducing reference count during conversion lowers memory use.
+- **Unsupported dimensions** means the decoder cannot process the source
+  image. Scaling for the screen happens after decoding.
 
 ## Prepare a clip on the computer
 
-Phone recordings often use High Profile H.264, HEVC or larger dimensions.
-For these clips, fragmented MP4s or long files, install FFmpeg and run
-the following from the project root. Substitute the path to your own clip.
+Use an FFmpeg build that decodes the source. For AV1, check for an AV1
+decoder such as `libdav1d`. This command uses `libx264` to produce silent
+320×240, 10 fps Constrained Baseline MP4 parts with one reference frame.
+
+```powershell
+npm run prepare:card-video -- --format h264 --out out/prepared-video "C:\Clips\demo.mp4"
+```
+
+For independent JPEG frames at 7 fps, use the default format.
 
 ```powershell
 npm run prepare:card-video -- --out out/prepared-video "C:\Clips\demo.mp4"
 ```
 
-You can also pass a folder of MP4s. If FFmpeg is outside your PATH, set
-`$env:FFMPEG` to the full path of its executable. The helper fits each clip
-to 320×240, omits audio and creates numbered 7 fps MJPEG parts within the
-file size limit. Copy the resulting parts into `/video` in order. The
-helper refuses to overwrite existing parts.
+You can pass a folder of MP4s as input. Choose a separate output folder.
+If FFmpeg is outside your PATH, set `$env:FFMPEG` to its full executable
+path. Copy the numbered files to `/video` on the SD card. The helper
+keeps parts under 16 MiB for portability and refuses to overwrite files.
 
 ## Reuse the SDK
 

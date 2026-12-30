@@ -975,7 +975,10 @@ export function firmwareComponents(features, { arduino = false, usbDfu = false, 
 		defines.push('UVM_WITH_VIDEO=1');
 		if (videoDecoder.jpeg) defines.push('UVM_VIDEO_JPEG=1');
 		if (videoDecoder.h264) {
-			sources.push('uvm_h264.c');
+			if (videoDecoder.openh264) {
+				sources.push('uvm_openh264.cpp');
+				defines.push('UVM_VIDEO_OPENH264=1');
+			} else sources.push('uvm_h264.c');
 			defines.push('UVM_VIDEO_H264=1');
 			requires.push('esp_mm');
 		}

@@ -21,8 +21,15 @@ function factory(): () => VideoRef {
    this.busy = true;
    try { await native.presentH264(this.handle, data); } finally { this.busy = false; }
   }
+  checkH264(width: int, height: int, profile: int): void {
+   // The current ESP32-S3 software backends produce even-sized I420.
+   if (width > 640 || height > 480 || (width & 1) || (height & 1))
+    throw new Error('H.264 ' + width + 'x' + height + ' requires conversion (even dimensions up to 640x480 on this target)');
+   if (profile !== 66 && profile !== 77 && profile !== 100)
+    throw new Error('Unsupported H.264 profile ' + profile);
+  }
   async presentH264(annexB: Buffer): Promise<void> {
-   if (annexB.length < 4 || annexB.length > 61440) throw new Error('H.264 unit must contain 4..61440 bytes');
+   if (annexB.length < 4 || annexB.length > 262144) throw new Error('H.264 unit must contain 4..262144 bytes');
    await this.submitH264(annexB);
   }
   async closeH264(): Promise<void> { await this.submitH264(Buffer.alloc(0)); }

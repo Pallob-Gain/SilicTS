@@ -2,16 +2,17 @@
 import { timer } from '../system';
 import { remainingMilliseconds } from '../system/deadline';
 import { playMp4 as readSamples } from './mp4-reader';
-import type { Mp4Reader } from './mp4-reader';
+import type { Mp4Reader, Mp4Format } from './mp4-reader';
 import type { VideoSurface } from './types';
-export type { Mp4Reader, Mp4Sink } from './mp4-reader';
-export { playMp4 as readMp4 } from './mp4-reader';
+export type { Mp4Reader, Mp4Sink, Mp4Format } from './mp4-reader';
+export { playMp4 as readMp4, probeMp4 } from './mp4-reader';
 
 /** Play one MP4 video track, with at most one presentation pending.
  * The caller retains the source. The decoder is released on exit. */
 export async function playMp4(surface: VideoSurface, source: Mp4Reader, size: int): Promise<int> {
 	let origin: i64 = -1;
 	let decoding = false;
+	let av1 = false;
 	const wait = async (atMs: int): Promise<void> => {
 		if (origin < 0) origin = timer.getMicroseconds();
 		const ms = remainingMilliseconds(origin + i64(atMs) * 1000);
@@ -19,17 +20,32 @@ export async function playMp4(surface: VideoSurface, source: Mp4Reader, size: in
 	};
 	try {
 		return await readSamples(source, size, {
+			configure(format: Mp4Format): void {
+				if (format.codec === 'av1') {
+					if (!surface.presentAv1 || !surface.closeAv1) throw new Error('AV1 video requires an AV1 decoder on this target');
+				} else if (format.codec === 'h264') {
+					if (surface.checkH264) surface.checkH264(format.width, format.height, format.profile);
+				} else if (format.codec === 'jpeg' && (format.width !== surface.width || format.height !== surface.height))
+					throw new Error('MJPEG dimensions must match the video surface');
+			},
+			async av1(data: Buffer, atMs: int): Promise<void> {
+				await wait(atMs);
+				if (!surface.presentAv1) throw new Error('Missing AV1 decoder');
+				av1 = true;
+				await surface.presentAv1(data);
+			},
 			async jpeg(data: Buffer, atMs: int): Promise<void> {
 				await wait(atMs);
 				await surface.presentJpeg(data);
 			},
 			async h264(data: Buffer, atMs: int): Promise<void> {
 				await wait(atMs);
-				await surface.presentH264(data);
 				decoding = true;
+				await surface.presentH264(data);
 			},
 		});
 	} finally {
 		if (decoding) await surface.closeH264();
+		if (av1 && surface.closeAv1) await surface.closeAv1();
 	}
 }

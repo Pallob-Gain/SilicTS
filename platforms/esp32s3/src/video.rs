@@ -172,7 +172,7 @@ impl Video {
         if status == 0 {
             return Ok(());
         }
-        let frame = if status == 1 {
+        let frame = if status == 1 || status == 3 {
             if pixels.is_null()
                 || width == 0
                 || height == 0
@@ -195,12 +195,24 @@ impl Video {
             return Ok(());
         }
         self.ready = Some(if status == 2 {
-            // Decoder cleanup completes without publishing a new pixel buffer.
+            // A reordered input or an exhausted stream has no picture to publish.
             Outcome::Resolved(OwnedValue::Null)
         } else if let Some(frame) = frame {
             match unsafe {
                 renderer.set_video_frame(widget as usize, width, height, Box::new(frame))
             } {
+                #[cfg(uvm_h264)]
+                Ok(()) if status == 3 => {
+                    // Present each delayed picture before asking for the next. Keep the
+                    // original close operation pending until the decoder reports EOF.
+                    if unsafe {
+                        uvm_video_submit_h264(token, widget, width, height, std::ptr::null(), 0)
+                    } == 0
+                    {
+                        return Ok(());
+                    }
+                    Outcome::Rejected("EIO: cannot drain H.264 decoder".into())
+                }
                 Ok(()) => Outcome::Resolved(OwnedValue::Null),
                 Err(error) => Outcome::Rejected(error),
             }

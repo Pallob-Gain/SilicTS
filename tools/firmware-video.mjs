@@ -1,27 +1,35 @@
-// SilicTS selected JPEG decoder build policy. Project license not selected.
+// SilicTS selected video decoder build policy. Project license not selected.
 import { VIDEO_CODEC_VERSION, VIDEO_CODEC_SHA256 } from './video-codec.mjs';
 import { H264_CODEC_VERSION, H264_CODEC_SHA256 } from './h264-codec.mjs';
-export function firmwareVideoDecoder(description) {
+import { OPENH264_VERSION, OPENH264_SHA256, OPENH264_TREE_SHA256 } from './openh264-codec.mjs';
+
+export function firmwareVideoDecoder(description, decoder = 'esp-h264') {
+	if (!['esp-h264', 'openh264'].includes(decoder)) throw new Error('--h264-decoder must be esp-h264 or openh264');
 	const jpeg = (description.nativeImports ?? []).some(binding => binding.name === 'silicts.video.jpeg.present');
 	const h264 = (description.nativeImports ?? []).some(binding => binding.name === 'silicts.video.h264.present');
-	return { version: 1, jpeg, backend: jpeg ? 'esp_new_jpeg-software' : null, ...(h264 ? { h264: true } : {}) };
+	return { version: 1, jpeg, backend: jpeg ? 'esp_new_jpeg-software' : null, ...(h264 ? { h264: true } : {}), ...(h264 && decoder === 'openh264' ? { openh264: true } : {}) };
 }
 export function validateVideoDecoderSelection(selection) {
 	if (!selection || selection.version !== 1 || typeof selection.jpeg !== 'boolean'
 		|| (selection.h264 !== undefined && selection.h264 !== true)
+		|| (selection.openh264 !== undefined && (selection.h264 !== true || selection.openh264 !== true))
 		|| selection.backend !== (selection.jpeg ? 'esp_new_jpeg-software' : null)) throw new Error('Invalid native video decoder selection');
 	return selection;
 }
 export function validateVideoDecoderManifest(manifest, description) {
-	const expected = firmwareVideoDecoder(description);
 	validateVideoDecoderSelection(manifest);
+	const expected = firmwareVideoDecoder(description, manifest.openh264 ? 'openh264' : 'esp-h264');
 	if (manifest.jpeg !== expected.jpeg || manifest.h264 !== expected.h264) throw new Error('Video decoder disagrees with the verified package');
 	if (expected.jpeg) {
 		if (manifest.vendorVersion !== VIDEO_CODEC_VERSION || manifest.vendorSha256 !== VIDEO_CODEC_SHA256)
 			throw new Error('Video decoder dependency differs from the pinned version');
 	} else if (manifest.vendorVersion !== undefined || manifest.vendorSha256 !== undefined) throw new Error('Unused video decoder dependency');
+	if (manifest.h264TreeSha256 !== (expected.openh264 ? OPENH264_TREE_SHA256 : undefined))
+		throw new Error('H.264 decoder sources differ from the pinned version');
 	if (expected.h264) {
-		if (manifest.h264Version !== H264_CODEC_VERSION || manifest.h264Sha256 !== H264_CODEC_SHA256)
+		const version = expected.openh264 ? OPENH264_VERSION : H264_CODEC_VERSION;
+		const checksum = expected.openh264 ? OPENH264_SHA256 : H264_CODEC_SHA256;
+		if (manifest.h264Version !== version || manifest.h264Sha256 !== checksum)
 			throw new Error('H.264 decoder dependency differs from the pinned version');
 	} else if (manifest.h264Version !== undefined || manifest.h264Sha256 !== undefined) throw new Error('Unused H.264 dependency');
 	return expected;
@@ -34,7 +42,12 @@ export function validateVideoDecoderSymbols(symbols, selection, { nativeLibrarie
 	}
 	if (!nativeLibraries.length && /\b[Tt] jpeg_enc_\w+\b/.test(symbols)) throw new Error('Unused native JPEG encoder was linked');
 	const h264 = /\b[Tt] esp_h264_dec_process\b/.test(symbols);
-	if ((selection.h264 && !h264) || (!selection.h264 && !nativeLibraries.length && h264))
+	const openh264 = /\b[Tt] WelsCreateDecoder\b/.test(symbols);
+	if ((selection.openh264 && !openh264) || (!selection.openh264 && openh264 && !nativeLibraries.length))
+		throw new Error('H.264 selection disagrees with linked WelsCreateDecoder');
+	if (!nativeLibraries.length && /\b[Tt] WelsCreateSVCEncoder\b/.test(symbols)) throw new Error('Unused OpenH264 encoder was linked');
+	const compact = selection.h264 && !selection.openh264;
+	if ((compact && !h264) || (!compact && !nativeLibraries.length && h264))
 		throw new Error('H.264 selection disagrees with linked esp_h264_dec_process');
 	if (!nativeLibraries.length && /\b[Tt] esp_h264_enc_\w+\b/.test(symbols)) throw new Error('Unused H.264 encoder was linked');
 	return selection.jpeg || !!selection.h264;

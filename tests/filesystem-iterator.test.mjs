@@ -1,7 +1,7 @@
 // SilicTS streaming filesystem directory checks. Project license not selected.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, open, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { compileSource } from '../compiler/index.mjs';
@@ -86,5 +86,40 @@ test('compiled cursor streams a large directory and closes on EOF, break and thr
 			'SMALL EINVAL', 'LARGE EINVAL', 'BUSY EBUSY', 'MANUAL 80 true true', 'MOUNT EBUSY',
 			'CLOSED EBADF', 'STREAM 79 1', 'EOF EBADF', 'BREAK EBADF', 'THREW body', 'ERROR EBADF', 'DONE',
 		]);
+	} finally { await host.stop(); }
+});
+
+test('read-only handles retain exact positions above 16 MiB without raising write or whole-file limits', {timeout: 60000}, async t => {
+	const binary = compile(`
+	await fs.mount('flash');
+	const path = '/flash/clip.mp4';
+	const size = (await fs.stat(path)).size;
+	const f = await fs.open(path, 'r');
+	const tail = await f.read(4096, 16777217);
+	const eof = await f.read(1, 2147483647);
+	const start = await f.read(1);
+	console.log('MEDIA', size, tail.toString(), eof.length, start.toString());
+	await f.close();
+	try { await fs.readFile(path); console.log('BAD whole file'); }
+	catch (error) { console.log('WHOLE', error instanceof fs.FsError ? error.code : 'unexpected'); }
+	try { await fs.open(path, 'w'); console.log('BAD truncation'); }
+	catch (error) { console.log('WRITE', error instanceof fs.FsError ? error.code : 'unexpected'); }
+	console.log('DONE');
+	`);
+	const directory = await mkdtemp(join(tmpdir(), 'silicts-media-'));
+	t.after(() => rm(directory, {recursive: true, force: true}));
+	const input = join(directory, 'app.uvm');
+	const flash = join(input + '.storage', 'flash');
+	await mkdir(flash, {recursive: true});
+	const media = await open(join(flash, 'clip.mp4'), 'w');
+	try {
+		await media.write('A');
+		await media.write('xyz', 16777217);
+	} finally { await media.close(); }
+	await writeFile(input, binary);
+	const host = startHost(runtime, [input], root);
+	try {
+		await host.waitLog(line => line === 'DONE');
+		assert.deepEqual(host.logs, ['MEDIA 16777220 xyz 0 A', 'WHOLE EFBIG', 'WRITE EFBIG', 'DONE']);
 	} finally { await host.stop(); }
 });

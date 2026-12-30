@@ -5,6 +5,7 @@ import { firmwareVideoDecoder, validateVideoDecoderManifest, validateVideoDecode
 import { firmwareFeatures, firmwareComponents } from '../tools/firmware-features.mjs';
 import { VIDEO_CODEC_VERSION, VIDEO_CODEC_SHA256 } from '../tools/video-codec.mjs';
 const source = names => ({ application: { display: { driver: 'ili9341' } }, nativeImports: names.map(name => ({ name })) });
+import { OPENH264_VERSION, OPENH264_SHA256, OPENH264_TREE_SHA256 } from '../tools/openh264-codec.mjs';
 import { H264_CODEC_VERSION, H264_CODEC_SHA256 } from '../tools/h264-codec.mjs';
 const active = source(['silicts.video.jpeg.present']);
 
@@ -52,4 +53,27 @@ test('H.264 requires an explicit import, a pinned decoder and matching symbols',
 	assert.equal(validateVideoDecoderSymbols('42000000 T esp_h264_dec_process', h264), true);
 	assert.throws(() => validateVideoDecoderSymbols('', h264), /esp_h264_dec_process/);
 	assert.throws(() => validateVideoDecoderSymbols('42000000 T esp_h264_dec_process', firmwareVideoDecoder({})), /esp_h264_dec_process/);
+});
+
+test('OpenH264 requires a reachable AVC operation and replaces the compact decoder', () => {
+	const desc = source(['silicts.video.h264.present']);
+	const h264 = firmwareVideoDecoder(desc, 'openh264');
+	const selected = firmwareComponents(firmwareFeatures(desc), {videoDecoder: h264});
+	assert.ok(selected.sources.includes('uvm_openh264.cpp'));
+	assert.ok(!selected.sources.includes('uvm_h264.c'));
+	assert.ok(selected.defines.includes('UVM_VIDEO_OPENH264=1'));
+	assert.deepEqual(firmwareVideoDecoder(active, 'openh264'), firmwareVideoDecoder(active));
+	assert.throws(() => firmwareVideoDecoder(desc, 'invalid'), /h264-decoder/);
+	const manifest = {...h264, h264Version: OPENH264_VERSION, h264Sha256: OPENH264_SHA256, h264TreeSha256: OPENH264_TREE_SHA256};
+	assert.deepEqual(validateVideoDecoderManifest(manifest, desc), h264);
+	assert.throws(() => validateVideoDecoderManifest({...manifest, h264TreeSha256: ''}, desc), /pinned/);
+	assert.throws(() => validateVideoDecoderManifest({...manifest, h264Sha256: H264_CODEC_SHA256}, desc), /pinned/);
+	assert.throws(() => validateVideoDecoderManifest({...manifest, h264: undefined}, desc), /selection/);
+	const symbol = '42000000 T WelsCreateDecoder';
+	assert.equal(validateVideoDecoderSymbols(symbol, h264), true);
+	assert.throws(() => validateVideoDecoderSymbols('', h264), /WelsCreateDecoder/);
+	assert.throws(() => validateVideoDecoderSymbols(symbol, firmwareVideoDecoder(active)), /jpeg_dec_open/);
+	assert.throws(() => validateVideoDecoderSymbols(symbol, firmwareVideoDecoder({})), /WelsCreateDecoder/);
+	assert.throws(() => validateVideoDecoderSymbols(symbol + '\n42000000 T esp_h264_dec_process', h264), /esp_h264_dec_process/);
+	assert.throws(() => validateVideoDecoderSymbols(symbol + '\n42000000 T WelsCreateSVCEncoder', h264), /encoder/);
 });

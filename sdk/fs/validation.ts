@@ -52,9 +52,9 @@ export function pathName(path: string): void {
 	driveName(parts[1]);
 	for (let index = 1; index < parts.length; index++) componentName(parts[index]);
 }
-export function filePosition(position: int | undefined): int {
+export function filePosition(position: int | undefined, maximum: int = 16777216): int {
 	if (position === undefined) return -1;
-	if (!Number.isFinite(position) || position < 0 || position > 16777216) throw new FsError('EINVAL', 'File position must be an integer in 0..16777216');
+	if (!Number.isFinite(position) || position < 0 || position > maximum) throw new FsError('EINVAL', 'File position is outside the permitted range');
 	return position;
 }
 export function ownedBytes(input: string | Buffer, maximum: int): Buffer {

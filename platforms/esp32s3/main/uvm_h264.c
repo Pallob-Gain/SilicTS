@@ -3,7 +3,7 @@
  * directly into the next leased RGB565 slot. Project license not selected. */
 #include "uvm_h264.h"
 #include "esp_h264_dec_sw.h"
-#include <string.h>
+#include "uvm_video_yuv.h"
 
 static esp_h264_dec_handle_t decoder;
 
@@ -14,39 +14,8 @@ void uvm_h264_close(void) {
     decoder = NULL;
 }
 
-static inline unsigned clip(int value) {
-    return value < 0 ? 0 : value > 255 ? 255 : (unsigned)value;
-}
-
-/* Limited-range BT.601, with fixed point nearest-neighbour scaling. */
-static void blit(const uint8_t *src, unsigned w, unsigned h,
-                 uint16_t *pixels, unsigned width, unsigned height) {
-    unsigned dw = width, dh = height;
-    if (w * height > h * width) dh = (h * width + w / 2) / w;
-    else dw = (w * height + h / 2) / h;
-    if (!dw) dw = 1;
-    if (!dh) dh = 1;
-    if (dw != width || dh != height) memset(pixels, 0, width * height * sizeof(*pixels));
-    const uint8_t *u = src + w*h, *v = u + w*h/4;
-    unsigned dx = (w << 16) / dw, dy = (h << 16) / dh;
-    pixels += (height - dh) / 2 * width + (width - dw) / 2;
-    for (unsigned row = 0, y = dy / 2; row < dh; ++row, y += dy, pixels += width) {
-        unsigned sy = y >> 16;
-        const uint8_t *luma = src + sy * w;
-        unsigned uv = (sy / 2) * (w / 2);
-        for (unsigned col = 0, x = dx / 2; col < dw; ++col, x += dx) {
-            unsigned sx = x >> 16, c = uv + sx / 2;
-            int l = 298 * (luma[sx] - 16) + 128, d = u[c] - 128, e = v[c] - 128;
-            unsigned r = clip((l + 409 * e) >> 8);
-            unsigned g = clip((l - 100 * d - 208 * e) >> 8);
-            unsigned b = clip((l + 516 * d) >> 8);
-            pixels[col] = (uint16_t)(((r & 248) << 8) | ((g & 252) << 3) | (b >> 3));
-        }
-    }
-}
-
 static const char *decode(uint8_t *data, size_t length, uint16_t *pixels, unsigned width, unsigned height) {
-    if (!data || length < 5 || length > 61440 || !pixels || !width || !height ||
+    if (!data || length < 5 || length > 262144 || !pixels || !width || !height ||
         width > 640 || height > 480 || width * height > 153600 ||
         data[0] || data[1] || (data[2] != 1 && (data[2] || data[3] != 1)))
         return "EINVAL: invalid H.264 Annex B input or surface";
@@ -61,6 +30,13 @@ static const char *decode(uint8_t *data, size_t length, uint16_t *pixels, unsign
     in.raw_data.len = (uint32_t)length;
     unsigned pictures = 0;
     while (in.raw_data.len) {
+        // The compact backend only accepts Constrained Baseline. Check the
+        // SPS in the native adapter so other sinks can use Main and High.
+        const uint8_t *nal = in.raw_data.buffer;
+        unsigned start = in.raw_data.len >= 4 && nal[2] == 1 ? 3 : 4;
+        if (in.raw_data.len > start && (nal[start] & 31) == 7 &&
+            (in.raw_data.len < start + 4 || nal[start + 1] != 66 || !(nal[start + 2] & 64)))
+            return "ENOTSUP: H.264 profile requires --h264-decoder openh264 or conversion";
         esp_h264_dec_out_frame_t out = {0};
         in.consume = 0;
         if (esp_h264_dec_process(decoder, &in, &out) != ESP_H264_ERR_OK ||
@@ -78,7 +54,8 @@ static const char *decode(uint8_t *data, size_t length, uint16_t *pixels, unsign
         unsigned w = res.width, h = res.height;
         if (!w || !h || (w | h) & 1 || w > 640 || h > 480 || out.out_size != w*h*3/2)
             return "EINVAL: expected I420 video up to 640x480";
-        blit(out.outbuf, w, h, pixels, width, height);
+        uvm_blit_i420(out.outbuf, out.outbuf + w*h, out.outbuf + w*h + w*h/4,
+                      w, w/2, w, h, pixels, width, height);
     }
     return pictures ? NULL : "EIO: H.264 access unit did not produce a picture";
 }

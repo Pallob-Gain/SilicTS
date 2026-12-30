@@ -87,7 +87,56 @@ test('MP4 AVC submits one Annex B access unit per sample with initial SPS/PPS', 
 	}
 });
 
-test('MP4 rejects out-of-bounds tables, unsupported profiles and oversized samples before submission', async () => {
+test('MP4 delivers Main and High AVC with sink-owned geometry and packet budgets', async () => {
+	for (const profile of [77, 100]) {
+		const avc = Buffer.from('0164002affe100046764002a01000268ee', 'hex');
+		avc[1] = avc[9] = profile;
+		const packet = Buffer.concat([words(70000), Buffer.alloc(70000, 101)]);
+		const clip = movie('avc1', box('avcC', avc), [packet, packet], 1920, 1080);
+		const format = await api.probeMp4(reader(clip), clip.length);
+		assert.deepEqual(format, { codec: 'h264', width: 1920, height: 1080, profile, level: 42, constrainedBaseline: false });
+		const lengths = [];
+		await api.playMp4(reader(clip), clip.length, {
+			configure(actual) { assert.deepEqual(actual, format); },
+			async h264(data) { lengths.push(data.length); },
+		});
+		assert.deepEqual(lengths, [70018, 70004]);
+		await assert.rejects(api.playMp4(reader(clip), clip.length, {maxSampleBytes: 70004}), /budget/);
+		await assert.rejects(api.playMp4(reader(clip), clip.length, { configure() { throw new Error('unsupported on this board'); } }), /this board/);
+	}
+});
+
+test('AV1 keeps odd dimensions and hands configuration OBUs to an AV1 decoder once', async () => {
+	const config = box('av1C', Buffer.from('81010c000a0100', 'hex'));
+	const packet = Buffer.from('320101', 'hex');
+	const clip = movie('av01', config, [packet, packet], 640, 273);
+	const format = await api.probeMp4(reader(clip), clip.length);
+	assert.deepEqual(format, { codec: 'av1', width: 640, height: 273, profile: 0, level: 1, constrainedBaseline: false });
+	await assert.rejects(api.playMp4(reader(clip), clip.length, {}), /AV1 decoder/);
+	const units = [];
+	await api.playMp4(reader(clip), clip.length, {async av1(data, time) { units.push([data.toString('hex'), time]); }});
+	assert.deepEqual(units, [['0a0100320101', 0], ['320101', 100]]);
+	clip[clip.indexOf('av1C') + 4] = 0;
+	await assert.rejects(api.probeMp4(reader(clip), clip.length), /configuration version/);
+});
+
+test('MP4 seeks to a trailing index beyond 16 MiB without traversing the payload', async () => {
+	const clip = movie('jpeg', Buffer.alloc(0), [jpeg, jpeg]);
+	const originalIndex = clip.readUInt32BE(0);
+	const pad = 1_900_000_000;
+	clip.writeUInt32BE(originalIndex + pad, 0);
+	let bytes = 0;
+	const source = {async read(n, pos) {
+		bytes += n;
+		assert.ok(n <= 4096 && (pos + n <= originalIndex || pos >= originalIndex + pad));
+		return reader(clip).read(n, pos >= originalIndex ? pos - pad : pos);
+	}};
+	const samples = await api.playMp4(source, clip.length + pad, {async jpeg(data) { assert.deepEqual(data, jpeg); }});
+	assert.equal(samples, 2);
+	assert.ok(bytes < 2048);
+});
+
+test('MP4 rejects out-of-bounds tables, malformed configuration and oversized samples before submission', async () => {
 	const clip = movie('jpeg', Buffer.alloc(0), [jpeg, jpeg]);
 	const wrongOffset = Buffer.from(clip);
 	wrongOffset.writeUInt32BE(clip.length - 2, clip.indexOf('co64') + 16);
@@ -97,7 +146,7 @@ test('MP4 rejects out-of-bounds tables, unsupported profiles and oversized sampl
 	const oversized = movie('jpeg', Buffer.alloc(0), [Buffer.alloc(61441), jpeg]);
 	const mpeg = movie('mp4v', box('esds', Buffer.from('000000000306000100040120', 'hex')), [jpeg, jpeg]);
 	for (const file of [wrongOffset, wrongCount, high, oversized, mpeg])
-		await assert.rejects(api.playMp4(reader(file), file.length, {}), /MP4|constrained baseline/);
+		await assert.rejects(api.playMp4(reader(file), file.length, {}), /MP4/);
 	await assert.rejects(api.playMp4(reader(clip), clip.length, {
 		async jpeg() { throw new Error('sink stopped'); },
 	}), /sink stopped/);
@@ -125,6 +174,18 @@ test('compiled card-video walks the SD card and retires one decoder and file per
 			async closeH264(): Promise<void> { console.log('RELEASE'); },
 		};
 		await run(sink);
+		const alternate: VideoSurface = {
+			width: 320, height: 240,
+			async presentJpeg(data: Buffer): Promise<void> {},
+			async presentH264(data: Buffer): Promise<void> {},
+			async closeH264(): Promise<void> {},
+			async presentAv1(data: Buffer): Promise<void> { console.log('AV1 UNIT', data.length); },
+			async closeAv1(): Promise<void> { console.log('AV1 DRAINED'); },
+		};
+		await fs.mount('sd');
+		try {
+			await playVideoFile(alternate, '/sd/video/av1.mp4');
+		} finally { await fs.unmount('sd'); }
 		console.log('UNMOUNTED');
 	`);
 	const directory = await mkdtemp(join(tmpdir(), 'silicts-card-video-'));
@@ -137,6 +198,10 @@ test('compiled card-video walks the SD card and retires one decoder and file per
 	const packet = Buffer.from('000000026507', 'hex');
 	await writeFile(join(dir, 'video.MP4'), movie('avc1', avc, [packet, packet]));
 	await writeFile(join(dir, 'broken.mp4'), movie('avc1', avc, [packet, Buffer.alloc(3)]));
+	const high = box('avcC', Buffer.from('0164002affe100046764002a01000268ee', 'hex'));
+	const large = Buffer.concat([words(70000), Buffer.alloc(70000, 101)]);
+	await writeFile(join(dir, 'high.mp4'), movie('avc1', high, [large, packet], 640, 360));
+	await writeFile(join(dir, 'av1.mp4'), movie('av01', box('av1C', Buffer.from('81010c00', 'hex')), [Buffer.alloc(138718, 1), packet], 640, 273));
 	await writeFile(join(dir, 'motion.mp4'), movie('jpeg', Buffer.alloc(0), [jpeg, jpeg]));
 	await writeFile(join(dir, 'prepared.mjpeg'), jpeg);
 	await writeFile(join(dir, 'skip.txt'), '');
@@ -144,10 +209,15 @@ test('compiled card-video walks the SD card and retires one decoder and file per
 	try {
 		await host.waitLog(line => line === 'UNMOUNTED' || line.startsWith('Cannot open SD'));
 		assert.equal(host.logs.filter(line => line === 'AVC 20').length, 2, host.logs.join(' / '));
-		assert.equal(host.logs.filter(line => line === 'AVC 6').length, 1);
+		assert.equal(host.logs.filter(line => line === 'AVC 6').length, 2, host.logs.join(' / '));
+		assert.equal(host.logs.filter(line => line === 'AVC 70018').length, 1);
+		assert.ok(host.logs.some(line => line.includes('AV1 decoder')), host.logs.join(' / '));
 		assert.equal(host.logs.filter(line => line === 'JPEG 4').length, 3);
-		assert.equal(host.logs.filter(line => line === 'RELEASE').length, 2);
-		assert.ok(host.logs.includes('Videos played: 3 of 4'), host.logs.join(' / '));
+		assert.equal(host.logs.filter(line => line === 'RELEASE').length, 3);
+		assert.ok(host.logs.includes('Videos played: 4 of 6'), host.logs.join(' / '));
+		assert.ok(host.logs.includes('AV1 UNIT 138718'), host.logs.join(' / '));
+		assert.ok(host.logs.includes('AV1 UNIT 6'));
+		assert.equal(host.logs.filter(line => line === 'AV1 DRAINED').length, 1);
 		assert.ok(host.logs.includes('UNMOUNTED'));
 	} finally { await host.stop(); }
 });

@@ -182,7 +182,7 @@
 		"upload:display": "npm run upload:binary -- --directory out/display-device --port COM46",
 
 		"build:card-video:package": "npm run silicts:build -- examples/card-video/main.tsx --target ES3C28P --assets external -o out/card-video.uvm",
-		"build:card-video": "npm run build:card-video:package && npm run silicts:firmware -- out/card-video.uvm -o out/card-video-device --console usb",
+		"build:card-video": "npm run build:card-video:package && npm run silicts:firmware -- out/card-video.uvm -o out/card-video-device --console usb --h264-decoder openh264",
 		"upload:card-video": "npm run upload:binary -- --directory out/card-video-device --port COM46",
 		"prepare:card-video": "node tools/prepare-card-video.mjs",
 

@@ -98,7 +98,7 @@ static uint8_t predicted[] = {0,0,0,1,0x41,0x9a,0x20,0x02,0x80};
 
 int main(void) {
     assert(uvm_h264_decode(first, sizeof first, screen, 0, SCREEN_H));
-    assert(uvm_h264_decode(first, 61441, screen, W, SCREEN_H));
+    assert(uvm_h264_decode(first, 262145, screen, W, SCREEN_H));
     assert(uvm_h264_decode(first + 3, sizeof first - 3, screen, W, SCREEN_H));
     assert(creates == 0);
     fault = NO_MEMORY;
@@ -118,6 +118,10 @@ int main(void) {
     uvm_h264_close();
     uvm_h264_close();
     assert(closes == 1 && deletes == 1);
+    first[5] = 100;
+    assert(strstr(uvm_h264_decode(first, sizeof first, screen, W, SCREEN_H), "openh264"));
+    assert(creates == deletes && opens == closes);
+    first[5] = 66;
 
     for (int error = STALL; error <= FAIL_PROCESS; error++) {
         fault = OK;

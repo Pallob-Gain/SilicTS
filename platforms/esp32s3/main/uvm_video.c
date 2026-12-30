@@ -20,11 +20,16 @@
 #include <stdio.h>
 #define ENCODED_LIMIT 61440
 #define PIXEL_LIMIT 153600
+#ifdef UVM_VIDEO_OPENH264
+#define VIDEO_STACK 32768
+#else
+#define VIDEO_STACK 8192
+#endif
 static portMUX_TYPE mux=portMUX_INITIALIZER_UNLOCKED;
 static TaskHandle_t worker;
 typedef struct { uint8_t *pixels;size_t capacity;bool leased,busy; } frame_slot;
 static frame_slot frames[2];
-static struct {uint64_t token;uint32_t widget,width,height;uint8_t *data;size_t length;bool busy,done,cancelled,h264;int slot;char error[128];} job;
+static struct {uint64_t token;uint32_t widget,width,height;uint8_t *data;size_t length;bool busy,done,cancelled,h264,no_picture;int slot;char error[128];} job;
 static bool stopping;
 #ifdef UVM_VIDEO_H264
 /* Only the worker touches decoder state. A shutdown/cancel wake must retire
@@ -79,8 +84,8 @@ static void worker_step(void){
 #endif
   if(!run||index<0){retire_free_frames();return;}
   frame_slot *frame=&frames[index];size_t required=(size_t)job.width*job.height*2;char error[128]={0};
-#ifdef UVM_VIDEO_H264
-  if(job.h264&&!job.length)uvm_h264_close();
+#if defined(UVM_VIDEO_H264) && !defined(UVM_VIDEO_OPENH264)
+  if(job.h264&&!job.length){uvm_h264_close();job.no_picture=true;}
   else
 #endif
 #ifdef HAVE_JPEG
@@ -92,7 +97,14 @@ static void worker_step(void){
    if(!frame->pixels)snprintf(error,sizeof(error),"ENOMEM: video frame allocation failed");
 #ifdef UVM_VIDEO_H264
    else if(job.h264){
+#ifdef UVM_VIDEO_OPENH264
+    const char *message=NULL;
+    int decoded=uvm_openh264_decode(job.data,job.length,(uint16_t *)frame->pixels,job.width,job.height,&message);
+    if(decoded<0&&!message)message="EIO: H.264 decoding failed";
+    job.no_picture=decoded==0;
+#else
     const char *message=uvm_h264_decode(job.data,job.length,(uint16_t *)frame->pixels,job.width,job.height);
+#endif
     if(message)snprintf(error,sizeof(error),"%s",message);
    }
 #endif
@@ -111,6 +123,9 @@ static void worker_step(void){
    }
 #endif
   }
+#ifdef UVM_VIDEO_OPENH264
+  if(job.h264&&error[0])uvm_h264_close();
+#endif
   portENTER_CRITICAL(&mux);frame->busy=false;job.busy=false;job.done=true;job.slot=index;memcpy(job.error,error,sizeof(error));bool cancel=job.cancelled||stopping;discarded=NULL;
   if(cancel){discarded=job.data;memset(&job,0,sizeof(job));}
   portEXIT_CRITICAL(&mux);free(discarded);retire_free_frames();
@@ -118,10 +133,10 @@ static void worker_step(void){
   if(!cancel)uvm_owner_notify();
 }
 static void loop(void *unused){(void)unused;for(;;){ulTaskNotifyTake(pdTRUE,portMAX_DELAY);worker_step();}}
-int uvm_video_prepare(void){if(worker)return 0;return xTaskCreate(loop,"silicts-video",8192,NULL,3,&worker)==pdPASS?0:-1;}
+int uvm_video_prepare(void){if(worker)return 0;return xTaskCreate(loop,"silicts-video",VIDEO_STACK,NULL,3,&worker)==pdPASS?0:-1;}
 static int submit(uint64_t token,uint32_t widget,uint32_t width,uint32_t height,const uint8_t *data,uint32_t length,bool h264){
  if(!token||widget>=4096||!width||width>640||!height||height>480||width*height>PIXEL_LIMIT||
-    (!(h264&&!length)&&(!data||length<4))||length>ENCODED_LIMIT||uvm_video_prepare())return -1;
+    (!(h264&&!length)&&(!data||length<4))||length>(h264?262144:ENCODED_LIMIT)||uvm_video_prepare())return -1;
  uint8_t *copy=NULL;
  if(length){
   copy=heap_caps_malloc(length,MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT);
@@ -147,8 +162,13 @@ int uvm_video_take(uint64_t *token,uint32_t *widget,uint32_t *width,uint32_t *he
  if(!token||!widget||!width||!height||!pixels||!slot||!error||!capacity)return -1;
  portENTER_CRITICAL(&mux);if(!job.token||!job.done||job.cancelled){portEXIT_CRITICAL(&mux);return 0;}
  *token=job.token;*widget=job.widget;*width=job.width;*height=job.height;*slot=(uint32_t)job.slot;*pixels=NULL;
- int result=job.error[0]?-1:job.h264&&!job.length?2:1;snprintf(error,capacity,"%s",job.error);
- if(result==1){frames[job.slot].leased=true;*pixels=frames[job.slot].pixels;}
+ int result=job.error[0]?-1:job.no_picture?2:1;snprintf(error,capacity,"%s",job.error);
+ if(result==1){
+  frames[job.slot].leased=true;*pixels=frames[job.slot].pixels;
+#ifdef UVM_VIDEO_OPENH264
+  if(job.h264&&!job.length)result=3;
+#endif
+ }
  uint8_t *data=job.data;memset(&job,0,sizeof(job));portEXIT_CRITICAL(&mux);free(data);return result;
 }
 void uvm_video_release(uint32_t slot){if(slot>=2)return;portENTER_CRITICAL(&mux);frames[slot].leased=false;portEXIT_CRITICAL(&mux);retire_free_frames();if(worker)xTaskNotifyGive(worker);}
