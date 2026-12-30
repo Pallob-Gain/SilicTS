@@ -15,8 +15,11 @@ are integrated. Read [the integration results](changes.md#integration-on-codex_d
 and [the remaining checks](handover.md#integration-checks) before continuing.
 The user requested a normal push of `codex_dev` after each verified milestone.
 Leave `dev_claude` unchanged. Under the current timing rule, the outstanding
-case among the 60 stage targets is NG7 `main:array-map-inclusive`. Measure it
-against the integrated baseline before marking it complete.
+case among the 60 stage targets is NG7 `main:array-map-inclusive`. The
+[paired board test](changes.md#numeric-map-construction-and-firmware-reporting-on-codex_dev)
+reduced the time from 1.098 to 0.582 µs per element. Keep the case open.
+Measure the remaining startup and allocation cost before changing the
+element loop. Do not repeat previously accepted optimizations.
 
 ## Previous milestone on dev_claude
 

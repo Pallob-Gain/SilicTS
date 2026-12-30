@@ -216,6 +216,12 @@ The desktop monotonic origin is the process's first clock read and survives appl
 - Packages distinguish `undefined` from `null` and support ordinary objects and arrays. General implicit object coercion and unrestricted module side effects remain unsupported; see [source libraries](modules-guide.md) and [the feature tracker](feature-status.md).
 - Timer/Promise closures can capture lexical variables by reference. Static UI/UART callback roots retain their previous startup-capture restrictions; use scalar `state(...)` for shared application data. A serial callback's own immutable buffer and local variables can survive an await or be captured by its nested timer callback.
 
+The firmware size report covers static RAM. How many jobs can run at once
+depends on their lifetimes and what each one retains. If the scheduler cannot
+reserve storage for a waiting job, it reports `out of memory for another waiting job`
+before dispatching the next queued job. This is a fatal runtime error with
+host cleanup. A Promise rejection handler cannot recover that lost job.
+
 The number of live Promises, pending Promise reactions, callback values, captured variables, suspended tasks and timers is limited by the memory. A long list costs no more time per operation than a short one. As a last bound each kind can have 65,535 live entries, and the error names this number. If the device has no memory for a longer list, the program stops with an error such as `out of memory for another Promise`. Functions have at most 32 parameters, receivers, and captures combined and 32 active call frames. Retained values participate in the managed payload limit, including callbacks and intermediate combinator results. Limit violations are fatal runtime errors with normal host cleanup. A poll handles a bounded microtask checkpoint so host recovery can run even when async work continually creates more ready jobs. See [UVM10](spec/package-v10.md) for the original async encoding and [UVM13](spec/package-v13.md) for ordinary values, Promise chains, and combinators.
 
 `scheduler.yield()` remains synchronous: it gives platform work time to run and then resumes the same active call stack. Use `await` for application-level suspension. Neither yielding, awaiting, nor timer callbacks implicitly feed an application watchdog. Applications that take watchdog ownership must arrange their own feeds or stop it explicitly.

@@ -236,14 +236,18 @@ fn a_text_gets_its_own_place_in_the_register() {
     let other = text.split("\nborrow_other_10:").nth(1).unwrap().split("\nborrow_checked_10:").next().unwrap();
     let own = "store ptr null, ptr %borrowed_11\n  store i1 false, ptr %bare_11";
     assert!(other.contains("%borrow_is_text_10 = icmp eq i8 %borrow_tag_10, 3") && other.find(own) < other.find("@uvm_str_store("), "{other}");
-    // The register can still own an object, which a text does not release.
+    // A prior object (including a tag beyond the public layout) must stay
+    // alive for the quota check. Decline before charging or clearing the loan.
     assert!(other.contains("%borrow_text_10_owns = icmp ugt i8 %borrow_text_10_old, 6"), "{other}");
-    assert!(other.find("@uvm_aot_release(ptr %ctx, i32 11, i32 1)").unwrap() < other.find("@uvm_str_store(").unwrap(), "{other}");
+    let (guard, hit) = other.split_once("br i1 %borrow_text_10_owns, label %borrow_checked_10, label %borrow_text_10_copy").unwrap();
+    assert!(!other.contains("@uvm_aot_release") && !guard.contains("store ") && !guard.contains("@uvm_str_store("), "{other}");
+    assert!(hit.contains(own) && hit.matches("ptr %pending").count() == 2 && hit.contains("@uvm_str_store("), "{hit}");
     let mut p = list();
     p.functions[0].verified_tags[ELEMENT] = Some(3);
     let text = body(&p);
     let read = text.split("\nborrow_slot_10:").nth(1).unwrap().split("\nborrow_checked_10:").next().unwrap();
-    assert!(read.contains("@uvm_str_store(") && !read.contains("@uvm_aot_release") && !read.contains("ptr %borrow_place_10, ptr %borrowed_11"), "{read}");
+    assert!(read.contains("@uvm_str_store(") && !read.contains("@uvm_aot_release") && !read.contains("%borrow_text_10_owns")
+        && !read.contains("ptr %borrow_place_10, ptr %borrowed_11"), "{read}");
     // An operation that needs an object says that the element is no text.
     let mut p = changed(list(), INSIDE, op(73, 16, ELEMENT, 13 << 16 | 2));
     p.constants.push(Constant::String("name".into()));

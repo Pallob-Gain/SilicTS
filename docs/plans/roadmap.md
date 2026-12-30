@@ -2,6 +2,27 @@
 
 # Native-performance roadmap
 
+### Async memory planning across targets
+
+Use the selected board's memory regions and allocation policy. The compiler
+should use suspension liveness, peak simultaneous calls, captured owners and
+known buffer lengths. Sequential awaits can reuse storage. Concurrent work
+must account for overlapping lifetimes, counting shared storage once.
+Use the target's actual type sizes and alignment. Check internal-only memory
+separately from allocations eligible for external RAM.
+
+Reject a build when required simultaneous storage is proven to exceed an
+available region. Report a conservative upper bound separately. A loose
+upper bound above capacity does not prove the program will run out of RAM.
+Mark input-dependent demand as dynamic. Keep fallible reservations where
+storage grows, including when a static bound fits but fragmentation can
+prevent allocation. Avoid heap walks, free-memory probes per await and small
+board-specific count limits. Wider targets need wider queue cursors if they
+outgrow the current 16-bit representation.
+
+The firmware report currently measures static memory. Whole-program peak
+async storage analysis is still pending.
+
 Since 2026-12-14 the remaining work follows stages [NG1 to NG10](#execution-order-from-2026-12-14-ng1-to-ng10). The [S2a to S5 tables](#remaining-work-from-s2a-to-s5) record what those stages delivered, and the [traceability table](#where-the-s2a-to-s5-work-now-lives) shows which NG stage now carries each open item. Update the relevant stage status and [change log](changes.md) when work lands. [The design directory](design/) retains the reasoning behind the original plan.
 
 The original December 11 snapshot used `448b9fda5` as its base. References to work cut off in that snapshot are historical. The current checkout includes the integrated Phase 2, Phase 3a and strict typing work. Local workflow logs and raw board captures are optional evidence.

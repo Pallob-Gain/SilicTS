@@ -639,15 +639,17 @@ borrow_done_{pc}:
         if mixed { writeln!(out, "borrow_other_{pc}:").unwrap(); }
         writeln!(out, "  %borrow_is_text_{pc} = icmp eq i8 %borrow_tag_{pc}, {text}
   br i1 %borrow_is_text_{pc}, label %borrow_text_{pc}, label %borrow_checked_{pc}, !prof !3
-borrow_text_{pc}:
-  store i32 {pc}, ptr %position_pc, !alias.scope !2
+borrow_text_{pc}:", text = layout.tag_string).unwrap();
+        // A declined copy takes the ordinary read, including its own charge.
+        let name = format!("borrow_text_{pc}");
+        let dst = string_writes::copy_target(out, &name, (register, mixed), layout, &format!("borrow_checked_{pc}"));
+        writeln!(out, "  store i32 {pc}, ptr %position_pc, !alias.scope !2
   %borrow_text_charge_{pc} = load i32, ptr %pending
   %borrow_text_count_{pc} = add i32 %borrow_text_charge_{pc}, 1
   store i32 %borrow_text_count_{pc}, ptr %pending
   store ptr null, ptr %borrowed_{register}
-  store i1 false, ptr %bare_{register}", text = layout.tag_string).unwrap();
-        string_writes::copy(out, &format!("borrow_text_{pc}"), &format!("%borrow_place_{pc}"), (register, mixed),
-            layout, &format!("pc_{}", pc + 1));
+  store i1 false, ptr %bare_{register}").unwrap();
+        string_writes::copy(out, &name, &format!("%borrow_place_{pc}"), &dst, layout, &format!("pc_{}", pc + 1));
         writeln!(out, "borrow_checked_{pc}:").unwrap();
     }
 

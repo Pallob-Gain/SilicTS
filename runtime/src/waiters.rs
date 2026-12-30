@@ -104,7 +104,6 @@ impl Waiters {
 
     /// The next job and its place in the order of all jobs.
     pub fn first(&self) -> Option<(Job, (u64, u64))> {
-        if self.lost { return Some((Job::Adopt, (0, 0))); }
         let last = self.places.get((self.ready as usize).wrapping_sub(1))?;
         let waiter = self.places[last.next as usize - 1].waiter.as_ref()?;
         waiter.key().map(|key| (waiter.job(), key))
@@ -112,7 +111,7 @@ impl Waiters {
 
     pub fn pop(&mut self) -> Option<Waiter> {
         let last = self.ready;
-        if last == 0 { return None; }
+        if self.lost || last == 0 { return None; }
         let link = self.place(last).next;
         let (tail, waiter) = self.unlink(last, last, link);
         self.ready = tail;

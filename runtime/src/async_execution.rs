@@ -4453,6 +4453,8 @@ pub(super) fn poll_with_scratch(
             turn.native.asynchronous.await_profile.finish_at(AwaitPhase::Pick, start, turn.picked.1);
         }
         match job {
+            Some(async_state::Job::LostWaiter) =>
+                return Err(turn.fail("out of memory for another waiting job".into(), 0, 0)),
             Some(async_state::Job::Resume(index)) => {
                 turn.resume(index, owner)?;
                 continue;

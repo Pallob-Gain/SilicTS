@@ -460,7 +460,9 @@ view_fast_{pc}:
   br i1 %view_is_text_{pc}, label %view_copy_{pc}, label %view_checked_{pc}, !prof !3
 view_copy_{pc}:", native.tag_string).unwrap();
             let mixed = f.verified_tags[value].is_none();
-            string_writes::copy(out, &format!("view_text_{pc}"), &format!("%view_field_{pc}"), (value, mixed), native, next);
+            let name = format!("view_text_{pc}");
+            let dst = string_writes::copy_target(out, &name, (value, mixed), native, &format!("view_checked_{pc}"));
+            string_writes::copy(out, &name, &format!("%view_field_{pc}"), &dst, native, next);
             writeln!(out, "view_checked_{pc}:").unwrap();
             return;
         }

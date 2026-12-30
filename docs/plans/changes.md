@@ -13,6 +13,25 @@ This file records every change made in the native-performance work so far and ev
 - Raw evidence that lived in the Claude scratch folder (`C:/Users/pallo/AppData/Local/Temp/claude/s/836346528116/scratchpad`) is temporary. Text copies are in [design/phase1-baseline-evidence/](design/phase1-baseline-evidence/) and [design/board-config-evidence/](design/board-config-evidence/). Anything else from the scratch folder is marked "evidence not preserved" below.
 - Historical references to `out/overnight-report.md` point to a local journal. The current checkout does not include it.
 
+## Queue allocation and mixed text assignment review
+
+The scheduler used to represent a failed waiter reservation as an adoption
+job. A real ready waiter could then be consumed, and an already selected run
+could advance. An allocation failure now invalidates the idle proof and
+reports a dedicated fault before dispatch. The common ready-await shortcuts
+already require an empty side queue. Queue limits and the allocator are
+unchanged. Fault injection covers a waiting adopter, a cached run and idle
+dispatch. This preserves the existing fatal allocation error contract.
+
+When a native read from a list or record copies text into a register that
+owns a different managed value, the checked operation now keeps that owner
+alive through the quota decision. Exact text destinations keep their direct
+copy. The regression checks cover the generated branches and charging order.
+
+Targeted host checks passed for 67 runtime cases, 12 code generation cases
+and the native list and record text example. The failure tests simulate a
+failed reservation without exhausting the process heap.
+
 ## Numeric map construction and firmware reporting on codex_dev
 
 For primitive lists, verified native code passes the constructor its input
@@ -25,6 +44,25 @@ and the storage charge before and after releasing the final alias. See the
 
 The firmware command prints the RAM and flash report after the function,
 driver and thread details. The report calculations are unchanged.
+
+On the ES3C28P, the paired main benchmark compared `2920178b7` and
+`01e333862` in control, candidate, candidate, control order. The local
+session is `out/waves/codex-92/final`. Each timing uses rounds 2 through 26.
+Display was restored. The safety changes above came after this session.
+
+| Measurement | Control | Updated |
+|---|---:|---:|
+| Array.map including allocation, µs per element | 1.098 | 0.582 |
+| Whole round, ms | 970.172 | 970.928 |
+| Static internal RAM, bytes | 76,271 | 76,271 |
+| Application flash, bytes | 740,288 | 741,440 |
+
+The 256-element map took 47% less time. Its 139.68 cycles per element
+still exceed the old 94-cycle goal and the current acceptance threshold
+for this case. The geometric mean ratio was 0.975 and rounded to 1.000
+without this map. The tiny change in PCM level calculation was from
+16.351 to 16.352 µs. The main suite raised no regression flags. No claim
+is made about dynamic memory or changes in async performance from this run.
 
 ## Integration on codex_dev
 

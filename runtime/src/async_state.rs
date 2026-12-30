@@ -1030,7 +1030,8 @@ pub(super) struct QueueClock {
     // Owner-only cells. No callbacks or suspension between word accesses.
     low: std::cell::Cell<u32>,
     high: std::cell::Cell<u32>,
-    // The number of jobs in `waiters`. No fast path may pass them.
+    // The number of jobs in `waiters`, or u32::MAX on allocation failure.
+    // Even all three queues at MAX_ASYNC cannot reach the sentinel.
     aside: std::cell::Cell<u32>,
     checkpoint: std::cell::Cell<Checkpoint>,
     // A Promise may have a rejection that nobody has observed.
@@ -1099,7 +1100,18 @@ impl QueueClock {
         } else {
             waiters.ready = waiters.append(waiters.ready, waiter);
         }
-        self.aside.set(waiters.count as u32 + u32::from(waiters.lost));
+        self.update_waiters(waiters);
+    }
+
+    #[inline]
+    fn update_waiters(&self, waiters: &Waiters) {
+        if waiters.lost {
+            // A failed allocation must also revoke an idle/inline proof.
+            self.checkpoint.set(Checkpoint::Unknown);
+            self.aside.set(u32::MAX);
+        } else {
+            self.aside.set(waiters.count as u32);
+        }
     }
 
     /// The Promise of these waiters has settled.
@@ -1308,8 +1320,9 @@ impl Scheduler {
             }
         }
         if self.tasks.try_reserve(1).is_err() {
-            self.clock.waiters.borrow_mut().lost = true;
-            return self.clock.aside.set(u32::MAX);
+            let mut waiters = self.clock.waiters.borrow_mut();
+            waiters.lost = true;
+            return self.clock.update_waiters(&waiters);
         }
         self.tasks.push_back(task);
     }
@@ -2060,7 +2073,7 @@ impl Scheduler {
     pub(super) fn take_aside(&self) -> Option<Waiter> {
         let mut waiters = self.clock.waiters.borrow_mut();
         let waiter = waiters.pop();
-        self.clock.aside.set(waiters.count as u32 + u32::from(waiters.lost));
+        self.clock.update_waiters(&waiters);
         waiter
     }
 
@@ -2131,7 +2144,7 @@ impl Scheduler {
         if links.is_empty() { return; }
         let mut waiters = self.clock.waiters.borrow_mut();
         waiters.detach(group, links);
-        self.clock.aside.set(waiters.count as u32 + u32::from(waiters.lost));
+        self.clock.update_waiters(&waiters);
     }
     #[cfg(not(all(target_os = "espidf", feature = "fixed-no-reactions")))]
     #[cfg(test)]
@@ -2347,6 +2360,7 @@ pub(super) enum Job {
     #[cfg(not(all(target_os = "espidf", feature = "fixed-no-reactions")))]
     Reaction(usize),
     Adopt,
+    LostWaiter,
 }
 
 type Candidate = (usize, (u64, u64));
@@ -2370,7 +2384,11 @@ impl Microtasks {
 
     #[inline]
     pub fn take(&mut self, owner: &Scheduler) -> Option<Job> {
-        if self.bits != 0 { return Some(self.front()); }
+        if self.bits != 0 {
+            // A callback can lose a waiter even in a previously proven run.
+            if owner.clock.aside.get() == u32::MAX { return Some(Job::LostWaiter); }
+            return Some(self.front());
+        }
         // The last job in a reaction chain needs no merge or order
         // comparison. A cached run is already ordered against newer
         // settlements, including those appended while draining it.
@@ -2408,6 +2426,9 @@ impl Microtasks {
 
     #[inline(never)]
     fn select(&mut self, owner: &Scheduler) -> Option<Job> {
+        // Both single-queue shortcuts above already require an empty aside.
+        // Report failure before advancing a cached cursor or consuming a job.
+        if owner.clock.aside.get() == u32::MAX { return Some(Job::LostWaiter); }
         // Settlements and new waits always sort after cached unsaturated jobs.
         let mut task = self.tasks.pick(&owner.tasks, ready_order);
         #[cfg(not(all(target_os = "espidf", feature = "fixed-no-reactions")))]
@@ -2454,7 +2475,7 @@ impl Microtasks {
                     ri += 1;
                     reaction = reaction_order(&owner.reactions[ri]).map(|key| (ri, key));
                 }
-                Job::Adopt => unreachable!(),
+                Job::Adopt | Job::LostWaiter => unreachable!(),
             }
             winner = Self::earliest(task, reaction).unwrap();
         }
@@ -3313,6 +3334,7 @@ mod tests {
         let selected = jobs.take(s);
         assert_eq!(selected, expected.map(|(job, _)| job));
         match selected? {
+            Job::LostWaiter => panic!("unexpected waiter allocation failure"),
             Job::Resume(ASIDE) | Job::Reaction(ASIDE) =>
                 assert_eq!(s.take_aside().unwrap().key(), expected.map(|(_, key)| key)),
             Job::Resume(i) => { s.tasks.remove(i).unwrap(); }
@@ -3444,6 +3466,58 @@ mod tests {
         assert!(take_checked(&mut s, &mut jobs).is_none());
         assert!(adopters.iter().all(|p| p.borrow().ready()));
         assert_eq!(s.clock.aside.get(), 0);
+    }
+
+    // Simulate the failure of try_reserve without exhausting the test process.
+    fn lose_waiter(s: &Scheduler) {
+        let mut waiters = s.clock.waiters.borrow_mut();
+        waiters.lost = true;
+        s.clock.update_waiters(&waiters);
+    }
+
+    #[test]
+    fn lost_waiter_does_not_consume_a_ready_adoption() {
+        let mut s = Scheduler::default();
+        let source = s.settled_promise(Value::Null, false).unwrap();
+        let child = s.promise().unwrap();
+        adopt(&child, source);
+        let job = s.adoption_job().unwrap();
+        let order = s.clock.get();
+        lose_waiter(&s);
+        assert_eq!(Microtasks::default().take(&s), Some(Job::LostWaiter));
+        assert_eq!(s.run_adoption().unwrap_err(), "out of memory for another waiting job");
+        assert_eq!(s.adoption_job(), Some(job));
+        assert_eq!(s.clock.get(), order);
+        assert!(matches!(child.borrow().state, PromiseState::Adopt { forwarding: false, .. }));
+    }
+
+    #[test]
+    fn lost_waiter_preempts_a_cached_run_and_revokes_idle_checkpoint() {
+        let mut s = Scheduler::default();
+        let mut jobs = Microtasks::default();
+        let source = s.settled_promise(Value::Null, false).unwrap();
+        let done = s.promise().unwrap();
+        for _ in 0..4 {
+            s.reaction(source.clone(), ReactionAction::Finally {
+                callback: Value::Undefined, completion: done.clone(),
+            }).unwrap();
+        }
+        assert_eq!(take_checked(&mut s, &mut jobs), Some(Job::Reaction(0)));
+        let cached = jobs.bits;
+        assert_ne!(cached, 0);
+        lose_waiter(&s);
+        assert_eq!(jobs.take(&s), Some(Job::LostWaiter));
+        assert_eq!(jobs.bits, cached);
+        assert_eq!(s.reactions.len(), 3);
+
+        let idle = Scheduler::default();
+        idle.next_order();
+        idle.clock.remember_idle(Checkpoint::Stable);
+        assert!(idle.stable_checkpoint());
+        lose_waiter(&idle);
+        assert!(!idle.stable_checkpoint());
+        assert!(idle.has_ready_microtask());
+        assert_eq!(Microtasks::default().take(&idle), Some(Job::LostWaiter));
     }
 
     // Every operation of a scheduler in a random order, with far more waiters
@@ -4648,6 +4722,7 @@ mod tests {
                     }
                     10 => { kept.pop(); }
                     _ => match Microtasks::default().take(&s) {
+                        Some(Job::LostWaiter) => panic!("unexpected waiter allocation failure"),
                         Some(Job::Adopt) => s.run_adoption().unwrap(),
                         Some(Job::Reaction(i)) => {
                             let reaction = s.reactions.remove(i).or_else(|| match s.take_aside() {

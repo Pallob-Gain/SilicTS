@@ -121,6 +121,28 @@ fn a_text_field_follows_the_scalar_words() {
 }
 
 #[test]
+fn a_text_field_keeps_a_previous_owner_alive_for_the_quota_check() {
+    let mut p = named(vec![op(73, 5, 0, NAME), DONE]);
+    for tag in [None, Some(3)] {
+        p.functions[0].verified_tags[5] = tag;
+        let f = &p.functions[0];
+        let native = Some(abi10(4, 0));
+        let views = plan_for(&p, false, &|_| false, native);
+        let mut ir = String::new();
+        views.emit(&mut ir, f, &Analysis::plain(f), 0, native, &Default::default(), "next");
+        let copy = ir.split_once("view_copy_0:").unwrap().1.split_once("view_checked_0:").unwrap().0;
+        assert!(!copy.contains("@uvm_aot_release") && copy.contains("@uvm_str_store("), "{copy}");
+        if tag.is_none() {
+            let (guard, hit) = copy.split_once("br i1 %view_text_0_owns, label %view_checked_0, label %view_text_0_copy").unwrap();
+            assert!(guard.contains("icmp ugt i8 %view_text_0_old, 6") && !guard.contains("store "), "{guard}");
+            assert!(hit.contains("@uvm_str_store("), "{hit}");
+        } else {
+            assert!(!copy.contains("%view_text_0_owns"), "{copy}");
+        }
+    }
+}
+
+#[test]
 fn a_view_says_that_its_texts_have_another_place() {
     let mut text = String::new();
     super::keep(&mut text, "at", 7, RECORD_VIEW_ROOTS | 9, "%record");
