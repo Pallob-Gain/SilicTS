@@ -21,8 +21,8 @@ records what landed. `node tools/board-kit.mjs analyze` prints all 60 cycle limi
 for a sealed session. The baseline meets 32 of them, the tree of 2026-12-23 meets 44
 ([final session](changes.md#final-es3c28p-session-2026-12-23)), that of 2026-12-27
 meets 43 ([reason](changes.md#async-functions-at-the-speed-of-ordinary-functions-2026-12-23))
-and that of 2026-12-29 meets 45
-([session](changes.md#corrections-of-the-combined-version-2026-12-29)). The
+and that of 2026-12-29 meets 44
+([session](changes.md#checks-and-board-session-of-the-four-branches-2026-12-29)). The
 [status per stage](roadmap.md#measured-status-on-dev_claude-2026-12-23) is in the
 roadmap.
 

@@ -107,17 +107,17 @@ time for one operation, and lower is better.
 
 | Work | C++ | SilicTS |
 | --- | ---: | ---: |
-| Call a small function | 47 ns | 109 ns |
-| Call a method that changes a `#private` field | 43 ns | 125 ns |
-| Return a new object and read its fields | 64 ns | 107 ns |
-| One step of a PID controller | 453 ns | 660 ns |
+| Call a small function | 47 ns | 106 ns |
+| Call a method that changes a `#private` field | 43 ns | 122 ns |
+| Return a new object and read its fields | 64 ns | 104 ns |
+| One step of a PID controller | 453 ns | 659 ns |
 | Choose one of six texts in a `switch` | 775 ns | 167 ns |
-| Read a value from a `Map` with 256 entries | 200 ns | 158 ns |
-| Add an entry to a growing `Map` | 4,505 ns | 594 ns |
-| Build the text `v=17 t=170` | 5,289 ns | 7,002 ns |
-| Parse 1 KB of JSON into a typed object | 90,545 ns | 23,008 ns |
+| Read a value from a `Map` with 256 entries | 200 ns | 151 ns |
+| Add an entry to a growing `Map` | 4,505 ns | 592 ns |
+| Build the text `v=17 t=170` | 5,289 ns | 6,982 ns |
+| Parse 1 KB of JSON into a typed object | 90,545 ns | 23,086 ns |
 | Read one element of a number list in a loop | 13 ns | 45 ns |
-| Read two fields of each object in a list | 35 ns | 1,324 ns |
+| Read two fields of each object in a list | 35 ns | 1,312 ns |
 | Call the functions of a list | 109 ns | 3,657 ns |
 
 - C++ is faster at the smallest operations. SilicTS checks each list index and stops the

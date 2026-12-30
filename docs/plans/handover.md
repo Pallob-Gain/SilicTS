@@ -36,6 +36,11 @@ that the program lists or whose literals differ (`claude/more-visible`).
   about 7,000 programs ran against Node and the version before. The remaining differences are
   rules of the language, such as the integer division, and programs that read a constant before it
   exists.
+- The full run went through every test file before the last repairs. After them only the 27 test files of
+  the changed topics ran again. Run everything once more with your first merge.
+- The board session is claude-90 ([results](changes.md#checks-and-board-session-of-the-four-branches-2026-12-29)).
+  Its suites hold few of the new forms. Add cases for constructors with statements, records that a
+  program lists, and constants in classes and enums.
 - Known and left as it is: a static field that creates its own class before a later
   `static readonly LIMIT` has a value stops the program (`constructor(n: i32 = C.LIMIT)` with
   `static readonly one = new C()`). Before the milestone it printed `undefined`.
@@ -140,8 +145,8 @@ to break it, repair, and only then merge.
 
 ## Cases above the limit
 
-Session claude-89, before the milestone. 81 of 113 cases with a C++ port meet the rule. These 32
-do not. `python out/claude/handover/tools/docs/rule.py <session folder>` prints this list for a new session.
+Session claude-90, the version of the milestone. 81 of 113 cases with a C++ port meet the rule. These
+32 do not. `python out/claude/handover/tools/docs/rule.py <session folder>` prints this list for a new session.
 
 | Group | Cases | SilicTS / C++ in µs | Where |
 |---|---|---|---|

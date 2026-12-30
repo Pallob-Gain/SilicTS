@@ -54,12 +54,14 @@ decision and all absolute limits remain unchanged.
 
 The [final session](changes.md#final-es3c28p-session-2026-12-23) compares the
 finished tree with `a4177d444` on the ES3C28P. The fixed image is still parsed at start,
-although NG10 asks for generated statics. A check of all promised parts is in progress. Over
+although NG10 asks for generated statics. The [handover](handover.md#missing-parts-of-ng1-to-ng10)
+lists the promised parts that are still missing. Over
 64 cases the tree takes 0.420 of the control's time and 0.092 of `4908aadab`. It
 takes 1.68 times the C reference, 1.01 with the workload weights. No case is
-slower. 44 of the 60 fixed limits are met, 32 before, and 45 since the
-[session of 2026-12-29](changes.md#corrections-of-the-combined-version-2026-12-29).
-Under gate rule 12 only `Array.map` of the other 15 stays open.
+slower. 44 of the 60 fixed limits are met, 32 before. The
+[last session of 2026-12-29](changes.md#checks-and-board-session-of-the-four-branches-2026-12-29) meets 44 as well.
+`class-local-read` is at 10.8 cycles there, and its limit is 10. Under gate rule 12 only `Array.map`
+of the other 16 stays open.
 
 | Stage | Implemented | Fixed limits met |
 | --- | --- | ---: |
@@ -68,7 +70,7 @@ Under gate rule 12 only `Array.map` of the other 15 stays open.
 | NG3 | Checked divisions and numbers in place, no loop checks where a proof exists | 6 of 6 |
 | NG4 | Joined children, the ready path as one linked group in internal RAM | 4 of 4 |
 | NG5 | Characters, text loops and comparisons without runtime calls | 2 of 2 |
-| NG6 | Direct fields for records and constructed objects across the program | 2 of 2 (2026-12-29) |
+| NG6 | Direct fields for records and constructed objects across the program | 1 of 2 (2026-12-29) |
 | NG7 | Lists, rows, Maps and Sets as parameters, class fields and module variables | 8 of 15 |
 | NG8 | Continuations in native code, ready awaits without a job | 1 of 5 |
 | NG9 | Schema readers and writers, compile-time records | 2 of 5 |

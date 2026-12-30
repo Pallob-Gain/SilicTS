@@ -2423,6 +2423,49 @@ Before, only a boolean constant in the same block did this. A small pump class w
 limits needs 12 operations instead of 20 in its method, and a function with three such
 conditions 3 instead of 32.
 
+### Checks and board session of the four branches (2026-12-29)
+
+**Merge.** `claude/more-consts`, `more-reads`, `more-plans` and `more-visible` met in the same files. The
+checks after the merge found three faults that no branch had alone:
+
+- A constructor that lists its keys early showed fields of a derived class before their time.
+  Such a class keeps ordinary objects (`showsLate`).
+- `({ w } = row)` and `find(id)?.pin` stopped the program for a record without the optional number.
+  Both find undefined now.
+- A class object, a tuple or a text behind the type of a record kept a direct read in a pattern.
+
+**Tests.** The full run at `3ca4fca49` went through every test file. 587 of 600 parts passed. One
+failure was the read of `find(id)?.pin`. Ten files named code that the compiler now removes, mostly
+because a constant needs no variable. Their tests take the values from parameters or variables now.
+One part met another build in the same folder, and `numeric-editor` needs the main checkout. After the
+repairs the 27 test files of these topics passed at `5e541b5d6`. No Rust file changed in this milestone.
+About 7,000 small programs ran against Node and the version before, and 74 in native code against
+the interpreter. The remaining differences are rules of the language and programs that read a constant
+before it exists.
+
+**Board session (claude-90).** The control is the same as in session claude-89, the candidate
+`5e541b5d6`. The suites hold few of the new forms, so their times barely move:
+
+| Suite | Session claude-89 | Session claude-90 | Candidate/C++ (`int`) |
+|---|---:|---:|---:|
+| calls, 18 cases | 0.056 | 0.054 | 5.24 |
+| functions, 33 cases | 0.626 | 0.618 | 6.91 |
+| async-parity, 28 cases | 0.260 | 0.262 | |
+| main, 25 cases | 0.918 | 0.916 | 0.92 |
+| extended, 34 cases | 0.981 | 0.991 | 1.14 |
+| async, 3 cases | 1.093 | 1.075 | |
+
+- `record-kept` takes 770 instead of 1,152 cycles. 17 more cases are 3 to 10 % faster.
+- 9 of 141 cases are more than 3 % slower, each by less than 0.12 µs. The largest are `value-await`
+  (507 to 535 cycles) and `method-await` (533 to 551). `generator-for-of` takes 17 instead of 11 cycles,
+  and `class-local-read` 10.8 instead of 9.4. That is above its limit of 10, so 44 of the 60 fixed
+  limits are met. The cause was not examined.
+- 81 of 113 cases meet the rule for C++, as before. The remaining 32 are in the
+  [handover](handover.md#cases-above-the-limit).
+- The four workloads use the same memory as in the session before.
+- What the new forms gain is not measured on the board. On the PC 200,000 pushes into a ring buffer
+  with statements in its constructor fell from 163 ms to less than 1 ms.
+
 ## Timing coverage and compiler follow-up (2026-12-21 UTC)
 
 - See the [historical review](ng-measurement-review.md) and
