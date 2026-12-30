@@ -56,18 +56,18 @@ pub fn helper_effects(name: &str) -> Option<(PositionEffect, StorageEffect)> {
     let helpers = HELPERS.get_or_init(|| {
         let mut names = [
             "collect_if_due", "strings_grow", "tick", "condition", "return", "throw", "catch", "prepare_call", "finish_call", "finish_call_discard",
-            "open_call", "own_arguments", "close_call", "close_value", "read_scalars",
+            "attend", "open_call", "own_arguments", "close_call", "close_value", "read_scalars",
             "open_closure", "close_closure", "save_turn", "restore_turn",
             "resume_pc", "register_initialized", "fast_enabled", "enter", "account", "release",
             "return_counted", "enter_strict", "try_get_number", "try_get_bool", "try_get_primitive",
-            "checkpoint", "set_number", "set_bool", "is_undefined", "is_closure", "set_primitive", "call_depth",
+            "checkpoint", "set_number", "set_bool", "is_undefined", "closure_function", "list_function", "list_capture", "set_primitive", "call_depth",
             "call_depth_trap", "try_property_call", "try_property_scalar", "forward_ref",
             "try_length_call", "try_field_call", "clock_i64", "byte_window", "byte_store_window",
             "packed_window", "numeric_window", "packed_windows", "packed_mix", "number_window",
             "list_pair_room2", "get_number", "value_scalar", "enter_slots", "enter_scalars",
             "finish_call_scalar", "seq_get_scalar", "seq_at_scalar", "buffer_get_scalar",
             "machine_length_scalar", "seq_get_open", "field_get_open", "value_window", "hold", "slot_open", "seq_push_bits", "lane_list_window", "list_table", "machine_view_window",
-            "primitive_scalar", "unbox_scalar", "alloc_scalar", "place_scalar", "place_record", "try_emplace_scalar", "try_emplace_run", "scalar_field_slot", "try_scalar_field", "record_view", "slot_view",
+            "primitive_scalar", "unbox_scalar", "alloc_scalar", "place_scalar", "place_record", "place_fields", "cell_view", "try_emplace_scalar", "try_emplace_run", "scalar_field_slot", "try_scalar_field", "record_view", "slot_view",
             "return_scalar_counted", "field_get_scalar", "dense_window", "json_parse_typed_scalar", "json_literal", "json_record",
             "property_set", "map_set_i32", "set_add_i32", "private_i32_run", "cursor_numbers", "cursor_row", "table_rows", "cursor_window", "class_id", "slot_class", "dataview_get", "view_read", "sequence_read",
         ].into_iter().map(str::to_owned).collect::<BTreeSet<_>>();
@@ -1254,7 +1254,7 @@ fn emit_llvm_reporting(
     if reloads {
         RELOAD_HELPERS.iter().for_each(|(_, declaration)| out.push_str(declaration));
     }
-    out.push_str("declare i32 @uvm_aot_checkpoint(ptr, i32, i32, i32)\ndeclare i32 @uvm_aot_set_number(ptr, i32, double)\ndeclare i32 @uvm_aot_set_bool(ptr, i32, i32)\ndeclare i32 @uvm_aot_is_undefined(ptr, i32)\ndeclare i32 @uvm_aot_is_closure(ptr, i32, i32)\ndeclare i32 @uvm_aot_set_primitive(ptr, i32, i32, i64)\n");
+    out.push_str("declare i32 @uvm_aot_checkpoint(ptr, i32, i32, i32)\ndeclare i32 @uvm_aot_set_number(ptr, i32, double)\ndeclare i32 @uvm_aot_set_bool(ptr, i32, i32)\ndeclare i32 @uvm_aot_is_undefined(ptr, i32)\ndeclare i32 @uvm_aot_closure_function(ptr, i32)\ndeclare i32 @uvm_aot_list_function(ptr, i32, i32, i32)\ndeclare i32 @uvm_aot_list_capture(ptr, i32, i32, i32, i32)\ndeclare i32 @uvm_aot_set_primitive(ptr, i32, i32, i64)\n");
     out.push_str("declare i32 @uvm_aot_call_depth(ptr)\ndeclare i32 @uvm_aot_call_depth_trap(ptr, i32, i32)\n");
     let mut property_kernels = property::kernels(program);
     if !optimize {
@@ -1300,9 +1300,9 @@ fn emit_llvm_reporting(
     }
     if typed_heap(program) {
         if constructs_records(program) {
-            out.push_str("declare ptr @uvm_aot_alloc_scalar(ptr, i32, i32)\ndeclare ptr @uvm_aot_place_scalar(ptr, i32, i32, i32, i32)\ndeclare i32 @uvm_aot_place_record(ptr, i32, i32, i32, i32, i32)\ndeclare ptr @uvm_aot_try_emplace_scalar(ptr, i32, i32, i32, i32)\ndeclare ptr @uvm_aot_try_emplace_run(ptr, i32, i32, i32, i32, i32)\n");
+            out.push_str("declare ptr @uvm_aot_alloc_scalar(ptr, i32, i32)\ndeclare ptr @uvm_aot_place_scalar(ptr, i32, i32, i32, i32)\ndeclare i32 @uvm_aot_place_record(ptr, i32, i32, i32, i32, i32)\ndeclare ptr @uvm_aot_place_fields(ptr, i32, i32, i32, i32, i32)\ndeclare ptr @uvm_aot_try_emplace_scalar(ptr, i32, i32, i32, i32)\ndeclare ptr @uvm_aot_try_emplace_run(ptr, i32, i32, i32, i32, i32)\n");
         }
-        out.push_str("; AOT feature HEAP\ndeclare ptr @uvm_aot_scalar_field_slot(ptr, i32, i32)\ndeclare ptr @uvm_aot_try_scalar_field(ptr, i32, i32)\ndeclare ptr @uvm_aot_record_view(ptr, i32, i32)\ndeclare ptr @uvm_aot_slot_view(ptr, ptr, i32)\ndeclare i32 @uvm_aot_field_get_scalar(ptr, i32, i32, i32, i32, ptr)\n");
+        out.push_str("; AOT feature HEAP\ndeclare ptr @uvm_aot_scalar_field_slot(ptr, i32, i32)\ndeclare ptr @uvm_aot_try_scalar_field(ptr, i32, i32)\ndeclare ptr @uvm_aot_record_view(ptr, i32, i32)\ndeclare ptr @uvm_aot_cell_view(ptr, i32, i32)\ndeclare ptr @uvm_aot_slot_view(ptr, ptr, i32)\ndeclare i32 @uvm_aot_field_get_scalar(ptr, i32, i32, i32, i32, ptr)\n");
     }
     bindings::declarations(&mut out, program);
     if typed_operations(program).any(|op| matches!(op, "map_set" | "set_add")) {
@@ -1362,7 +1362,10 @@ fn emit_llvm_reporting(
     let kernel_mask: Vec<bool> = kernels.iter().map(Option::is_some).collect();
     let bodies = if typed && optimize && dispatch == Dispatch::FastOnly && native_layout.is_some() {
         out.push_str("declare i32 @uvm_aot_open_call(ptr, i32, i32, i32, i32)\ndeclare void @uvm_aot_own_arguments(ptr, i32)\ndeclare void @uvm_aot_close_call(ptr, i32, ptr)\ndeclare i32 @uvm_aot_close_value(ptr, i32, ptr, i32, i32)\ndeclare void @uvm_aot_read_scalars(ptr, i32, ptr, ptr)\n");
-        let bodies = scalar::calls::plan(program, &kernels);
+        let bare = scalar::bare::plan(program, &kernels);
+        if bare.iter().any(Option::is_some) { scalar::bare::declare(&mut out); }
+        scalar::bare::emit(&mut out, program, &kernels, &bare, native_layout.expect("a fixed layout"));
+        let bodies = scalar::calls::plan(program, &kernels, &bare);
         if scalar::calls::closures::exported(program) { scalar::calls::closures::declare(&mut out); }
         scalar::calls::lists(&mut out, program, &bodies);
         bodies
@@ -1371,7 +1374,9 @@ fn emit_llvm_reporting(
     // A size fallback starts a fresh emission without this proof.
     let mut native_bitwise = typed && optimize && dispatch == Dispatch::FastOnly
         && program.functions.iter().any(scalar::bitwise::present);
+    let mut written = Vec::new();
     for (id, function) in program.functions.iter().enumerate() {
+        let from = out.len();
         let mut request = loopemit::Request::new(integer_loops, &kernel_mask, loops.is_some());
         let fused;
         let mut fast_function = function;
@@ -1515,6 +1520,7 @@ fn emit_llvm_reporting(
         if out.len() > limit {
             return Err(LLVM_SIZE_ERROR.into());
         }
+        written.push((id, from..out.len()));
     }
     // A function that only direct calls reach needs no managed entry, unless
     // one of them takes the general path.
@@ -1526,6 +1532,18 @@ fn emit_llvm_reporting(
     }
     let closures = dispatch == Dispatch::FastOnly && scalar::calls::closures::exported(program);
     if closures { scalar::calls::closures::table(&mut out, program, &bodies, native_layout); }
+    // Every caller of a function can use its form without a frame. The other
+    // form can be the last caller of the next one.
+    while let Some(at) = written.iter().position(|(id, _)| bodies.get(*id).and_then(Option::as_ref)
+        .is_some_and(|body| body.has_bare()) && !out.contains(&format!("call i32 @uvm_aot_fn_{id}_body(")))
+    {
+        let (_, range) = written.remove(at);
+        let size = range.len();
+        for (_, other) in written.iter_mut().filter(|(_, other)| other.start >= range.end) {
+            *other = other.start - size..other.end - size;
+        }
+        out.replace_range(range, "");
+    }
     for (id, function) in program.functions.iter().enumerate() {
         for table in &function.bindings.tables {
             // A body without scalar lowering keeps the original instructions.
@@ -2329,6 +2347,9 @@ fn emit_registration_impl(
             {
                 out.push_str("const _: unsafe extern \"C\" fn(*mut Context, u32, u32, u32, u32, *mut uvm_runtime::aot::OpenElement) -> i32 = uvm_runtime::aot::uvm_aot_field_get_open;\n");
             }
+            if program.functions.iter().flat_map(|f| &f.blocks).any(|block| matches!(block.operation, ir::Operation::Value { opcode: 85, .. })) {
+                out.push_str("const _: unsafe extern \"C\" fn(*mut Context, u32, u32, i32) -> u32 = uvm_runtime::aot::uvm_aot_list_function;\nconst _: unsafe extern \"C\" fn(*mut Context, u32, u32, i32, u32) -> i32 = uvm_runtime::aot::uvm_aot_list_capture;\n");
+            }
             if program.primitive_lists() {
                 out.push_str("const _: unsafe extern \"C\" fn(*mut Context, u32, u32, *mut u32) -> *const u8 = uvm_runtime::aot::uvm_aot_lane_list_window;\n");
             }
@@ -2347,9 +2368,10 @@ fn emit_registration_impl(
             if program.constants.iter().any(|value| matches!(value, uvm_runtime::aot::Constant::RecordLayout(..))) {
                 out.push_str("const _: unsafe extern \"C\" fn(*mut Context, u32, u32) -> *mut u8 = uvm_runtime::aot::uvm_aot_record_view;\n");
                 out.push_str("const _: unsafe extern \"C\" fn(*mut Context, *const u8, u32) -> *mut u8 = uvm_runtime::aot::uvm_aot_slot_view;\n");
+                out.push_str("const _: unsafe extern \"C\" fn(*mut Context, u32, u32) -> *mut u8 = uvm_runtime::aot::uvm_aot_cell_view;\n");
             }
             if constructs_records(program) {
-                out.push_str("const _: unsafe extern \"C\" fn(*mut Context, u32, u32) -> *mut u8 = uvm_runtime::aot::uvm_aot_alloc_scalar;\nconst _: unsafe extern \"C\" fn(*mut Context, u32, u32, u32, u32) -> *mut u8 = uvm_runtime::aot::uvm_aot_place_scalar;\nconst _: unsafe extern \"C\" fn(*mut Context, u32, u32, u32, u32, u32) -> i32 = uvm_runtime::aot::uvm_aot_place_record;\nconst _: unsafe extern \"C\" fn(*mut Context, u32, u32, u32, u32) -> *mut u8 = uvm_runtime::aot::uvm_aot_try_emplace_scalar;\nconst _: unsafe extern \"C\" fn(*mut Context, u32, u32, u32, u32, u32) -> *mut u8 = uvm_runtime::aot::uvm_aot_try_emplace_run;\n");
+                out.push_str("const _: unsafe extern \"C\" fn(*mut Context, u32, u32) -> *mut u8 = uvm_runtime::aot::uvm_aot_alloc_scalar;\nconst _: unsafe extern \"C\" fn(*mut Context, u32, u32, u32, u32) -> *mut u8 = uvm_runtime::aot::uvm_aot_place_scalar;\nconst _: unsafe extern \"C\" fn(*mut Context, u32, u32, u32, u32, u32) -> i32 = uvm_runtime::aot::uvm_aot_place_record;\nconst _: unsafe extern \"C\" fn(*mut Context, u32, u32, u32, u32, u32) -> *mut u8 = uvm_runtime::aot::uvm_aot_place_fields;\nconst _: unsafe extern \"C\" fn(*mut Context, u32, u32, u32, u32) -> *mut u8 = uvm_runtime::aot::uvm_aot_try_emplace_scalar;\nconst _: unsafe extern \"C\" fn(*mut Context, u32, u32, u32, u32, u32) -> *mut u8 = uvm_runtime::aot::uvm_aot_try_emplace_run;\n");
             }
             out.push_str("const _: unsafe extern \"C\" fn(*mut Context, u32, u32, u32, u32, *mut u64) -> i32 = uvm_runtime::aot::uvm_aot_field_get_scalar;\n");
         }

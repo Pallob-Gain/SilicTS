@@ -2141,6 +2141,18 @@ pub unsafe extern "C" fn uvm_aot_call_depth_trap(ctx: *mut Context, function: u3
     unsafe { machine(ctx).call_depth_trap(function as usize, pc as usize) }
 }
 
+/// A native function without a frame cannot go on by itself. `deep` states
+/// that its call at `pc` exceeds the depth limit. Otherwise it has seen a
+/// request at its first instruction, which does not have to end it.
+/// # Safety
+/// `function` and `pc` must name an instruction of the package. See the
+/// module's native execution contract.
+#[no_mangle]
+#[cold]
+pub unsafe extern "C" fn uvm_aot_attend(ctx: *mut Context, function: u32, pc: u32, deep: u32) -> i32 {
+    machine(ctx).attend(function as usize, pc as usize, deep != 0)
+}
+
 /// Account for completed pure instructions and poll control before `next_pc`.
 /// This never charges a pending effect or feeds an application watchdog.
 /// # Safety
@@ -2200,13 +2212,31 @@ pub unsafe extern "C" fn uvm_aot_is_undefined(ctx: *mut Context, register: u32) 
     i32::from(machine(ctx).is_undefined(register as usize))
 }
 
-/// Whether a register holds a closure of one function: 1 or 0. It changes no
-/// runtime state, so the caller keeps the answer in a native Boolean.
+/// The function whose closure a register holds, or u32::MAX for any other
+/// value. It changes no runtime state, so the caller can compare one answer
+/// with several functions.
 /// # Safety
 /// See the module's native execution contract.
 #[no_mangle]
-pub unsafe extern "C" fn uvm_aot_is_closure(ctx: *mut Context, register: u32, function: u32) -> i32 {
-    i32::from(machine(ctx).is_closure(register as usize, function as usize))
+pub unsafe extern "C" fn uvm_aot_closure_function(ctx: *mut Context, register: u32) -> u32 {
+    machine(ctx).closure_function(register as usize).map_or(u32::MAX, |function| function as u32)
+}
+
+/// The function of the closure at an index of an ordinary list, or u32::MAX for
+/// anything else. The list keeps the closure, and the register loses its value.
+/// # Safety
+/// See the module's native execution contract.
+#[no_mangle]
+pub unsafe extern "C" fn uvm_aot_list_function(ctx: *mut Context, register: u32, list: u32, index: i32) -> u32 {
+    machine(ctx).list_function(register as usize, list as usize, index).map_or(u32::MAX, |function| function as u32)
+}
+
+/// CLOSURE_CAPTURE of the closure that `uvm_aot_list_function` has found.
+/// # Safety
+/// See the module's native execution contract.
+#[no_mangle]
+pub unsafe extern "C" fn uvm_aot_list_capture(ctx: *mut Context, destination: u32, list: u32, index: i32, capture: u32) -> i32 {
+    machine(ctx).list_capture(destination as usize, list as usize, index, capture as usize)
 }
 
 /// Nontrapping scalar specialization guard: 1=number copied, 0=not a number.
@@ -3545,6 +3575,8 @@ pub const ARRAY_CONSTRUCTION: u32 = 1 << 16;
 pub const RETIRED_DESTINATION: u32 = 1 << 17;
 /// The owner of `uvm_aot_place_scalar` is a captured variable, not a field.
 pub const PLACE_IN_VARIABLE: usize = u32::MAX as usize;
+/// The record of `uvm_aot_place_fields` has no prototype.
+pub const NO_PROTOTYPE: usize = u32::MAX as usize;
 /// A fixed SEQ_SET whose freshly constructed source dies at the next PC.
 pub const ARRAY_MOVE_SOURCE: u32 = 1 << 16;
 /// Fixed SEQ_SET passes a native i32 index. Consume the fresh source on
@@ -3602,6 +3634,33 @@ pub unsafe extern "C" fn uvm_aot_place_record(
 ) -> i32 {
     machine(ctx).renew_record(dst as usize, layout as usize, inputs as usize, Some((owner as usize, field as usize)))
         .into()
+}
+
+/// `uvm_aot_place_record` for a caller that has all scalar fields in native
+/// locals. It writes each of them right after this call, at the offsets of the
+/// layout. Null changes nothing that the program can see and requires both
+/// instructions. The address stays valid like that of an open record view.
+/// # Safety
+/// As for `uvm_aot_place_scalar`. `prototype` is the first input of the STRUCT_NEW,
+/// or `NO_PROTOTYPE` for the literal undefined.
+#[cfg(any(not(target_os = "espidf"), feature = "packed-records"))]
+#[no_mangle]
+pub unsafe extern "C" fn uvm_aot_place_fields(
+    ctx: *mut Context, dst: u32, layout: u32, prototype: u32, owner: u32, field: u32,
+) -> *mut u8 {
+    machine(ctx).place_fields(dst as usize, layout as usize, prototype as usize, owner as usize, field as usize)
+        .unwrap_or(std::ptr::null_mut())
+}
+
+/// `uvm_aot_record_view` of the record in the captured variable `cell`. The
+/// variable stays its only owner here, so nothing has to be released.
+/// # Safety
+/// The caller ends its use of the address before any instruction that can
+/// store in a variable that holds references, or run application code.
+#[cfg(any(not(target_os = "espidf"), feature = "packed-records"))]
+#[no_mangle]
+pub unsafe extern "C" fn uvm_aot_cell_view(ctx: *mut Context, cell: u32, want: u32) -> *mut u8 {
+    machine(ctx).cell_view(cell as usize, want).unwrap_or(std::ptr::null_mut())
 }
 
 /// Attempt array-local construction. Null leaves the old element intact

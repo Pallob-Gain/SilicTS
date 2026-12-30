@@ -7,7 +7,7 @@ import { replaceCode } from './checked-operands.mjs';
 import { loopPCs } from './method-inlining.mjs';
 import { isSingle } from './direct-calls.mjs';
 import { helperKey } from './module-owners.mjs';
-import { removeCopies } from './scalar-copies.mjs';
+import { LEAVES, removeCopies } from './scalar-copies.mjs';
 import { callbacksKey } from './crowded-records.mjs';
 
 // So many functions one call can compare. More of them cost as much as the call.
@@ -313,5 +313,67 @@ export function shareCaptures(compiler) {
 			else instruction.splice(0, 4, ...rename(instruction, map));
 		}
 		removeCopies(compiler, fn, {}, (compiler.handlers ?? []).filter(handler => handler.function === fn.id), remove);
+	}
+}
+
+/**
+ * Give the receiver and other references to the general call only where it
+ * runs. The direct calls in front of it often need no copy of them, and the
+ * loop then copies nothing. The way from the copy to the call passes the tests
+ * of the functions only, so the source still holds the same value there.
+ */
+export function delayArguments(compiler) {
+	for (const fn of compiler.functions) {
+		if (!fn.callbackCalls || fn.fixedRegisters) continue;
+		const code = fn.instructions, handlers = (compiler.handlers ?? []).filter(handler => handler.function === fn.id);
+		const boundaries = new Set(handlers.flatMap(handler => [handler.start, handler.end, handler.catchPC])), entries = new Map();
+		const readers = new Uint32Array(fn.registers), writers = new Uint32Array(fn.registers);
+		for (const { catchRegister } of handlers) writers[catchRegister]++;
+		for (const [pc, instruction] of code.entries()) {
+			for (const register of reads(instruction)) readers[register]++;
+			for (const register of writes(instruction)) writers[register]++;
+			if (jumps(instruction[0])) entries.set(instruction[3], [...entries.get(instruction[3]) ?? [], pc]);
+		}
+		// The first of the tests that lead to `pc`, if no other way does.
+		const firstTest = pc => {
+			for (let at = pc; ;) {
+				const [skip, ...more] = entries.get(at) ?? [], test = code[skip - 1];
+				if (skip === undefined || more.length || skip >= at || !LEAVES.has(code[at - 1][0]) || boundaries.has(at) || boundaries.has(skip) ||
+					code[skip][0] !== OP.JUMP_FALSE || entries.has(skip) || test?.[0] !== OP.FUNCTION_TEST || test[1] !== code[skip][1]) return at === pc ? undefined : at;
+				at = skip - 1;
+			}
+		};
+		const delayed = new Map(), moved = new Set();
+		for (const [pc, instruction] of code.entries()) {
+			const args = instruction[0] === OP.INVOKE || instruction[0] === OP.INVOKE_METHOD ? window(instruction[3]) : undefined;
+			const first = args && firstTest(pc);
+			if (first === undefined || boundaries.has(first)) continue;
+			const own = [], changed = new Set();
+			for (let at = first; at > 0 && !entries.has(at) && !boundaries.has(at);) {
+				const [op, dest, source, transfer] = code[--at];
+				if (LEAVES.has(op) || op === OP.JUMP_FALSE) break;
+				if (op === OP.MOVE && !transfer && dest >= args.base && dest < args.base + args.count && dest !== source &&
+					readers[dest] === 1 && writers[dest] === 1 && !changed.has(source)) {
+					own.unshift(code[at]);
+					moved.add(at);
+					continue;
+				}
+				// The source can be a copy itself. Its own source serves as well.
+				if (op === OP.MOVE && !transfer && writers[dest] === 1 && !changed.has(source))
+					for (const [i, [, to, from]] of own.entries()) if (from === dest) own[i] = [OP.MOVE, to, source, 0];
+				for (const written of writes(code[at])) changed.add(written);
+				if (op === OP.MOVE && transfer) changed.add(source);
+			}
+			if (own.length) delayed.set(pc, own);
+		}
+		if (!moved.size) continue;
+		const next = [], start = new Uint32Array(code.length + 1);
+		for (const [pc, instruction] of code.entries()) {
+			start[pc] = next.length;
+			next.push(...delayed.get(pc) ?? []);
+			if (!moved.has(pc)) next.push(instruction);
+		}
+		start[code.length] = next.length;
+		replaceCode(compiler, fn, next, start, handlers);
 	}
 }

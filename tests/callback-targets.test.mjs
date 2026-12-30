@@ -270,6 +270,51 @@ const { a, b } = { a: 3, b: 'x' }, [p, q] = [4, 5]; let t: i32 = 0, out = '';
 const f: ((i: i32) => void)[] = [i => { t += a * i + p; }, i => { out += b + q; t -= q; }];
 for (let i: i32 = 0; i < 3; i++) for (const g of f) { g(i); t += a; out += b; }
 console.log(t, out);`, '24 xx5xxx5xxx5x'],
+	['references for the general call', `
+interface Cell { n: i32; tag: string; }
+type Step = (a: Cell, b: Cell, n: i32) => i32;
+const steps: Step[] = [(a, b, n) => a.n * n + b.n, (a, b, n) => { a.n += n; return b.n; }, (a, b, n) => n, (a, b, n) => { const c = a; return c.n - b.tag.length; }, (a, b, n) => a === b ? 1 : 2];
+let a: Cell = { n: 1, tag: 'a' }, b: Cell = { n: 10, tag: 'bb' }, sum = 0, out = '';
+const swap = (): Cell => { const old = a; a = b; b = old; return old; };
+for (let i = 0; i < 3; i++) for (const step of steps) {
+	let own = a;
+	sum += step(own, (own = swap()), own.n); out += sum + ' ';
+	sum += step(a, b, i); sum += step(own, own, i); out += sum + ' ';
+}
+console.log(out, a.n, b.n);`, '2 4 24 64 65 65 83 100 101 104 524 585 587 592 613 615 617 639 640 643 655 709 751 837 842 846 888 933 934 937  44 5'],
+	['a receiver that changes', `
+class Gear { constructor(public size: i32, public run: (this: Gear, n: i32) => i32) {} }
+const twice = function (this: Gear, n: i32): i32 { return this.size * n; }, grow = function (this: Gear, n: i32): i32 { this.size += n; return this.size; };
+const drop = function (this: Gear, n: i32): i32 { this.run = twice; return n; }, still = function (this: Gear, n: i32): i32 { return n + 1; };
+const gears = [new Gear(2, twice), new Gear(3, grow), new Gear(4, drop), new Gear(5, still)]; let sum = 0;
+for (let i = 0; i < 4; i++) for (const gear of gears) { sum += gear.run(i); let g = gear; sum += g.run(sum & 3) + g.size; g = gears[i]; sum += g.run(1); }
+console.log(sum, gears.map(g => g.size).join());`, '370 2,24,4,5'],
+	['a reference in a handler', `
+interface Box { items: i32[]; }
+const fs: ((box: Box, n: i32) => i32)[] = [(box, n) => box.items[n], (box, n) => { if (n > 1) throw new Error('at ' + n); box.items.push(n); return n; }, (box, n) => { box.items.pop(); return box.items.length; }];
+let box: Box = { items: [1, 2, 3] }, out = '';
+for (let i = 0; i < 4; i++) for (const f of fs) {
+	const held = box;
+	try { out += f(held, i % 3) + ' '; box = { items: [...held.items, i] }; out += f(box, 0) + ' '; }
+	catch (e) { out += e.message + held.items.length + ' '; } finally { out += box.items.length + ';'; }
+}
+console.log(out);`, '1 1 4;0 0 7;6 6 6;2 1 7;1 0 10;9 9 9;3 1 10;at 210 10;9 9 9;1 1 10;0 0 13;12 12 12;'],
+	['texts and lists', `
+const say: ((word: string, list: string[]) => string)[] = [(w, l) => w + l.length, (w, l) => { l.push(w); return l.join('+'); }, w => w, (w, l) => l[0] + w];
+let word = 'x', list = ['q'], out = '';
+for (let i = 0; i < 3; i++) for (const f of say) { const now = word; out += f(now, list) + ' '; word = f(word, list).slice(0, 5); out += f(now, list).length + word + ' '; if (list.length > 5) list = [now]; }
+console.log(out);`, 'x1 2x1 q+x1 10q+x1+ q+x1+ 5q+x1+ qq+x1+ 6qq+x1 qq+x14 6qq+x1 q+x1+x1+x1+qq+x1 28q+x1+ q+x1+ 5q+x1+ qq+x1q+x1+ 10qq+x1 qq+x11 6qq+x1 qq+x1+qq+x1 23qq+x1 qq+x1 5qq+x1 qq+x1qq+x1 10qq+x1 '],
+	['nested choices', `
+type Op = (v: { n: i32 }) => { n: i32 };
+const ops: Op[] = [v => ({ n: v.n + 1 }), v => v, v => { v.n *= 2; return v; }]; let v = { n: 1 };
+for (let i = 0; i < 4; i++) for (const f of ops) for (const g of ops) { v = f(g(v)); v.n &= 255; const w = v; v = g(f(w)); }
+console.log(v.n);`, '320'],
+	['waiting', `
+interface Job { id: i32; }
+const jobs: ((job: Job) => Promise<i32>)[] = [async job => job.id, async job => { await null; job.id++; return job.id; }, async job => { if (job.id > 5) throw new Error('late'); return -job.id; }];
+let job: Job = { id: 1 }; const out: string[] = [];
+for (let i = 0; i < 4; i++) for (const f of jobs) { const own = job; try { out.push('' + await f(own)); } catch (e) { out.push(e.message + own.id); } job = { id: own.id + 1 }; }
+console.log(out.join());`, '1,3,-4,5,7,late8,9,11,late12,13,15,late16'],
 ];
 
 const tasks = `
@@ -286,9 +331,24 @@ console.log(order.join(' '));`, taskOrder = 'o0 s0 . o1 o2 w0 . o3 t0 . o4 s1 . 
 test('direct calls of callbacks keep the rules of the general call', { timeout: 900000 }, t =>
 	compareAll(t, rules));
 
+// One read of the function serves all tests, and the references wait for the general call.
+test('a loop over callbacks asks once and copies nothing', { timeout: 900000 }, t =>
+	compareTyped(t, `
+let round: i32 = 1, calls: i32 = 0;
+const steps: ((n: i32) => i32)[] = [n => n + 1, n => n * 2, n => { calls++; return n - 3; }, n => n ^ 5];
+function run(count: i32): i32 { let sum = round; for (let i: i32 = 0; i < count; i++) sum = steps[i & 3](sum) & 0xfff; return sum; }
+console.log(run(37), calls);`, ['511 9'], ir => {
+		const body = ir.split(/^(?=define )/m).find(text => text.includes('call ptr @uvm_aot_open_closure('));
+		const at = name => [...body.matchAll(new RegExp(`call [^@\\n]*@uvm_aot_${name}\\(`, 'g'))].map(match => match.index);
+		assert.equal(at('closure_function').length, 1);
+		assert.deepEqual([at('open_closure').length, at('move').length], [1, 1]);
+		// Nothing but the general call lies behind the copy.
+		assert.ok(at('move')[0] > body.lastIndexOf('icmp eq i32 %closure_') && at('move')[0] < at('open_closure')[0]);
+	}));
+
 test('direct calls of async callbacks keep the order of tasks', { timeout: 900000 }, t =>
 	compareTyped(t, tasks, [taskOrder], ir => {
-		assert.match(ir, /call i32 @uvm_aot_is_closure\(ptr %ctx, i32 \d+, i32 \d+\)/);
+		assert.match(ir, /call i32 @uvm_aot_closure_function\(ptr %ctx, i32 \d+\)/);
 		assert.doesNotMatch(ir.split(/^define internal i32 @uvm_aot_fn_\d+_strict/m)[0], /call i32 @uvm_aot_function_test\(/);
 	}));
 

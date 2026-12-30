@@ -1645,9 +1645,43 @@ impl Registry {
         Ok(result)
     }
 
+    /// The fields of a record that nothing else owns, if a new one with this
+    /// prototype can have its memory. This needs the room of both, as
+    /// new_struct() does.
+    #[cfg(any(not(target_os = "espidf"), feature = "packed-records"))]
+    #[inline]
+    fn spare_body<'a>(&self, old: &'a Rc<RefCell<Object>>, prototype: &Value, used: usize)
+        -> Option<std::cell::RefMut<'a, super::record_layout::Packed>> {
+        // The registry has one weak reference to every object.
+        if Rc::strong_count(old) != 1 || Rc::weak_count(old) != 1 { return None; }
+        let charge = {
+            let object = old.try_borrow().ok()?;
+            let is_same = match (&object.prototype, prototype) {
+                (None, Value::Null) => true,
+                (Some(own), Value::Object(new)) => Rc::ptr_eq(own, new),
+                _ => false,
+            };
+            #[cfg(any(not(target_os = "espidf"), feature = "iterator-protocols"))]
+            let is_same = is_same && object.symbols.is_none();
+            if !is_same || object.constructor.is_some() || !object.private.is_empty() { return None; }
+            let Properties::Packed(body) = &object.properties else { return None };
+            OBJECT_BYTES + body.storage_bytes()
+        };
+        if !self.admits_scalar(used, charge) { return None; }
+        std::cell::RefMut::filter_map(old.try_borrow_mut().ok()?, |object| match &mut object.properties {
+            Properties::Packed(body) => Some(body),
+            _ => None,
+        }).ok()
+    }
+
+    /// The collector counts constructions, except those of plain leaves.
+    #[cfg(any(not(target_os = "espidf"), feature = "packed-records"))]
+    fn count_renewal(&mut self, prototype: &Value) {
+        if !matches!(prototype, Value::Null) { self.allocations = self.allocations.saturating_add(1); }
+    }
+
     /// Construct a record with scalar fields in the memory of `old`, if the
-    /// caller drops that one and nothing else owns it. This needs the room of
-    /// both, as new_struct() does. False changes nothing.
+    /// caller drops that one and nothing else owns it. False changes nothing.
     #[cfg(any(not(target_os = "espidf"), feature = "packed-records"))]
     pub(super) fn renew_record(
         &mut self,
@@ -1657,34 +1691,36 @@ impl Registry {
         fields: &[Option<Value>],
         used: usize,
     ) -> bool {
-        let old = match old {
-            Value::Object(old) => old,
-            Value::Heap(old) => return matches!(prototype, Value::Undefined)
+        match old {
+            Value::Object(old) => {
+                if !self.spare_body(old, prototype, used).is_some_and(|mut body| body.renew(layout, fields)) { return false; }
+                self.count_renewal(prototype);
+                true
+            }
+            Value::Heap(old) => matches!(prototype, Value::Undefined)
                 && old.renewable_as(layout).is_some_and(|charge| self.admits_scalar(used, charge))
                 && old.renew(fields),
-            _ => return false,
-        };
-        // The registry has one weak reference to every object.
-        if Rc::strong_count(old) != 1 || Rc::weak_count(old) != 1 { return false; }
-        let Ok(object) = old.try_borrow() else { return false };
-        let is_same = match (&object.prototype, prototype) {
-            (None, Value::Null) => true,
-            (Some(own), Value::Object(new)) => Rc::ptr_eq(own, new),
             _ => false,
-        };
-        #[cfg(any(not(target_os = "espidf"), feature = "iterator-protocols"))]
-        let is_same = is_same && object.symbols.is_none();
-        if !is_same || object.constructor.is_some() || !object.private.is_empty() { return false; }
-        let is_leaf = object.prototype.is_none();
-        let Properties::Packed(body) = &object.properties else { return false };
-        if !self.admits_scalar(used, OBJECT_BYTES + body.storage_bytes()) { return false; }
-        drop(object);
-        let Ok(mut object) = old.try_borrow_mut() else { return false };
-        let Properties::Packed(body) = &mut object.properties else { return false };
-        if !body.renew(layout, fields) { return false; }
-        // The collector counts constructions, except those of plain leaves.
-        if !is_leaf { self.allocations = self.allocations.saturating_add(1); }
-        true
+        }
+    }
+
+    /// The same for a caller that writes every field itself. Null changes nothing.
+    #[cfg(any(not(target_os = "espidf"), feature = "packed-records"))]
+    pub(super) fn renewable_record(
+        &mut self, old: &Value, layout: &super::record_layout::LayoutRef, prototype: &Value, used: usize,
+    ) -> Option<*mut u8> {
+        match old {
+            Value::Object(old) => {
+                let address = self.spare_body(old, prototype, used)?.renewable(layout)?;
+                self.count_renewal(prototype);
+                Some(address)
+            }
+            Value::Heap(old) if matches!(prototype, Value::Undefined) => {
+                let charge = old.renewable_as(layout)?;
+                self.admits_scalar(used, charge).then(|| old.init_address())
+            }
+            _ => None,
+        }
     }
 
     #[cfg(any(not(target_os = "espidf"), feature = "packed-records"))]

@@ -95,6 +95,7 @@ pub(super) struct Borrows {
 
 /// Facts owned by the emitter.
 pub(super) struct Context<'a> {
+    pub function_loans: &'a super::function_loans::Loans,
     pub program: &'a Program,
     pub function: &'a Function,
     pub analysis: &'a Analysis,
@@ -320,6 +321,8 @@ impl Borrows {
     pub(super) fn plan(context: &Context<'_>) -> Self {
         let Context { program, function, analysis, staged, windows, .. } = context;
         let mut loans = windows.loans();
+        // Callback dispatch already owns these element reads and their cleanup.
+        for pc in context.function_loans.consumers() { loans.remove(&pc); }
         let bound: BTreeSet<_> = function.blocks.iter().filter_map(|block| block.catch.map(|catch| catch.register)).collect();
         loans.retain(|&pc, loan| loan.destination >= function.arity && !analysis.optional_reads.contains_key(&pc)
             && !analysis.read_checks.contains_key(&(pc + 1)) && loan.destination != loan.receiver

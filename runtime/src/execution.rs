@@ -114,7 +114,7 @@ fn mask_words(mask: &mut [u64]) -> *mut u64 {
 macro_rules! replace_owner {
     ($slots:ident, $destination:ident, $item:ident) => {
         replace_owner!($slots, $destination, $item;
-            Object Rc::ptr_eq, Array Rc::ptr_eq, ByteView Rc::ptr_eq,
+            Object Rc::ptr_eq, Array Rc::ptr_eq, ByteView Rc::ptr_eq, Callable Rc::ptr_eq,
             #[cfg(any(not(target_os = "espidf"), feature = "number-lists"))] List Rc::ptr_eq,
             #[cfg(any(not(target_os = "espidf"), feature = "number-lists"))] PrimitiveList typed::list::PrimitiveList::same,
             #[cfg(any(not(target_os = "espidf"), feature = "packed-records"))] Heap typed::heap::ObjRef::same
@@ -284,6 +284,16 @@ impl Machine<'_> {
         self.trap(crate::typed::panic::CALL_DEPTH)
     }
 
+    /// See `uvm_aot_attend`. The function has no frame, so the position goes
+    /// back to the one below it.
+    pub(super) fn attend(&mut self, function: usize, pc: usize, deep: bool) -> i32 {
+        self.set_failure(function, pc);
+        if deep { return self.trap(typed::panic::CALL_DEPTH); }
+        let status = self.check_control();
+        if status == OK { self.reclaim_position(); }
+        status
+    }
+
     pub(super) fn checkpoint(&mut self, function: usize, pc: usize, executed: u32) -> i32 {
         self.checkpoint_as::<FIXED_FIRMWARE>(function, pc, executed)
     }
@@ -348,11 +358,43 @@ impl Machine<'_> {
         )
     }
 
-    pub(super) fn is_closure(&self, register_id: usize, function: usize) -> bool {
-        matches!(
-            self.registers.get(register_id),
-            Some(Some(Value::Callable(callable))) if callable.is_closure_of(function)
-        )
+    pub(super) fn closure_function(&self, register_id: usize) -> Option<usize> {
+        match self.registers.get(register_id)? {
+            Some(Value::Callable(callable)) => callable.closed_function(),
+            _ => None,
+        }
+    }
+
+    /// The closure at an index of an ordinary list. The list keeps it.
+    #[inline]
+    fn listed(&self, list: usize, index: i32) -> Option<&async_state::Callable> {
+        let Some(Value::Array(array)) = self.registers.get(list)? else { return None };
+        // SAFETY: Nothing writes to the array while this shared borrow of the
+        // machine lives.
+        let array = unsafe { array.try_borrow_unguarded() }.ok()?;
+        match array.items.get(usize::try_from(index).ok()?)?.as_ref()? {
+            Value::Callable(callable) => Some(callable),
+            _ => None,
+        }
+    }
+
+    /// The function of that closure. The register that the read would have
+    /// written gives up its old value.
+    pub(super) fn list_function(&mut self, register_id: usize, list: usize, index: i32) -> Option<usize> {
+        let function = self.listed(list, index)?.closed_function()?;
+        if self.registers.get(register_id)?.is_some() { self.release_slots(register_id, 1); }
+        Some(function)
+    }
+
+    /// CLOSURE_CAPTURE of that closure.
+    pub(super) fn list_capture(&mut self, destination: usize, list: usize, index: i32, operand: usize) -> i32 {
+        let value = self.listed(list, index).and_then(|callable| callable.capture(operand & 0xffff, operand >> 16));
+        let Some(value) = value else { return self.trap(typed::panic::BAD_CAPTURES) };
+        // A loop often finds the variable of the turn before.
+        if let (Value::Cell(next), Some(Some(Value::Cell(current)))) = (&value, self.registers.get(destination)) {
+            if variable::CellRef::ptr_eq(next, current) { return OK; }
+        }
+        self.assign(destination, value).map_or_else(|error| self.trap(error), |()| OK)
     }
 
     #[inline]
@@ -1818,6 +1860,38 @@ impl Machine<'_> {
             }
             _ => None,
         }
+    }
+
+    /// STRUCT_NEW with a prototype, in the memory of the record that it
+    /// replaces in the variable or field of place_scalar(). Native code then
+    /// writes every field. None has no visible effect.
+    #[cfg(any(not(target_os = "espidf"), feature = "packed-records"))]
+    pub(super) fn place_fields(
+        &mut self, dst: usize, layout_id: usize, prototype: usize, owner: usize, field: usize,
+    ) -> Option<*mut u8> {
+        if !self.native.gc_quiet() { return None; }
+        let Value::RecordLayout(layout) = self.constants.get(layout_id)? else { return None };
+        let active = *self.live_strings + self.invocation.register_strings + self.suspended_strings;
+        let used = active.saturating_add(self.native.retained_storage_bound(&mut self.retained_storage));
+        // STRUCT_NEW overwrites the temporary. It often holds the old record too.
+        match self.registers.get_mut(dst)? {
+            None => {}
+            slot @ Some(Value::Object(_) | Value::Heap(_)) => drop(slot.take()),
+            _ => return None,
+        }
+        let prototype = if prototype == aot::NO_PROTOTYPE { &Value::Undefined } else { self.registers.get(prototype)?.as_ref()? };
+        let holder = self.registers.get(owner)?.as_ref()?;
+        let values = &mut self.native.values;
+        Self::in_place(self.constants, holder, field, |held| values.renewable_record(held, layout, prototype, used))?
+    }
+
+    /// The fields of the record in a captured variable, without another owner.
+    /// See uvm_aot_cell_view.
+    #[cfg(any(not(target_os = "espidf"), feature = "packed-records"))]
+    pub(super) fn cell_view(&self, cell: usize, want: u32) -> Option<*mut u8> {
+        let Value::Cell(cell) = self.registers.get(cell)?.as_ref()? else { return None };
+        let held = cell.try_borrow().ok()?;
+        Self::record_body(self.constants, &held, want)
     }
 
     /// STRUCT_NEW with scalar fields from the frame, in the memory of the

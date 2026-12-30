@@ -275,6 +275,11 @@ replaces it. The runtime alone decides this, from the reference count:
   for a class instance with a prototype, and for a record whose fields are
   in the frame. It writes the scalar fields itself and returns one.
   `uvm_aot_struct_new` reuses the record in its own destination.
+- `uvm_aot_place_fields(ctx, dst, layout, prototype, owner, field)` does
+  it if all fields are in native locals. `prototype` is the first input of
+  the `STRUCT_NEW`, or `NO_PROTOTYPE` (all bits set) for the literal undefined.
+  It returns the address of the fields, and native code writes each of them
+  directly behind the call.
 
 The old record needs a count of exactly one and the same layout. An
 instance also needs the same prototype, only the weak reference of the
@@ -305,6 +310,20 @@ The emitter pairs the two instructions only if
 A destination that is written is never a lent argument, so its count is
 complete. The address of `uvm_aot_place_scalar` has the rules of
 `uvm_aot_try_emplace_scalar`.
+
+A loop can keep the address of `uvm_aot_place_fields` and write the next record
+without a call. The answer of the runtime depends on the owners of the record,
+its layout and prototype, the storage in use and a requested collection. The
+emitter keeps the address (`Constructors::keep` in
+`aot/src/scalar/construct.rs`) only if no instruction of the loop can change
+one of them. So the loop has nothing but native scalar work, jumps, `POLL`,
+scalar field accesses, copies of null and undefined, such replacements, and
+[records of captured variables](#records-of-captured-variables) without an
+owner of their own. The prototype must be the literal null or undefined, because
+an instance also counts as an allocation of the collector. A checkpoint only
+charges instructions and looks for a stop request, so it changes nothing here
+either. The address ends where one of the replacements or loans needs its
+general form, and at each instruction outside of the loop.
 
 ### Adjacent scalar stores
 
@@ -1104,6 +1123,43 @@ writes its slot first.
 The expected layout comes from the constants which declare every accessed
 field. It is a hint. Only the runtime comparison permits an access.
 
+Accesses that can share a pointer normally expect one layout. Code can also
+read a field of every class and then, behind a class test, the fields of one
+class. No single layout has them all. The emitter then divides the accesses.
+Those in one straight run of code expect one layout, and runs with the same
+expectation share a pointer. Every pointer of a register ends together with
+the others, because one slot owns the record. For such a register, the choice
+between a sealed and an ordinary record belongs to each group of accesses.
+All of its views end like open ones.
+
+### Records of captured variables
+
+```c
+uint8_t *uvm_aot_cell_view(Context *ctx, uint32_t cell, uint32_t layout);
+```
+
+This is `uvm_aot_record_view` for the record in a captured variable. A
+`CELL_GET` normally makes its register another owner of the record. Fixed code
+leaves this out if only the scalar field accesses directly behind the `CELL_GET`
+use the register ([variable_records.rs](../../aot/src/scalar/variable_records.rs)):
+
+- Only such `CELL_GET`s write the register, and each read of it is the receiver
+  of an access behind one of them. The accesses behind one `CELL_GET` share its
+  view.
+- Only one way leads from a `CELL_GET` to its last access, without a jump
+  target or a suspension.
+- Only native scalar work, constants, copies, other reads of captured variables
+  and scalar field accesses lie on this way. None of them stores in a variable
+  that holds references, runs application code or changes the form of a record.
+  The register of the variable stays the same and is not released.
+
+So the variable owns the record for the whole time. After null the `CELL_GET`
+runs as usual, and the register owns the record. A flag in the native frame
+tells the later release of the register which of both happened. If a `CELL_GET`
+can follow another one without a release of the register, a second flag says that
+the register can still own the earlier record. The later `CELL_GET` releases that
+one first.
+
 ### Record pages
 
 Bit 16 of the destination of `uvm_aot_alloc_scalar` (`ARRAY_CONSTRUCTION`)
@@ -1640,25 +1696,98 @@ A new way to end a body must go through `deliver`, `settle` or `leave` in
 A native form that reads its arguments from the frame of the caller must publish
 them in `Analysis::late`.
 
+### Calls without a frame
+
+```c
+int32_t uvm_aot_attend(Context *ctx, uint32_t function, uint32_t pc, uint32_t deep);
+```
+
+Some functions work on scalars and captured scalar variables alone and have no
+loop. Nothing can observe the frame of such a function, so a direct call can
+leave it out. `aot/src/scalar/bare.rs` proves this for each function:
+
+* It is synchronous, has no rest list, handler or suspension, and at most 256
+  instructions, including those of the scalar kernels that it calls.
+* Each instruction is native scalar work, a direct access of a closed captured
+  variable, a copy of the address of one, a scalar kernel of depth one, or a
+  call of another function of this kind. The function can call itself.
+* It returns undefined on each path, or a scalar of one kind.
+  In `return walk(n - 1)` the value comes from the last call of the chain. So
+  such an end has the kind that all other ends share.
+
+Only three things can then end the function early: the depth limit, a stop
+request, and one of these in a function that it calls. All of them are fatal.
+
+The private form `uvm_aot_fn_N_bare` gets the context, the control word, the
+depth of its call and one native argument for each parameter in use. A captured
+variable arrives as the address of its cell. A register of a caller owns the
+cell, and no instruction of these functions releases or moves anything, so the
+address stays valid for the whole call. The form returns its status, together
+with the value if it has one. A call compares the depth with the limit
+before it enters the callee. At its first instruction the form reads the control
+word, as `uvm_aot_open_call` does. It hands its charges to the runtime at each end.
+
+`uvm_aot_attend` serves both cold cases. It names the function and the
+instruction in the position record. With `deep` it reports the depth limit.
+Otherwise it checks the request and succeeds if nothing has to stop. The record
+then names the function of the current frame again.
+
+A parameter without a verified kind can still have the same check in front of
+each use. The caller can enter this form only if it holds the value in a native
+local of that kind. Every other call uses the frame. A function that all its
+callers enter without a frame has no other native form in the module.
+
 ### Known functions of a callback
 
 `FUNCTION_TEST` and `CLOSURE_CAPTURE` ([package rules](package-v40.md#known-functions-of-a-callback))
 have these helpers:
 
 ```c
-int32_t uvm_aot_is_closure(Context *ctx, uint32_t value, uint32_t function);
+uint32_t uvm_aot_closure_function(Context *ctx, uint32_t value);
 int32_t uvm_aot_function_test(Context *ctx, uint32_t destination, uint32_t value, uint32_t function);
 int32_t uvm_aot_closure_capture(Context *ctx, uint32_t destination, uint32_t value, uint32_t capture);
 ```
 
-`uvm_aot_is_closure` returns 1 if the slot holds a closure of the function and 0 for
-every other value. It changes nothing and cannot fail. A verified body keeps the
-answer in a native Boolean and branches on it. `uvm_aot_function_test` stores the same
+`uvm_aot_closure_function` returns the function whose closure the slot holds, and
+0xFFFFFFFF for every other value. It changes nothing and cannot fail. A verified body
+compares the answer with the function and branches on it. The next test of the same
+value uses the same answer if a failed test is the only way to it, because nothing
+runs between the two. `uvm_aot_function_test` stores the same
 answer in the frame for a body without native registers. `uvm_aot_closure_capture`
 stores the captured value or cell as an owned value in the destination slot. Bits 16
 to 31 of its last operand hold the index and bits 0 to 15 the function. It traps for a
 value that is no closure of that function. Verified code reads a captured scalar back
 from the slot.
+
+A list such as `handlers[state](x)` owns its functions, so the tests need no owner of
+their own. Two more helpers ask the list itself:
+
+```c
+uint32_t uvm_aot_list_function(Context *ctx, uint32_t value, uint32_t list, int32_t index);
+int32_t uvm_aot_list_capture(Context *ctx, uint32_t destination, uint32_t list, int32_t index, uint32_t capture);
+```
+
+`uvm_aot_list_function` stands for the `SEQ_GET` that reads the function into the slot
+`value`. It returns the function of the closure at the index and empties the slot. For
+a missing element, a value that is no closure and every other kind of list it returns
+0xFFFFFFFF and changes nothing. The `SEQ_GET` then runs as usual, with its own trap.
+`uvm_aot_list_capture` is the `CLOSURE_CAPTURE` of the same element. It checks the list,
+the index and the function again, so a wrong index can only trap.
+
+`aot/src/scalar/function_loans.rs` proves where a body can use them. No address leaves
+the helpers. The proof only has to show that the list still has the same element at the
+same index:
+
+* No use can read another value of the slot. The body keeps the index in a local of its own.
+* Between the read and each later use of the slot there are only native scalar work,
+  jumps, constants, plain copies, reads of variables and scalar fields, tests and
+  captures. None of them stores in a list or runs application code. An `AWAIT`, a call,
+  an exceptional edge and a release or a new value of the register of the list end the
+  loan. A checkpoint does not, because it frees only values that nothing holds.
+* A use that is no test or capture first takes the element from the list into the slot
+  and ends the loan. This is the general call, or a copy of the function.
+
+If a use can follow the end of the loan without such a step, the read stays as it is.
 
 The direct call after a test is an ordinary `CALL` or `ASYNC_CALL`. It can use a
 scalar kernel, a lent argument window or an expanded body like any other. The

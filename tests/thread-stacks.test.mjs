@@ -162,6 +162,17 @@ ${code.map(line => ' ' + line).join('\n')}
 	const nested = callbacks(entry(0, []), entry(1, [enter(1)]), body(1, [enter(2)]), body(2, [invoke]));
 	assert.equal(nested.path, 16 * (64 + 128 + 512) + 15 * nested.step, 'a body without an entry can call back');
 
+	// A call without a frame record still takes one level.
+	const bare = (id, code) => entry(id, code).replace(`define i32 @uvm_aot_fn_${id}(ptr %ctx)`, `define internal { i32, i64 } @uvm_aot_fn_${id}_bare(ptr %ctx, ptr %control, i32 %depth)`);
+	const light = id => `%b${id} = call { i32, i64 } @uvm_aot_fn_${id}_bare(ptr %ctx, ptr %control, i32 %depth)`;
+	Object.assign(frames, { uvm_aot_fn_1_bare: 40, uvm_aot_fn_2_bare: 56 });
+	const alone = measure(entry(0, [light(1)]), bare(1, [light(1)]));
+	assert.equal(alone.maximumPathBytes, 32 + 31 * 40);
+	assert.deepEqual(alone.functions.map(fn => fn.frameBytes), [32, 40, 16]);
+	assert.equal(measure(entry(0, [light(1)]), bare(1, [light(2)]), bare(2, [light(1)])).maximumPathBytes, 32 + 16 * 40 + 15 * 56);
+	assert.equal(measure(entry(0, [enter(1), light(1)]), body(1, [enter(1)]), bare(1, [light(1)])).maximumPathBytes, 32 + 31 * 128,
+		'both forms of one function count');
+
 	// Whatever the graph cannot place stops the build.
 	const start = entry(0, [enter(1)]);
 	assert.throws(() => measure(start), /Missing native implementation uvm_aot_fn_1_body for uvm_aot_fn_0/);

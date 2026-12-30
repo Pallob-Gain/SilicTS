@@ -359,3 +359,40 @@ entry:
 	assert.throws(() => validate(bodies + entry(1).replace('  ret', '  call void @uvm_aot_account(ptr %ctx, i32 1)\n  ret') + table([row(1, 'closure')])), invalid);
 });
 
+test('a form without a frame calls only its own kind, scalar kernels and the cold helpers', () => {
+	const registration = `    let functions: &'static [NativeFunction] = &[
+        uvm_aot_fn_0,
+        uvm_direct_only, // fn 1
+    let scalar_kernels: &'static [Option<&'static ScalarKernel>] = &[
+unsafe extern "C" fn uvm_direct_only(_: *mut Context) -> i32 { uvm_runtime::aot::TRAP }
+    let compiled = unsafe { CompiledProgram::new_with_fixed_kernels(42u64, functions, scalar_kernels, property_kernels) }.with_typed_features(5)?.fast_only();
+`;
+	const llvm = `; AOT ABI 10, program fingerprint 000000000000002a.
+; AOT feature STRINGS
+define internal { i32, i32 } @uvm_aot_fn_1_bare(ptr %ctx, ptr %control, i32 %depth, i32 %input_0) {
+entry:
+  %state = call i32 @uvm_aot_attend(ptr %ctx, i32 1, i32 0, i32 0)
+  %sum = call i32 @uvm_aot_scalar_kernel_2(i32 %input_0, ptr %pending)
+  %next = call { i32, i32 } @uvm_aot_fn_1_bare(ptr %ctx, ptr %control, i32 %depth, i32 %sum)
+  call void @uvm_aot_account(ptr %ctx, i32 4)
+  ret { i32, i32 } %next
+}
+define i32 @uvm_aot_fn_0(ptr %ctx) {
+entry:
+  %result = call { i32, i32 } @uvm_aot_fn_1_bare(ptr %ctx, ptr %control, i32 1, i32 3)
+  ret i32 0
+}
+`;
+	const validate = (code = llvm, directCallsOnly = [1]) => validateFirmwareNativeDispatch('fast-only', 'aot',
+		{ registration, llvm: code, symbols: '', packageVersion: 40, aotAbiVersion: 10, directCallsOnly });
+	assert.equal(validate(), 'fast-only');
+	const invalid = /Invalid native form without a frame for function 1/;
+	const form = llvm.slice(llvm.indexOf('define internal'), llvm.indexOf('define i32'));
+	for (const name of ['uvm_aot_tick', 'uvm_aot_move', 'uvm_aot_fn_0', 'uvm_aot_fn_1_body'])
+		assert.throws(() => validate(llvm.replace('uvm_aot_account', name)), invalid, name);
+	assert.throws(() => validate(llvm + form), invalid, 'two forms of one function');
+	assert.throws(() => validate(llvm.replace('define internal', 'define')), invalid, 'an exported form');
+	assert.throws(() => validate(llvm.replace('fn_1_bare(ptr %ctx, ptr %control, i32 %depth, i32 %input_0)', 'fn_1_body(ptr %ctx)')), /Invalid native form for function 1/);
+	assert.throws(() => validate(llvm, []), /Direct-only slots disagree/);
+	assert.throws(() => validate(llvm.replace(form, '')), /one native body per registered function/);
+});

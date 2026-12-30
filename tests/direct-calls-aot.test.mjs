@@ -25,29 +25,43 @@ const bodies = ir => new Map([...ir.matchAll(/^define internal i32 @uvm_aot_fn_(
 	.map(([, id, parameters, text]) => [Number(id), { parameters, text }]));
 const count = (text, name) => text.split(`@uvm_aot_${name}(`).length - 1;
 
-test('scalar arguments and results stay native', t => compare(t, `
-let total: i32 = 0, scale: f32 = 1.5, on = false, wide: f64 = 0.25;
-function add(n: i32): void { total += n; }
-function grow(n: i32, by: f32): f32 { scale += by; total += n; return scale * by; }
-function flip(value: boolean, n: i32): boolean { on = value !== on; total += n; return on; }
-function sum(a: f64, b: f64): f64 { wide += a; return wide * b; }
-function low(v: u8): u8 { total += v; return u8(v ^ 129); }
-function half(n: i32): i32 { if (n < 3) return n; total -= 1; return n >> 1; }
+/** Functions with scalars of each kind. `more` stands in the first statement of each one. */
+const scalars = more => `
+let total: i32 = 0, scale: f32 = 1.5, on = false, wide: f64 = 0.25, by: i32 = 3;
+function add(n: i32): void { total += n${more}; }
+function grow(n: i32, by32: f32): f32 { total += n${more}; scale += by32; return scale * by32; }
+function flip(value: boolean, n: i32): boolean { total += n${more}; on = value !== on; return on; }
+function sum(a: f64, b: f64): f64 { total += 9${more}; wide += a; return wide * b; }
+function low(v: u8): u8 { total += v${more}; return u8(v ^ 129); }
+function half(n: i32): i32 { total += n${more}; if (n < 3) return n; total -= 1; return n >> 1; }
 let texts = '';
 for (let i = 0; i < 40; i++) {
-	add(i);
+	add(i); by = (i & 3) + 1;
 	const f = grow(i, 0.5), b = flip(i % 3 === 0, i), d = sum(0.5, i), v = low(u8(i));
 	if (i % 10 === 9) texts += [f, b, d, v, half(i)].join(',') + ';';
 }
-console.log(total, scale, on, wide, texts);`, ir => {
-	const all = [...bodies(ir).values()];
-	assert.equal(all.length, 6);
-	for (const { text } of all) {
-		assert.equal(count(text, 'enter_scalars') + count(text, 'enter') + count(text, 'return_scalar_counted'), 0);
-	}
-	assert.ok(all.some(({ parameters }) => /ptr %position, i32 %input_\d+, float %input_\d+, ptr %returned$/.test(parameters)));
-	assert.ok(count(ir, 'open_call') >= 6 && count(ir, 'prepare_call') === 1, 'one declaration, no general call');
+console.log(total, scale, on, wide, texts);`;
+
+test('scalar arguments and results stay native', t => compare(t, scalars(''), ir => {
+	assert.equal(bodies(ir).size, 0, 'no function opens a frame');
+	const forms = [...ir.matchAll(/^define internal ([^@\n]*) @uvm_aot_fn_\d+_bare\(/gm)].map(([, type]) => type);
+	assert.deepEqual(forms.sort(), ['i32', '{ i32, double }', '{ i32, float }', '{ i32, i1 }', '{ i32, i32 }', '{ i32, i8 }']);
+	assert.doesNotMatch(ir, /call [^@\n]*@uvm_aot_(?:open|prepare)_call\(/);
 }));
+
+// A division can fail, so its function needs the frame.
+test('scalar arguments and results of a framed call stay native', t => {
+	const source = scalars(' / by');
+	return compare(t, source, ir => {
+		const all = [...bodies(ir).values()];
+		assert.equal(all.length, 6);
+		for (const { text } of all) {
+			assert.equal(count(text, 'enter_scalars') + count(text, 'enter') + count(text, 'return_scalar_counted'), 0);
+		}
+		assert.ok(all.some(({ parameters }) => /ptr %position, i32 %input_\d+, float %input_\d+, ptr %returned$/.test(parameters)));
+		assert.ok(count(ir, 'open_call') >= 6 && count(ir, 'prepare_call') === 1, 'one declaration, no general call');
+	}, undefined, model(source.replace(/\+= (\w+) \/ by/g, '+= Math.trunc($1 / by)')));
+});
 
 test('a call without a scalar delivers the value of the runtime', t => compare(t, `
 class Point { x: i32; y: i32; constructor(x: i32, y: i32) { this.x = x; this.y = y; } }

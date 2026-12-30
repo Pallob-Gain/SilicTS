@@ -363,6 +363,73 @@ fn an_unknown_record_prefers_the_view_of_a_sealed_one() {
 }
 
 #[test]
+fn each_arm_of_a_class_test_expects_its_own_layout() {
+    const OPEN: usize = RECORD_VIEW_OPEN as usize;
+    const OTHER: usize = LAYOUT + 2;
+    const LEFT: usize = LAYOUT | 1 << 16;
+    const RIGHT: usize = OTHER | 1 << 16;
+    let arms = |between: Vec<Operation>, open: &[usize]| {
+        let target = 6 + between.len();
+        let mut p = opened(program([vec![op(81, 0, 5, 3), Operation::Branch { register: 4, when_false: 4 },
+            op(73, 2, 0, X), Operation::Jump { target }], between, vec![op(73, 3, 0, 1 << 24 | 11 << 16 | 8),
+            op(73, 3, 0, 1 << 24 | 11 << 16 | 8), DONE]].concat()));
+        p.constants.push(Constant::String("total".into()));
+        p.constants.push(Constant::RecordLayout(vec![("total".into(), 11)], 0));
+        p.functions[0].bindings.record_layouts[0] = None;
+        p.functions[0].bindings.open_layouts = std::sync::Arc::new(open.iter().copied().collect());
+        plan_with(&p, false, &|_| false)
+    };
+    let layouts = |views: &Views| views.sites.values().map(|site| (site.layout, site.held)).collect::<Vec<_>>();
+    // No layout has both fields, so the element read opens no view.
+    let views = arms(vec![], &[LAYOUT, OTHER]);
+    assert_eq!(views.opens(0), None);
+    assert_eq!(layouts(&views), [(LEFT | OPEN, Held::No), (RIGHT | OPEN, Held::No), (RIGHT | OPEN, Held::Yes)]);
+    // One class can have sealed instances only.
+    let views = arms(vec![], &[LAYOUT]);
+    assert_eq!(layouts(&views), [(LEFT | OPEN, Held::No), (RIGHT, Held::No), (RIGHT, Held::Yes)]);
+    // Both kinds of view end where an object can change its form.
+    let changed = |open: &[usize]| {
+        let mut p = opened(program(vec![op(73, 2, 0, X), op(73, 3, 0, 1 << 24 | 11 << 16 | 8), op(40, 5, 1, 0),
+            op(73, 2, 0, X), op(73, 3, 0, 1 << 24 | 11 << 16 | 8), DONE]));
+        p.constants.push(Constant::String("total".into()));
+        p.constants.push(Constant::RecordLayout(vec![("total".into(), 11)], 0));
+        p.functions[0].bindings.record_layouts[0] = None;
+        p.functions[0].bindings.open_layouts = std::sync::Arc::new(open.iter().copied().collect());
+        plan_with(&p, false, &|_| false)
+    };
+    // These two reads share one pointer, and no layout has both fields.
+    assert!(changed(&[LAYOUT, OTHER]).sites.is_empty());
+}
+
+#[test]
+fn arms_with_other_fields_have_pointers_of_their_own() {
+    const OPEN: usize = RECORD_VIEW_OPEN as usize;
+    const OTHER: usize = LAYOUT + 2;
+    const TOTAL: usize = 2 << 24 | 11 << 16 | 8;
+    // The element read supplies x. Behind the test each arm reads its field twice.
+    let arms = |between: Operation| {
+        let mut p = opened(program(vec![op(81, 0, 5, 3), op(73, 2, 0, X), Operation::Branch { register: 4, when_false: 7 },
+            op(73, 3, 0, Y), between, op(73, 3, 0, Y), Operation::Jump { target: 9 },
+            op(73, 3, 0, TOTAL), op(73, 3, 0, TOTAL), DONE]));
+        p.constants.push(Constant::String("total".into()));
+        p.constants.push(Constant::RecordLayout(vec![("x".into(), 11), ("total".into(), 11)], 0));
+        p.functions[0].bindings.record_layouts[0] = None;
+        p.functions[0].bindings.open_layouts = std::sync::Arc::new([LAYOUT, OTHER].into());
+        let views = plan_with(&p, false, &|_| false);
+        assert_eq!(views.opens(0), Some(LAYOUT | 1 << 16 | OPEN), "the read asks only for what both arms use");
+        // Six registers. All sites still belong to the record in r0.
+        assert!(views.sites.values().all(|site| site.receiver == 0));
+        views.sites.values().map(|site| (site.layout & 0xffff, site.view, site.held)).collect::<Vec<_>>()
+    };
+    // The first access of an arm asks, and the second one knows.
+    let sites = |view, again| [(LAYOUT, 0, Held::Yes), (LAYOUT, 6, Held::No), (LAYOUT, view, again),
+        (OTHER, 7, Held::No), (OTHER, 7, Held::Yes)];
+    assert_eq!(arms(Operation::Poll), sites(6, Held::Yes));
+    // Another record ends all pointers and starts with the first one again.
+    assert_eq!(arms(op(3, 0, 1, 0)), sites(0, Held::No));
+}
+
+#[test]
 fn only_a_literal_undefined_marks_a_sealed_construction() {
     let build = |marker: Vec<Operation>| {
         let mut p = program([marker, vec![op(72, 5, LAYOUT, 3 << 16 | 1), DONE]].concat());

@@ -3,7 +3,7 @@
 //! at the same record as the checked construction, with the same error.
 use super::aot_scalar_tests::with_function_machine;
 use super::*;
-use crate::aot::PLACE_IN_VARIABLE;
+use crate::aot::{NO_PROTOTYPE, PLACE_IN_VARIABLE};
 use crate::primitives::Bits;
 use crate::record_layout::{Layout, LayoutRef};
 use crate::tests::{function, instruction};
@@ -593,5 +593,138 @@ fn a_record_from_the_frame_takes_the_same_memory() {
         m.registers[6] = Some(Value::Bool(true));
         assert!(!m.renew_record(0, 0, INPUTS, place));
         assert_eq!(variable(m), 2.5);
+    });
+}
+
+#[test]
+fn native_code_writes_the_fields_of_the_next_record_itself() {
+    with_records(vec![None; 8], |m| {
+        let class = m.native.values.new_object(None, 0).unwrap();
+        let Some(Value::RecordLayout(plain)) = m.constants.first() else {
+            panic!()
+        };
+        for prototype in [Value::Null, class] {
+            let is_null = matches!(prototype, Value::Null);
+            let first = m
+                .native
+                .values
+                .new_struct(plain, &prototype, &numbers(&[1.0, 2.0]), 0)
+                .unwrap();
+            m.registers[3] = Some(prototype);
+            let current = |m: &Machine<'_>| match &m.registers[1] {
+                Some(Value::Cell(cell)) => cell.borrow().clone(),
+                _ => panic!(),
+            };
+            let place = |m: &mut Machine<'_>, layout, prototype| {
+                m.native.collect_cycles_if_needed();
+                m.place_fields(0, layout, prototype, 1, PLACE_IN_VARIABLE)
+            };
+            // The dead temporary can hold the same record.
+            m.registers[0] = Some(first.clone());
+            m.registers[1] = Some(Value::Cell(CellRef::new(first)));
+            let (slots, bytes) = (m.native.values.container_slots(), m.native.values.storage_bytes());
+            let allocations = m.native.values.allocations;
+            let address = place(m, 0, 3).unwrap();
+            assert!(m.registers[0].is_none());
+            write(address, 7.5);
+            let open = 2 << 16 | crate::aot::RECORD_VIEW_OPEN;
+            assert_eq!(m.cell_view(1, open), Some(address), "the same words as in a view");
+            assert_eq!(m.cell_view(1, 2 << 16), None, "an ordinary object needs an open view");
+            assert_eq!(place(m, 0, 3), Some(address));
+            assert_eq!(m.native.values.allocations, allocations + if is_null { 0 } else { 2 });
+            assert_eq!((m.native.values.container_slots(), m.native.values.storage_bytes()), (slots, bytes));
+
+            // Another owner, a weak reference, layout, prototype and temporary decline.
+            let other = current(m);
+            assert_eq!(place(m, 0, 3), None);
+            assert_eq!(m.cell_view(1, open), Some(address), "a reader can share the record");
+            let Value::Object(object) = other else { panic!() };
+            let weak = Rc::downgrade(&object);
+            drop(object);
+            assert_eq!(place(m, 0, 3), None);
+            drop(weak);
+            assert_eq!(place(m, 1, 3), None);
+            m.registers[4] = Some(m.native.values.new_object(None, 0).unwrap());
+            assert_eq!(place(m, 0, 4), None);
+            m.registers[4] = Some(Value::Undefined);
+            assert_eq!(place(m, 0, 4), None);
+            m.registers[0] = Some(Value::Number(1.0));
+            assert_eq!(place(m, 0, 3), None);
+            m.registers[0] = None;
+            assert_eq!(place(m, 0, 3), Some(address));
+
+            // An object with one more field is no plain record any more.
+            let value = current(m);
+            m.native.values.set_key(&value, "z", Value::Number(1.0), 0).unwrap();
+            drop(value);
+            assert_eq!(place(m, 0, 3), None);
+        }
+        // No variable, and a variable without a record.
+        m.registers[1] = Some(Value::Undefined);
+        assert_eq!(m.cell_view(1, 2 << 16), None);
+        m.registers[1] = Some(Value::Cell(CellRef::new(Value::Undefined)));
+        assert_eq!(m.cell_view(1, 2 << 16), None);
+        assert_eq!(m.place_fields(0, 0, 3, 1, PLACE_IN_VARIABLE), None);
+        // A writer of the variable is active.
+        let Some(Value::Cell(cell)) = m.registers[1].clone() else { panic!() };
+        let _writer = cell.borrow_mut();
+        assert_eq!(m.cell_view(1, 2 << 16), None);
+    });
+}
+
+#[test]
+fn a_record_without_a_prototype_also_gives_native_code_its_fields() {
+    with_records(vec![None; 8], |m| {
+        write(construct(m, Path::Quick, 0, 0).unwrap(), 1.0);
+        let record = m.registers[0].take().unwrap();
+        let Value::Heap(body) = &record else { panic!() };
+        let first = body.init_address();
+        m.registers[0] = Some(record.clone());
+        m.registers[1] = Some(Value::Cell(CellRef::new(record)));
+        m.registers[3] = Some(Value::Null);
+        let place = |m: &mut Machine<'_>, layout, prototype| m.place_fields(0, layout, prototype, 1, PLACE_IN_VARIABLE);
+        let used = |m: &Machine<'_>| (m.native.values.container_slots(), m.native.values.storage_bytes(), m.native.values.allocations);
+        let before = used(m);
+        // The dead temporary holds the same record.
+        for value in [2.5, 3.5] {
+            let address = place(m, 0, NO_PROTOTYPE).unwrap();
+            assert_eq!(address, first);
+            write(address, value);
+            assert_eq!(variable(m), value);
+            assert_eq!(m.cell_view(1, 2 << 16), Some(first));
+        }
+        assert_eq!(used(m), before);
+
+        // Another owner, a layout and a prototype decline.
+        let Some(Value::Cell(cell)) = &m.registers[1] else { panic!() };
+        let other = cell.borrow().clone();
+        assert_eq!(place(m, 0, NO_PROTOTYPE), None);
+        drop(other);
+        assert_eq!(place(m, 1, NO_PROTOTYPE), None);
+        assert_eq!(place(m, 0, 3), None);
+        // The interpreter needs the room of both records.
+        *m.live_strings = MAX_STRING_STORAGE_BYTES;
+        assert_eq!(place(m, 0, NO_PROTOTYPE), None);
+        *m.live_strings = 0;
+        assert_eq!(place(m, 0, NO_PROTOTYPE), Some(first));
+        m.native.values.gc_requested.set(true);
+        assert_eq!(place(m, 0, NO_PROTOTYPE), None);
+        assert_eq!(variable(m), 3.5);
+    });
+}
+
+#[test]
+fn a_replacement_without_a_prototype_waits_for_a_requested_collection() {
+    with_records(vec![None; 8], |m| {
+        let Some(Value::RecordLayout(plain)) = m.constants.first() else {
+            panic!()
+        };
+        let first = m.native.values.new_struct(plain, &Value::Null, &numbers(&[1.0, 2.0]), 0).unwrap();
+        m.registers[1] = Some(Value::Cell(CellRef::new(first)));
+        m.registers[3] = Some(Value::Null);
+        m.native.collect_cycles_if_needed();
+        assert!(m.place_fields(0, 0, 3, 1, PLACE_IN_VARIABLE).is_some());
+        m.native.values.gc_requested.set(true);
+        assert!(m.place_fields(0, 0, 3, 1, PLACE_IN_VARIABLE).is_none());
     });
 }

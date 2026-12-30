@@ -15,7 +15,7 @@ import { callOp, writes } from './opcodes.mjs';
 import { REP } from './types.mjs';
 import { machineFieldKind } from './records.mjs';
 import { callWithCallback } from './private-callbacks.mjs';
-import { callbackTargets, refuseTargets, shareCaptures } from './callback-targets.mjs';
+import { callbackTargets, delayArguments, refuseTargets, shareCaptures } from './callback-targets.mjs';
 import { compileAgain } from './direct-calls.mjs';
 import { captureValues } from './captures.mjs';
 import { dropIdleHandlers } from './idle-handlers.mjs';
@@ -1051,6 +1051,7 @@ class BootstrapCompiler extends Compiler {
 			// So can one that only a new record named.
 			hasFields = this.fieldRegisters && registerRecords(this);
 			if (hasFields) pruneLoweredProgram(this);
+			delayArguments(this);
 			shareCaptures(this);
 			allocateRegisters(this);
 		} catch (error) {

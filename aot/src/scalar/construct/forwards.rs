@@ -139,6 +139,9 @@ impl Constructors {
         self.forwarded.contains_key(&pc)
     }
 
+    /// Whether a later read takes a field from the native code of this site.
+    pub(super) fn forwards_from(&self, site: usize) -> bool { self.forwarded.values().any(|read| read.site == site) }
+
     /// Grouped construction covers several iterations at one label.
     pub(in crate::scalar) fn has_runs(&self) -> bool {
         !self.runs.is_empty()

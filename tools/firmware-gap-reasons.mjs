@@ -50,7 +50,7 @@ const readsText = new Set([66, 69, 70, 71, 72, 236]);
 // `layout` the value is the one that a record access reads or stores.
 const rules = [
 	[/^(?:checkpoint|tick|account|call_depth|collect_if_due|list_pair_room2)$/, () => ({ reason: 'polls' })],
-	[/^(?:throw|catch|panic|call_depth_trap)$/, () => ({ reason: 'traps' })],
+	[/^(?:throw|catch|panic|call_depth_trap|attend)$/, () => ({ reason: 'traps' })],
 	[/^(?:abi2_\d+|gpio_\w+|serial_\w+|clock_i64|monotonic_us|date_now|log(?:_error)?|native_call)$/, () => ({ reason: 'native-import' })],
 	[/^(?:move)$/, (dst, src) => ({ value: [src], target: dst })],
 	[/^(?:const|set_primitive|set_number|set_bool)$/, dst => ({ value: [dst] })],
@@ -60,14 +60,15 @@ const rules = [
 	[/^(?:enter(?:_slots|_scalars)?|read_scalars|prepare_call|open_call|own_arguments|close_call|close_value|open_closure|close_closure|save_turn|restore_turn|finish_call\w*|return_scalar_counted)$/, () => ({ reason: 'frame' })],
 	[/^cell$/, () => ({ reason: 'allocates' })],
 	[/^cell_get$/, dst => ({ kinds: [dst], reason: 'shared-state' })],
+	[/^cell_view$/, () => ({ reason: 'shared-state' })],
 	[/^cell_set$/, (cell, src) => ({ kinds: [src], reason: 'shared-state' })],
 	[/^load_state$/, dst => ({ kinds: [dst], reason: 'shared-state' })],
 	[/^store_state$/, src => ({ kinds: [src], reason: 'shared-state' })],
-	[/^(?:closure|struct_new|alloc_scalar|place_scalar|place_record|try_emplace_\w+|map_new|set_new|iterator_new|new_error|date_new|json_\w+|list_table|strings_grow|text|text_\w+)$/, () => ({ reason: 'allocates' })],
+	[/^(?:closure|struct_new|alloc_scalar|place_scalar|place_record|place_fields|try_emplace_\w+|map_new|set_new|iterator_new|new_error|date_new|json_\w+|list_table|strings_grow|text|text_\w+)$/, () => ({ reason: 'allocates' })],
 	[/^add$/, (dst, left, right) => ({ kinds: [left, right], text: [left, right], reason: 'allocates' })],
 	[/^(?:sub|mul|div|mod|eq|lt|le)$/, (dst, left, right) => ({ kinds: [left, right] })],
 	[/^(?:not|neg)$/, (dst, value) => ({ kinds: [value] })],
-	[/^(?:condition|is_undefined|is_closure|register_initialized|unwrap|class_id)$/, value => ({ kinds: [value] })],
+	[/^(?:condition|is_undefined|closure_function|register_initialized|unwrap|class_id)$/, value => ({ kinds: [value] })],
 	[/^(?:unbox(?:_scalar)?|tag_test|function_test|closure_capture|is_error|error_\w+)$/, (dst, value) => ({ kinds: [value] })],
 	[/^primitive_(?:op|scalar)$/, (dst, left, c) => ({ kinds: unary(c >>> 8 & 255) ? [left] : [left, c >>> 16],
 		// CONVERT, DIV, MOD and TRUNC can trap.
@@ -81,7 +82,7 @@ const rules = [
 	[/^property_set$/, (dst, c) => ({ layout: [slot(c)], value: [slot(c, 2)] })],
 	[/^(?:record_view|scalar_field_slot|try_scalar_field)$/, receiver => ({ layout: [receiver], reason: 'resolves' })],
 	[/^(?:try_field_call|try_length_call|try_property_(?:call|scalar))$/, (callee, dst, c) => ({ layout: [slot(c)], value: [slot(dst)] })],
-	[/^seq_(?:(?:get|at|op)(?:_scalar)?|get_open)$/, (dst, receiver) => ({ layout: [receiver], read: true })],
+	[/^(?:seq_(?:(?:get|at|op)(?:_scalar)?|get_open)|list_(?:function|capture))$/, (dst, receiver) => ({ layout: [receiver], read: true })],
 	[/^(?:seq_set|seq_push_bits)$/, receiver => ({ layout: [receiver] })],
 	[/^(?:sequence_read|view_read|dataview_get)(?:_number)?$/, receiver => ({ layout: [receiver] })],
 	// Buffer.byteLength (19) also takes text.

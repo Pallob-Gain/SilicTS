@@ -20,15 +20,15 @@ const helper = name => /^uvm_(?:aot_|machine_|kernel_|str_|sref_|sview_|fnv1a)/.
 function classify(name) {
 	const op = name.replace(/^uvm_aot_/, '');
 	if (/^uvm_machine_/.test(name)) return ['native', 'Native floating-point library'];
-	if (/^(?:checkpoint|tick|account|call_depth(?:_trap)?|panic|throw|catch)$/.test(op))
+	if (/^(?:checkpoint|tick|account|call_depth(?:_trap)?|attend|panic|throw|catch)$/.test(op))
 		return ['control', 'Checkpoint, depth limit or exceptional control flow'];
 	if (/^(?:abi2_\d+|gpio_\w+|serial_\w+|clock_i64|monotonic_us|date_now|log(?:_error)?|native_call)$/.test(op))
 		return ['boundary', 'Platform interaction or native binding'];
-	if (/^(?:try_|is_undefined|is_closure|tag_test|function_test|unbox|register_initialized|condition)/.test(op))
+	if (/^(?:try_|is_undefined|closure_function|tag_test|function_test|unbox|register_initialized|condition)/.test(op))
 		return ['guarded', 'NG6', 'Tag, shape or presence test'];
 	if (/window|packed_mix|list_pair_room|cursor_numbers|table_rows|^private_i32_run$/.test(op))
 		return ['guarded', 'NG7', 'Storage extent, layout or aliasing check'];
-	if (/^(?:view_|buffer_|dataview_|seq|list_table|map_|set_(?:new|add|has|delete|clear|size)|cursor_|iterator_|is_(?:map|set|iterator)|collection_callback|machine_length|number_pop)/.test(op))
+	if (/^(?:view_|buffer_|dataview_|seq|list_(?:table|function|capture)|map_|set_(?:new|add|has|delete|clear|size)|cursor_|iterator_|is_(?:map|set|iterator)|collection_callback|machine_length|number_pop)/.test(op))
 		return ['managed', 'NG7', 'Sequence or collection operation through the runtime'];
 	if (/^(?:await|async_|promise_|generator_|resume_pc|set_timer|clear_timer)/.test(op))
 		return ['managed', 'NG8', 'Suspension, scheduling or resumption state'];

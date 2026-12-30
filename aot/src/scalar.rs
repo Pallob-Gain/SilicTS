@@ -22,7 +22,10 @@ mod polls;
 mod resume_slots;
 mod spills;
 mod cells;
+mod variable_records;
+mod function_loans;
 pub(crate) mod calls;
+pub(crate) mod bare;
 pub(crate) use cells::empty as empty_variable;
 pub(crate) use views::keep as keep_view;
 mod states;
@@ -4421,6 +4424,11 @@ fn emit_body(
         !analysis.pure[block.pc] && matches!(block.operation, Operation::Value { opcode: 60 | 73, .. }
             | Operation::Value { opcode: 55, b: 211 | 213 | 218, .. }) || in_frame(block)
     });
+    let function_loans = if single && !mixed_reads && dispatch == crate::Dispatch::FastOnly && native_layout.is_some() {
+        function_loans::Loans::plan(function, analysis, &staged)
+    } else {
+        function_loans::Loans::default()
+    };
     // An immediately settled scalar await reads its operand's native bits
     // after the scheduler checkpoint. Keep these dependencies across loops,
     // preceding managed producers and other suspension entries too.
@@ -4432,7 +4440,7 @@ fn emit_body(
                 consumers[pc] |= matches!(strings::read(function, block.operation), Some(strings::Read::Unit { .. }));
             }
             // An inline range test or window access reads the local as well.
-            for pc in byte_loops.consumers().chain(texts.consumers()) { consumers[pc] = true; }
+            for pc in byte_loops.consumers().chain(texts.consumers()).chain(function_loans.consumers()) { consumers[pc] = true; }
             for (pc, store) in direct_stores.iter().enumerate() { consumers[pc] |= store; }
             // A native call takes its scalar arguments from their locals.
             for (pc, native) in consumers.iter_mut().enumerate() { *native |= entered(pc).is_some(); }
@@ -4549,6 +4557,8 @@ fn emit_body(
         analysis.pure[pc] && matches!(block.operation,
             Operation::Call { target, .. } if !fits_depth(kernels[target].as_ref().unwrap()))
     });
+    let enters_bare = (0..function.blocks.len()).any(|pc| entered(pc).is_some_and(|(body, _)| body.bare(function, analysis, pc).is_some()));
+    let needs_depth = needs_depth || enters_bare;
     if needs_depth {
         out.push_str("  %call_depth = call i32 @uvm_aot_call_depth(ptr %ctx)\n");
     }
@@ -4685,7 +4695,12 @@ fn emit_body(
     let fused = stack_pairs.any() || !cursor_steps.is_empty() || !insertion_runs.is_empty()
         || public_windows.any() || constructors.has_runs();
     if fused && texts.any() { return Err(BTreeSet::new()); }
-    let views = if single && !mixed_reads {
+    let mut loans = if single && !mixed_reads && dispatch == crate::Dispatch::FastOnly {
+        variable_records::Loans::candidates(function, analysis, &staged)
+    } else {
+        variable_records::Loans::default()
+    };
+    let views = |loans: &variable_records::Loans| if single && !mixed_reads {
         views::Views::plan(program, function, analysis, views::Context {
             // The accesses that follow rely on the view that each site opens.
             taken: &|pc| field_loops.at(pc).is_some() || constructors.forwards(pc) || byte_loops.opens_field(pc)
@@ -4694,19 +4709,28 @@ fn emit_body(
             fused,
             layout: native_layout.filter(|_| dispatch == crate::Dispatch::FastOnly),
             texts: direct_strings,
-            opens: byte_loops.records().into_iter().filter(|&(pc, _)| !constructors.forwards(pc)).collect(),
+            opens: byte_loops.records().into_iter().filter(|&(pc, _)| !constructors.forwards(pc)).chain(loans.opens()).collect(),
             staged: &staged,
         })
     } else {
         views::Views::default()
     };
+    let views = loop {
+        let views = views(&loans);
+        if loans.is_empty() || loans.settle(function, &views) { break views; }
+    };
+    constructors.keep(program, function, analysis, &loans);
+    let constructors = constructors;
     views.entry(out);
+    loans.entry(out);
+    function_loans.entry(out);
+    constructors.entry(out);
     let borrows = match native_layout.filter(|_| single && !mixed_reads && !fused && row_loops.is_empty() && row_steps.is_empty()
         && dispatch == crate::Dispatch::FastOnly)
     {
         Some(layout) => borrows::Borrows::plan(&borrows::Context {
             program, function, analysis, staged: &staged, windows: &byte_loops, views: &views, layout,
-            texts: direct_strings, ids: &native_id,
+            texts: direct_strings, ids: &native_id, function_loans: &function_loans,
         }),
         None => borrows::Borrows::default(),
     };
@@ -4758,7 +4782,7 @@ fn emit_body(
     // can use the same scratch slot, even on the slow path through a getter.
     let mut scalar_output = analysis.property_reads.iter().any(|&read| read)
         || single && function.blocks.iter().any(|block| function.clock_binding(block.operation).is_some())
-        || (0..function.blocks.len()).any(|pc| entered(pc).is_some_and(|(body, _)| body.stores()))
+        || (0..function.blocks.len()).any(|pc| entered(pc).is_some_and(|(body, _)| body.needs_storage()))
         || invokes_bodies
         || function.blocks.iter().any(|block| match block.operation {
             Operation::Value { opcode: 54, a, b, .. } =>
@@ -4782,6 +4806,7 @@ fn emit_body(
         staged.invalidate(out, start, end);
         views.reset(out, start);
         texts.passed(out, start, end);
+        constructors.forget(out);
         for pc in start..end { forget(out, pc); }
     };
     // One word for each await that is reached again both directly and after
@@ -4929,6 +4954,7 @@ fn emit_body(
     }
     out.push_str("  %position_pc = getelementptr inbounds i8, ptr %position, i32 4\n");
     if let Some(target) = native_layout { captured.entry(out, target); }
+    if enters_bare { bare::entry(out); }
     if analysis.suspends {
         out.push_str("  br i1 %fresh, label %fresh_entry, label %restore_entry\nfresh_entry:\n");
     }
@@ -5085,6 +5111,7 @@ fn emit_body(
         }
         let mut plain = out.len() == prologue;
         staged.invalidate(out, start, end);
+        constructors.leave(out, start);
         // A strip may leave this out. It replaces no record: the managed copies
         // in it are the ones already done, so each view pointer stays exact.
         views.reset(out, start);
@@ -5109,7 +5136,7 @@ fn emit_body(
             if borrows.release(out, function, start) {
                 prologue = out.len();
             } else {
-                constructors.releases(out, function, start);
+                constructors.releases(out, function, start, &loans);
             }
         }
         stack_pairs.emit(out, start, &analysis.kinds);
@@ -5150,7 +5177,9 @@ fn emit_body(
                 _ => group_cost(function, analysis, kernels, (start, end)),
             };
             for block in &function.blocks[start..end] {
-                if block.pc != start { crate::emit_releases(out, function, block.pc); }
+                if block.pc != start {
+                    for row in function.releases_at(block.pc) { loans.release(out, block.pc, row.first as usize, row.dead); }
+                }
                 if let Some(d) = analysis.checked_defaults.get(&block.pc) {
                     let Operation::Value { a: flag, .. } = block.operation else { unreachable!() };
                     let pc = block.pc;
@@ -5345,6 +5374,15 @@ fn emit_body(
             writeln!(out, "  store i32 {pc}, ptr %position_pc, !alias.scope !2").unwrap();
         }
         byte_loops.reuse_number(out, pc);
+        constructors.place_fields(out, pc, |out, done| {
+            let dirty: Vec<_> = dirty_at[pc].iter().copied().filter(|&r| !done(r)).collect();
+            publish(out, &dirty, &format_args!("leaf_{pc}"));
+        });
+        function_loans.emit(out, pc, |out, done| {
+            let dirty: Vec<_> = dirty_at[pc].iter().copied().filter(|&r| !done(r)).collect();
+            publish(out, &dirty, &format_args!("lent_{pc}"));
+        });
+        function_loans.take(out, function, pc);
         let direct_store = match field_loops.at(pc) {
             Some(crate::heap::Access::ScalarStore) => Some(pc),
             Some(crate::heap::Access::SharedStore(slot)) => Some(slot),
@@ -5499,6 +5537,7 @@ fn emit_body(
                 if opcode == 3 { borrows.copy(out, pc, (a, b), &next); }
                 let next = constructors.skip_placed(out, pc, next);
                 if opcode == 72 { constructors.place_record(out, pc, (b, c), &next); }
+                if opcode == 38 { loans.emit(out, pc, &views, &constructors, &next); }
                 if let Some((index, source)) = constructors.indexed_store(pc) {
                     if constructors.emplaced(pc) {
                         writeln!(out, "  br i1 %placed_{}, label %{next}, label %fallback_store_{pc}\nfallback_store_{pc}:", pc - 1).unwrap();
@@ -5552,7 +5591,15 @@ fn emit_body(
                             gc_hint, xtensa, &next);
                         continue;
                     }
+                    if function_loans.capture(out, pc, block.operation) {
+                        strings::checked(out, pc, a, analysis.kinds[a], xtensa, &next);
+                        continue;
+                    }
                     if let Some(read) = strings::read(function, block.operation) {
+                        let mut read = read.at(function, pc);
+                        if let strings::Read::Function { known: known @ None, .. } = &mut read {
+                            if function_loans.ask(out, pc) { *known = Some(pc); }
+                        }
                         read.emit(out, pc, a, analysis.kinds[a], gc_hint, xtensa, &next, &borrows);
                         continue;
                     }
@@ -5970,7 +6017,7 @@ class_ready_{pc}:
                 }
                 let arguments = program.prepared_window(function, target, arguments, pc, destination);
                 if let Some((body, layout)) = entered(pc) {
-                    body.emit(out, program, function, analysis, pc, target, destination, arguments, &next, layout);
+                    if !body.emit(out, program, function, id, analysis, pc, target, destination, arguments, &next, layout) { continue; }
                     if body.returned != calls::Returned::Managed {
                         writeln!(out, "  %finish_{pc} = call i32 @uvm_aot_finish_call(ptr %ctx, i32 %callee_result_{pc})").unwrap();
                         unwind.status(out, pc, &format!("finish_{pc}"), block.catch, None);

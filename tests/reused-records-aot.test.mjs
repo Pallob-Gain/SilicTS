@@ -4,14 +4,14 @@ import assert from 'node:assert/strict';
 import { compareTyped } from './typed-executors.mjs';
 
 // The field operand of each record that goes straight to its place. Generated code or the helper writes the fields.
-const places = ir => [...ir.matchAll(/call (?:ptr @uvm_aot_place_scalar|i32 @uvm_aot_place_record)\(ptr %ctx,.*, i32 (-?\d+)\)/g)];
+const places = ir => [...ir.matchAll(/call (?:ptr @uvm_aot_place_(?:scalar|fields)|i32 @uvm_aot_place_record)\(ptr %ctx,.*, i32 (-?\d+)\)/g)];
 const variables = ir => places(ir).filter(([, field]) => field === '-1').length;
 const fields = ir => places(ir).length - variables(ir);
 
-const instances = ir => [...ir.matchAll(/call i32 @uvm_aot_place_record\(ptr %ctx/g)].length;
+const instances = ir => [...ir.matchAll(/call (?:ptr @uvm_aot_place_fields|i32 @uvm_aot_place_record)\(ptr %ctx/g)].length;
 // Places whose old record first leaves the dead registers that read it.
 const freed = ir => ir.split(/^pc_\d+:$/m)
-	.filter(block => /@uvm_aot_release\(ptr[^]*@uvm_aot_place_(?:scalar|record)\(ptr/.test(block)).length;
+	.filter(block => /@uvm_aot_release\(ptr[^]*@uvm_aot_place_(?:scalar|fields|record)\(ptr/.test(block)).length;
 
 const POINT = `interface Point { x: i32; y: f64; }
 function point(n: i32): Point { return { x: n, y: n * 0.5 }; }
@@ -48,6 +48,19 @@ function count(list: (Point | null)[]): i32 {
 function deep(n: i32): i32 { return n < 1 ? 1 : deep(n - 1) + 1; }
 for (let i = 0; i < 3; i++) console.log(count(fill(11)), deep(i), count(fill(7)));
 `, ['33 1 9', '33 2 9', '33 3 9'], ir => assert.match(ir, /call i32 @uvm_aot_fn_\d+_body\(/)));
+
+test('a loop with a throw can still reuse its last record', { timeout: 300000 }, t => compareTyped(t, VECTOR + `
+let last = new Vector(0, 0);
+function run(count: i32, limit: i32): i32 {
+	for (let i = 0; i < count; i++) {
+		if (i > limit) throw new Error('limit ' + last.x);
+		last = last.plus(i);
+	}
+	return last.x;
+}
+console.log(run(10, 50));
+try { run(10, 5); } catch (error) { console.log(error.message, last.y); }
+`, ['45', 'limit 60 8'], ir => assert.ok(variables(ir) > 0)));
 
 test('every other name keeps the old record', { timeout: 300000 }, t => compareTyped(t, POINT + `
 const all: Point[] = [];
