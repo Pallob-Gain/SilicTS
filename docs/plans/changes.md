@@ -13,6 +13,67 @@ This file records every change made in the native-performance work so far and ev
 - Raw evidence that lived in the Claude scratch folder (`C:/Users/pallo/AppData/Local/Temp/claude/s/836346528116/scratchpad`) is temporary. Text copies are in [design/phase1-baseline-evidence/](design/phase1-baseline-evidence/) and [design/board-config-evidence/](design/board-config-evidence/). Anything else from the scratch folder is marked "evidence not preserved" below.
 - Historical references to `out/overnight-report.md` point to a local journal. The current checkout does not include it.
 
+## Integration on codex_dev
+
+The baseline is `663eaafea`. The four topic branches are ancestors of this local
+branch. No measurements below replace the published baseline in the README.
+
+| Commit | Change |
+|---|---|
+| `3bf89a944` | Allow inherited optional fields without initializers, preserve iterator exhaustion during destructuring and handle signed byte arrays in generator programs. Tighten native local and benchmark result checks. |
+| `379d9890e` | Borrow list elements, identify the receiver of a field store correctly and release previous owners when overwriting mixed text slots. |
+| `3e435330d` | Combine native text operations with borrowed elements. Test timer resumes by comparing complete logs and instruction totals after all timers finish. |
+| `aa6f60a32` | Combine split class views, callback lists, direct recursion and record reuse. Reserve each borrowed slot for one optimization. Require compatible kernel arguments and verified callback tests. |
+| `a2de76a58` | Grow async registries with demand. Detach outstanding internal waiters of settled Promise groups while leaving ready jobs in order. |
+| `ca3d1a11d`, `f33ae6f53` | Check setter publication from constructors and parameter defaults. Exercise both recursive call paths and both kinds of borrowed lists in one program. Check switch ordinals independently of hash slots. |
+| `ea6286f03`, `ce5af0ddf` | Pass exact bits to numeric list pushes. Compute the cycle detector's limits once per graph to avoid an Xtensa code generation failure in `Graph::intern`. |
+
+The old timer comparison could reset or quit while continuations were still
+pending. Both text revisions produced the same logs and 949 total instructions
+when allowed to finish. Keep the timer tests in `tests/await-owners-aot.test.mjs`.
+
+The first integrated release run covered the AOT and runtime library tests.
+After correcting the switch fixture and rerunning the Windows hard-link test
+with permission to create its fixture, 461 AOT and 1,244 runtime tests passed.
+Each library had one ignored test. The later list and graph changes passed 21
+focused Rust tests. The host checks include the combined callback and record
+loop, the timer reproducers, numeric destructuring, more than 256 pending waits,
+and all three previously crashing row programs. The checked benchmark reader
+accepted 24 saved captures and rejected altered check counts for each one.
+The final run of `list-flow-aot` and `async-many` passed all 28 cases. The
+numeric push test compares the returned bits for each lane, including NaN
+payloads, and rejects invalid ABI kinds before changing the list.
+
+For the original row corpus, 76 programs matched directly and eight were
+rejected by the source checker. Two more deliberately trap. The first harness
+treated a nonzero exit from either executor as a mismatch. On the integrated
+revision the two traps and three earlier crashes matched when comparing exit
+status, logs and failure details. Keep expected traps separate from programs
+that must run to completion.
+
+The host test builds used LLVM 20 with matching Cargo and host-link LTO settings.
+The first pass in the isolated checkout lacked generated native bindings.
+The affected suites passed after restoring those files and building the debug
+interpreter. The recursive-call fixture now covers both the frame-free recursive
+function and one with a throw that still needs a frame.
+
+### ES3C28P build verification
+
+At `ce5af0ddf` the baseline USB builds of these programs linked successfully
+and passed `tools/verify-firmware.mjs` together. The local report is
+`out/codex-firmware-verification.json`. The figures cover application images.
+
+| Program in `examples/benchmark/` | Bytes |
+|---|---:|
+| `async-parity.ts` | 670,320 |
+| `calls.ts` | 638,576 |
+| `functions.ts` | 729,264 |
+
+The generated Xtensa IR for `calls.ts` includes frame-free recursion and a
+borrowed callback lookup. All three images contain borrowed list reads.
+These checks establish code selection and linking. Timing, stack headroom
+and the async-only size delta require a matched control and a board session.
+
 ## Completion of the NG stages on dev_claude (from 2026-12-22 UTC)
 
 `dev_claude` starts at `a4177d444`, the last commit on `dev_pending`.

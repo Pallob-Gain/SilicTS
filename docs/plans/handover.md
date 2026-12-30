@@ -9,18 +9,12 @@ page says where each piece stands and how to finish it. Read [NEXT.md](NEXT.md) 
 
 ## Start
 
-Start a branch from the pushed milestone. The user suggested the name `codex_dev`:
-
-```powershell
-git switch -c codex_dev dev_claude
-```
-
-- `dev_claude` holds only finished and tested work.
-- The four branches under [Unfinished branches](#unfinished-branches) exist only on this PC.
-  They are not pushed, not reviewed and not part of the milestone.
+- Continue on the existing local `codex_dev` branch. Its published baseline is
+  `dev_claude` at `663eaafea`. All four topic branches are already in its history.
+- Read [the integration results](changes.md#integration-on-codex_dev) before comparing a new run.
 - `out/claude/handover/` is a local folder outside of Git. It holds the full results of the
   NG check (`ng-check/`), the task descriptions (`briefs/`), the notes and test programs of
-  the unfinished branches (`lines/`, `programs/`) and the test tools (`tools/`).
+  the four original branches (`lines/`, `programs/`) and the test tools (`tools/`).
 
 ### The last milestone
 
@@ -64,84 +58,29 @@ Commits carry no attribution line.
 
 ## Order of work
 
-1. Finish and merge the [four unfinished branches](#unfinished-branches). They cover the
-   largest gaps to C++.
+1. Finish the [integration checks](#integration-checks) on the combined revision.
 2. Work on the [cases that are still open](#cases-above-the-limit) and belong to no branch.
 3. Build the [missing NG parts](#missing-parts-of-ng1-to-ng10) that gain something on the
    device. Close the others with a recorded reason.
 4. Run everything, measure on the board and update the README table.
 
-## Unfinished branches
+## Integration checks
 
-All four stopped in the middle of the work on 2026-12-29 because the usage limit was close. The
-trees are below `out/claude/`. No branch had its independent review yet. For each branch:
-read its task in `out/claude/handover/briefs/`, build it, run its tests, let somebody else try
-to break it, repair, and only then merge.
+The implementation log and commit IDs are in [changes.md](changes.md#integration-on-codex_dev).
+The original task descriptions in `out/claude/handover/briefs/` remain useful for measurement.
+Use the same target, core frequency, profile and benchmark inputs on both revisions.
 
-`claude/rows`, `claude/texts` and `claude/forms` start from `48627c3a2`. `claude/limits` starts from
-`645b3e5be`. Each of the first three has its own copy of the repair in
-`runtime/src/typed/replaced.rs` that `dev_claude` has as `aaa060dc3`. Keep the version of
-`dev_claude` in that conflict.
+| Topic | Verified on the host | Still to do |
+|---|---|---|
+| List elements | Rechecked the three native crashes in `programs/rows/bad-2.txt` and both error cases against the interpreter. | Check `p.next.v` and measure `points-of`, `items-of`, `optional-of` and `matrix-cell` on target. |
+| Text | Rechecked the timer resumption report and literal, switch, slice and element loops. | Measure `state-string`, `char-index`, `char-of`, search and text arguments. |
+| Calls and records | Covered split views, captured functions, mixed callback and record lists, and both recursive call forms. | Measure main stack use and cycles for `recursive`, `record-kept`, `three-classes` and `callback-list`. |
+| Async limits | Tested large fan-out, timer order, collection and early completion of Promise groups. | Compare firmware size (goal at most 1 KiB extra) and real await latency against the baseline. Exercise the remaining thread and generator combinations. |
 
-### `claude/rows`: elements of a list of objects
-
-- **Tree:** `out/claude/w-suitea`, last commit `c18fefdd7`, nothing uncommitted.
-- **Goal:** `for (const p of points) sum += p.x * p.y` without a runtime call and without a
-  reference count for each element. It takes 318 cycles for each object, and C++ takes 8.
-- **Done:** native code reads the slot in the list and keeps only its address
-  (`aot/src/scalar/borrows.rs`). An operation that can change the list first gives the
-  register its own reference. Texts and nested rows of numbers work the same way. A class
-  test reads the element in place. The Rust tests of `uvm-aot` pass (448).
-- **Check first:** the last random comparison did not finish. An earlier round found three
-  programs that crashed in native code: `instance-in-forof`, `opened-views` and one more, all in
-  `programs/rows/bad-2.txt`. They passed after the last change. Run them again, then all programs in
-  `programs/rows/`.
-- **Open:** reference fields of a record (`p.next.v`), a firmware image and a measurement in the
-  cycle simulator.
-
-### `claude/texts`: comparisons, characters and stores of texts
-
-- **Tree:** `out/claude/w-captures`. `1a3a825b6` is the last finished commit. The commit after
-  it, "Unfinished: tag read-only text switches and keep text rows in place", was never built or
-  tested as a whole.
-- **Goal:** `if (state === 'idle') state = 'run'` takes 700 cycles, and C++ takes 12.
-  `for (const c of text) if (c === 'x')`, `text[i] === 'x'`, `charCodeAt`, `slice` and
-  `.length` belong to it.
-- **Done:** a comparison with a literal reads only the other text. Characters, units and
-  lengths in a loop come from native locals. A variable that only gets literals changes in place.
-- **Known fault:** in the unfinished commit one of 31 programs gives a wrong value in native
-  code, `await in a loop` in `programs/texts/t1.txt`: 387 instead of 196. Compare it with
-  `1a3a825b6` first to find out which commit causes it.
-- **Overlap:** `claude/rows` also reads text elements in place. Merge `rows` first.
-
-### `claude/forms`: calls chosen at run time and records that a loop replaces
-
-- **Tree:** `out/claude/w-joins`, last commit `8de3c4594`, nothing uncommitted. The last run of
-  its related suites passed.
-- **Goal:** three possible classes behind one call (1,490 cycles, C++ 27), functions out of a list
-  (878, C++ 26), a new record in each round of a loop (1,152, C++ 19) and small recursive functions
-  (689, C++ 14).
-- **Done, one commit each:** a view of the record for each class, one question for all possible
-  functions of a callback, small functions on scalars without a frame, the next record over the last
-  one, and a call of a function that stays in its list.
-- **Open:** a firmware image, the figures of the simulator, the use of the main stack, and the
-  review. Expected are about 25 instructions for the recursive case, 60 for the record, 115 for
-  the list of functions and 250 for the three classes.
-
-### `claude/limits`: Promises, callbacks and timers without a fixed number
-
-- **Tree:** `out/claude/w-arrays`. `b0353f005` is the last finished commit. The commit after it,
-  "Unfinished: async state, timers and waiters without fixed counts", holds document changes, a new
-  test (`tests/async-many.test.mjs`) and size reductions. Its suites did not finish.
-- **Goal:** memory is the only practical limit. Small programs become neither slower nor larger.
-- **Done:** long registries are swept in shares, blocked waiters stand outside of the job queues,
-  waiting tasks and Promises have a running bound of their bytes, a heap finds the next timer, the
-  collector works on graphs of any size, and 65,535 replaces 256.
-- **Open:** the code size of the firmware (the goal is at most 1 KB more), the time of a loop
-  of awaits before and after, all async, timer, thread, generator and collector suites, and the review of
-  the job order against Node.
-- **Included:** `9573f60b3` takes an empty release out of each JSON parse (estimated 170 cycles).
-  It can merge alone.
+The current async registries have a final 65,535-entry bound. Ordinary container
+and pending thread limits remain separate. A numeric push now avoids constructing
+a tagged operand. It still calls a helper and checks the quota and capacity.
+The remaining work on direct stores is listed below.
 
 ## Cases above the limit
 

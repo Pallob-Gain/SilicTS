@@ -8,7 +8,14 @@ Continue through the final roadmap stage and its verification unless the user as
 
 Since 2026-12-14 the remaining work follows stages NG1 to NG10 of the [native-gap analysis](native-gap-analysis.md#5-the-final-plan), adopted in the [roadmap](roadmap.md#execution-order-from-2026-12-14-ng1-to-ng10) together with the external review of the same day. The roadmap's [traceability table](roadmap.md#where-the-s2a-to-s5-work-now-lives) shows which stage carries each open S2a to S5 item. Judge every stage by the [gate rules](roadmap.md#gate-rules): the overall improvement of each suite decides, small absolute changes within noise are acceptable, and no significant regression in a frequently executed operation may hide behind a suite-wide gain.
 
-## Start here on dev_claude
+## Start here on codex_dev
+
+The local branch starts at `dev_claude` commit `663eaafea`. The four topic branches
+are integrated. Read [the integration results](changes.md#integration-on-codex_dev)
+and [the remaining checks](handover.md#integration-checks) before continuing.
+Keep work on `codex_dev` local unless the user asks to publish it.
+
+## Previous milestone on dev_claude
 
 **New here? Read [handover.md](handover.md) first.** It lists what is open and how to finish it.
 
@@ -69,7 +76,7 @@ policy versions 1 to 3, JSON schema versions, native binding versions and the ex
 C-library ABIs stay, because current builds use them.
 
 **Handover.** On 2026-12-29 the user passed the remaining work to another contributor.
-[handover.md](handover.md) names the four unfinished branches, the cases above the limit, the
+[handover.md](handover.md) names the remaining checks, the cases above the limit, the
 missing parts of NG1 to NG10 and the order of the work.
 
 `claude/more-consts`, `more-reads`, `more-plans` and `more-visible` are merged: items 1 to 5, 7
