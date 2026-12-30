@@ -7245,10 +7245,17 @@ mod accounting_tests {
                         machine.assign(4, word(6, index)).unwrap();
                         let read = [checked, native].map(|owner| {
                             let status = machine.perform::<81>(3, owner, 4);
-                            (status, machine.error.take().is_some(), (status == OK).then(|| format!("{:?}", machine.registers[3])))
+                            // Formatting a NaN would hide a change to its payload.
+                            let lane = (status == OK).then(|| match machine.registers[3].as_ref().unwrap() {
+                                Value::Number(n) => (10, n.to_bits()),
+                                Value::Primitive(k, bits) => (*k, bits.0),
+                                _ => panic!("expected a numeric lane"),
+                            });
+                            (status, machine.error.take().is_some(), lane)
                         });
                         assert_eq!(read[0], read[1]);
                         assert_eq!(read[0].0 == OK, list == kind && index == 0);
+                        if read[0].0 == OK { assert_eq!(read[0].2, Some((kind, bits(kind)))); }
                     }
                 }
             }
