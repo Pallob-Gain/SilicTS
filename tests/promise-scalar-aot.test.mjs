@@ -6,24 +6,21 @@ import ts from 'typescript';
 import { compareTyped } from './typed-executors.mjs';
 
 const source = `
-function makeStep() {
-	const factor = 7, offset = 2;
+// A constant number needs no variable, so the captured values are parameters.
+function makeStep(factor: int, offset: int) {
 	return (x: int): int => x * factor + offset;
 }
-function makeAsync() {
-	const bonus = 1;
+function makeAsync(bonus: int) {
 	return async (x: int): Promise<int> => x < 20 ? x + bonus : x - bonus;
 }
-function makeWide() {
-	const factor = 3, offset = 7, adjust = 9;
+function makeWide(factor: int, offset: int, adjust: int) {
 	return (x: int): int => x * factor + offset - adjust;
 }
-function makeRecovery() {
-	const fallback = 42, scale = 1, offset = 3, delta = 2;
+function makeRecovery(fallback: int, scale: int, offset: int, delta: int) {
 	return async (): Promise<int> => fallback * scale + offset - delta;
 }
-const step = makeStep();
-const adapt = makeAsync();
+const step = makeStep(7, 2);
+const adapt = makeAsync(1);
 const source = Promise.resolve<int>(3);
 const first = source.then(step);
 const second = source.then(adapt);
@@ -37,10 +34,10 @@ const high = await first.then(adapt);
 console.log('high', high);
 const recover = Promise.reject<int>(new Error('rejected')).then(step);
 console.log('recover', await recover.catch(error => error.message));
-const wide = source.then(makeWide());
-const rescue = recover.catch(makeRecovery());
+const wide = source.then(makeWide(3, 7, 9));
+const rescue = recover.catch(makeRecovery(42, 1, 3, 2));
 const cleaned = source.finally(() => 7);
-const preserved = recover.finally(makeRecovery()).catch(error => error.message);
+const preserved = recover.finally(makeRecovery(42, 1, 3, 2)).catch(error => error.message);
 source.then(() => console.log('last peer')).then(() => console.log('later peer'));
 cleaned.then(value => console.log('cleaned', value));
 preserved.then(message => console.log('preserved', message));
