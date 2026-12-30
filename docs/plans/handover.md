@@ -22,6 +22,24 @@ git switch -c codex_dev dev_claude
   NG check (`ng-check/`), the task descriptions (`briefs/`), the notes and test programs of
   the unfinished branches (`lines/`, `programs/`) and the test tools (`tools/`).
 
+### The last milestone
+
+The milestone of 2026-12-29 merged four branches: constants without variables
+(`claude/more-consts`), direct fields in optional chains, patterns and Promises
+(`claude/more-reads`), constructors with statements and helpers (`claude/more-plans`) and records
+that the program lists or whose literals differ (`claude/more-visible`).
+
+- Each branch had one independent check with a repair pass. Only the constructors had a second one.
+  Look there first if a program reads a wrong field or stops with `typed violation`. A smaller
+  program and a build with `--no-prune` help to find the cause.
+- `programs/milestone/` holds about 700 files with the programs of these checks. After the merge
+  about 7,000 programs ran against Node and the version before. The remaining differences are
+  rules of the language, such as the integer division, and programs that read a constant before it
+  exists.
+- Known and left as it is: a static field that creates its own class before a later
+  `static readonly LIMIT` has a value stops the program (`constructor(n: i32 = C.LIMIT)` with
+  `static readonly one = new C()`). Before the milestone it printed `undefined`.
+
 ## Rules of the user
 
 | Rule | Date |
