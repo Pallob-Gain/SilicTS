@@ -5140,6 +5140,7 @@ fn emit_body(
             }
         }
         stack_pairs.emit(out, start, &analysis.kinds);
+        byte_loops.open_map(out, start);
         if dispatch == crate::Dispatch::FastOnly {
             if let Some(table) = function.bindings.tables.iter().find(|table| table.start == start) {
                 let mut resets = String::new();
@@ -5835,7 +5836,7 @@ class_ready_{pc}:
                     producer_status(out, pc, "value", !matches!(opcode, 60 | 70), optional);
                 } else {
                     let slot = match (opcode, b) {
-                        (55, 2 | 160..=179 | 214..=218) => gc_slot,
+                        (55, 2 | 160..=179 | 214..=219) => gc_slot,
                         _ if direct_read.is_some() => gc_slot,
                         _ => a,
                     };

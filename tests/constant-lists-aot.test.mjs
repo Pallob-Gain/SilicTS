@@ -216,7 +216,8 @@ test('lists that anything could change are built as before', { timeout: 360000 }
 	assert.equal(ir.match(/ call i32 @uvm_aot_list_table\(/g).length, 1);
 	// Every one of them is a primitive list, so only the proof decides. The
 	// skipped constructor of the padding is still in the text.
-	assert.equal(ir.match(/ = call i32 @uvm_aot_value_op\(ptr %ctx, i32 \d+, i32 219,/g).length, 8);
+	assert.equal(ir.match(/ = call i32 @uvm_aot_primitive_list_new\(/g).length, 8);
+	assert.doesNotMatch(ir, / = call i32 @uvm_aot_value_op\(ptr %ctx, i32 \d+, i32 219,/);
 }, undefined, undefined, flashLists));
 
 test('a program with few constant elements, or without the option, builds every list', { timeout: 180000 }, async t => {

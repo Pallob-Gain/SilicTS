@@ -306,6 +306,7 @@ fn direct_value_name(selector: usize) -> Option<&'static str> {
         216 => "cursor_key",
         217 => "cursor_value",
         218 => "class_tag",
+        219 => "primitive_list_new",
         _ => return None,
     })
 }
@@ -384,7 +385,7 @@ fn typed_operations(program: &Program) -> impl Iterator<Item = &'static str> {
     (65..=u8::MAX)
         .filter(move |&op| used[op as usize])
         .filter_map(operation_name)
-        .chain((96..=218).filter(move |&op| reads[op]).filter_map(direct_value_name))
+        .chain((96..=219).filter(move |&op| reads[op]).filter_map(direct_value_name))
         .chain(fixed)
 }
 

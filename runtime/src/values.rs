@@ -2092,6 +2092,27 @@ impl Registry {
         JsonParser::new(text).parse(self, other)
     }
 
+    /// Both native and general constructors check the length and the storage
+    /// limit before checking the exemplar. An empty list still needs an owner.
+    #[cfg(any(not(target_os = "espidf"), feature = "number-lists"))]
+    pub(super) fn compact_list(
+        &mut self, exemplar: Option<&Value>, length: Option<&Value>, other: usize,
+    ) -> Result<Value> {
+        let len = match length {
+            None => 0,
+            Some(Value::Primitive(6, bits)) if bits.0 <= MAX_ITEMS as u64 => bits.0 as usize,
+            Some(Value::Number(n)) if (0.0..=MAX_ITEMS as f64).contains(n)
+                && *n as usize as f64 == *n => *n as usize,
+            _ if exemplar.is_none() => return Err("invalid number list length".into()),
+            _ => return Err("invalid primitive list length".into()),
+        };
+        self.room_without_new_slot(super::typed::list::cost(len), other)?;
+        Ok(match exemplar {
+            None => Value::List(self.lists.new_list(len)?),
+            Some(kind) => Value::PrimitiveList(super::typed::list::PrimitiveList::new(&mut self.lists, kind, len)?),
+        })
+    }
+
     fn dispatch(&mut self, op: usize, args: &[&Value], other: usize) -> Result<Value> {
         if !valid_value_operation(op, args.len()) {
             return Err("invalid ordinary value operation or argument count".into());
@@ -2110,24 +2131,9 @@ impl Registry {
             192 | 195 | 196 => self.regexp_operation(op, args, other, || Ok(()))?,
             193 | 194 => return Err("RegExp matching requires execution checkpoints".into()),
             #[cfg(any(not(target_os = "espidf"), feature = "number-lists"))]
-            212 | 219 => {
-                // SEQ_OP already supplies a checked i32 length. Only the
-                // primitive constructor has a leading element-kind argument.
-                let len = match args.get(usize::from(op == 219)) {
-                    None => 0,
-                    Some(Value::Primitive(6, bits)) if bits.0 <= MAX_ITEMS as u64 => bits.0 as usize,
-                    Some(Value::Number(n)) if (0.0..=MAX_ITEMS as f64).contains(n)
-                        && *n as usize as f64 == *n => *n as usize,
-                    _ if op == 212 => return Err("invalid number list length".into()),
-                    _ => return Err("invalid primitive list length".into()),
-                };
-                self.room_without_new_slot(super::typed::list::cost(len), other)?;
-                if op == 212 {
-                    Value::List(self.lists.new_list(len)?)
-                } else {
-                    Value::PrimitiveList(super::typed::list::PrimitiveList::new(&mut self.lists, args[0], len)?)
-                }
-            }
+            212 => self.compact_list(None, args.first().copied(), other)?,
+            #[cfg(any(not(target_os = "espidf"), feature = "number-lists"))]
+            219 => self.compact_list(Some(args[0]), args.get(1).copied(), other)?,
             225 => machine_search(op, args)?,
             #[cfg(any(not(target_os = "espidf"), feature = "numeric-parse"))]
             226..=235 => super::primitives::parse_value((op - 225) as u8, args)?,

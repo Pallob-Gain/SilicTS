@@ -498,7 +498,6 @@ export async function buildFirmware(options) {
 	checkAsyncHotReserve(asyncHot,resolvedConfig,manifest.sizeReport.ram.staticInternal);
 	await writeFile(join(directory,'firmware.json'),JSON.stringify(manifest,null,'\t')+'\n');
 	console.log(`Built ESP32-S3 ${mode} firmware: ${appBin} (${manifest.applicationBytes} bytes). No device was flashed.`);
-	console.log(formatFirmwareSizeReport(manifest.sizeReport));
 	if(manifest.nativeAudit) {
 		const {irGapSites,unexplainedIrSites,linkedGapSites,unexplainedGapSites,unresolvedTransfers}=manifest.nativeAudit;
 		console.log(`Native audit lists ${irGapSites} IR sites to review (${unexplainedIrSites} without a reason), ${linkedGapSites} linked direct sites (${unexplainedGapSites} without a reason) and ${unresolvedTransfers} unresolved transfers in ${helperReportFile}.`);
@@ -514,6 +513,7 @@ export async function buildFirmware(options) {
 	if(audioDecoders.codecs.length)console.log(`Native audio decoding: ${audioDecoders.codecs.join(', ')}; pinned esp_audio_codec ${decoderDependency.version}; software decoder on ESP32-S3`);
 	if(videoDecoder.jpeg)console.log(`Native JPEG decoding: pinned esp_new_jpeg ${videoDependency.version}; software decoder on ESP32-S3`);
 	if(threadStacks)console.log(`Application threads: automatic ${threadStacks.allocationBytes}-byte internal stacks; bounded ${threadStacks.maxCallDepth}-frame analysis with runtime reserve (thread-stacks.json)`);
+	console.log(formatFirmwareSizeReport(manifest.sizeReport));
 	return {directory,elf,appBin,mergedBin,manifest};
 	} finally {await lock.close();await unlink(buildLock);}
 }

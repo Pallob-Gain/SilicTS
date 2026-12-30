@@ -13,6 +13,19 @@ This file records every change made in the native-performance work so far and ev
 - Raw evidence that lived in the Claude scratch folder (`C:/Users/pallo/AppData/Local/Temp/claude/s/836346528116/scratchpad`) is temporary. Text copies are in [design/phase1-baseline-evidence/](design/phase1-baseline-evidence/) and [design/board-config-evidence/](design/board-config-evidence/). Anything else from the scratch folder is marked "evidence not preserved" below.
 - Historical references to `out/overnight-report.md` point to a local journal. The current checkout does not include it.
 
+## Numeric map construction and firmware reporting on codex_dev
+
+For primitive lists, verified native code passes the constructor its input
+registers directly. A proven dense map opens both windows before the first
+iteration. Other loops retain checked reads and stores. The constructor and
+the general operation share length, storage and element checks. Tests compare
+success and failure at quota boundaries, overlapping destination registers
+and the storage charge before and after releasing the final alias. See the
+[native contract](../spec/aot-abi-v10.md#primitive-list-construction-and-numeric-maps).
+
+The firmware command prints the RAM and flash report after the function,
+driver and thread details. The report calculations are unchanged.
+
 ## Integration on codex_dev
 
 The baseline is `663eaafea`. The four topic branches are ancestors of this local

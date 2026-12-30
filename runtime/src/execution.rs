@@ -3758,6 +3758,35 @@ impl Machine<'_> {
         }
     }
 
+    /// The typed constructor has one required operand and at most one length.
+    /// Keep both live through allocation even when the destination aliases one.
+    #[cfg(any(not(target_os = "espidf"), feature = "number-lists"))]
+    pub(super) fn primitive_list_new(&mut self, destination: usize, source: usize, length: usize) -> i32 {
+        let destination = self.gc_operand(destination);
+        let mut create = || -> Result<()> {
+            let exemplar = register(&self.registers, source)?;
+            #[cfg(feature = "threading")]
+            if exemplar.is_frozen() {
+                // Preserve the thread receiver's shallow-copy diagnostics.
+                let count = if length == 0 { 1 } else { 2 };
+                return self.value_operation(destination, 219, (count << 16) | source);
+            }
+            let size = if length == 0 { None } else { Some(register(&self.registers, length)?) };
+            let growth = match size {
+                Some(value) => values::allocation_growth(219, &[exemplar, value]),
+                None => values::allocation_growth(219, &[exemplar]),
+            };
+            let active = *self.live_strings + self.invocation.register_strings + self.suspended_strings;
+            let other = Self::growth_budget(self.native, active, &mut self.retained_storage, growth).unwrap_or(0);
+            let value = self.native.values.compact_list(Some(exemplar), size, other)?;
+            self.assign(destination, value)
+        };
+        match create() {
+            Ok(()) => OK,
+            Err(error) => self.trap(error),
+        }
+    }
+
     fn value_operation(
         &mut self,
         destination: usize,
@@ -5248,6 +5277,55 @@ mod accounting_tests {
         let (kind, pointer, raw) = cases[0];
         for lists in gc::CONTAINER_PRESSURE - 3..=gc::CONTAINER_PRESSURE + 1 {
             assert_eq!(run(kind, pointer, raw, 0, lists, false).0, run(kind, pointer, raw, 0, lists, true).0, "{lists} lists");
+        }
+    }
+
+    #[test]
+    fn primitive_list_constructor_matches_checked_windows() {
+        for (length, success) in [(None, true), (Some(0), true), (Some(5), true), (Some(-1), false), (Some(65537), false)] {
+            for exemplar in [0u64, 1] {
+                for destination in [0, 1, 2] {
+                    let run = |direct: bool, free: usize| {
+                        let mut native = NativeState::default();
+                        let mut f = function(vec![instruction(16, 0, 0, 0)], 16);
+                        f.machine_numbers = true;
+                        let mut result = None;
+                        with_function(&mut native, &[], &[], &[f], |m| {
+                            *m.live_strings = MAX_STRING_STORAGE_BYTES - free;
+                            m.assign(0, Value::from(exemplar)).unwrap();
+                            if let Some(n) = length { m.assign(1, Value::from(n)).unwrap(); }
+                            let extra = usize::from(length.is_some());
+                            let status = if direct {
+                                m.primitive_list_new(destination, 0, extra)
+                            } else {
+                                match m.value_operation(destination, 219, (1 + extra) << 16) {
+                                    Ok(()) => OK,
+                                    Err(error) => m.trap(error),
+                                }
+                            };
+                            let cost = typed::list::cost(length.unwrap_or(0).max(0) as usize);
+                            assert_eq!(status == OK, success && exemplar == 0 && free >= cost);
+                            result = Some((status, format!("{:?}", m.error), m.native.retained_storage_bytes()));
+                            if status == OK {
+                                assert!(matches!(&m.registers[destination], Some(Value::PrimitiveList(list))
+                                    if list.len() == length.unwrap_or(0) as usize && list.read_window(7).is_some()));
+                                let alias = m.registers[destination].clone().unwrap();
+                                m.assign(destination, Value::Undefined).unwrap();
+                                assert_eq!(m.native.retained_storage_bytes(), cost);
+                                drop(alias);
+                            } else {
+                                assert!(!matches!(&m.registers[destination], Some(Value::PrimitiveList(_))));
+                            }
+                            assert_eq!(m.native.retained_storage_bytes(), 0);
+                        });
+                        result.unwrap()
+                    };
+                    let bytes = typed::list::cost(length.unwrap_or(0).max(0) as usize);
+                    for free in [bytes - 1, bytes, MAX_STRING_STORAGE_BYTES] {
+                        assert_eq!(run(true, free), run(false, free));
+                    }
+                }
+            }
         }
     }
 

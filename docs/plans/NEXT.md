@@ -13,7 +13,10 @@ Since 2026-12-14 the remaining work follows stages NG1 to NG10 of the [native-ga
 The local branch starts at `dev_claude` commit `663eaafea`. The four topic branches
 are integrated. Read [the integration results](changes.md#integration-on-codex_dev)
 and [the remaining checks](handover.md#integration-checks) before continuing.
-Keep work on `codex_dev` local unless the user asks to publish it.
+The user requested a normal push of `codex_dev` after each verified milestone.
+Leave `dev_claude` unchanged. Under the current timing rule, the outstanding
+case among the 60 stage targets is NG7 `main:array-map-inclusive`. Measure it
+against the integrated baseline before marking it complete.
 
 ## Previous milestone on dev_claude
 

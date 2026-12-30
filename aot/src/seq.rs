@@ -710,6 +710,8 @@ pub(super) fn narrow_counters(program: &Program, function: &Function, kinds: &mu
 #[derive(Default)]
 pub(super) struct Loops {
     indexed: Vec<Read>,
+    // Entry PC and paired store of a fresh, full-length numeric map.
+    map_entries: Vec<(usize, Read)>,
     fixed: Vec<Fixed>,
     scan_exits: Vec<(usize, usize)>,
     shared: shared::Windows,
@@ -1347,6 +1349,20 @@ impl Loops {
             }
             if function.bindings.machine_numbers {
                 if let Some(access) = Read::machine_dense(program, function, analysis, start, end, &effects, available) {
+                    // A successful sized constructor owns writable storage. Never
+                    // pre-open an arbitrary destination (it could be shorter, an
+                    // alias, or immutable). machine_dense proves that both owners
+                    // survive the entire loop and that the callback is scalar.
+                    if let [load, store] = access.as_slice() {
+                        if start >= 3 && load.bounded && load.pc == start + 3
+                            && matches!(store.mode, Mode::ListStore(1..=9, 1..=9))
+                            && matches!(function.blocks[start - 3].operation,
+                                Operation::Value { opcode: 55, a, b: 219, c } if a == store.receiver && c >> 16 == 2)
+                            && !function.blocks.iter().any(|b| b.enters(|target| target == start - 2))
+                        {
+                            result.map_entries.push((start - 2, *store));
+                        }
+                    }
                     result.indexed.extend(access);
                     continue;
                 }
@@ -1883,7 +1899,20 @@ impl Loops {
     pub(super) fn consumers(&self) -> impl Iterator<Item = usize> + '_ {
         self.shared.consumers()
     }
+    pub(super) fn open_map(&self, out: &mut String, start: usize) {
+        for &(entry, store) in &self.map_entries {
+            if entry == start {
+                store.open_pair(out);
+            }
+        }
+    }
     pub(super) fn pin(&self, out: &mut String, pc: usize) {
+        // A declined preheader window leaves the bound at zero. Keep all
+        // checked accesses in that case, including on a resumed cold path.
+        if self.map_entries.iter().any(|(_, store)| store.pc == pc) {
+            writeln!(out, "byte_pin_{pc}:\n  br label %pc_{}", pc + 1).unwrap();
+            return;
+        }
         match self.read(pc) {
             Some(read) => read.pin(out),
             None => { self.shared.pin(out, pc); }
@@ -3559,6 +3588,34 @@ byte_checked_{pc}:", pc + 1).unwrap();
         .unwrap();
     }
 
+    /// Resolve both owners together. A missing lane has length zero, so
+    /// no load or store can observe a rejected window.
+    fn open_pair(self, out: &mut String) {
+        let Self { pc, receiver, pair: Some((read, source)), .. } = self else { unreachable!() };
+        let window_for = |tag| match tag {
+            1..=9 => ("lane_list", format!("i32 {tag}, ")),
+            _ => ("number", String::new()),
+        };
+        let (output, input) = match self.mode {
+            Mode::ListStore(output, input) => (output, input),
+            Mode::Store(_) => (10, 10),
+            _ => unreachable!(),
+        };
+        let (read_window, read_kind) = window_for(input);
+        let (window, kind) = window_for(output);
+        writeln!(out, "  %map_source_{pc} = call ptr @uvm_aot_{read_window}_window(ptr %ctx, i32 {source}, {read_kind}ptr %window_len)
+  %map_input_size_{pc} = load i32, ptr %window_len
+  %map_result_{pc} = call ptr @uvm_aot_{window}_window(ptr %ctx, i32 {receiver}, {kind}ptr %window_len)
+  %map_output_size_{pc} = load i32, ptr %window_len
+  %map_equal_{pc} = icmp eq i32 %map_input_size_{pc}, %map_output_size_{pc}
+  %map_distinct_{pc} = icmp ne ptr %map_source_{pc}, %map_result_{pc}
+  %map_valid_{pc} = and i1 %map_equal_{pc}, %map_distinct_{pc}
+  %map_bound_{pc} = select i1 %map_valid_{pc}, i32 %map_input_size_{pc}, i32 0
+  store i32 %map_bound_{pc}, ptr %byte_len_{read}
+  store ptr %map_source_{pc}, ptr %byte_base_{read}
+  store ptr %map_result_{pc}, ptr %byte_base_{pc}").unwrap();
+    }
+
     pub(super) fn pin(self, out: &mut String) {
         let Self { pc, receiver, .. } = self;
         let (window, kind) = match self.mode {
@@ -3655,7 +3712,7 @@ byte_checked_{pc}:", pc + 1).unwrap();
   br label %pc_{}", pc + 1).unwrap();
             return;
         }
-        if let Some((read, source)) = self.pair.filter(|_| !self.writes_view()) {
+        if self.pair.is_some() && !self.writes_view() {
             if !self.store() {
                 // Leave both bounds unchanged between the read and store.
                 // In particular a cold read must flush the current index
@@ -3663,24 +3720,8 @@ byte_checked_{pc}:", pc + 1).unwrap();
                 writeln!(out, "  br label %pc_{}", pc + 1).unwrap();
                 return;
             }
-            // Reacquire both pointers only after a successful checked
-            // store. A declined or mismatched window disables both sites.
-            let (read_window, read_kind) = match self.mode {
-                Mode::ListStore(_, tag @ 1..=9) => ("lane_list", format!("i32 {tag}, ")),
-                _ => ("number", String::new()),
-            };
-            writeln!(out, "  %map_source_{pc} = call ptr @uvm_aot_{read_window}_window(ptr %ctx, i32 {source}, {read_kind}ptr %window_len)
-  %map_input_size_{pc} = load i32, ptr %window_len
-  %map_result_{pc} = call ptr @uvm_aot_{window}_window(ptr %ctx, i32 {receiver}, {kind}ptr %window_len)
-  %map_output_size_{pc} = load i32, ptr %window_len
-  %map_equal_{pc} = icmp eq i32 %map_input_size_{pc}, %map_output_size_{pc}
-  %map_distinct_{pc} = icmp ne ptr %map_source_{pc}, %map_result_{pc}
-  %map_valid_{pc} = and i1 %map_equal_{pc}, %map_distinct_{pc}
-  %map_bound_{pc} = select i1 %map_valid_{pc}, i32 %map_input_size_{pc}, i32 0
-  store i32 %map_bound_{pc}, ptr %byte_len_{read}
-  store ptr %map_source_{pc}, ptr %byte_base_{read}
-  store ptr %map_result_{pc}, ptr %byte_base_{pc}
-  br label %pc_{next}", next = pc + 1).unwrap();
+            self.open_pair(out);
+            writeln!(out, "  br label %pc_{}", pc + 1).unwrap();
             return;
         }
         // A checked store can extend a list and invalidate its old address.

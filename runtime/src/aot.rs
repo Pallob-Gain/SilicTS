@@ -1777,6 +1777,18 @@ pub unsafe extern "C" fn uvm_aot_field_get_open(
     machine(ctx).open_field(destination as usize, receiver as usize, operand as usize, want, &mut *out)
 }
 
+/// Construct a primitive list without the general argument window.
+/// # Safety
+/// The operands must describe a verified VALUE_OP 219. A nonzero length
+/// register immediately follows the exemplar register.
+#[cfg(any(not(target_os = "espidf"), feature = "number-lists"))]
+#[no_mangle]
+pub unsafe extern "C" fn uvm_aot_primitive_list_new(
+    ctx: *mut Context, destination: u32, source: u32, length: u32,
+) -> i32 {
+    machine(ctx).primitive_list_new(destination as usize, source as usize, length as usize)
+}
+
 /// SEQ_OP push of a native value whose result is never read. `bits` has the
 /// element kind `kind`, where 10 is a Number.
 /// # Safety

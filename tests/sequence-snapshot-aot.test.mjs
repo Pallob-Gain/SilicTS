@@ -42,11 +42,17 @@ function empty() {
 	const list: i32[] = [];
 	return list.map(x => x + 1).length;
 }
+function singleton() {
+	const list: u8[] = [200];
+	const wide = list.map(x => i32(x) * 2);
+	const twice = wide.map(x => x * 2);
+	return twice[0] + wide[0] + i32(list[0]);
+}
 const bytes = new Uint8Array([9, 4, 2, 1, 0, 12]).subarray(1, 5);
 console.log(snapshot(bytes), snapshot(bytes.subarray(0, 0)), adjusted(bytes, true), adjusted(bytes, false));
 console.log(primitiveSnapshot(bytes), primitiveSnapshot(bytes.subarray(0, 0)));
-console.log(transform(), fromList(), empty());
-`, ['7 0 6 7', '7 0', '-6 10 0'], ir => {
+console.log(transform(), fromList(), empty(), singleton());
+`, ['7 0 6 7', '7 0', '-6 10 0 1400'], ir => {
 		const functions = [...nativeFunctions(ir).values()];
 		const views = functions.filter(f => f.includes('call ptr @uvm_aot_machine_view_window('));
 		assert.equal(views.length, 3);
@@ -71,6 +77,11 @@ console.log(transform(), fromList(), empty());
 		assert.ok(map);
 		assert.match(map, /%map_equal_\d+ = icmp eq i32/);
 		assert.match(map, /%map_distinct_\d+ = icmp ne ptr/);
+		const allocation = map.indexOf('call i32 @uvm_aot_primitive_list_new(');
+		const opened = map.indexOf('%map_valid_');
+		const firstRead = map.indexOf('call i32 @uvm_aot_seq_get_scalar(');
+		assert.ok(allocation >= 0 && allocation < opened && opened < firstRead);
+		assert.equal(map.match(/%map_valid_\d+ =/g)?.length, 1);
 		const gates = [...map.matchAll(/%byte_inside_(\d+) = icmp ne i32 %byte_limit_\d+, 0/g)];
 		assert.equal(gates.length, 1);
 		assert.equal(map.split('br i1 %byte_inside_' + gates[0][1] + ',').length - 1, 2);

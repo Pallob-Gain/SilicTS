@@ -979,6 +979,26 @@ that is not listed. An async function, a generator, a call whose function is not
 known and a native library have no proof. The same holds for a program that was
 not read from a verified package.
 
+### Primitive list construction and numeric maps
+
+```c
+int32_t uvm_aot_primitive_list_new(Context *ctx, uint32_t destination,
+                                   uint32_t exemplar, uint32_t length);
+```
+
+For a verified `VALUE_OP 219`, the compiler passes the exemplar register
+and either zero (no size argument) or the next register (the exact length).
+The destination accepts the usual collection hint. The constructor checks
+the length, quota and element kind in the same order as the general operation
+and publishes the new owner only on success. Inputs can overlap the destination.
+
+A bounded scalar map can open its two primitive list windows after successful
+construction, before the first element. The proof requires a fresh sized
+destination, stable owners, one entry and a side-effect-free scalar body.
+Both windows must have the requested widths, equal lengths and distinct
+addresses. A failed check leaves a zero bound and retains checked accesses.
+Neither window owns its storage. The compiler keeps both owners alive.
+
 ### Pushes of native values
 
 ```c
