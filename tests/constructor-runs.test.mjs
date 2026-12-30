@@ -100,6 +100,24 @@ const setters = `const log: string[] = []; ${stores.map((store, i) => `
 	class D${i} extends A${i} { z?: string = 'late'; override name(): string | undefined { return this.z; } more(): i32 { this.n++; return this.n; } }
 	const list${i} = [new D${i}(1), new D${i}(2)]; for (let i: i32 = 0; i < 3; i++) for (const d of list${i}) log.push(d.more() + (d.z ?? ''));`).join('')} console.log(log.join());`;
 
+test('constructor updates cannot expose an unfinished subclass through a setter', () => {
+	for (const store of ['this.acc = 1', 'this.acc += 1', '++this.acc', 'this.acc--', '(this.acc) *= 2', 'this["acc"] ||= 1', 'this.#step()', 'default']) {
+		const source = `
+			function observe(x: Base): void { if (x instanceof Child) console.log(x.value); }
+			class Base {
+				n: i32 = 0;
+				${store === 'default' ? 'constructor(n: i32 = this.acc++) {}' : `constructor() { ${store}; }`}
+				get acc(): i32 { return this.n; }
+				set acc(v: i32) { observe((this)); this.n = v; }
+				#step(): void { this.acc += 1; }
+			}
+			class Child extends Base { value: i32 = 5; }
+			new Child();
+		`;
+		assert.throws(() => compileSourceArtifact(source, { fileName: 'setter.ts' }), /publish this/, store);
+	}
+});
+
 const programs = {
 	'a constructor keeps its order and its errors': [
 		['errors between the stores', `class P { x: i32 = 0; y: i32 = 0; name: string = ''; constructor(x: i32, y: i32) { this.x = x; if (y > 3) throw new Error('y ' + this.x); this.y = y; this.name = 'p' + this.x; if (x === 2) throw new Error(this.name); } }

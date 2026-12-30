@@ -56,7 +56,20 @@ export class ConstructorOverrides {
 			if (!symbol?.declarations) return;
 			// super.m() starts at the base class, whatever a subclass declares.
 			if (!isSuper) this.checkAccess(access, constructed, filled);
-			for (const member of symbol.declarations) for (const body of this.#bodies(member, symbol, useOf(access))) this.check(body, constructed, filled, seen);
+			const use = useOf(access);
+			for (const member of symbol.declarations) {
+				// Compound assignments and updates can invoke the declared setter
+				// even when there is no override. Check its own uses of this too.
+				if (use.isStored && ts.isSetAccessorDeclaration(member)) {
+					const early = this.#early(member, symbol, use, { owner: constructed, constructed, filled, seen: new Map() });
+					if (early) {
+						const reason = early === 'this' ? 'publish this' : `read uninitialized field ${early}`;
+						this.#report(access, `Setter ${symbol.name} may ${reason} before derived construction completes`);
+						return;
+					}
+				}
+				for (const body of this.#bodies(member, symbol, use)) this.check(body, constructed, filled, seen);
+			}
 		});
 	}
 	/** Checks one access of a constructor against the classes below its own one. */

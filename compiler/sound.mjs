@@ -1481,6 +1481,9 @@ class SoundValidator {
 			this.checkConstructorExpression(code, current, incomplete);
 			overrides.check(code, node, current);
 		};
+		for (const parameter of constructor.parameters) {
+			if (parameter.initializer) check(parameter.initializer, initialized);
+		}
 		const store = (expression, current) => {
 			overrides.checkAccess(expression.left, node, current);
 			// this.a = this.b = 0 writes b first.
@@ -1514,6 +1517,9 @@ class SoundValidator {
 		if (seen.has(node)) return; seen.add(node);
 		walk(node, child => {
 			if (child.kind !== ts.SyntaxKind.ThisKeyword) return;
+			// A grouping or type assertion around this cannot hide a publication.
+			while (ts.isParenthesizedExpression(child.parent) || ts.isAsExpression(child.parent)
+				|| ts.isNonNullExpression(child.parent) || ts.isSatisfiesExpression(child.parent)) child = child.parent;
 			if(functionOwner(child)!==functionOwner(node)) this.error(child,SOUND_CODES.initialization,'A constructor callback may not capture this before derived construction completes; store the closure in an own data field without invoking it');
 			if(ts.isVariableDeclaration(child.parent) || (ts.isReturnStatement(child.parent) || ts.isArrowFunction(child.parent) && child.parent.body===child) && !ts.isConstructorDeclaration(functionOwner(child)))this.error(child,SOUND_CODES.initialization,'Constructor initialization may not publish a receiver alias before derived construction completes');
 			const access = child.parent, call = access?.parent;
