@@ -30,7 +30,8 @@ import { validateFirmwareWidgets, validateFirmwareWidgetSymbols } from './firmwa
 import { readEspIdfSize, staticInternalUsage, validateFirmwareInternalBytes, validateFirmwareMapEnd, validateFirmwareMapSections, validateFirmwareStaticInternal } from './firmware-size.mjs';
 import { asyncHotDumpArgs, asyncHotPlacement, asyncHotRecord, checkAsyncHotReserve } from './firmware-async-iram.mjs';
 import { validateFirmwareDriverSymbols, validateFirmwarePeripheralSymbols, validateFirmwareIoSymbols } from './firmware-symbols.mjs';
-import { firmwareStorage } from './firmware-storage.mjs';
+import { firmwareStorage, validateFirmwareStorageSelection } from './firmware-storage.mjs';
+import { validateFirmwareAudioSelection, validateFirmwareAudioDriverDefines } from './firmware-audio.mjs';
 import { validateFirmwareFilesystemConfig } from './firmware-config.mjs';
 import { firmwareThreadStacks, firmwareThreadStackHeader } from './firmware-thread-stacks.mjs';
 import { validateDriverSnapshots } from '../hardware/drivers.mjs';
@@ -265,9 +266,14 @@ export async function verifyFirmware(directory,tools) {
 		videoDecoder=validateVideoDecoderManifest(manifest.videoDecoder,description);
 		driverSnapshots=validateDriverSnapshots(manifest.driverPackages,description.application.boardPolicy.drivers);
 		features=validateFirmwareFeatures(manifest.features,description);
+		validateFirmwareAudioSelection(manifest.audioSelection??null,description,{mode:manifest.mode,nativeLibraries:manifest.nativeLibraries,nativeLibraryNeeds:libraryNeeds,arduino:manifest.arduino!=null},
+			features.audio?await readFile(await assertFirmwareOutputPath(directory,join(directory,'project/main/uvm_audio_config.h')),'utf8'):undefined,driverSnapshots);
+		if(features.audio)validateFirmwareAudioDriverDefines(description.application.audio,manifest.audioSelection,
+			await readFile(await assertFirmwareOutputPath(directory,join(directory,'project/main/CMakeLists.txt')),'utf8'));
 		guiWidgets=validateFirmwareWidgets(manifest.guiWidgets,description,{nativeLibraries:projectLibraries,libraryNeeds});
 		if(features.filesystem)validateFirmwareHardware(description,{},manifest.console.transport);
 		check(JSON.stringify(manifest.storage)===JSON.stringify(firmwareStorage(description,board.firmware.flashSizeMiB*1024*1024)),'Firmware storage disagrees with the verified package');
+		validateFirmwareStorageSelection(manifest,description,features.filesystem?await readFile(await assertFirmwareOutputPath(directory,join(directory,'project/main/uvm_fs_config.h')),'utf8'):undefined);
 	}
 	if(fixedImage)validateFixedImageLink({application:image,fixedImage,packageBytes,derived:derivedImage,registration:await readFile(await assertFirmwareOutputPath(directory,join(directory,'application.rs')),'utf8')});
 	validateFirmwareCxxConfig(resolvedConfig,manifest.cxxRuntime,{nativeLibraries:projectLibraries,driverPackages:manifest.driverPackages,arduino:manifest.arduino!==null&&manifest.arduino!==undefined,canvas2d:guiWidgets?.canvas2d===true});
@@ -355,7 +361,14 @@ export async function verifyFirmware(directory,tools) {
 	if(manifest.ownerJobs!==undefined)validateFirmwareOwnerJobs(manifest,description,symbols);
 	validateFirmwareEntryScratch(manifest,description,symbols);
 	validateFirmwareNativeData(manifest,description,symbols);
-	validateFirmwareNativeCallbacks(manifest,description,await readFile(nativeRegistry,'utf8'),symbols);
+	const linkedRegistry=await readFile(nativeRegistry,'utf8');
+	validateFirmwareNativeCallbacks(manifest,description,linkedRegistry,symbols);
+	const imports=new Map((description.nativeImports??[]).map(binding=>[binding.name,binding.version]));
+	for(const row of linkedRegistry.split(/\r?\n/)){
+		if(!row)continue;
+		const [name,version]=row.split('\t');
+		check(imports.get(name)===Number(version),`Unused native binding in firmware registry: ${name}`);
+	}
 	validateFirmwareOwnerTurn(manifest,description,symbols,firmwareDisassembler(nm,objdump,join(directory,'firmware.elf'),tools.env));
 	validateFirmwareFixedValueSymbols(manifest,description,symbols);
 	validateFirmwareMachineLibm(manifest,description,symbols);
@@ -386,7 +399,7 @@ export async function verifyFirmware(directory,tools) {
 	check(guiLinked===features.gui,'Linked GUI renderer disagrees with package features');
 	const driverSymbols=validateFirmwareDriverSymbols(symbols,features,{nativeLibraries:projectLibraries,driverSnapshots});
 	const peripheralSymbols=validateFirmwarePeripheralSymbols(symbols,features,{nativeLibraries:projectLibraries});
-	const widgetSymbols=validateFirmwareWidgetSymbols(symbols,guiWidgets,{nativeLibraries:projectLibraries});
+	const widgetSymbols=validateFirmwareWidgetSymbols(symbols,guiWidgets,{nativeLibraries:projectLibraries,libraryNeeds});
 	validateVideoDecoderSymbols(symbols,videoDecoder,{nativeLibraries:projectLibraries});
 	validateAudioDecoderSymbols(symbols,audioDecoders,{nativeLibraries:projectLibraries});
 	const nativeFunctions=(symbols.match(/\bT uvm_library_[A-Za-z0-9_]+/g)??[]).length;
@@ -426,7 +439,7 @@ export async function verifyFirmware(directory,tools) {
 	if(manifest.nativeLibraries.includes('tft-espi'))check(tftImplementationLinked,'Missing actual upstream TFT_eSPI methods');
 	const info=run(tools.python,['-m','esptool','--chip','esp32s3','image_info',join(directory,'firmware.bin')],tools.env);
 	check(/Checksum:.*\(valid\)/.test(info)&&/Validation Hash:.*\(valid\)/.test(info),'ESP image checksum/hash validation failed');
-	return {directory,audioDecoders,videoDecoder,integerLoops,runtimeExecution:manifest.runtimeExecution,cycleCollector:manifest.cycleCollector,entryScratch:manifest.entryScratch,ownerJobs:manifest.ownerJobs,ownerTurn:manifest.ownerTurn,fixedSections,pathPrefixes,nativeLibraryNeeds:libraryNeeds,nativeData:manifest.nativeData,nativeDispatch,aotAbiVersion,networkSelection:manifest.networkSelection,cxxRuntime:manifest.cxxRuntime,cxxSymbols,packageValidation,fixedImageBytes:fixedImage?.length,imageIntegrity:packageValidation?.imageIntegrity,hardwareValidators,executionValidators,fontValidation,fontValidators,fontCacheBytesPerInstance,target:board.id,hardware:manifest.hardware,console:manifest.console,buildOptions,features,guiWidgets,driverSymbols,peripheralSymbols,widgetSymbols,usbDfuLinked,threadingLinked,threadStacks:manifest.threadStacks,flashSizeMiB:board.firmware.flashSizeMiB,mode:manifest.mode,architecture:'xtensa',flashLayout:layout.name,networkingLinked,packageSha256:manifest.packageSha256,applicationBytes:image.length,elfBytes:elf.length,mergedBytes:merged.length,externalAssetBytes:externalBytes,externalAssets,aotFunctions,aotHelpers,aotReachability,nativeAudit,nativeFunctions,nativeLibraries:manifest.nativeLibraries,tftImplementationLinked,lvglLinked,guiLinked,linkedIo,physicalGpioLinked:linkedIo.gpio,imageChecksumValid:true,imageHashValid:true,physicalExecutionTested:false};
+	return {directory,audioSelection:manifest.audioSelection,storageSelection:manifest.storageSelection,audioDecoders,videoDecoder,integerLoops,runtimeExecution:manifest.runtimeExecution,cycleCollector:manifest.cycleCollector,entryScratch:manifest.entryScratch,ownerJobs:manifest.ownerJobs,ownerTurn:manifest.ownerTurn,fixedSections,pathPrefixes,nativeLibraryNeeds:libraryNeeds,nativeData:manifest.nativeData,nativeDispatch,aotAbiVersion,networkSelection:manifest.networkSelection,cxxRuntime:manifest.cxxRuntime,cxxSymbols,packageValidation,fixedImageBytes:fixedImage?.length,imageIntegrity:packageValidation?.imageIntegrity,hardwareValidators,executionValidators,fontValidation,fontValidators,fontCacheBytesPerInstance,target:board.id,hardware:manifest.hardware,console:manifest.console,buildOptions,features,guiWidgets,driverSymbols,peripheralSymbols,widgetSymbols,usbDfuLinked,threadingLinked,threadStacks:manifest.threadStacks,flashSizeMiB:board.firmware.flashSizeMiB,mode:manifest.mode,architecture:'xtensa',flashLayout:layout.name,networkingLinked,packageSha256:manifest.packageSha256,applicationBytes:image.length,elfBytes:elf.length,mergedBytes:merged.length,externalAssetBytes:externalBytes,externalAssets,aotFunctions,aotHelpers,aotReachability,nativeAudit,nativeFunctions,nativeLibraries:manifest.nativeLibraries,tftImplementationLinked,lvglLinked,guiLinked,linkedIo,physicalGpioLinked:linkedIo.gpio,imageChecksumValid:true,imageHashValid:true,physicalExecutionTested:false};
 }
 // Optional audit of pinned inputs. Do not choose a budget by filename:
 // application paths are arbitrary and benchmarks change over time.

@@ -1,7 +1,7 @@
 // SilicTS ESP32 fixed-image I/O reachability. Project license not selected.
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { firmwareIoSelection } from '../tools/firmware-features.mjs';
+import { firmwareCargoSelection, firmwareIoSelection, firmwareOwnerTurn, firmwareRustSelection, validateFirmwareEntryScratch } from '../tools/firmware-features.mjs';
 import { validateFirmwareIoSymbols } from '../tools/firmware-symbols.mjs';
 
 const lowering = { aotAbiVersion: 10 };
@@ -27,6 +27,56 @@ test('only a verified fixed image with a closed import table can omit applicatio
 	assert.equal(firmwareIoSelection(lowering, data, ['third-party-driver']), undefined);
 	assert.equal(validateFirmwareIoSymbols(symbols('uvm_gpio_write'), { mode: 'vm' }, data).gpio, true);
 	assert.throws(() => validateFirmwareIoSymbols('', { mode: 'vm' }, data), /Missing physical GPIO/);
+});
+
+test('only a complete declaration from every linked native library permits I/O pruning', () => {
+	const data = describe({ display: null });
+	const a = { id: 'a', declared: true, needs: [] };
+	const b = { id: 'b', declared: true, needs: ['wifi-softap'] };
+	const linked = ['b', 'a'];
+	const plan = { ...manifest(data), nativeLibraries: linked, nativeLibraryNeeds: [a, b] };
+	assert.deepEqual(firmwareIoSelection(lowering, data, linked, [a, b]), headless);
+	validateFirmwareIoSymbols('', plan, data);
+	for (const records of [undefined, [], [a], [a, a], [a, { ...b, id: 'c' }], [a, null], [a, { ...b, declared: false }],
+		[a, { ...b, needs: undefined }], [a, { ...b, needs: ['future-driver'] }], [a, { ...b, needs: ['silicts-io'] }]]) {
+		assert.equal(firmwareIoSelection(lowering, data, linked, records), undefined);
+		assert.throws(() => validateFirmwareIoSymbols('', { ...plan, nativeLibraryNeeds: records }, data), /disagrees/);
+	}
+	assert.equal(firmwareIoSelection(lowering, data, linked, [a, b], true), undefined);
+	assert.throws(() => validateFirmwareIoSymbols('', { ...plan, arduino: '3.3.0' }, data), /disagrees/);
+	assert.throws(() => validateFirmwareIoSymbols(symbols('uvm_gpio_write'), { ...plan, ioSelection: undefined }, data), /disagrees/);
+	for (const bridge of ['uvm_uart_open', 'uvm_gpio_read', 'uvm_spi_transfer', 'uvm_i2c_transfer', 'uvm_pwm_set_duty'])
+		assert.throws(() => validateFirmwareIoSymbols(symbols(bridge), plan, data), /Unused/);
+});
+
+test('declared callback libraries preserve reachable hardware and independently select entry storage', () => {
+	const nativeLibraries = ['probe'], nativeLibraryNeeds = [{ id: 'probe', declared: true, needs: [] }];
+	const nativeRegistry = 'probe.map\t1\tprobe\ti32,callback_i32_i32\ti32\t2\n';
+	for (const hardware of [{}, { display: { driver: 'ili9341' } }, { interrupts: [{ gpio: 0 }] },
+		{ uarts: [{ port: 1, onData: 0, onReadable: null }] }, { peripherals: [{ kind: 'encoder' }] }]) {
+		const description = { ...describe({ display: null, ...hardware }, ['probe.map', 'uvm.i2c.write']),
+			widgets: [], languageFeatures: [], valueOperations: [] };
+		const options = { description, lowering, nativeLibraries, nativeLibraryNeeds, nativeRegistry,
+			ownerTurn: firmwareOwnerTurn(lowering, description, nativeLibraries, false) };
+		const { ioSelection, cargoFeatures, entryScratch } = firmwareCargoSelection(options);
+		assert.deepEqual(ioSelection, firmwareIoSelection(lowering, description, []));
+		assert.equal(ioSelection.i2c, true);
+		const env = firmwareRustSelection({ mode: 'aot', features: {}, ioSelection });
+		assert.equal(env.UVM_FIRMWARE_APP_SPI, '0');
+		assert.equal(env.UVM_FIRMWARE_APP_I2C, '1');
+		assert.equal(env.UVM_FIRMWARE_APP_PERIPHERALS, ioSelection.peripherals.join(',') || 'none');
+		assert.ok(cargoFeatures.includes('native-callbacks'));
+		assert.equal(entryScratch, Boolean(hardware.display || hardware.interrupts || hardware.uarts));
+		assert.equal(cargoFeatures.includes('fixed-no-entry-scratch'), !entryScratch);
+		const selected = { mode: 'aot', ...lowering, nativeLibraries, nativeLibraryNeeds, ioSelection, entryScratch };
+		validateFirmwareEntryScratch(selected, description, '');
+		assert.throws(() => validateFirmwareEntryScratch({ ...selected, entryScratch: !entryScratch }, description, ''), /storage selection/);
+		for (const override of [{ arduino: true }, { mode: 'vm' }, { nativeLibraryNeeds: [] }]) {
+			const kept = firmwareCargoSelection({ ...options, ...override });
+			assert.equal(kept.ioSelection, undefined);
+			assert.equal(kept.entryScratch, true);
+		}
+	}
 });
 
 test('GPIO and UART startup retain hardware paths even without calls, buses use the verified imports', () => {

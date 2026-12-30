@@ -6,13 +6,13 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { firmwareWidgets, firmwareWidgetHeader, validateFirmwareWidgets, validateFirmwareWidgetSymbols } from '../tools/firmware-widgets.mjs';
+import { LVGL_WIDGETS, PLATFORM_NEEDS } from '../compiler/libraries.mjs';
 import { findClang } from '../tools/aot.mjs';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const description = widgets => ({ application: { display: { driver: 'ili9341' } }, widgets });
 const widget = (kind, config = null) => ({ kind, config });
-const basic = description(['View', 'Text', 'Button'].map(kind => widget(kind)));
-const allNeeds = ['lvgl-draw-al88', 'lvgl-draw-i1', 'lvgl-draw-l8', 'lvgl-grid', 'lwip-ipv6', 'wifi-softap'];
+const basic = description(['View', 'Text'].map(kind => widget(kind)));
 const decoder = ['<uvm_lvgl::records::ControlConfig>::decode', 'uvm_lvgl::controls::validate', '<uvm_lvgl::controls::Data>::new'];
 // Functions every version 2 GUI image links: the RGB565 blend target, flex
 // layout and, for native controls, the renderer's configuration decoder.
@@ -28,7 +28,7 @@ test('headless firmware does not select LVGL and GUI requires verified inventory
 
 test('basic controls omit advanced LVGL families with deterministic manifest and header', () => {
 	const plan = firmwareWidgets(basic);
-	assert.deepEqual(plan, { version: 2, widgets: ['Button', 'Text', 'View'], components: ['button', 'image', 'label'], nativeControls: false,
+	assert.deepEqual(plan, { version: 2, widgets: ['Text', 'View'], components: ['label'], nativeControls: false,
 		lvglNeededBy: { grid: [], al88: [], i1: [], l8: [] } });
 	const header = firmwareWidgetHeader(plan);
 	for (const name of ['USE_GRID', 'DRAW_SW_AL88', 'DRAW_SW_I1', 'DRAW_SW_L8']) assert.match(header, new RegExp(`#define UVM_LVGL_${name} 0`));
@@ -38,6 +38,29 @@ test('basic controls omit advanced LVGL families with deterministic manifest and
 	assert.deepEqual(validateFirmwareWidgets(plan, basic), plan);
 	assert.throws(() => validateFirmwareWidgets({ ...plan, components: [...plan.components, 'calendar'] }, basic), /disagrees/);
 	assert.throws(() => firmwareWidgetHeader({ ...plan, components: ['invalid\n#define UNSAFE 1'] }), /Invalid firmware/);
+});
+
+test('button and image classes follow actual controls, including Video and implicit tab buttons', () => {
+	const empty = firmwareWidgets(basic);
+	assert.match(firmwareWidgetHeader(empty), /#define UVM_LVGL_USE_BUTTON 0/);
+	assert.match(firmwareWidgetHeader(empty), /#define UVM_LVGL_USE_IMAGE 0/);
+	assert.doesNotThrow(() => validateFirmwareWidgetSymbols(linkedBase(empty) + '42000000 T lv_image_src_get_type', empty));
+	for (const family of ['button', 'image']) {
+		assert.throws(() => validateFirmwareWidgetSymbols(linkedBase(empty) + `42000000 T lv_${family}_create`, empty), /unused LVGL constructor/);
+		assert.throws(() => validateFirmwareWidgetSymbols(linkedBase(empty) + `3c040000 R lv_${family}_class`, empty), /unused LVGL class/);
+	}
+	for (const [kind, expected] of [
+		['Button', ['button']], ['Image', ['image']], ['Video', ['image']],
+		['TabView', ['button', 'tabview']], ['Tab', ['button', 'tabview']], ['Canvas', []],
+	]) {
+		const plan = firmwareWidgets(description([widget(kind, kind === 'Canvas' ? { mode: '2d' } : {})]));
+		assert.deepEqual(plan.components, ['label', ...expected].sort(), kind);
+		const symbols = linkedBase(plan) + (plan.canvas2d ? '42000000 T tvg_swcanvas_create\n' : '');
+		const constructors = expected.map(name => `42000100 T lv_${name}_create`);
+		assert.doesNotThrow(() => validateFirmwareWidgetSymbols(symbols + constructors.join('\n'), plan));
+		for (const entry of constructors)
+			assert.throws(() => validateFirmwareWidgetSymbols(symbols + constructors.filter(s => s !== entry).join('\n'), plan), /omitted required LVGL/, kind);
+	}
 });
 
 test('hidden tabs retain all controls and calendar pulls its native dropdown and buttonmatrix', () => {
@@ -65,10 +88,10 @@ test('on-screen keyboard follows all TextInput configurations, including hidden 
 
 test('imported native libraries conservatively retain controls until recipes declare LVGL requirements', () => {
 	// Undeclared libraries may include LVGL headers: they keep grid and every blend format too.
-	const libraryNeeds = ['another', 'custom-panel'].map(id => ({ id, declared: false, needs: allNeeds }));
+	const libraryNeeds = ['another', 'custom-panel'].map(id => ({ id, declared: false, needs: PLATFORM_NEEDS }));
 	const native = { nativeLibraries: ['custom-panel', 'another', 'custom-panel'], libraryNeeds };
 	const plan = firmwareWidgets(basic, native);
-	assert.deepEqual(plan.widgets, ['Button', 'Text', 'View']);
+	assert.deepEqual(plan.widgets, ['Text', 'View']);
 	assert.deepEqual(plan.nativeLibraries, ['another', 'custom-panel']);
 	assert.deepEqual(plan.lvglNeededBy, Object.fromEntries(['grid', 'al88', 'i1', 'l8'].map(key => [key, ['another', 'custom-panel']])));
 	for (const component of ['textarea', 'switch', 'checkbox', 'dropdown', 'calendar', 'calendar_header_dropdown', 'chart', 'tabview', 'keyboard', 'buttonmatrix']) assert.ok(plan.components.includes(component), component);
@@ -78,6 +101,38 @@ test('imported native libraries conservatively retain controls until recipes dec
 	assert.throws(() => firmwareWidgets(basic, { nativeLibraries: [null] }), /Invalid native library/);
 	assert.throws(() => firmwareWidgets(basic, { nativeLibraries: [''] }), /Invalid native library/);
 	assert.equal(firmwareWidgets({ application: { display: null }, widgets: [] }, native), null);
+});
+
+test('explicit library platform needs keep only requested LVGL widgets and their dependencies', () => {
+	const options = (...needs) => ({ nativeLibraries: ['panel'], libraryNeeds: [{ id: 'panel', declared: true, needs }] });
+	const none = firmwareWidgets(basic, options());
+	assert.deepEqual(none.components, firmwareWidgets(basic).components);
+	assert.deepEqual(none.nativeLibraries, ['panel']);
+	assert.equal(none.libraryOnly, undefined);
+	assert.match(firmwareWidgetHeader(none), /#define UVM_LVGL_USE_KEYBOARD 0/);
+	assert.deepEqual(firmwareWidgets(basic, options('lwip-ipv6')), none);
+	for (const [component, expected] of [
+		['button', ['button']], ['image', ['image']], ['tabview', ['button', 'tabview']],
+		['keyboard', ['buttonmatrix', 'keyboard', 'textarea']],
+		['calendar-header-dropdown', ['buttonmatrix', 'calendar', 'calendar_header_dropdown', 'dropdown']],
+		['slider', ['bar', 'slider']], ['textarea', ['textarea']], ['chart', ['chart']],
+	]) {
+		const native = options('lvgl-widget-' + component);
+		const plan = firmwareWidgets(basic, native);
+		assert.deepEqual(plan.libraryOnly, expected, component);
+		assert.equal(plan.nativeControls, false);
+		assert.deepEqual(plan.components, [...none.components, ...expected].sort());
+		assert.deepEqual(validateFirmwareWidgets(plan, basic, native), plan);
+		assert.throws(() => validateFirmwareWidgets(plan, basic, options()), /disagrees/);
+		// A library can ask for headers and classes without using their constructors.
+		assert.doesNotThrow(() => validateFirmwareWidgetSymbols(linkedBase(plan), plan, native));
+	}
+	const mixed = options('lvgl-widget-switch');
+	mixed.nativeLibraries.push('no-declaration');
+	assert.deepEqual(firmwareWidgets(basic, mixed).libraryOnly, LVGL_WIDGETS);
+	const both = options('lvgl-widget-switch');
+	both.libraryNeeds.push({ id: 'silicts-extra', declared: true, needs: ['lvgl-widget-chart'] });
+	assert.deepEqual(firmwareWidgets(basic, both).libraryOnly, ['chart', 'switch']);
 });
 
 test('LVGL grid layout and L8, AL88 and I1 blending stay only for linked libraries that need them', () => {
@@ -156,14 +211,43 @@ test('linked ELF evidence rejects extra or missing constructors and checks impli
 	assert.throws(() => validateFirmwareWidgetSymbols(symbols(['chart']), null), /linked unused LVGL/);
 });
 
-test('third-party native libraries may link extra controls but cannot excuse missing selected controls', () => {
-	const plan = firmwareWidgets(description([widget('Switch')]));
+test('an imported native widget never weakens the app’s requirements or permits unrelated widget classes', () => {
+	const native = { nativeLibraries: ['native-dashboard'], libraryNeeds: [{ id: 'native-dashboard', declared: true,
+		needs: ['lvgl-widget-chart', 'lvgl-widget-switch'] }] };
+	const plan = firmwareWidgets(description([widget('Switch')]), native);
+	assert.deepEqual(plan.libraryOnly, ['chart']);
 	const symbols = linkedBase(plan) + '42001000 T lv_switch_create\n42002000 T lv_chart_create\n42003000 T lv_label_set_text_fmt';
-	const native = { nativeLibraries: ['native-dashboard'] };
 	assert.deepEqual(validateFirmwareWidgetSymbols(symbols, plan, native), {
-		selected: ['switch'], linked: ['chart', 'switch'], nativeLibrariesMayAddWidgets: true, nativeControls: decoder,
+		selected: ['chart', 'switch'], linked: ['chart', 'switch'], nativeLibrariesMayAddWidgets: true, nativeControls: decoder,
 	});
-	assert.throws(() => validateFirmwareWidgetSymbols('42002000 T lv_chart_create', plan, native), /omitted required LVGL/);
+	assert.throws(() => validateFirmwareWidgetSymbols('42002000 T lv_chart_create\n3c040000 R lv_switch_class', plan, native), /omitted required LVGL/);
+	assert.throws(() => validateFirmwareWidgetSymbols(symbols + '\n42003000 T lv_keyboard_create', plan, native), /unused LVGL constructor/);
+	for (const entry of ['R lv_keyboard_class', 'r lv_chart_class', 'D lv_switch_class', 'd lv_dropdownlist_class']) {
+		const unused = { nativeLibraries: ['driver'], libraryNeeds: [{ id: 'driver', declared: true, needs: [] }] };
+		const app = firmwareWidgets(basic, unused);
+		assert.throws(() => validateFirmwareWidgetSymbols(linkedBase(app) + '3c040000 ' + entry, app, unused), /unused LVGL class/);
+		assert.throws(() => validateFirmwareWidgetSymbols('3c040000 ' + entry, null, unused), /unused LVGL class/);
+		assert.doesNotThrow(() => validateFirmwareWidgetSymbols(linkedBase(app) + '3c040000 ' + entry + '_other', app, unused));
+	}
+	assert.doesNotThrow(() => validateFirmwareWidgetSymbols('3c040000 R lv_chart_class', null, native));
+	const appOnly = firmwareWidgets(description([widget('Switch')]));
+	const unknown = { nativeLibraries: ['native-dashboard'] };
+	assert.doesNotThrow(() => validateFirmwareWidgetSymbols(symbols, appOnly, unknown));
+	assert.throws(() => validateFirmwareWidgetSymbols('42002000 T lv_chart_create', appOnly, unknown), /omitted required LVGL/);
+	assert.throws(() => validateFirmwareWidgetSymbols(symbols + '\n3c040000 R lv_keyboard_class', appOnly, native), /unused LVGL class/);
+});
+
+test('inherited LVGL base classes can remain after unused base constructors are removed', () => {
+	const verify = (widgets, constructors, inherited) => {
+		const plan = firmwareWidgets(description(widgets));
+		const calls = linkedBase(plan) + constructors.map(name => `42001000 T lv_${name}_create\n`).join('');
+		assert.throws(() => validateFirmwareWidgetSymbols(calls, plan), /omitted required LVGL/);
+		return () => validateFirmwareWidgetSymbols(calls + '3c040000 R lv_' + inherited + '_class', plan);
+	};
+	assert.doesNotThrow(verify([widget('Slider')], ['slider'], 'bar'));
+	assert.doesNotThrow(verify([widget('TextInput', { keyboard: true })], ['textarea', 'keyboard'], 'buttonmatrix'));
+	assert.throws(verify([widget('Slider'), { kind: 'Progress', variant: 'bar' }], ['slider'], 'bar'), /lv_bar_create/);
+	assert.throws(verify([widget('Calendar')], ['calendar', 'calendar_header_dropdown', 'dropdown'], 'buttonmatrix'), /lv_buttonmatrix_create/);
 });
 
 let clang, missing;
@@ -178,10 +262,11 @@ test('native bridge and LVGL dependencies compile with each selected control and
 	const output = join(root, 'out'); mkdirSync(output, { recursive: true });
 	const directory = mkdtempSync(join(output, 'firmware-widgets-'));
 	const bridge = join(root, 'platforms/lvgl/native/uvm_lvgl.c');
-	const families = ['textarea', 'switch', 'checkbox', 'dropdown', 'calendar', 'chart', 'tabview', 'keyboard', 'buttonmatrix', 'arc', 'bar', 'slider'];
+	const families = LVGL_WIDGETS.filter(name => name !== 'calendar_header_dropdown');
 	const configurations = [
 		['basic', basic],
-		...['Switch', 'Checkbox', 'Dropdown', 'Calendar', 'Chart', 'TabView', 'Slider', 'Gauge'].map(kind => [kind, description([widget('View'), widget(kind)])]),
+		['canvas2d', description([widget('Canvas', { mode: '2d' })])],
+		...['Button', 'Image', 'Video', 'Switch', 'Checkbox', 'Dropdown', 'Calendar', 'Chart', 'TabView', 'Slider', 'Gauge'].map(kind => [kind, description([widget('View'), widget(kind)])]),
 		...['bar', 'ring'].map(variant => [`Progress-${variant}`, description([widget('View'), { kind: 'Progress', config: null, variant }])]),
 		['input-only', description([widget('TextInput', { keyboard: false })])],
 		['input-keyboard', description([widget('TextInput', { keyboard: true })])],
@@ -200,6 +285,27 @@ test('native bridge and LVGL dependencies compile with each selected control and
 			const ir = join(directory, `${name}.ll`);
 			run([...flags, '-S', '-emit-llvm', '-O1', bridge, '-o', ir]);
 			const source = readFileSync(ir, 'utf8');
+			const body = symbol => {
+				const match = new RegExp('^define [^\\n]*@' + symbol + '\\([^]*?^}', 'm').exec(source);
+				assert.ok(match, name + ' missing ' + symbol);
+				return match[0];
+			};
+			// Opaque native state can shrink, but the public C entry points remain
+			// callable even when their features are absent.
+			if (plan && !plan.components.includes('keyboard')) {
+				const query = body('uvm_lvgl_keyboard_rect');
+				assert.match(query, /ret i32 0/);
+				assert.doesNotMatch(query, /@lv_|\bload\b/);
+			}
+			if (plan && !plan.components.includes('image')) {
+				for (const symbol of ['uvm_lvgl_set_image', 'uvm_lvgl_set_video', 'uvm_lvgl_clear_images'])
+					assert.doesNotMatch(body(symbol), /@lv_|\bload\b/);
+			}
+			if (name === 'canvas2d') assert.match(source, /@lv_draw_image\(/);
+			const poll = body('uvm_lvgl_poll_event');
+			if (plan && !plan.components.some(c => c === 'textarea' || c === 'calendar'))
+				assert.doesNotMatch(poll, /@(strlen|free)\(/);
+			else assert.match(poll, /@free\(/);
 			for (const family of families) {
 				const referenced = new RegExp(`@lv_${family}_[a-z_]+\\(`).test(source);
 				if (plan && !plan.components.includes(family)) assert.equal(referenced, false, `${name} retains unused ${family} calls`);

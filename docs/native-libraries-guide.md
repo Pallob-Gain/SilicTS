@@ -155,14 +155,14 @@ Arduino target availability and dependencies come from the recipe. `add arduino`
 
 ## Platform needs
 
-ESP32-S3 firmware omits platform code that no SilicTS API uses: lwIP's IPv6
-stack, LVGL's grid layout and LVGL's L8, AL88 and I1 blend targets. It also
-omits the Wi-Fi driver's SoftAP unless the application starts an access point.
-A native library that calls those APIs directly declares them, so the firmware
-it is linked into keeps them:
+The firmware builder selects drivers and operations from the verified
+application. Declare any additional platform features called from C or C++,
+including calls from dependencies. The declaration can add requirements to an
+enabled subsystem. The application still needs to configure its hardware.
 
 ```sh
 node tools/silicts.mjs bind panel.h --target esp32s3 --platform-needs lvgl-grid,lwip-ipv6
+node tools/silicts.mjs bind graph.h --target esp32s3 --platform-needs lvgl-widget-chart
 node tools/silicts.mjs bind math.h --target esp32s3 --platform-needs none
 ```
 
@@ -174,19 +174,34 @@ node tools/silicts.mjs bind math.h --target esp32s3 --platform-needs none
 | `lvgl-draw-l8` | L8 blending (`LV_DRAW_SW_SUPPORT_L8`), and AL88, which LVGL uses to recolor L8 |
 | `lvgl-draw-al88` | AL88 blending |
 | `lvgl-draw-i1` | I1 blending |
+| `lvgl-widget-<name>` | One optional LVGL widget and its dependencies in a GUI application |
+| `silicts-io` | All SilicTS GPIO, UART, bus and peripheral bridges |
+| `silicts-fs` | All filesystem worker operations when storage is enabled |
+| `silicts-audio` | All audio worker operations for enabled codecs, including microphone input on duplex boards |
 
-`--platform-needs none` (an empty `platformNeeds` list) declares that the
-library needs none of them. The declaration is conservative: a library bound
-without `--platform-needs` declares nothing and keeps all six, because it may
-include lwIP, Wi-Fi or LVGL headers. A library that links the Arduino core keeps
-IPv6 and SoftAP whatever it declares. Arduino recipes declare the list in a `platformNeeds`
+The LVGL names are `arc`, `bar`, `button`, `buttonmatrix`, `calendar`,
+`calendar-header-dropdown`, `chart`, `checkbox`, `dropdown`, `image`, `keyboard`,
+`slider`, `switch`, `tabview` and `textarea`. For example, `lvgl-widget-keyboard`
+keeps the button matrix and text area too.
+
+`--platform-needs none` (an empty `platformNeeds` list) explicitly rules out
+all additional requirements. Use it for libraries such as pure arithmetic.
+If you omit the option, the builder keeps the optional paths an opaque
+library might use. Arduino keeps IPv6, SoftAP and the full I/O and worker
+interfaces. Audit existing explicit lists for calls to these interfaces
+before rebuilding. Arduino recipes declare the list in a `platformNeeds`
 field. The binding manifest stores the sorted list outside the binding
 identities, so changing it needs a relink but no package rebuild. SDK libraries
 declare it in their committed `binding.json` (the WebSocket framing library
 declares none). `firmware.json` records each linked library's declaration in
 `nativeLibraryNeeds` and names the libraries that keep each feature in
 `networkSelection.ipv6NeededBy`, `networkSelection.softApNeededBy` and
-`guiWidgets.lvglNeededBy`; `verify-firmware` re-derives them and checks the linked symbols.
+`guiWidgets.lvglNeededBy`. The builder also records `guiWidgets.libraryOnly` for
+additional controls, and `ioSelection`, `storageSelection` and `audioSelection`
+when the corresponding bridges can be specialized. `verify-firmware`
+recomputes these choices from the package and recorded declarations.
+A declaration is a contract with the library author. The verifier cannot
+discover arbitrary calls inside external C++ code.
 
 ## Generated files and reproducibility
 

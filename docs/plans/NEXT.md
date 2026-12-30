@@ -26,6 +26,12 @@ covers direct borrowed ABI2 callbacks. Keep the mixed-library exclusion
 test when changing the generator. Retained, interrupt-driven and asynchronous
 native callbacks are outside this interface.
 
+For [driver selection](changes.md#driver-and-operation-selection-on-codex_dev)
+keep library declarations separate from application requirements. Verify
+what is linked, including LVGL class data. Rebuild ES8311 packages from source
+because the driver's fingerprint changed. The [firmware feature guide](../firmware-features.md)
+records shared code and conservative fallbacks.
+
 ## Previous milestone on dev_claude
 
 **New here? Read [handover.md](handover.md) first.** It lists what is open and how to finish it.

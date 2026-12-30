@@ -3,21 +3,29 @@
 static void queue_event(widget_slot *slot,uint32_t kind,int32_t number,const char *text) {
     uvm_lvgl *ctx=slot->owner;
     if(ctx->updating) return;
-    size_t bytes=text?strlen(text)+1:0;
-    if(bytes>4097) return;
     /* Coalesce consecutive value observations; preserve button click ordering. */
     input_event *event=NULL;
     if(kind!=1 && ctx->event_count) {
         input_event *last=&ctx->events[ctx->event_count-1];
         if(last->id==slot->id && last->kind==kind) event=last;
     }
+    if(!event && ctx->event_count==UVM_EVENT_COUNT) return;
+#if UVM_TEXT_EVENTS
+    size_t bytes=text?strlen(text)+1:0;
+    if(bytes>4097) return;
     size_t old_bytes=event && event->text?strlen(event->text)+1:0;
-    if((!event && ctx->event_count==UVM_EVENT_COUNT) || ctx->event_bytes-old_bytes+bytes>UVM_EVENT_BYTES) return;
+    if(ctx->event_bytes-old_bytes+bytes>UVM_EVENT_BYTES) return;
     char *copy=NULL;
     if(bytes) { copy=malloc(bytes); if(!copy) return; memcpy(copy,text,bytes); }
+#else
+    (void)text;
+#endif
     if(!event) event=&ctx->events[ctx->event_count++];
+#if UVM_TEXT_EVENTS
     free(event->text); ctx->event_bytes=(uint32_t)(ctx->event_bytes-old_bytes+bytes);
-    event->id=slot->id; event->kind=kind; event->number=number; event->text=copy;
+    event->text=copy;
+#endif
+    event->id=slot->id; event->kind=kind; event->number=number;
 }
 #if LV_USE_KEYBOARD
 static void hide_keyboard(uvm_lvgl *ctx) {
@@ -107,7 +115,9 @@ static void control_event(lv_event_t *event) {
         hide_keyboard(ctx);
     }
 #endif
+#if LV_USE_BUTTON
     if(slot->kind==2 && code==LV_EVENT_CLICKED) queue_event(slot,1,0,NULL);
+#endif
     if(code!=LV_EVENT_VALUE_CHANGED) return;
     switch(slot->kind) {
 #if LV_USE_SLIDER
@@ -183,20 +193,24 @@ static void set_input(widget_slot *slot,const uvm_lvgl_widget *v) {
      * Keep disable scoped to this display using public input flags instead. */
     if(slot->native_active && !input) lv_indev_reset(slot->owner->pointer,slot->obj);
     slot->native_active=input;
-    slot->enabled=enabled;
     if(v->kind==2 || (v->kind>=7 && v->kind<=13)) lv_obj_set_style_opa(slot->obj,enabled?LV_OPA_COVER:LV_OPA_50,0);
     /* Containers retain their own scroll behaviour. Labels never intercept input. */
     if(v->kind==2 || (v->kind>=7 && v->kind<=11)) {
         if(input) lv_obj_add_flag(slot->obj,LV_OBJ_FLAG_CLICKABLE);
         else lv_obj_remove_flag(slot->obj,LV_OBJ_FLAG_CLICKABLE);
     } else if(v->kind<7) lv_obj_remove_flag(slot->obj,LV_OBJ_FLAG_CLICKABLE);
+#if LV_USE_SLIDER
     if(v->kind==6 && slot->child) {
         lv_obj_set_style_opa(slot->child,enabled?LV_OPA_COVER:LV_OPA_50,0);
         if(input) lv_obj_add_flag(slot->child,LV_OBJ_FLAG_CLICKABLE);
         else lv_obj_remove_flag(slot->child,LV_OBJ_FLAG_CLICKABLE);
     }
+#endif
 #if LV_USE_TABVIEW
-    if(v->kind==15) set_tab_input(slot);
+    if(v->kind==15) {
+        slot->enabled=enabled;
+        set_tab_input(slot);
+    }
 #endif
     if(v->kind==14 || v->kind==16) {
         if(enabled) lv_obj_add_flag(slot->obj,LV_OBJ_FLAG_SCROLLABLE);
@@ -315,10 +329,12 @@ static int upsert_control(uvm_lvgl *ctx,widget_slot *slot,lv_obj_t *parent,const
             case 15: slot->obj=lv_tabview_create(parent); break;
             case 16: slot->obj=lv_tabview_add_tab(parent,c->label?c->label:""); break;
 #endif
+#if LV_USE_IMAGE
             case 18:
                 slot->obj=lv_image_create(parent);
                 if(slot->obj) { lv_obj_remove_style_all(slot->obj);lv_obj_remove_flag(slot->obj,LV_OBJ_FLAG_SCROLLABLE|LV_OBJ_FLAG_CLICKABLE);lv_image_set_antialias(slot->obj,0);lv_image_set_inner_align(slot->obj,LV_IMAGE_ALIGN_STRETCH); }
                 break;
+#endif
             case 17:
                 slot->obj=lv_obj_create(parent);
                 if(slot->obj) {
@@ -350,10 +366,12 @@ static int upsert_control(uvm_lvgl *ctx,widget_slot *slot,lv_obj_t *parent,const
             lv_calendar_header_dropdown_set_year_list(slot->obj,slot->options);
         }
 #endif
+#if LV_USE_ARC
         if(v->kind==13) {
             slot->child=lv_label_create(slot->obj);
             lv_obj_remove_flag(slot->obj,LV_OBJ_FLAG_CLICKABLE);
         }
+#endif
 #if LV_USE_TABVIEW
         if(v->kind==15) {
             lv_tabview_set_tab_bar_size(slot->obj,44);
@@ -373,7 +391,9 @@ static int upsert_control(uvm_lvgl *ctx,widget_slot *slot,lv_obj_t *parent,const
     colors(obj,v->foreground,0,1);
     if(v->kind>=14) {
         lv_obj_set_style_pad_all(obj,0,0);
+#if LV_USE_KEYBOARD
         if(ctx->keyboard_scroll==obj) lv_obj_set_style_pad_bottom(obj,(int32_t)ctx->height/2,0);
+#endif
         lv_obj_set_style_border_width(obj,0,0);
         lv_obj_set_style_radius(obj,0,0);
         colors(obj,v->background,0,0);
@@ -384,7 +404,9 @@ static int upsert_control(uvm_lvgl *ctx,widget_slot *slot,lv_obj_t *parent,const
             lv_obj_set_style_anim_duration(obj,0,0);
         }
     }
+#if LV_USE_KEYBOARD
     slot->keyboard=c->keyboard;
+#endif
     set_input(slot,v);
     switch(v->kind) {
 #if LV_USE_TEXTAREA
@@ -519,15 +541,25 @@ void uvm_lvgl_cancel_pointer(uvm_lvgl *ctx) {
 int uvm_lvgl_poll_event(uvm_lvgl *ctx,uint32_t *id,uint32_t *kind,int32_t *number,char *text,size_t capacity,size_t *length) {
     if(!ctx || !ctx->event_count) return 0;
     input_event event=ctx->events[0];
+#if UVM_TEXT_EVENTS
     size_t size=event.text?strlen(event.text):0;
     *length=size;
     if(event.text && size>=capacity) return 2;
+    if(event.text) {
+        memcpy(text,event.text,size);
+        text[size]=0;
+        ctx->event_bytes-=(uint32_t)(size+1);
+        free(event.text);
+    }
+#else
+    (void)text; (void)capacity;
+    *length=0;
+#endif
     *id=event.id; *kind=event.kind; *number=event.number;
-    if(event.text) { memcpy(text,event.text,size); text[size]=0; }
-    if(event.text) ctx->event_bytes-=(uint32_t)(size+1);
-    free(event.text);
     memmove(ctx->events,ctx->events+1,(--ctx->event_count)*sizeof(input_event));
+#if UVM_TEXT_EVENTS
     memset(ctx->events+ctx->event_count,0,sizeof(input_event));
+#endif
     return 1;
 }
 static int object_rect(lv_obj_t *obj,int32_t *x,int32_t *y,int32_t *width,int32_t *height) {
@@ -542,6 +574,11 @@ int uvm_lvgl_rect(uvm_lvgl *ctx,uint32_t id,int32_t *x,int32_t *y,int32_t *width
     return ctx && id<ctx->count?object_rect(ctx->widgets[id].obj,x,y,width,height):0;
 }
 int uvm_lvgl_keyboard_rect(uvm_lvgl *ctx,int32_t *x,int32_t *y,int32_t *width,int32_t *height) {
+#if LV_USE_KEYBOARD
     if(ctx) lv_display_set_default(ctx->display);
     return ctx?object_rect(ctx->keyboard,x,y,width,height):0;
+#else
+    (void)ctx; (void)x; (void)y; (void)width; (void)height;
+    return 0;
+#endif
 }

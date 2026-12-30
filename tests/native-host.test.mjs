@@ -173,7 +173,13 @@ test('SDK native declarations compile for every package and link only when impor
 });
 
 test('native libraries declare platform needs; undeclared libraries keep every platform feature', async () => {
-	const all = ['lvgl-draw-al88', 'lvgl-draw-i1', 'lvgl-draw-l8', 'lvgl-grid', 'lwip-ipv6', 'wifi-softap'];
+	const all = [
+		'lvgl-draw-al88', 'lvgl-draw-i1', 'lvgl-draw-l8', 'lvgl-grid',
+		'lvgl-widget-arc', 'lvgl-widget-bar', 'lvgl-widget-button', 'lvgl-widget-buttonmatrix', 'lvgl-widget-calendar',
+		'lvgl-widget-calendar-header-dropdown', 'lvgl-widget-chart', 'lvgl-widget-checkbox',
+		'lvgl-widget-dropdown', 'lvgl-widget-image', 'lvgl-widget-keyboard', 'lvgl-widget-slider', 'lvgl-widget-switch',
+		'lvgl-widget-tabview', 'lvgl-widget-textarea', 'lwip-ipv6', 'silicts-audio', 'silicts-fs', 'silicts-io', 'wifi-softap',
+	];
 	assert.deepEqual(PLATFORM_NEEDS, all);
 	assert.deepEqual(libraryPlatformNeeds({ id: 'quiet', platformNeeds: [] }), { id: 'quiet', declared: true, needs: [] });
 	assert.deepEqual(libraryPlatformNeeds({ id: 'grid', platformNeeds: ['lvgl-grid', 'lvgl-draw-l8'] }), { id: 'grid', declared: true, needs: ['lvgl-draw-l8', 'lvgl-grid'] });

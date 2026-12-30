@@ -11,11 +11,9 @@ const libraryId=/^[a-z0-9][a-z0-9-]{0,63}$/;
 export const SDK_LIBRARY_PREFIX='silicts-';
 
 /**
- * The ids of project native libraries among `ids`. A project library may call any
- * ESP-IDF, LVGL or Arduino API, so firmware keeps every optional component and
- * relaxes its unused-symbol checks while one is linked. SDK libraries are
- * reviewed with the repository and use none of those, so firmware selection and
- * verification stay strict for them.
+ * Identify external libraries for platform checks outside the explicit
+ * platformNeeds contract. A project library can use raw ESP-IDF symbols
+ * independently of the SilicTS bridge. SDK libraries are reviewed in-tree.
  */
 export function projectLibraryIds(ids) {
 	return ids.filter(id => !id.startsWith(SDK_LIBRARY_PREFIX));
@@ -24,17 +22,37 @@ export function projectLibraryIds(ids) {
 /**
  * Platform features a native library may use directly, outside its bindings:
  * lwIP's IPv6 stack, the Wi-Fi driver's SoftAP, LVGL grid layout and LVGL
- * software blending of L8, AL88 and I1 buffers. Except for SoftAP, which an
- * access point import also selects, SilicTS itself needs none of them, so
- * firmware omits each one unless a linked library (project or SDK) needs it.
- * A library declares
- * what it needs with `platformNeeds` in its binding manifest (from a recipe or
+ * software blending of L8, AL88 and I1 buffers, optional LVGL widgets and
+ * the SilicTS I/O, audio and filesystem bridges. A library can only add
+ * requirements to the verified application. A library declares what it needs with `platformNeeds` in its binding manifest (from a recipe or
  * `bind --platform-needs`). A library without that declaration may include
  * lwIP, Wi-Fi or LVGL headers, so it keeps all of them.
  */
-export const PLATFORM_NEEDS = Object.freeze(['lvgl-draw-al88', 'lvgl-draw-i1', 'lvgl-draw-l8', 'lvgl-grid', 'lwip-ipv6', 'wifi-softap']);
+export const LVGL_WIDGETS = Object.freeze([
+	'arc', 'bar', 'button', 'buttonmatrix', 'calendar', 'calendar_header_dropdown', 'chart', 'checkbox',
+	'dropdown', 'image', 'keyboard', 'slider', 'switch', 'tabview', 'textarea',
+]);
+export const PLATFORM_NEEDS = Object.freeze([
+	'lvgl-draw-al88', 'lvgl-draw-i1', 'lvgl-draw-l8', 'lvgl-grid', 'lwip-ipv6', 'silicts-audio', 'silicts-fs', 'silicts-io', 'wifi-softap',
+	...LVGL_WIDGETS.map(component => 'lvgl-widget-' + component.replaceAll('_', '-')),
+].sort());
 /** The arduino-esp32 core's network classes may use both. */
 export const ARDUINO_NEEDS = Object.freeze(['lwip-ipv6', 'wifi-softap']);
+
+// Prune only when every linked library explicitly rules out direct calls
+// into this bridge. The Arduino core is outside the declaration.
+export function canPruneBridge(bridge, libraries, records, arduino) {
+	if (arduino || !Array.isArray(libraries)) return false;
+	if (!libraries.length) return records === undefined || (Array.isArray(records) && !records.length);
+	if (!Array.isArray(records) || records.length !== libraries.length) return false;
+	const pending = new Set(libraries);
+	for (const record of records) {
+		if (!record || typeof record.id !== 'string' || !record.id || !pending.delete(record.id) ||
+			record.declared !== true || !Array.isArray(record.needs) ||
+			record.needs.some(need => need === bridge || !PLATFORM_NEEDS.includes(need))) return false;
+	}
+	return !pending.size;
+}
 
 /** Validate a declaration (undefined when absent); returns the sorted needs or undefined. */
 export function checkPlatformNeeds(declared, owner) {

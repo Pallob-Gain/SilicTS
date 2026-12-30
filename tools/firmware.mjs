@@ -26,11 +26,11 @@ import { firmwarePathPrefixes, firmwarePathPrefixRecord, firmwareMacroPrefixCmak
 import { validateFirmwareFontSelection } from './firmware-font-policy.mjs';
 import { firmwareFeatures, firmwareCargoSelection, firmwareRustSelection, firmwareOwnerTurn, firmwareInstructionCountArgs, firmwareComponents, flashListsEnabled, firmwareDriverPackages, firmwareNetworkSelection, firmwareNetworkSdkconfigOverlays, firmwareTouchProfileSources, firmwareConsoleFeatures } from './firmware-features.mjs';
 import { firmwareWidgets, firmwareWidgetHeader } from './firmware-widgets.mjs';
-import { firmwareStorage, firmwareStorageHeader, firmwareStoragePartitionCsv } from './firmware-storage.mjs';
+import { firmwareStorage, firmwareStorageHeader, firmwareStoragePartitionCsv, firmwareStorageSelection } from './firmware-storage.mjs';
 import { firmwareThreadStacks, firmwareThreadStackHeader } from './firmware-thread-stacks.mjs';
 import { preparePthreadCompatibility } from './firmware-pthread.mjs';
 import { prepareAudioCodec, AUDIO_CODEC_VERSION, AUDIO_CODEC_SHA256 } from './audio-codec.mjs';
-import { firmwareAudioHeader } from './firmware-audio.mjs';
+import { firmwareAudioHeader, firmwareAudioSelection, firmwareAudioDriverDefines } from './firmware-audio.mjs';
 import { firmwareAudioDecoders, prepareAudioDecoders } from './firmware-audio-decoders.mjs';
 import { firmwareVideoDecoder } from './firmware-video.mjs';
 import { prepareVideoCodec } from './video-codec.mjs';
@@ -150,10 +150,11 @@ async function files(directory, extension = '.c') {
 		const file=join(directory,entry.name);if(entry.isDirectory())result.push(...await files(file,extension));else if(entry.name.endsWith(extension))result.push(file);
 	}return result;
 }
-async function generateProject(directory,tools,native,rustLibrary,object,features,board,console,buildOptions,usbDfu,storage,guiWidgets,threadStacks,projectRoot,driverPolicies,audio,audioCodec,audioDecoders,decoderDependency,videoDecoder,videoDependency,touchProfileSources,consoleInput,diagnosticFeatures,nativeImports,pathPrefixes=[],asyncHot) {
+async function generateProject(directory,tools,native,rustLibrary,object,features,board,console,buildOptions,usbDfu,storage,storageSelection,guiWidgets,threadStacks,projectRoot,driverPolicies,audio,audioCodec,audioSelection,audioDecoders,decoderDependency,videoDecoder,videoDependency,touchProfileSources,consoleInput,diagnosticFeatures,nativeImports,pathPrefixes=[],asyncHot) {
 	const {gui,network}=features;
 	const component=firmwareComponents(features,{arduino:native.needsArduino,usbDfu:Boolean(usbDfu),nativeLibraries:projectLibraryIds(native.libraries),nativeImports,project:projectRoot,policies:driverPolicies,audioDecoders,videoDecoder});
 	if(consoleInput)component.defines.push('UVM_CONSOLE_INPUT');
+	if(features.audio)component.defines.push(...firmwareAudioDriverDefines(audio,audioSelection));
 	if(diagnosticFeatures.includes('test-control'))component.sources.push('uvm_test_control.c');
 	const project=join(directory,'project'),main=join(project,'main');await mkdir(main,{recursive:true});
 	// This is a generated project. Re-derive configuration when a package changes
@@ -180,8 +181,8 @@ async function generateProject(directory,tools,native,rustLibrary,object,feature
 	const selectedDrivers=firmwareDriverPackages(features,{project:projectRoot,policies:driverPolicies});
 	if(gui)await writeFile(join(main,'uvm_selected_driver.h'),selectedDriverHeader(selectedDrivers.find(item=>item.driver.kind==='display'),board));
 	if(gui)await writeFile(join(main,'uvm_lvgl_widgets.h'),firmwareWidgetHeader(guiWidgets));
-	if(features.audio)await writeFile(join(main,'uvm_audio_config.h'),firmwareAudioHeader(audio,selectedDrivers.find(item=>item.driver.kind==='audio')));
-	if(features.filesystem)await writeFile(join(main,'uvm_fs_config.h'),firmwareStorageHeader(storage));
+	if(features.audio)await writeFile(join(main,'uvm_audio_config.h'),firmwareAudioHeader(audio,selectedDrivers.find(item=>item.driver.kind==='audio'),audioSelection,{nativeLibraries:native.libraries,nativeLibraryNeeds:native.platformNeeds,arduino:native.needsArduino}));
+	if(features.filesystem)await writeFile(join(main,'uvm_fs_config.h'),firmwareStorageHeader(storage,storageSelection));
 	if(features.threading)await writeFile(join(main,'uvm_thread_config.h'),firmwareThreadStackHeader(threadStacks));
 	// Preserve stack records in the analysis objects/archive, not in the final
 	// firmware ELF. The IDF linker otherwise warns for every metadata section.
@@ -308,6 +309,9 @@ export async function buildFirmware(options) {
 	}
 	const layout=selectFirmwareFlashLayout(features,{audioDecoders,videoDecoder});
 	const native=await prepareNativeBuild(projectRoot,{target:'esp32s3',directory:join(directory,'native'),usedImports:(description.nativeImports??[]).map(binding=>binding.name)});
+	const bridgeOptions={mode,nativeLibraries:native.libraries,nativeLibraryNeeds:native.platformNeeds,arduino:native.needsArduino};
+	const audioSelection=firmwareAudioSelection(description,bridgeOptions);
+	const storageSelection=firmwareStorageSelection({...bridgeOptions,nativeImports:description.nativeImports});
 	// Selected native transports, including whether the HTTP server is linked
 	// and whether a linked native library keeps lwIP's IPv6.
 	const networkSelection=network?firmwareNetworkSelection(features,description.nativeImports??[],native.platformNeeds):undefined;
@@ -365,7 +369,7 @@ export async function buildFirmware(options) {
 	const llvm=fastOnly?await readFile(ir,'utf8'):'';
 	let asyncHot=asyncHotPlacement(options,{fastOnly,llvm,features});
 	const nativeRegistry=await readFile(native.registryTsv,'utf8');
-	const {cargoFeatures,nativeCallbacks,keepsLists,machineLibm,cycleCollector,collectorLeaves,fixedSections,ioSelection,ownerJobs,entryScratch}=firmwareCargoSelection({mode,profile:buildOptions.performance.profile,panicSites,diagnosticFeatures,description,features,guiWidgets,lowering,llvm,ownerTurn,asyncHot,nativeRegistry,nativeLibraries:native.libraries,project:projectRoot,policies:driverPolicies,audioDecoders,videoDecoder});
+	const {cargoFeatures,nativeCallbacks,keepsLists,machineLibm,cycleCollector,collectorLeaves,fixedSections,ioSelection,ownerJobs,entryScratch}=firmwareCargoSelection({mode,profile:buildOptions.performance.profile,panicSites,diagnosticFeatures,description,features,guiWidgets,lowering,llvm,ownerTurn,asyncHot,nativeRegistry,nativeLibraries:native.libraries,nativeLibraryNeeds:native.platformNeeds,arduino:native.needsArduino,project:projectRoot,policies:driverPolicies,audioDecoders,videoDecoder});
 	const packageValidation=firmwarePackageValidation(mode,binary,mode==='aot'?await readFile(fixedImage):undefined);
 	if(mode==='vm') {
 		await writeFile(app,`// uVM generated interpreter package.\n#[path=${quote(native.registryRust)}] mod native_bindings;\npub fn package()->Result<uvm_runtime::Package,String>{let bytes:&'static[u8]=include_bytes!(${quote(packaged)});uvm_runtime::Package::from_reader_with_registry(std::io::Cursor::new(bytes),native_bindings::BINDINGS)}\n`);
@@ -395,7 +399,7 @@ export async function buildFirmware(options) {
 		threadStacks=firmwareThreadStacks({llvm:await readFile(ir,'utf8'),object:await readFile(object),runtimeArchive:await readFile(rustLibrary),startup:description.startup,mode});
 		await writeFile(join(directory,'thread-stacks.json'),JSON.stringify(threadStacks,null,'\t')+'\n');
 	}
-	const project=await generateProject(directory,tools,native,rustLibrary,mode==='aot'?object:null,features,board,consoleConfig,buildOptions,usbDfu,storage,guiWidgets,threadStacks,projectRoot,driverPolicies,description.application?.audio,audioCodec,audioDecoders,decoderDependency,videoDecoder,videoDependency,touchProfileSources,consoleInput,diagnosticFeatures,description.nativeImports??[],pathPrefixes,asyncHot);
+	const project=await generateProject(directory,tools,native,rustLibrary,mode==='aot'?object:null,features,board,consoleConfig,buildOptions,usbDfu,storage,storageSelection,guiWidgets,threadStacks,projectRoot,driverPolicies,description.application?.audio,audioCodec,audioSelection,audioDecoders,decoderDependency,videoDecoder,videoDependency,touchProfileSources,consoleInput,diagnosticFeatures,description.nativeImports??[],pathPrefixes,asyncHot);
 	const build=join(directory,'build');
 	// Native source dependencies are pinned by uvm.lock.json. Avoid Arduino's
 	// unrelated optional RainMaker/Zigbee/speech component downloads.
@@ -481,6 +485,7 @@ export async function buildFirmware(options) {
 	if(ioSelection)manifest.ioSelection=ioSelection;
 	manifest.nativeData=cargoFeatures.includes('native-data');
 	if(nativeCallbacks)manifest.nativeCallbacks=nativeCallbacks;
+	if(audioSelection)manifest.audioSelection=audioSelection;
 	manifest.audioDecoders={...audioDecoders,...(decoderDependency?{vendorVersion:decoderDependency.version,vendorSha256:decoderDependency.sha256}:{} )};
 	manifest.videoDecoder={...videoDecoder,...(videoDependency?{vendorVersion:videoDependency.version,vendorSha256:videoDependency.sha256}:{})};
 	if(networkSelection)manifest.networkSelection=networkSelection;
@@ -490,6 +495,7 @@ export async function buildFirmware(options) {
 	manifest.fontValidation=mode==='aot'?'build-time':'load-time';
 	manifest.fontCacheBytesPerInstance=features.gui?Number(process.env.UVM_TTF_CACHE_BYTES??8192):0;
 	manifest.storage=storage;
+	if(storageSelection)manifest.storageSelection=storageSelection;
 	if(threadStacks)manifest.threadStacks=threadStacks;
 	manifest.platformComponents=firmwareComponents(features,{arduino:native.needsArduino,usbDfu:Boolean(usbDfu),nativeLibraries:projectLibraryIds(native.libraries),nativeImports:description.nativeImports??[],project:projectRoot,policies:driverPolicies,audioDecoders,videoDecoder}).requires;
 	if(usbDfu)manifest.usbDfu={version:usbDfu.version,sha256:usbDfu.sha256};

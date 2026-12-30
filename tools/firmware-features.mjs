@@ -8,7 +8,7 @@ import { fileURLToPath } from 'node:url';
 import { nativeDriver } from '../hardware/drivers.mjs';
 import { validateAudioDecoderSelection } from './firmware-audio-decoders.mjs';
 import { validateVideoDecoderSelection } from './firmware-video.mjs';
-import { ARDUINO_NEEDS, PLATFORM_NEEDS, SDK_LIBRARY_PREFIX, libraryPlatformNeeds, sdkLibraries } from '../compiler/libraries.mjs';
+import { ARDUINO_NEEDS, PLATFORM_NEEDS, SDK_LIBRARY_PREFIX, canPruneBridge, libraryPlatformNeeds, sdkLibraries } from '../compiler/libraries.mjs';
 const platformSources = fileURLToPath(new URL('../platforms/esp32s3/main/', import.meta.url));
 
 export function firmwareDriverPackages(features, { project, policies = [] } = {}) {
@@ -256,12 +256,12 @@ export function validateFirmwareCycleCollector(manifest, description, symbols) {
 }
 
 // The application I/O vtable is separate from buses and pins used inside a
-// native display, touch or audio driver. Only the verified fixed image has a
-// closed set of imports. Unknown metadata and external libraries keep all I/O.
-export function firmwareIoSelection(lowering, description, nativeLibraries) {
+// native display, touch or audio driver. A native callback can only re-enter
+// code already covered by the fixed image's verified imports.
+export function firmwareIoSelection(lowering, description, nativeLibraries, nativeLibraryNeeds, arduino = false) {
 	const hardware = description?.application, imports = description?.nativeImports;
 	if (lowering?.aotAbiVersion !== TYPED_AOT_ABI_VERSION ||
-		!Array.isArray(nativeLibraries) || nativeLibraries.length ||
+		!canPruneBridge('silicts-io', nativeLibraries, nativeLibraryNeeds, arduino) ||
 		!hardware?.boardPolicy || !Array.isArray(hardware.gpios) || !Array.isArray(hardware.buses) ||
 		(hardware.uarts !== undefined && !Array.isArray(hardware.uarts)) ||
 		(hardware.interrupts !== undefined && !Array.isArray(hardware.interrupts)) ||
@@ -284,6 +284,11 @@ export function firmwareIoSelection(lowering, description, nativeLibraries) {
 		peripherals: [...peripherals].sort(),
 		shared: !!(hardware.display || hardware.touch || hardware.audio),
 	};
+}
+
+export function firmwareManifestIoSelection(manifest, description) {
+	return firmwareIoSelection(manifest.mode === 'aot' ? manifest : undefined, description,
+		manifest.nativeLibraries, manifest.nativeLibraryNeeds, manifest.arduino != null);
 }
 
 // A checked UVM40 description covers every code body, even callbacks
@@ -324,7 +329,7 @@ export function firmwareEntryScratch(io, description) {
 }
 
 export function validateFirmwareEntryScratch(manifest, description, symbols) {
-	const io = firmwareIoSelection(manifest.mode === 'aot' ? manifest : undefined, description, manifest.nativeLibraries);
+	const io = firmwareManifestIoSelection(manifest, description);
 	const keep = firmwareEntryScratch(io, description);
 	if (manifest.entryScratch !== keep) throw new Error('Callback storage selection disagrees with the verified package');
 	if (!keep && (typeof symbols !== 'string' ||
@@ -801,7 +806,7 @@ export function validateFirmwareManifestRecords(manifest, description) {
 	validateFirmwareBaseRecords(manifest);
 	const lowering = manifest.mode === 'aot' ? manifest : undefined, required = [];
 	if (firmwareOwnerJobs(lowering, description)) required.push('ownerJobs');
-	if (firmwareIoSelection(lowering, description, manifest.nativeLibraries)) required.push('ioSelection');
+	if (firmwareManifestIoSelection(manifest, description)) required.push('ioSelection');
 	if (firmwareFeatures(description).network) required.push('networkSelection');
 	if (description.fonts?.length) required.push('fontSelection');
 	requireRecords(required.filter(name => manifest[name] === undefined));
@@ -814,7 +819,7 @@ export function validateFirmwareManifestRecords(manifest, description) {
  */
 export function firmwareCargoSelection({ mode = 'aot', profile = 'default', panicSites = 'device', diagnosticFeatures = [],
 	description, features = firmwareFeatures(description), guiWidgets = null, lowering, llvm = '', ownerTurn, asyncHot,
-	nativeLibraries = [], nativeRegistry = '', project, policies = [], audioDecoders, videoDecoder }) {
+	nativeLibraries = [], nativeLibraryNeeds, arduino = false, nativeRegistry = '', project, policies = [], audioDecoders, videoDecoder }) {
 	const fixed = mode === 'aot';
 	const nativeImports = description.nativeImports ?? [];
 	const nativeCallbacks = firmwareNativeCallbacks(nativeImports, nativeRegistry);
@@ -846,7 +851,7 @@ export function firmwareCargoSelection({ mode = 'aot', profile = 'default', pani
 	// that absence (runtime/src/fixed_sections.rs).
 	const fixedSections = firmwareFixedSections(lowering, description);
 	cargoFeatures.push(...firmwareFixedSectionFeatures(fixedSections));
-	const ioSelection = firmwareIoSelection(lowering, description, nativeLibraries);
+	const ioSelection = firmwareIoSelection(fixed ? lowering : undefined, description, nativeLibraries, nativeLibraryNeeds, arduino);
 	const ownerJobs = firmwareOwnerJobs(lowering, description);
 	if (ownerJobs?.timers === false) cargoFeatures.push('fixed-no-timer-jobs');
 	if (ownerJobs?.reactions === false) cargoFeatures.push('fixed-no-reactions');

@@ -13,6 +13,38 @@ This file records every change made in the native-performance work so far and ev
 - Raw evidence that lived in the Claude scratch folder (`C:/Users/pallo/AppData/Local/Temp/claude/s/836346528116/scratchpad`) is temporary. Text copies are in [design/phase1-baseline-evidence/](design/phase1-baseline-evidence/) and [design/board-config-evidence/](design/board-config-evidence/). Anything else from the scratch folder is marked "evidence not preserved" below.
 - Historical references to `out/overnight-report.md` point to a local journal. The current checkout does not include it.
 
+## Driver and operation selection on codex_dev
+
+- Select application bridges using the verified package and declarations
+  from all linked native libraries. Undeclared libraries remain conservative.
+  Generate registry rows only for imported exports. Resolve class cleanup
+  names from the complete manifest, even when a public method is unused.
+- Select LVGL Button and Image as optional components. TabView requires
+  Button, Video requires Image and Canvas2D can draw without the Image
+  widget. Remove private control state and event storage when unused.
+  Check constructors and class descriptors in the linked ELF.
+- Select filesystem and audio worker operations at build time. Keep cleanup
+  and shared clocks. The ES8311 driver can omit capture and gain independently.
+  Its source fingerprint changed. Rebuild audio packages from TypeScript.
+- ES3C28P link checks used release LTO off. An arithmetic-only native library
+  declared `--platform-needs none`. The simple app went from 514,192 to
+  441,008 application bytes. A second app using two callbacks went from
+  581,136 to 508,432. Both used 11,204 fewer static internal bytes. These
+  savings compare the previous conservative selection with the explicit
+  declaration and the new builder together.
+- Two text-field probes with the same native library verified the GUI
+  selection. With automatic keyboard support the application was 1,550,704
+  bytes. With `keyboard={false}` it was 1,543,872 bytes and the keyboard
+  and button matrix were absent. Both kept the text area, ILI9341 and
+  FT6336G and omitted the Button and Image widgets.
+- In a stream-write and filesystem-stat probe, the ELF kept `audio_write`
+  and `i2s_channel_write` and omitted `audio_read`, `audio_start_capture`,
+  `i2s_channel_read` and `audio_gain`. The filesystem selected mount, stat
+  and unmount. ESP-IDF's shared FatFs implementation still included `f_write`,
+  `f_rename` and `f_mkdir`. This does not imply the app imported those APIs.
+- These are static build checks. No firmware was flashed, and they do not
+  measure playback, device latency or runtime heap usage.
+
 ## Synchronous native callbacks on codex_dev
 
 - ABI2 free functions opt in per export with `--sync-callback NAME`. A trailing

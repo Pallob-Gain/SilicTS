@@ -19,6 +19,22 @@ try {
 }
 ```
 
+For an ES3C28P microSD card, use **FAT32**. A single primary partition on
+an MBR disk is a simple setup. The current ESP-IDF FatFs configuration
+disables exFAT. Back up the card before formatting it on a computer.
+The ES3C28P board calls the slot `sd`.
+
+```ts
+import * as fs from '@silicts/fs/promises';
+
+await fs.mount('sd');
+try {
+    console.log(await fs.readdir('/sd'));
+} finally {
+    await fs.unmount('sd');
+}
+```
+
 Volumes must already be formatted. Mounting never formats a device after failure. `format('flash')` is a separate, destructive operation allowed only while the volume is unmounted; on ESP32 it supports flash FAT volumes, not SD cards or eMMC. The simulator can explicitly clear its private drive directories. The [filesystem example](../examples/filesystem/README.md) provides a separate first-time formatter.
 
 ## Board drives and optional firmware support

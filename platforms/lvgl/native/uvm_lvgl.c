@@ -11,38 +11,59 @@
 #define UVM_MAX_WIDGETS 4096
 #define UVM_MAX_FONTS 64
 #define UVM_EVENT_COUNT 32
+/* Only a text area or calendar can enqueue a string. */
+#define UVM_TEXT_EVENTS (LV_USE_TEXTAREA || LV_USE_CALENDAR)
 #define UVM_EVENT_BYTES 32768
 #include "uvm_canvas2d.inc"
 typedef struct {
-    lv_obj_t *obj, *child, *blocker;
+    lv_obj_t *obj, *child;
+#if LV_USE_TEXTAREA || LV_USE_DROPDOWN || LV_USE_CALENDAR
+    lv_obj_t *blocker;
+#endif
+#if LV_USE_IMAGE
     lv_image_dsc_t image;
+    int32_t image_fit, image_target_width, image_target_height;
+    int image_geometry_dirty;
+#endif
     uint32_t kind;
     int32_t parent;
     uvm_lvgl *owner;
     uint32_t id;
-    int keyboard, native_active, enabled;
+    int native_active;
+#if LV_USE_KEYBOARD
+    int keyboard;
+#endif
+#if LV_USE_TABVIEW
+    int enabled, tab_selection_pending;
+#endif
 #if LV_USE_CALENDAR
     lv_calendar_date_t date;
+    char *options;
 #endif
 #if LV_USE_CHART
     lv_chart_series_t *series[8];
+    uint32_t series_count;
 #endif
-    uint32_t series_count, point_count;
-    int32_t image_fit, image_target_width, image_target_height;
-    int image_geometry_dirty, tab_selection_pending;
-    char *options;
+    /* Shared by chart, tab selection and command-list Canvas. */
+    uint32_t point_count;
     /* Canvas kind 17: owned copy of bounded drawing commands (point_count ints). */
     int32_t *commands;
 #if UVM_LVGL_USE_CANVAS2D
     canvas2d *canvas;
 #endif
 } widget_slot;
-typedef struct { uint32_t id, kind; int32_t number; char *text; } input_event;
+typedef struct {
+    uint32_t id, kind;
+    int32_t number;
+#if UVM_TEXT_EVENTS
+    char *text;
+#endif
+} input_event;
 typedef struct { int32_t size; uint32_t face, fallback_face; lv_font_t *font, *fallback; } font_slot;
 struct uvm_lvgl {
     lv_display_t *display;
     uint8_t *draw_buffer;
-    uint32_t width, height, bpp, count, font_count;
+    uint32_t bpp, count, font_count;
     widget_slot *widgets;
     font_slot fonts[UVM_MAX_FONTS];
     const uvm_lvgl_font_data *font_data;
@@ -50,12 +71,17 @@ struct uvm_lvgl {
     uvm_lvgl_flush_fn flush;
     void *user;
     lv_indev_t *pointer;
-    lv_obj_t *keyboard;
-    lv_obj_t *keyboard_scroll;
+#if LV_USE_KEYBOARD
+    lv_obj_t *keyboard, *keyboard_scroll;
+    uint32_t width, height;
+#endif
     lv_point_t point;
     int pressed, updating, dirty;
     input_event events[UVM_EVENT_COUNT];
-    uint32_t event_count, event_bytes;
+    uint32_t event_count;
+#if UVM_TEXT_EVENTS
+    uint32_t event_bytes;
+#endif
 };
 static int initialized;
 static void pointer_read(lv_indev_t *indev, lv_indev_data_t *data) {
@@ -74,8 +100,12 @@ static void request_frame(lv_event_t *event) {
     if(timer) lv_timer_pause(timer);
 }
 static void clear_events(uvm_lvgl *ctx) {
+#if UVM_TEXT_EVENTS
     for(uint32_t i=0;i<ctx->event_count;i++) free(ctx->events[i].text);
-    memset(ctx->events,0,sizeof(ctx->events)); ctx->event_count=0; ctx->event_bytes=0;
+    memset(ctx->events,0,sizeof(ctx->events));
+    ctx->event_bytes=0;
+#endif
+    ctx->event_count=0;
 }
 
 static void flush_pixels(lv_display_t *display, const lv_area_t *area, uint8_t *pixels) {
@@ -102,7 +132,7 @@ static const lv_font_t *font(uvm_lvgl *ctx, int32_t size, uint32_t face, uint32_
         if(!slot->fallback) { lv_tiny_ttf_destroy(slot->font); slot->font=NULL; return NULL; }
         slot->font->fallback=slot->fallback;
     }
-    /* Tiny native symbol fallback keeps keyboard actions visible in subset fonts. */
+    /* Keep the symbol fallback for all widgets, including subset fonts. */
     if(slot->fallback) slot->fallback->fallback=LV_FONT_DEFAULT;
     else slot->font->fallback=LV_FONT_DEFAULT;
     slot->size=size; slot->face=face; slot->fallback_face=fallback; ctx->font_count++;
@@ -114,7 +144,10 @@ uvm_lvgl *uvm_lvgl_create(uint32_t width,uint32_t height,uint32_t format,
     if(!initialized) { lv_init(); lv_tick_set_cb(tick); initialized=1; }
     uvm_lvgl *ctx=calloc(1,sizeof(*ctx));
     if(!ctx) return NULL;
-    ctx->width=width; ctx->height=height; ctx->bpp=format?2:4; ctx->flush=flush; ctx->user=user;
+#if LV_USE_KEYBOARD
+    ctx->width=width; ctx->height=height;
+#endif
+    ctx->bpp=format?2:4; ctx->flush=flush; ctx->user=user;
     ctx->font_data=fonts; ctx->font_data_count=font_count;
     size_t draw_size=(size_t)width*(height<32?height:32)*ctx->bpp;
     ctx->draw_buffer=malloc(draw_size);
@@ -143,6 +176,7 @@ uvm_lvgl *uvm_lvgl_create(uint32_t width,uint32_t height,uint32_t format,
     return ctx;
 }
 void uvm_lvgl_clear_images(uvm_lvgl *ctx) {
+#if LV_USE_IMAGE
     for(uint32_t i=0;i<ctx->count;i++) {
         widget_slot *slot=&ctx->widgets[i];
         /* Asset-cache refresh must not invalidate separately owned Video frames. */
@@ -152,6 +186,9 @@ void uvm_lvgl_clear_images(uvm_lvgl *ctx) {
             memset(&slot->image,0,sizeof(slot->image));
         }
     }
+#else
+    (void)ctx;
+#endif
 }
 void uvm_lvgl_set_flush(uvm_lvgl *ctx,uvm_lvgl_flush_fn flush,void *user) {
     ctx->flush=flush; ctx->user=user;
@@ -161,11 +198,19 @@ void uvm_lvgl_clear(uvm_lvgl *ctx) {
     lv_display_set_default(ctx->display);
     ctx->updating=1;
     uvm_lvgl_cancel_pointer(ctx);
+#if LV_USE_KEYBOARD
     if(ctx->keyboard) { lv_obj_delete(ctx->keyboard); ctx->keyboard=NULL; }
     ctx->keyboard_scroll=NULL;
+#endif
     lv_obj_clean(lv_display_get_screen_active(ctx->display));
-    for(uint32_t i=0;i<ctx->count;i++) { free(ctx->widgets[i].options); free(ctx->widgets[i].commands);
+    for(uint32_t i=0;i<ctx->count;i++) {
+#if LV_USE_CALENDAR
+        free(ctx->widgets[i].options);
+#endif
+        free(ctx->widgets[i].commands);
+#if LV_USE_IMAGE
         lv_image_cache_drop(&ctx->widgets[i].image);
+#endif
 #if UVM_LVGL_USE_CANVAS2D
         c2_destroy(ctx->widgets[i].canvas);
 #endif
@@ -226,8 +271,13 @@ int uvm_lvgl_upsert(uvm_lvgl *ctx,const uvm_lvgl_widget *v) {
     lv_obj_t *parent=v->parent<0?lv_display_get_screen_active(ctx->display):ctx->widgets[v->parent].obj;
     if(!parent || (slot->obj && (slot->kind!=v->kind || slot->parent!=v->parent))) return 0;
     if(v->kind>=7) return upsert_control(ctx,slot,parent,v);
-    /* Firmware links Progress bars, rings and Sliders only when the verified
-     * package contains them (tools/firmware-widgets.mjs). */
+    /* Reject unsupported kinds before allocating any partial widget. */
+#if !LV_USE_BUTTON
+    if(v->kind==2) return 0;
+#endif
+#if !LV_USE_IMAGE
+    if(v->kind==3) return 0;
+#endif
 #if !LV_USE_BAR
     if(v->kind==4) return 0;
 #endif
@@ -240,7 +290,10 @@ int uvm_lvgl_upsert(uvm_lvgl *ctx,const uvm_lvgl_widget *v) {
     if(!slot->obj) {
         slot->kind=v->kind; slot->parent=v->parent;
         slot->owner=ctx; slot->id=v->id;
-        slot->obj=v->kind==2?lv_button_create(parent):
+        slot->obj=
+#if LV_USE_BUTTON
+            v->kind==2?lv_button_create(parent):
+#endif
 #if LV_USE_BAR
             v->kind==4?lv_bar_create(parent):
 #endif
@@ -252,7 +305,9 @@ int uvm_lvgl_upsert(uvm_lvgl *ctx,const uvm_lvgl_widget *v) {
         lv_obj_remove_style_all(slot->obj);
         lv_obj_remove_flag(slot->obj,LV_OBJ_FLAG_SCROLLABLE);
         if(v->kind==1 || v->kind==2 || v->kind==5) slot->child=lv_label_create(slot->obj);
+#if LV_USE_IMAGE
         if(v->kind==3) slot->child=lv_image_create(slot->obj);
+#endif
 #if LV_USE_SLIDER
         if(v->kind==6) slot->child=lv_slider_create(slot->obj);
 #endif
@@ -274,8 +329,12 @@ int uvm_lvgl_upsert(uvm_lvgl *ctx,const uvm_lvgl_widget *v) {
             lv_arc_set_rotation(slot->obj,270); lv_obj_remove_flag(slot->obj,LV_OBJ_FLAG_CLICKABLE);
         }
 #endif
+#if LV_USE_BUTTON
         if(v->kind==2) lv_obj_add_event_cb(slot->obj,control_event,LV_EVENT_CLICKED,slot);
+#endif
+#if LV_USE_SLIDER
         if(v->kind==6) lv_obj_add_event_cb(slot->child,control_event,LV_EVENT_VALUE_CHANGED,slot);
+#endif
     }
     lv_obj_t *obj=slot->obj;
     set_input(slot,v);
@@ -346,6 +405,7 @@ int uvm_lvgl_upsert(uvm_lvgl *ctx,const uvm_lvgl_widget *v) {
         lv_obj_align(slot->child,v->align==1?LV_ALIGN_LEFT_MID:v->align==2?LV_ALIGN_RIGHT_MID:LV_ALIGN_CENTER,
             v->align==1?v->padding-v->border_width:v->align==2?v->border_width-v->padding:0,0);
     }
+#if LV_USE_IMAGE
     if(v->kind==3) {
         if(slot->image_fit!=v->fit || slot->image_target_width!=v->width || slot->image_target_height!=v->height)
             slot->image_geometry_dirty=1;
@@ -354,9 +414,11 @@ int uvm_lvgl_upsert(uvm_lvgl *ctx,const uvm_lvgl_widget *v) {
         slot->image_target_height=v->height;
         return uvm_lvgl_set_image(ctx,v->id,(uint32_t)v->image_width,(uint32_t)v->image_height,v->image_format,v->pixels);
     }
+#endif
     return 1;
 }
 int uvm_lvgl_set_image(uvm_lvgl *ctx,uint32_t id,uint32_t width,uint32_t height,uint32_t format,const uint8_t *pixels) {
+#if LV_USE_IMAGE
     if(!ctx || id>=ctx->count) return 0;
     lv_display_set_default(ctx->display);
     widget_slot *slot=&ctx->widgets[id];
@@ -396,6 +458,10 @@ int uvm_lvgl_set_image(uvm_lvgl *ctx,uint32_t id,uint32_t width,uint32_t height,
     lv_obj_align(slot->child,LV_ALIGN_CENTER,0,0);
     slot->image_geometry_dirty=0;
     return 1;
+#else
+    (void)ctx; (void)id; (void)width; (void)height; (void)format; (void)pixels;
+    return 0;
+#endif
 }
 static void apply_pending_tabs(uvm_lvgl *ctx) {
 #if LV_USE_TABVIEW
@@ -485,6 +551,7 @@ int uvm_lvgl_transfer_canvases(uvm_lvgl *source,uvm_lvgl *target) {
 }
 
 int uvm_lvgl_set_video(uvm_lvgl *ctx,uint32_t id,uint32_t width,uint32_t height,const uint8_t *pixels) {
+#if LV_USE_IMAGE
     if(!ctx||id>=ctx->count||!pixels||!width||!height||width>640||height>480||width*height>153600)return 0;
     widget_slot *slot=&ctx->widgets[id];if(slot->kind!=18||!slot->obj)return 0;
     lv_display_set_default(ctx->display);
@@ -495,4 +562,8 @@ int uvm_lvgl_set_video(uvm_lvgl *ctx,uint32_t id,uint32_t width,uint32_t height,
     slot->image.header.w=width;slot->image.header.h=height;slot->image.header.stride=width*2;
     slot->image.data_size=width*height*2;slot->image.data=pixels;
     lv_image_set_src(slot->obj,&slot->image);lv_obj_invalidate(slot->obj);return 1;
+#else
+    (void)ctx; (void)id; (void)width; (void)height; (void)pixels;
+    return 0;
+#endif
 }

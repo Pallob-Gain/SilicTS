@@ -212,14 +212,17 @@ export async function addArduino(project,name,{version,recipe:recipePath,clang}=
 	manifest.header=path.resolve(project,manifest.header);
 	return saveLibrary(project,manifest,{provider:'arduino',name,version:installed.primary.version,sha256:installed.primary.sha256,dependencies:installed.dependencies});
 }
-function registries(libraries,directory) {
+function registries(libraries,directory,imported) {
+	// Keep the complete manifest for class cleanup naming. A public method
+	// called dispose can change the destructor symbol even when it is unused.
+	const selected=library=>imported?library.exports.filter(symbol=>imported.has(symbol.id)):library.exports;
 	fs.mkdirSync(directory,{recursive:true});const type={void:'Void',number:'Number',boolean:'Boolean',string:'String',buffer:'Buffer',callback_i32_i32:'CallbackI32I32',callback_i32_void:'CallbackI32Void'};
 	const rustType=name=>primitiveKind(name)?`Primitive(${primitiveKind(name)})`:type[name];
-	const bindings=libraries.flatMap(library=>library.exports.map(symbol=>({library,symbol})));
+	const bindings=libraries.flatMap(library=>selected(library).map(symbol=>({library,symbol})));
 	if(bindings.length>256)throw new Error('Native registry exceeds 256 bindings');
 	const tsv=bindings.map(({library,symbol})=>[symbol.id,symbol.version,library.id,symbol.parameters.map(p=>p.type).join(','),symbol.result.type,library.abiVersion??1].join('\t')).join('\n');
 	let rust='// SilicTS generated trusted native registry. Project license not yet selected.\n#[allow(unused_imports)]\nuse uvm_runtime::native::{Binding, Call, CallV2, Invoke, Type};\nunsafe extern "C" {\n';
-	for(const library of libraries){const prefix=`uvm_library_${library.id.replaceAll('-','_')}`;for(const symbol of library.exports)rust+=` fn ${prefix}_${symbol.name}(call: *mut ${library.abiVersion===2?'CallV2':'Call'}) -> i32;\n`;if(library.className)rust+=` fn ${disposeSymbol(library)}(state: *mut std::ffi::c_void);\n`;}
+	for(const library of libraries){const prefix=`uvm_library_${library.id.replaceAll('-','_')}`;for(const symbol of selected(library))rust+=` fn ${prefix}_${symbol.name}(call: *mut ${library.abiVersion===2?'CallV2':'Call'}) -> i32;\n`;if(library.className)rust+=` fn ${disposeSymbol(library)}(state: *mut std::ffi::c_void);\n`;}
 	rust+='}\npub static BINDINGS: &[Binding] = &[\n';
 	for(const {library,symbol} of bindings){const prefix=`uvm_library_${library.id.replaceAll('-','_')}`;rust+=` Binding { name: ${JSON.stringify(symbol.id)}, version: ${symbol.version}, library: ${JSON.stringify(library.id)}, parameters: &[${symbol.parameters.map(p=>`Type::${rustType(p.type)}`).join(',')}], result: Type::${rustType(symbol.result.type)}, invoke: Invoke::V${library.abiVersion??1}(${prefix}_${symbol.name}), dispose: ${library.className?`Some(${disposeSymbol(library)})`:'None'} },\n`;}
 	rust+='];\n';const registryTsv=path.join(directory,'native-registry.tsv'),registryRust=path.join(directory,'native-registry.rs');write(registryTsv,tsv+(tsv?'\n':''));write(registryRust,rust);return {registryTsv,registryRust,bindings:bindings.map(({symbol})=>symbol.id)};
@@ -268,7 +271,7 @@ export async function prepareNativeBuild(project,{target='host',directory,clang,
 		return selected;
 	});
 	const inputs=nativeBuildInputs(project,linked,library=>generated.get(library.id)??path.join(library.directory,'wrapper.cpp'));
-	const result={...registries(linked,directory),objects:[],sources:inputs.sources,includeDirectories:inputs.includeDirectories,defines:inputs.defines,linkLibraries:target==='host'&&libraries.length&&process.platform!=='win32'?[process.platform==='darwin'?'c++':'stdc++']:[],linkArgs:[],needsArduino:inputs.needsArduino,arduinoLibraries:inputs.arduinoLibraries,exclusiveDisplay:inputs.exclusiveDisplay,claimedPins:inputs.claimedPins,claimedControllers:inputs.claimedControllers,libraries:libraries.map(library=>library.id),platformNeeds:libraries.map(libraryPlatformNeeds).sort((a,b)=>a.id<b.id?-1:a.id>b.id?1:0)};
+	const result={...registries(libraries,directory,imported),objects:[],sources:inputs.sources,includeDirectories:inputs.includeDirectories,defines:inputs.defines,linkLibraries:target==='host'&&libraries.length&&process.platform!=='win32'?[process.platform==='darwin'?'c++':'stdc++']:[],linkArgs:[],needsArduino:inputs.needsArduino,arduinoLibraries:inputs.arduinoLibraries,exclusiveDisplay:inputs.exclusiveDisplay,claimedPins:inputs.claimedPins,claimedControllers:inputs.claimedControllers,libraries:libraries.map(library=>library.id),platformNeeds:libraries.map(libraryPlatformNeeds).sort((a,b)=>a.id<b.id?-1:a.id>b.id?1:0)};
 	if(target==='host'&&result.sources.length){const compiler=await clangPath(clang);for(let index=0;index<result.sources.length;index++){const source=result.sources[index],object=path.join(directory,`native-${index}${process.platform==='win32'?'.obj':'.o'}`);run(compiler,hostCompileArguments(source,object,result));result.objects.push(object);}}
 	return result;
 }

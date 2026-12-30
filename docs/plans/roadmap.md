@@ -2,6 +2,14 @@
 
 # Native-performance roadmap
 
+### Firmware selection across driver families
+
+Use verified imports, hardware configuration and declared native needs to
+select application bridges, LVGL controls and audio and storage operations.
+Check the final ELF where symbols identify the implementation. Preserve
+shared services, fallback paths for opaque callers and required cleanup.
+Keep feature selection off the MCU hot path.
+
 ### Direct native callbacks
 
 Support synchronous, owner-thread ABI2 callback parameters with explicit

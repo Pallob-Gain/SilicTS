@@ -38,8 +38,10 @@ application. Hidden controls and inactive tabs remain included. Advanced LVGL
 controls are enabled only when needed, with dependencies such as Calendar's
 dropdown/buttonmatrix and TextInput's optional keyboard. Generated
 `project/main/uvm_lvgl_widgets.h` and matching renderer guards control compilation.
-The simulator keeps all supported controls. Button, image and label support is
-always linked. `lv_bar` is linked only for a Progress
+The simulator keeps all supported controls. The firmware shares the label
+implementation. Buttons are needed by Button and TabView, images by Image
+and Video. Canvas drawing can use image primitives without the image widget.
+`lv_bar` is linked only for a Progress
 bar or a Slider, `lv_slider` only for a Slider, and `lv_arc` only for a Progress
 ring or a Gauge; the verified description records each Progress `variant`. The
 plan's `nativeControls` flag is true when the package has a native control
@@ -61,10 +63,16 @@ stores them in the asset partition. The existing regular/bold defaults are selec
 when no root custom family is supplied. Legacy builtin font arrays are omitted from
 new firmware; the small native symbol fallback remains. See [font assets](font-assets-guide.md).
 
-When a GUI app imports native libraries, the builder conservatively keeps all
-supported LVGL controls: current native recipes do not describe their internal
-LVGL usage. `guiWidgets.nativeLibraries` records this fallback. An installed but
-unused library does not trigger it, and a headless native app still omits LVGL.
+A text field enables the on-screen keyboard by default. Set `keyboard={false}`
+on every `TextInput` to omit it when no native library requests it. The builder
+removes the private keyboard state too. A control may require another control's
+class without its constructor, as Slider does for Bar. Verification checks
+both class descriptors and constructors, including classes rooted by a theme.
+
+A native library can request additional controls with `--platform-needs`.
+An explicit `none` adds no controls. A linked library without a declaration
+keeps all optional widgets in a GUI build. An installed but unused library
+adds nothing. A headless native app still omits the SilicTS LVGL renderer.
 SDK native libraries (ids starting with `silicts-`, such as the WebSocket
 client's framer) never trigger this or the other native-library exemptions
 below: they use no LVGL, drivers, codecs, Arduino, C++ exceptions or RTTI, so
@@ -91,6 +99,23 @@ volume, but normal firmware uploads contain no storage image. See the
 [filesystem guide](filesystem-guide.md) for paths, limits and provisioning.
 
 Audio follows the same reachability rule. `defaultAudio` on a board alone adds no audio worker, codec or I2S dependency. The initial ES8311 adapter uses native DMA chunks and hardware volume; its explicit C-only declaration also keeps C++ exceptions/RTTI disabled in audio-only builds. The build verifies the selected driver fingerprint and output ELF symbols. See [audio](audio-guide.md).
+
+Fixed firmware with a known set of callers also specializes individual
+operations. `audioSelection` and `storageSelection` in `firmware.json` record
+the reachable worker requests. Verification recomputes the selections and
+checks the generated configuration. The builder retains the full worker for
+VM firmware, unknown operation versions, Arduino or a linked library that
+might issue requests directly.
+
+- A playback-only ES8311 build can omit microphone capture. The driver keeps
+  the transmitter required for the shared I2S clock. Recompile existing
+  ES8311 packages from source after a change to that driver's fingerprint.
+- Filesystem metadata queries can omit the open-file table. A file handle
+  needs path tracking only for reachable rename, unlink or directory removal.
+  The worker retains cleanup and cancellation for acquired resources.
+  Dynamic file flags, mount names and FatFs internals can keep shared code.
+- The native registry contains only imported functions. Object cleanup can
+  still need a destructor even when the public disposal method is never called.
 
 Unused thread imports do not select threading. Linked thread operations enable
 the shared thread engine, even if the application only uses one primitive.
@@ -340,7 +365,10 @@ components only when selected. Tiny unsupported-operation bridge stubs preserve
 the Rust platform ABI. Verification checks that unselected IDF peripheral factory
 symbols are absent from the final ELF. Native libraries retain their previous IDF
 header access and can independently link drivers; the presence of a project
-native library exempts these absence checks. GPIO, UART and SPI/I2C remain shared base platform capabilities.
+native library exempts these absence checks. The independent `ioSelection`
+check still enforces the application bridges when every library rules out
+direct I/O. A display, touch or audio driver can keep its physical bus even
+when the application never calls a general-purpose transfer function.
 
 ESP-IDF also supplies shared system components and transitive dependencies. Some
 SDK dependency archives may still compile even though their unused functions are

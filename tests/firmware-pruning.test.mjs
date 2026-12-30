@@ -12,7 +12,7 @@ import { firmwareWidgets, firmwareWidgetHeader, validateFirmwareWidgets, validat
 import { validateFirmwareNetworkSelection } from '../tools/firmware-network-policy.mjs';
 import { firmwareSelectableFontFaces, validateFirmwareFontSelection } from '../tools/firmware-font-policy.mjs';
 import { prepareNativeBuild } from '../tools/libraries.mjs';
-import { projectLibraryIds } from '../compiler/libraries.mjs';
+import { PLATFORM_NEEDS, projectLibraryIds } from '../compiler/libraries.mjs';
 
 const fixture = readFileSync(new URL('./fixtures/firmware-pruning.ts', import.meta.url), 'utf8');
 const inheritance = readFileSync(new URL('./fixtures/firmware-inheritance.ts', import.meta.url), 'utf8');
@@ -640,7 +640,7 @@ test('arc, bar, slider and the native control decoder follow paired GUI fixtures
 		if (label === 'bar' || label === 'ring') assert.deepEqual(progress.map(widget => widget.variant), [label], label);
 		const plan = firmwareWidgets(description);
 		assert.equal(plan.version, 2, label);
-		assert.deepEqual(plan.components, ['button', 'image', 'label', ...optional].sort(), label);
+		assert.deepEqual(plan.components, ['label', ...optional].sort(), label);
 		assert.equal(plan.nativeControls, nativeControls, label);
 		const header = firmwareWidgetHeader(plan);
 		for (const component of ['arc', 'bar', 'slider'])
@@ -687,7 +687,7 @@ test('IPv6, LVGL grid and extra blend formats follow paired native-library fixtu
 		writeFileSync(join(directory, 'uvm.lock.json'), JSON.stringify({ format: 'uvm-libraries-v1', libraries: [{ id: 'panel-tool', manifest: '.uvm/libraries/panel-tool/binding.json', provider: 'local' }] }));
 		return directory;
 	}
-	const all = ['lvgl-draw-al88', 'lvgl-draw-i1', 'lvgl-draw-l8', 'lvgl-grid', 'lwip-ipv6', 'wifi-softap'];
+	const all = PLATFORM_NEEDS;
 	const cases = {
 		// The library is installed but not imported, so it is not linked.
 		none: [project('none', []), [], { declared: null, ipv6: false, grid: false, formats: [] }],
@@ -718,7 +718,7 @@ test('IPv6, LVGL grid and extra blend formats follow paired native-library fixtu
 			const header = firmwareWidgetHeader(plan);
 			assert.match(header, new RegExp(`#define UVM_LVGL_USE_GRID ${Number(expected.grid)}\n`), label);
 			for (const format of ['al88', 'i1', 'l8']) assert.match(header, new RegExp(`#define UVM_LVGL_DRAW_SW_${format.toUpperCase()} ${Number(expected.formats.includes(format))}\n`), label);
-			const optional = plan.components.filter(component => !['button', 'image', 'label'].includes(component));
+			const optional = plan.components.filter(component => component !== 'label');
 			const kept = [...(expected.grid ? ['lv_grid_init'] : []), ...expected.formats.flatMap(format => [`lv_draw_sw_blend_image_to_${format}`, `lv_draw_sw_blend_color_to_${format}`])];
 			const symbols = ['lv_draw_sw_blend_image_to_rgb565', 'lv_flex_init', ...optional.map(name => `lv_${name}_create`), ...kept].map(name => `42000000 T ${name}`).join('\n');
 			assert.doesNotThrow(() => validateFirmwareWidgetSymbols(symbols, plan, { nativeLibraries }), label);

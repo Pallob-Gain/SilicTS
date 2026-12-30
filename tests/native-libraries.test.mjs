@@ -201,6 +201,14 @@ void State::dispose() { count = 0; }
 		const metadata=await nativeRegistryForProject(directory,{directory:path.join(directory,'metadata')});
 		// The registry also lists the SDK libraries' bindings.
 		assert.equal(metadata.bindings.length,5+sdkLibraries().reduce((count,library)=>count+library.exports.length,0));
+		const single = await prepareNativeBuild(directory, {
+			target:'host', directory:path.join(directory,'one-method'), usedImports:[manifest.exports[0].id], clang,
+		});
+		assert.deepEqual(single.bindings, [manifest.exports[0].id]);
+		const registry = fs.readFileSync(single.registryRust,'utf8');
+		assert.match(registry,/fn uvm_library_sample_increment\(/);
+		assert.match(registry,/fn uvm_library_sample_dispose_\(state:/);
+		assert.doesNotMatch(registry,/fn uvm_library_sample_(?:dispose|length|positive|byte)\(/);
 		const empty=await prepareNativeBuild(directory,{target:'esp32s3',directory:path.join(directory,'unused'),usedImports:[]});
 		assert.deepEqual(empty.sources,[]);
 		await assert.rejects(prepareNativeBuild(directory,{target:'esp32s3',directory:path.join(directory,'unsupported'),usedImports:[manifest.exports[0].id]}),/no esp32s3 native implementation/);

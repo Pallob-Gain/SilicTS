@@ -1,5 +1,5 @@
 // SilicTS linked hardware driver verification. Project license not yet selected.
-import { firmwareIoSelection, validatePeripheralDrivers } from './firmware-features.mjs';
+import { firmwareManifestIoSelection, validatePeripheralDrivers } from './firmware-features.mjs';
 import { driverSymbolCatalog, driverSymbolMetadata } from '../hardware/drivers.mjs';
 const touchSymbols = ['uvm_touch_open', 'uvm_touch_poll', 'uvm_touch_close'];
 const peripheralSymbols = {
@@ -48,11 +48,10 @@ export function validateFirmwareIoSymbols(symbols, manifest, description) {
 		spi: ['uvm_spi_transfer'],
 		i2c: ['uvm_i2c_transfer'],
 	};
-	if (selection !== undefined) {
-		const expected = firmwareIoSelection(manifest.mode === 'aot' ? manifest : undefined, description, manifest.nativeLibraries);
-		if (!expected || JSON.stringify(selection) !== JSON.stringify(expected))
-			throw new Error('Firmware I/O selection disagrees with the verified package');
-	} else if (!defined.has('uvm_gpio_write')) {
+	const expected = firmwareManifestIoSelection(manifest, description);
+	if (JSON.stringify(selection) !== JSON.stringify(expected))
+		throw new Error('Firmware I/O selection disagrees with the verified package');
+	if (!selection && !defined.has('uvm_gpio_write')) {
 		throw new Error('Missing physical GPIO implementation');
 	}
 	for (const [kind, names] of Object.entries(bridges)) {

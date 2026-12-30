@@ -1,5 +1,6 @@
 // SilicTS firmware capability selection. Project license not yet selected.
 import test from 'node:test';
+import { PLATFORM_NEEDS } from '../compiler/libraries.mjs';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { firmwareFeatures, firmwareComponents, firmwareUsesScalarPages, firmwareUsesFlashLists, flashListsEnabled, firmwareBlockReuse, firmwareFixedObjectFeatures, firmwareFixedValueFeatures, firmwareOwnerJobs, validateFirmwareOwnerJobs, validateFirmwareEntryScratch, firmwareOwnerTurn, firmwareOwnerTurnFeatures, validateFirmwareOwnerTurn, firmwareInstructionCountArgs, validateFirmwareInstructionCount, validateFirmwareFixedValueSymbols, firmwareFixedMath, MATH_GROUPS, firmwareCycleCollector, firmwareCycleCollectorFeatures, validateFirmwareCycleCollector, validateFirmwareNativeData, validateFirmwareFeatures, firmwareNetworkSelection, firmwareNetworkSdkconfigOverlays, firmwareDriverPackages, firmwareTouchProfileSources, platformNeededBy, validateFirmwareNativeLibraryNeeds } from '../tools/firmware-features.mjs';
@@ -343,7 +344,7 @@ test('resolved settings keep mbedTLS client-only without a TLS listener and omit
 	const kept = firmwareNetworkSelection(network, [], declared);
 	assert.deepEqual([kept.ipv6, kept.ipv6NeededBy], [true, ['mesh-tool']]);
 	assert.deepEqual(firmwareNetworkSelection(network, [], none).ipv6NeededBy, []);
-	assert.equal(firmwareNetworkSelection(network, [], [{ id: 'legacy', declared: false, needs: ['lvgl-draw-al88', 'lvgl-draw-i1', 'lvgl-draw-l8', 'lvgl-grid', 'lwip-ipv6', 'wifi-softap'] }]).ipv6, true);
+	assert.equal(firmwareNetworkSelection(network, [], [{ id: 'legacy', declared: false, needs: PLATFORM_NEEDS }]).ipv6, true);
 	assert.doesNotThrow(() => validateFirmwareProtocolConfig({ ...config, LWIP_IPV6: true }, network, kept));
 	assert.throws(() => validateFirmwareProtocolConfig(config, network, kept), /keep IPv6 for the native libraries/);
 	const keptText = merged(['sdkconfig.network.defaults', ...firmwareNetworkSdkconfigOverlays(network, [], declared)]);
@@ -352,7 +353,7 @@ test('resolved settings keep mbedTLS client-only without a TLS listener and omit
 });
 
 test('native library platform needs are recorded per library and SDK entries match the catalog', () => {
-	const all = ['lvgl-draw-al88', 'lvgl-draw-i1', 'lvgl-draw-l8', 'lvgl-grid', 'lwip-ipv6', 'wifi-softap'];
+	const all = PLATFORM_NEEDS;
 	const undeclared = ['a', 'b'].map(id => ({ id, declared: false, needs: all }));
 	assert.deepEqual(validateFirmwareNativeLibraryNeeds(undeclared, ['b', 'a']), undeclared);
 	assert.deepEqual(validateFirmwareNativeLibraryNeeds([], []), []);

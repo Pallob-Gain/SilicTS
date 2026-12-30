@@ -1,5 +1,6 @@
 // SilicTS selected transport regression. Project license not selected.
 import test from 'node:test';
+import { PLATFORM_NEEDS } from '../compiler/libraries.mjs';
 import assert from 'node:assert/strict';
 import { firmwareNetworkSelection } from '../tools/firmware-features.mjs';
 import { validateFirmwareNetworkSelection } from '../tools/firmware-network-policy.mjs';
@@ -95,7 +96,7 @@ test('IPv6 is omitted without a linked library that needs it and kept, with its 
 		assert.throws(() => validateFirmwareNetworkSelection(plan, features, ip4 + ipv6, { libraryNeeds }), /IPv4-only firmware linked IPv6/);
 	}
 	// Kept: a library declares lwip-ipv6, or declares nothing (it may include lwIP headers).
-	const all = ['lvgl-draw-al88', 'lvgl-draw-i1', 'lvgl-draw-l8', 'lvgl-grid', 'lwip-ipv6', 'wifi-softap'];
+	const all = PLATFORM_NEEDS;
 	for (const libraryNeeds of [[{ id: 'mesh-tool', declared: true, needs: ['lwip-ipv6'] }], [{ id: 'mesh-tool', declared: false, needs: all }]]) {
 		const plan = firmwareNetworkSelection(features, [], libraryNeeds);
 		assert.deepEqual([plan.ipv6, plan.ipv6NeededBy], [true, ['mesh-tool']]);
