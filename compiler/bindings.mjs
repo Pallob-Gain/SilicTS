@@ -9,13 +9,14 @@ export class BindingRegistry {
 	natives = new Map();
 	nativeMethods = new Map();
 	resources = new Map();
+	staticOptions = new Map();
 	methods = new Map();
 	callbacks = new Map();
 	nativeTypes = new Map();
 	nativeSources = new Set();
 	records = Object.create(null);
 	#issued = new WeakMap();
-	constructor(program, checker, { natives, resources, methods, callbacks, nativeProjections }) {
+	constructor(program, checker, { natives, resources, staticOptions = [], methods, callbacks, nativeProjections }) {
 		const resolve = symbol => symbol?.flags & ts.SymbolFlags.Alias ? checker.getAliasedSymbol(symbol) : symbol;
 		const verifiedSources = new Set();
 		const sourceFor = descriptor => {
@@ -94,6 +95,13 @@ export class BindingRegistry {
 				}
 				if (found.member) this.nativeMethods.set(found.member, descriptor.receiverProperty ? { ...binding, ...descriptor } : binding);
 			}
+		}
+		for (const binding of staticOptions) {
+			const declaration = exported(binding)?.valueDeclaration;
+			if (!declaration) continue;
+			const silent = binding.disabled && exported({ ...binding, export: binding.disabled.export })?.valueDeclaration;
+			if (binding.disabled && !silent) throw new Error('Missing SDK alternative for ' + binding.export);
+			this.staticOptions.set(declaration, { ...binding, silent });
 		}
 		for (const binding of resources) {
 			this.nativeSources.add(path.resolve(binding.source));

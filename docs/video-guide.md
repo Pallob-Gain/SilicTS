@@ -96,6 +96,22 @@ index. The original sequential reader still starts with the first frame.
 
 ### MP4 sound
 
+Omit `audio` to use the board codec. To choose a speaker explicitly, pass an
+[output handle](audio-guide.md#select-an-input-or-output) to the player.
+
+```ts
+import { createAudioOutput } from '@silicts/audio';
+import { playVideoFile } from '@silicts/video/av';
+
+const speaker = createAudioOutput();
+await playVideoFile(surface, path, { audio: speaker, volume: 30 });
+```
+
+For a silent build use `await playVideoFile(surface, path, { audio: false })`.
+Pause, seek and progress reporting still work. If no other call uses audio,
+the firmware omits the codec driver and AAC decoder. Setting `volume: 0`
+keeps the audio path active at zero volume.
+
 `@silicts/video/av` reads the first sound track with an independent file handle,
 wraps AAC-LC packets in ADTS headers and feeds the native speaker decoder
 in batches of at most 4 KiB. Missing audio is silent. Unsupported tracks

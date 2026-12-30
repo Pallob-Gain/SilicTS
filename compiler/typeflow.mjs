@@ -1439,6 +1439,13 @@ class TypeFlow {
 			else for (const argument of args) this.escape(argument.spread ?? argument);
 			return ctx.this ?? this.primitiveNode;
 		}
+		// Follow the same SDK entry as code generation, including namespace
+		// imports. Following its original symbol could retain unused drivers.
+		const selected = this.graph.callTargets?.get(callee);
+		if (selected) {
+			this.invoke(this.symbolValue(this.symbolOf(selected.name), callee), undefined, this.args(node.arguments, ctx), result, node, ctx);
+			return result;
+		}
 		const projected = ts.isPropertyAccessExpression(callee) ? this.projectedMethod(callee) : undefined;
 		if (projected?.receiverProperty) {
 			// The compiler projects the receiver's capability field straight

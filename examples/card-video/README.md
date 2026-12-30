@@ -105,6 +105,12 @@ under 16 MiB for portability and refuses to overwrite files.
 
 ## Reuse the SDK
 
+The example selects the board speaker with `createAudioOutput()` and passes
+`audio: speaker` to `playVideoFile`. For a board without a built-in codec,
+provide the [external codec wiring](../../docs/audio-guide.md#external-es8311-example).
+For silent firmware, replace `audio: speaker` with `audio: false` and rebuild.
+This preserves the on-screen controls and leaves the original files intact.
+
 Import `playVideoFile` from `@silicts/video/av`. After rendering a `Video`
 surface and mounting the drive, call
 `await playVideoFile(video.current!, '/sd/video/demo.mp4')`. See the

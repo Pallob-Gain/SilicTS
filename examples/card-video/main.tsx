@@ -3,10 +3,12 @@ import { View, Text, Button, Slider, render, state } from '@silicts/ui';
 import { Video } from '@silicts/widgets';
 import { createVideoRef, type VideoSurface } from '@silicts/video';
 import { VideoControls, playVideoFile } from '@silicts/video/av';
+import { createAudioOutput } from '@silicts/audio';
 import { createDisplay } from '@silicts/display';
 import { createTouch } from '@silicts/touch';
 import * as fs from '@silicts/fs/promises';
 
+const speaker = createAudioOutput();
 const video = createVideoRef();
 const message = state('Opening /sd/video');
 const detail = state('Insert a FAT card before startup');
@@ -135,7 +137,7 @@ async function run(surface: VideoSurface): Promise<void> {
 			progress(0, 0);
 			message.value = '';
 			try {
-				const frames = await playVideoFile(surface, path, { controls, onProgress: progress });
+				const frames = await playVideoFile(surface, path, { audio: speaker, controls, onProgress: progress });
 				if (controls.stopped) break;
 				if (frames === 0) throw new Error('Empty video');
 				console.log('Played', frames, 'frames from', path);

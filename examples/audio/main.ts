@@ -1,8 +1,10 @@
 // SilicTS ES3C28P buffered microphone and speaker demonstration.
-import { open } from '@silicts/audio';
+import { createAudioInput, createAudioOutput, open } from '@silicts/audio';
 import { timer } from '@silicts/system';
 
-const audio = await open({ sampleRate: 16000, volume: 20 });
+const output = createAudioOutput();
+const input = createAudioInput();
+const audio = await open({ output, input, sampleRate: 16000, volume: 20 });
 try {
 	// A brief quiet 440 Hz tone. PCM is generated once and sent in DMA chunks.
 	const tone = Buffer.alloc(2048);

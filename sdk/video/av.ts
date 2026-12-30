@@ -6,9 +6,12 @@ import { MjpegIndex, playMjpegTimeline } from './mjpeg-file';
 import { Soundtrack } from './soundtrack';
 import { VideoControls } from './controls';
 import type { VideoSurface } from './types';
+import type { AudioOutput } from '../audio/types';
 export { VideoControls } from './controls';
 
 export interface PlaybackOptions {
+	/** Build-time output selection. Omit for board audio or pass false for silent playback. */
+	audio?: AudioOutput | false;
 	volume?: int;
 	mjpegFps?: int;
 	controls?: VideoControls;
@@ -72,9 +75,26 @@ class Timeline {
 	}
 }
 
+type SoundtrackFactory = (path: string, volume: int, controls: VideoControls) => Soundtrack;
+
+function createSoundtrack(path: string, volume: int, controls: VideoControls): Soundtrack {
+	return new Soundtrack(path, volume, controls);
+}
+
 /** Play a classic MP4 with its first AAC-LC track or raw silent MJPEG.
  * Seek requests restart at the preceding sync sample and preserve pause. */
-export async function playVideoFile(surface: VideoSurface, path: string, options: PlaybackOptions = {}): Promise<int> {
+export function playVideoFile(surface: VideoSurface, path: string, options: PlaybackOptions = {}): Promise<int> {
+	return playTimeline(surface, path, options, createSoundtrack);
+}
+
+/** @internal Target of the compiler's audio: false specialization. */
+export function playSilentVideoFile(surface: VideoSurface, path: string, options: PlaybackOptions = {}): Promise<int> {
+	return playTimeline(surface, path, options, null);
+}
+
+// Inject one factory per file, keeping the silent entry free of native audio imports.
+async function playTimeline(surface: VideoSurface, path: string, options: PlaybackOptions,
+	makeSoundtrack: SoundtrackFactory | null): Promise<int> {
 	const mp4 = path.toLowerCase().endsWith('.mp4');
 	const fps = options.mjpegFps ?? 7;
 	if (!mp4 && !options.controls && !options.onProgress) return await playSilent(surface, path, fps);
@@ -89,7 +109,7 @@ export async function playVideoFile(surface: VideoSurface, path: string, options
 	while (!controls.stopped) {
 		const seek = controls.takeSeek();
 		const startMs = duration > 0 && seek >= duration ? duration - 1 : seek;
-		const audio = mp4 ? new Soundtrack(path, volume, controls) : null;
+		const audio = mp4 && makeSoundtrack !== null ? makeSoundtrack(path, volume, controls) : null;
 		const timeline = new Timeline(controls, options, audio);
 		const clock = (ms: int) => { duration = ms; timeline.duration = ms; };
 		const cancelled = () => controls.interrupted();

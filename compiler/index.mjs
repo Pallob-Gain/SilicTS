@@ -63,6 +63,7 @@ import { hostWordBits } from './native-signatures.mjs';
 import { DYNAMIC_STYLE, STYLE_CHOICES, encodeStyle, resolveColor, styleBindingCode, styleCode, styleSelectsBold } from './widget-records.mjs';
 import { resolveTarget, validateHardwareConfig, createBoardPolicy } from '../hardware/catalog.mjs';
 import { selectSdk } from './sdk-selection.mjs';
+import { StaticOptions } from './static-options.mjs';
 import { installMachineDeclarations, numericRepresentation } from './numeric-representation.mjs';
 import { analyzeTypeFlow } from './typeflow.mjs';
 import { promiseWarnings } from './promise-warnings.mjs';
@@ -824,6 +825,7 @@ class BootstrapCompiler extends Compiler {
 		this.sdkSource = file => program.getSourceFile(catalog.source(file));
 		this.components = new ComponentTemplates(this, (value, node) => decodeEntities(value, node, this));
 		this.sdk = new BindingRegistry(program, checker, catalog);
+		this.sdkRoot = catalog.root;
 		this.callbackContracts = new CallbackContracts(this, catalog.contracts);
 	}
 	planCalls() {
@@ -860,6 +862,7 @@ class BootstrapCompiler extends Compiler {
 		});
 		this.graph.visit(this.sourceFile, true);
 		this.graph.finalize();
+		this.resourceOptions = new StaticOptions(this, this.sdkRoot);
 		// Whole-program type flow: reachability, class sets and dead class/member
 		// pruning (disabled by --no-prune; the analysis results stay available).
 		this.enumLanguage = new EnumLanguage(this);
@@ -1031,7 +1034,7 @@ class BootstrapCompiler extends Compiler {
 		startup.async = startup.instructions.some(([op]) => op === OP.AWAIT);
 		for(const fn of this.functions) for(const pc of fn.implicitReturns??[]) fn.instructions[pc][2]=this.constant(undefined);
 		try {
-			this.application = validateHardwareConfig({ target: this.profile, ...this.sdk.records, hardwareRequirements: [...this.hardwareRequirements] });
+			this.application = validateHardwareConfig({ target: this.profile, ...this.sdk.records, audio: this.resourceOptions.audio(), hardwareRequirements: [...this.hardwareRequirements] });
 			this.application.boardPolicy = createBoardPolicy(this.profile, this.application);
 			// Package a bold face only when a static style or a style binding can select it.
 			const bold = this.widgets.some(widget => widget.styleRecord && styleSelectsBold(widget.styleRecord))
@@ -1105,6 +1108,7 @@ class BootstrapCompiler extends Compiler {
 		const declaration = this.graph.functionDeclaration(target) ?? directCalls.arrow(target);
 		const isOnlyCalled = !!declaration && directCalls.has(declaration), isDirect = directCalls.calls.has(node);
 		if (!declaration || !this.graph.functions.has(declaration) && !isOnlyCalled && !isDirect) return;
+		this.resourceOptions.bind(node);
 		for (const argument of node.arguments) this.assertRuntimeValue(ts.isSpreadElement(argument)?argument.expression:argument);
 		this.libraryLanguage.checkArguments(node);
 		const projection = (this.machineFields ?? this.typedHeap)?.fieldCalls.get(node);

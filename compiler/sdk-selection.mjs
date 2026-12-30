@@ -1,7 +1,7 @@
 // SilicTS internal SDK selection during the numeric migration. Project license not selected.
 import path from 'node:path';
 import { sdkDirectory } from './builtins.mjs';
-import { SDK_MODULES, NATIVE_BINDINGS, RESOURCE_BINDINGS, STATIC_METHOD_BINDINGS,
+import { SDK_MODULES, NATIVE_BINDINGS, RESOURCE_BINDINGS, STATIC_OPTION_BINDINGS, STATIC_METHOD_BINDINGS,
 	STATIC_CALLBACK_BINDINGS, CALLBACK_CONTRACTS } from '../sdk/catalog.mjs';
 
 // path.relative returns an absolute path between Windows drives. Neither
@@ -26,7 +26,7 @@ export function selectSdk(numerics = 'machine', directory) {
 	return {
 		root, generated, source, numerics,
 		sourceModules: !generated ? SDK_MODULES : Object.fromEntries(Object.entries(SDK_MODULES).map(([key, file]) => [key, source(file)])),
-		natives: bindings(NATIVE_BINDINGS), resources: bindings(RESOURCE_BINDINGS),
+		natives: bindings(NATIVE_BINDINGS), resources: bindings(RESOURCE_BINDINGS), staticOptions: bindings(STATIC_OPTION_BINDINGS),
 		methods: bindings(STATIC_METHOD_BINDINGS), callbacks: bindings(STATIC_CALLBACK_BINDINGS),
 		contracts: bindings(CALLBACK_CONTRACTS),
 	};

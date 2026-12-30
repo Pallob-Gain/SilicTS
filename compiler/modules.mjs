@@ -18,6 +18,7 @@ export function canonicalSdkModule(name) {
 }
 
 export class SourceGraph {
+	callTargets = new WeakMap();
 	apiSymbols = new Map();
 	assetImports = new Map();
 	fontImports = new Map();
@@ -163,6 +164,8 @@ export class SourceGraph {
 		});
 	}
 	functionDeclaration(node) {
+		if (this.callTargets.has(node)) return this.callTargets.get(node);
+		if (node.parent?.name === node && this.callTargets.has(node.parent)) return this.callTargets.get(node.parent);
 		if (!ts.isIdentifier(node) && !ts.isPropertyAccessExpression(node)) return;
 		if(ts.isPropertyAccessExpression(node)&&!this.isNamespaceMember(node)&&!this.resolve(this.checker.getSymbolAtLocation(node.expression))?.declarations?.some(ts.isSourceFile))return;
 		let symbol = this.resolve(this.checker.getSymbolAtLocation(node));

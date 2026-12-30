@@ -1,7 +1,8 @@
 // SilicTS Promise audio API. Project license not selected.
 import * as native from './native';
 import type { AudioOptions, AudioDevice, NativeAudioHandle } from './types';
-export type { AudioOptions, AudioDevice } from './types';
+export type { AudioOptions, AudioDevice, AudioOutput, AudioInput, AudioOutputOptions, AudioInputOptions } from './types';
+export { createAudioOutput, createAudioInput } from './native';
 // An implicit int parameter truncates fractions before validation. Accept
 // the caller's width, then require an exact integer before acquiring I2S.
 function volume(percent: int | undefined): int {

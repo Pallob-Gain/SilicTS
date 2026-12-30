@@ -25,6 +25,7 @@ export const SDK_MODULES = Object.freeze(Object.fromEntries(modules.flatMap(modu
 		[[name.replace(/^@uvm\//, '@silicts/'), source], [name, source]]))));
 export const NATIVE_BINDINGS = collect('NATIVE_BINDINGS');
 export const RESOURCE_BINDINGS = collect('RESOURCE_BINDINGS');
+export const STATIC_OPTION_BINDINGS = collect('STATIC_OPTION_BINDINGS');
 export const STATIC_METHOD_BINDINGS = collect('STATIC_METHOD_BINDINGS');
 export const STATIC_CALLBACK_BINDINGS = collect('STATIC_CALLBACK_BINDINGS');
 export const CALLBACK_CONTRACTS = collect('CALLBACK_CONTRACTS');

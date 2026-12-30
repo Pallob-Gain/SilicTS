@@ -112,6 +112,7 @@ export function validateFirmwareHardware(description,native={},consoleMode='uart
 		claimed.add(pin);
 	}
 	const controllers=new Set([...validated.buses.map(bus=>`${bus.kind}:${bus.port}`),...(validated.uarts??[]).map(uart=>`uart:${uart.port}`)]);
+	if(validated.audio)controllers.add(`i2c:${validated.audio.control.port}`);
 	for(const drive of validated.drives??[])if(drive.connection)controllers.add(`${drive.connection.kind}:${drive.connection.port}`);
 	if(console.transport==='uart')controllers.add(`uart:${console.port}`);
 	const claimedControllers=new Set(),chip=resolveHardwareChip(hardware);

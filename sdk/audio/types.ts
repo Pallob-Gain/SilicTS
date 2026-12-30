@@ -1,6 +1,40 @@
 // SilicTS buffered PCM audio. Project license not selected.
 export interface NativeAudioHandle { readonly __nativeAudio: unique symbol }
+/** Compile-time endpoint descriptions. The SDK opens the codec on first use. */
+export interface AudioOutput { readonly __audioOutput: unique symbol }
+export interface AudioInput { readonly __audioInput: unique symbol }
+
+export interface AudioControl {
+	port?: string;
+	sda?: int;
+	scl?: int;
+	address?: int;
+	frequencyHz?: int;
+}
+export interface AudioClock {
+	port?: string;
+	mclk?: int;
+	bclk?: int;
+	ws?: int;
+}
+export interface AudioOutputOptions {
+	/** Installed audio driver or local manifest. Defaults to the board codec. */
+	driver?: string;
+	control?: AudioControl;
+	connection?: AudioClock & { dataOut?: int };
+	/** Use null when the output does not need the board amplifier. */
+	amplifier?: { enablePin: int; activeLevel: 0 | 1 } | null;
+}
+export interface AudioInputOptions {
+	driver?: string;
+	control?: AudioControl;
+	connection?: AudioClock & { dataIn?: int };
+}
+
 export interface AudioOptions<V extends NativeNumeric = int> {
+	/** Static endpoints. Omit both for the board's default configuration. */
+	output?: AudioOutput;
+	input?: AudioInput;
 	/** Hardware sample rate; no runtime resampling. Default 16000 Hz. */
 	sampleRate?: 8000 | 16000 | 32000 | 44100 | 48000;
 	/** The selected ES8311 implementation supports signed 16-bit little-endian mono PCM. */

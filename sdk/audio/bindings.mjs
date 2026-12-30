@@ -3,6 +3,21 @@ import { fileURLToPath } from 'node:url';
 const source = name => fileURLToPath(new URL(name, import.meta.url));
 const handles = [{ source: source('./types.ts'), type: 'NativeAudioHandle', kind: 'audioHandle' }];
 export const SDK_MODULES = Object.freeze({ '@uvm/audio': source('./index.ts'), '@uvm/audio/mp3': source('./mp3.ts'), '@uvm/audio/aac': source('./aac.ts') });
+// Static handles are consumed by the compiler, never sent to the decoder.
+export const RESOURCE_BINDINGS = Object.freeze(['Output', 'Input'].map(direction => ({
+	source: source('./native.d.ts'), export: 'createAudio' + direction,
+	collection: 'audio' + direction + 's', handleKind: 'audio' + direction,
+	handle: {}, optionalOptions: true, configure: value => value,
+})));
+export const STATIC_OPTION_BINDINGS = Object.freeze([
+	...['open', 'openStream'].map(name => ({
+		source: source('./index.ts'), export: name, argument: 0, resources: { output: 'audioOutput', input: 'audioInput' },
+		required: name === 'openStream' ? 'output' : undefined,
+	})),
+	...['aac', 'mp3'].map(codec => ({
+		source: source('./' + codec + '.ts'), export: 'open', argument: 0, resources: { output: 'audioOutput' },
+	})),
+]);
 const definitions = [
 	['mp3Open', 'mp3.open', ['number'], 'audioHandle'],
 	['aacOpen', 'aac.open', ['number'], 'audioHandle'],

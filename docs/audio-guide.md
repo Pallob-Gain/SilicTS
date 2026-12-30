@@ -20,6 +20,75 @@ try {
 
 This example demonstrates API ownership. For microphone monitoring, avoid feeding a nearby speaker continuously: the board has no acoustic echo cancellation. The [audio example](../examples/audio/main.ts) instead plays a short quiet tone, then captures microphone samples with the output muted.
 
+## Select an input or output
+
+`createAudioOutput()` and `createAudioInput()` describe physical endpoints at build
+time. They do not open hardware. Pass the handles to the SDK call that needs
+them. With no selectors, existing calls use the board's `defaultAudio`.
+
+```ts
+import { createAudioInput, createAudioOutput, open } from '@silicts/audio';
+
+const speaker = createAudioOutput();
+const mic = createAudioInput();
+const device = await open({ output: speaker, input: mic, sampleRate: 16000, volume: 20 });
+try {
+  const samples = await device.read(1024);
+  console.log('Recorded bytes', samples.length);
+} finally {
+  await device.close();
+}
+```
+
+| Use | Static options |
+| --- | --- |
+| Playback only | `open({ output: speaker })` or `openStream({ output: speaker })` |
+| Capture only | `open({ input: mic })` |
+| Playback and capture | `open({ output: speaker, input: mic })` or `openStream({ output: speaker, input: mic })` |
+| Compressed audio | `aac.open({ output: speaker })` or `mp3.open({ output: speaker })` |
+| [Video with controls](video-guide.md#mp4-sound) | `playVideoFile(surface, path, { audio: speaker })` or `{ audio: false }` for silent video |
+
+Declare the handles as top-level constants. Use a literal options object or
+a `const` object reserved for these calls. Hardware settings must be static.
+Volume, playback controls and progress callbacks remain ordinary runtime values.
+A declaration that no reachable call selects reserves no GPIOs or drivers.
+
+### External ES8311 example
+
+A board without `defaultAudio` can use a supported codec with explicit wiring.
+This example uses pins available on `uvm-esp32s3-reference`. Set them to match
+the actual connections. I²C configures the codec and I²S carries PCM.
+
+```ts
+import { createAudioOutput } from '@silicts/audio';
+import * as aac from '@silicts/audio/aac';
+
+const speaker = createAudioOutput({
+  driver: 'es8311',
+  control: { port: 'I2C0', sda: 16, scl: 15, address: 0x18, frequencyHz: 400000 },
+  connection: { port: 'I2S0', mclk: 4, bclk: 5, ws: 7, dataOut: 14 },
+  amplifier: { enablePin: 1, activeLevel: 0 },
+});
+const decoder = await aac.open({ output: speaker, volume: 25 });
+try {
+  // Feed framed AAC data here.
+} finally {
+  await decoder.close();
+}
+```
+
+Omitted fields inherit settings from a matching board codec. For example,
+`createAudioOutput({ connection: { dataOut: 14 }, amplifier: null })` changes
+the data pin and disables the board amplifier control. Use `dataIn` for a
+microphone. The compiler combines the two directions into one codec
+configuration and rejects incompatible clocks, control buses, pin conflicts
+and competing routes. Use the same handles for every call to an external codec.
+
+The current ESP32-S3 driver is ES8311. Selecting an endpoint does not add
+a runtime driver lookup, a separate audio worker per endpoint or a second
+codec. The compiler writes the resolved wiring into the existing audio record
+and only selects operations used by the program.
+
 ## PCM API and format
 
 | Operation | Behavior |

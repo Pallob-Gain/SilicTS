@@ -13,6 +13,25 @@ This file records every change made in the native-performance work so far and ev
 - Raw evidence that lived in the Claude scratch folder (`C:/Users/pallo/AppData/Local/Temp/claude/s/836346528116/scratchpad`) is temporary. Text copies are in [design/phase1-baseline-evidence/](design/phase1-baseline-evidence/) and [design/board-config-evidence/](design/board-config-evidence/). Anything else from the scratch folder is marked "evidence not preserved" below.
 - Historical references to `out/overnight-report.md` point to a local journal. The current checkout does not include it.
 
+## Compile-time audio routing
+
+`createAudioOutput` and `createAudioInput` select board defaults or explicit
+wiring for PCM, AAC, MP3 and video. The compiler resolves reachable endpoints
+into one existing codec record and checks shared pins, I²C controller claims
+and conflicting routes. Card-video selects only the speaker. Passing
+`audio: false` selects silent playback before unused-code analysis.
+
+Strict type checking and 101 focused tests passed, including simulator and
+LLVM audio checks. With the same driver bytes, settings and assets, Music,
+Voice Assistant, Echo Bot and Audio produced identical packages to
+`fa2e369f2`. The external assets matched as well.
+
+Both ES3C28P card-video images built and passed firmware verification.
+The AAC image used 2,053,616 bytes of application flash and 107,739 bytes of
+static internal RAM. The silent image used 1,820,000 and 104,859 bytes
+respectively, with no ES8311 or AAC symbols. Both used 756,072 bytes of
+external assets. Physical playback and recording were not tested in this step.
+
 ## Touch playback and SD seeking
 
 Card-video now owns a single playback session with Previous, Play/Pause,

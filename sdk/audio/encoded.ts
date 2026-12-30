@@ -1,7 +1,7 @@
 // SilicTS bounded native compressed-audio sink. Project license not selected.
 import * as native from './native';
-import type { NativeAudioHandle } from './types';
-export interface DecoderOptions { volume?: int }
+import type { NativeAudioHandle, AudioOutput } from './types';
+export interface DecoderOptions { volume?: int; output?: AudioOutput }
 export interface DecoderInfo {
 	state: 'buffering' | 'playing' | 'paused' | 'ended' | 'error';
 	sampleRate: u32;

@@ -1,12 +1,18 @@
 // SilicTS build-time audio wiring validation. Project license not selected.
+
+function object(value, fields, label) {
+	if (!value || typeof value !== 'object' || Array.isArray(value) || Object.keys(value).some(key => !fields.includes(key)))
+		throw new Error(`Invalid audio ${label}`);
+}
+
+function checkDriver(driver) {
+	if (typeof driver !== 'string' || !driver.length || driver.length > 4096 || /[\0\r\n]/.test(driver)) throw new Error('Invalid audio codec driver');
+}
+
 // Passive descriptions do not initialize audio or select native dependencies.
 export function validateAudio(board, chip) {
 	const audio = board.defaultAudio;
 	if (audio === undefined) return;
-	const object = (value, fields, label) => {
-		if (!value || typeof value !== 'object' || Array.isArray(value) || Object.keys(value).some(key => !fields.includes(key)))
-			throw new Error(`Invalid audio ${label}`);
-	};
 	const integer = (value, min, max, label) => {
 		if (!Number.isInteger(value) || value < min || value > max) throw new Error(`Invalid audio ${label}`);
 	};
@@ -21,7 +27,7 @@ export function validateAudio(board, chip) {
 		used.add(value);
 	};
 	object(audio, ['driver', 'control', 'bus', 'speaker', 'microphone'], 'description');
-	if (typeof audio.driver !== 'string' || !audio.driver.length || audio.driver.length > 4096 || /[\0\r\n]/.test(audio.driver)) throw new Error('Invalid audio codec driver');
+	checkDriver(audio.driver);
 	const control = audio.control;
 	object(control, ['kind', 'port', 'pins', 'address', 'frequencyHz'], 'control bus');
 	if (control.kind !== 'i2c' || !chip.i2cPorts.includes(control.port)) throw new Error('Invalid audio I2C controller');
@@ -57,6 +63,73 @@ export function validateAudio(board, chip) {
 		if (audio.microphone.model !== undefined && (typeof audio.microphone.model !== 'string' || !audio.microphone.model.length || audio.microphone.model.length > 128))
 			throw new Error('Invalid audio microphone model');
 	}
+}
+
+// Only explicitly supplied fields can conflict. Fill board defaults after
+// combining the input and output descriptions of their shared codec.
+function sharedFields(label, output = {}, input = {}) {
+	for (const [name, value] of Object.entries(input))
+		if (Object.hasOwn(output, name) && output[name] !== value)
+			throw new Error(`Conflicting audio ${label}.${name} for input and output`);
+	return { ...output, ...input };
+}
+
+function endpoint(options, speaker) {
+	object(options, speaker ? ['driver', 'control', 'connection', 'amplifier'] : ['driver', 'control', 'connection'], speaker ? 'output' : 'input');
+	if (Object.hasOwn(options, 'driver')) checkDriver(options.driver);
+	if (Object.hasOwn(options, 'control'))
+		object(options.control, ['port', 'sda', 'scl', 'address', 'frequencyHz'], 'control');
+	if (Object.hasOwn(options, 'connection'))
+		object(options.connection, ['port', 'mclk', 'bclk', 'ws', speaker ? 'dataOut' : 'dataIn'], 'connection');
+	if (Object.hasOwn(options, 'amplifier') && options.amplifier !== null)
+		object(options.amplifier, ['enablePin', 'activeLevel'], 'amplifier');
+}
+
+function audioPort(kind, value, fallback) {
+	if (value === undefined && fallback !== undefined) return fallback;
+	const match = typeof value === 'string' && /^(I2C|I2S)(0|[1-9]\d?)$/.exec(value);
+	if (!match || match[1] !== kind) throw new Error(`Invalid or missing audio ${kind} port`);
+	return Number(match[2]);
+}
+
+/** Lower explicit endpoints to the same frozen record as the board default.
+ * resolveAudio validates the resulting wiring, driver and pin ownership. */
+export function audioConfiguration(board, output, input) {
+	if (output == null && input == null) return null;
+	if (output != null) endpoint(output, true);
+	if (input != null) endpoint(input, false);
+	if (output?.driver && input?.driver && output.driver !== input.driver)
+		throw new Error('Audio input and output must use the same driver');
+	const driver = output?.driver ?? input?.driver ?? board.defaultAudio?.driver;
+	if (!driver) throw new Error(`Board ${board.id} has no defaultAudio configuration, specify an audio driver and wiring`);
+	// Never carry a codec's amplifier or pin assignments over to another driver.
+	const defaults = board.defaultAudio?.driver === driver ? board.defaultAudio : undefined;
+	const control = sharedFields('control', output?.control, input?.control);
+	const connection = sharedFields('connection', output?.connection, input?.connection);
+	const { port, ...signals } = connection;
+	const pins = { ...defaults?.bus.pins, ...signals };
+	const amplifier = output == null ? null : Object.hasOwn(output, 'amplifier') ? output.amplifier : defaults?.speaker?.amplifier;
+	if (output != null && pins.dataOut == null) throw new Error('Audio output requires connection.dataOut');
+	if (input != null && pins.dataIn == null) throw new Error('Audio input requires connection.dataIn');
+	return {
+		driver,
+		control: {
+			...defaults?.control.pins,
+			address: defaults?.control.address,
+			frequencyHz: defaults?.control.frequencyHz ?? 400000,
+			...control,
+			port: audioPort('I2C', control.port, defaults?.control.port),
+		},
+		i2s: {
+			port: audioPort('I2S', port, defaults?.bus.port),
+			mclk: pins.mclk ?? null, bclk: pins.bclk, ws: pins.ws,
+			dataOut: output != null ? pins.dataOut : null,
+			dataIn: input != null ? pins.dataIn : null,
+		},
+		amplifier: amplifier ? { pin: amplifier.enablePin, activeLevel: amplifier.activeLevel } : null,
+		speakerChannels: output != null ? 1 : 0,
+		microphoneChannels: input != null ? 1 : 0,
+	};
 }
 
 /** Resolve selected audio once at build time; descriptions alone claim nothing. */
