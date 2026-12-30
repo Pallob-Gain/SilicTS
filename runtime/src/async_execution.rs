@@ -1737,7 +1737,6 @@ impl Machine<'_> {
                 _ => return false,
             })
         } else if matches!(input, Value::Undefined) { None } else { return false };
-        let bound = self.native.asynchronous.await_bound(None);
         let Some((registered_order, ready_order)) =
             self.native.asynchronous.register_dense_pair(completion, child) else { return false };
         let completion = completion.clone();
@@ -1763,7 +1762,7 @@ impl Machine<'_> {
             function: self.function_id, registers,
             pc: pc + 1, await_pc: pc, destination, ready_order, registered_order,
             waiting: None, completion,
-        }, bound);
+        });
         true
     }
 
@@ -1958,7 +1957,7 @@ impl Machine<'_> {
                     return Err("await requires an async frame".into());
                 };
                 if self.native.asynchronous.tasks_full() {
-                    return Err("suspended async task limit exceeded (256)".into());
+                    return Err("suspended async task limit exceeded (65535)".into());
                 }
                 let input = register(&self.registers, b)?;
                 // Transfer private ready payloads straight to the resume slot.
@@ -1971,7 +1970,6 @@ impl Machine<'_> {
                     || matches!(input, Value::String(_) | Value::Buffer(_)))
                     && self.registers[a].as_ref().is_none_or(scalar);
                 let wrapper = (!in_slot).then_some(input);
-                let bound = self.native.asynchronous.await_bound(wrapper);
                 // The wrapper is a separate owner only for a raw operand.
                 // Existing promises have no direct charge of their own.
                 let wrapper_bytes = wrapper.map_or(0, Value::string_bytes);
@@ -2068,7 +2066,7 @@ impl Machine<'_> {
                     registered_order,
                     waiting,
                     completion,
-                }, bound);
+                });
                 self.invocation.register_strings = 0;
                 return Ok(None);
             }
@@ -2103,12 +2101,10 @@ impl Machine<'_> {
             46 => {
                 let callback = get(b)?;
                 if c >> 16 == 2 {
-                    self.native.asynchronous.animation_frame(callback)?
+                    self.native.asynchronous.timers.add_frame(callback)?
                 } else {
                     let delay = get(c & 65535)?.number()?;
-                    self.native
-                        .asynchronous
-                        .timer(callback, delay, c >> 16 != 0)?
+                    self.native.asynchronous.timers.add(callback, delay, c >> 16 != 0)?
                 }
             }
             47 => {
@@ -2120,7 +2116,7 @@ impl Machine<'_> {
                 // when the application never registers a timer.
                 let _id = value.number()?;
                 #[cfg(not(all(target_os = "espidf", feature = "fixed-no-timer-jobs")))]
-                self.native.asynchronous.timers.retain(|timer| timer.id as f64 != _id);
+                self.native.asynchronous.timers.cancel(_id);
                 return Ok(None);
             }
             48 | 49 if crate::machine_numbers(self.functions) => {
@@ -2274,8 +2270,8 @@ fn initial_await_profile_separates_the_timer_and_its_suspended_child() {
         let callback = scheduler.callable(async_state::Callable::Function {
             function: 0, captures: vec![Value::Bool(true)],
         }).unwrap();
-        scheduler.timer(callback, 1., false).unwrap();
-        scheduler.timers[0].deadline = std::time::Instant::now();
+        scheduler.timers.add(callback, 1., false).unwrap();
+        scheduler.timers.expire();
         poll(&package, &mut [], &mut [], 0, &mut Metrics::default(), &mut 0,
             &mut native, Some(&abi)).unwrap();
         assert!(native.asynchronous.tasks.is_empty());
@@ -3205,7 +3201,7 @@ fn owner_job_reuse(asynchronous: bool) {
     for i in 0..jobs {
         let callback = scheduler.callable(Callable::closure(0, &[Some(Value::Number(i as f64))])).unwrap();
         if i == 3 {
-            scheduler.animation_frame(callback).unwrap();
+            scheduler.timers.add_frame(callback).unwrap();
             scheduler.begin_frame(42.);
         } else {
             let waiting = scheduler.settled_promise(Value::String("ok".into()), false).unwrap();
@@ -3310,7 +3306,7 @@ fn sparse_resumes_share_empty_storage_across_completion_and_throw() {
             function: 0, pc: 1, await_pc: 0, destination: 1, completion,
             registers: async_state::SavedRegisters::suspend(values, true, 7),
             waiting: Some(waiting), registered_order, ready_order,
-        }, None);
+        });
     }
     poll_with_scratch(&package, &mut [], &mut [], 0, &mut Metrics::default(), &mut 0,
         &mut native, Some(&abi), &mut scratch).unwrap();
@@ -3388,11 +3384,11 @@ fn timer_owner_reuses_first_ready_await_and_releases_the_callback_before_resume(
             function: 0, captures: vec![Value::Bool(frame)],
         }).unwrap();
         if frame {
-            scheduler.animation_frame(callback).unwrap();
+            scheduler.timers.add_frame(callback).unwrap();
             scheduler.begin_frame(42.);
         } else {
-            scheduler.timer(callback, 1., false).unwrap();
-            scheduler.timers[0].deadline = std::time::Instant::now();
+            scheduler.timers.add(callback, 1., false).unwrap();
+            scheduler.timers.expire();
         }
         poll_with_scratch(&package, &mut [], &mut [], 0, &mut Metrics::default(), &mut 0,
             &mut native, Some(&abi), &mut scratch).unwrap();
@@ -3434,8 +3430,8 @@ fn timer_owner_transfers_slots_on_real_suspension_and_checks_the_live_promise_li
         let callback = scheduler.callable(async_state::Callable::Function {
             function: 0, captures: vec![Value::Promise(pending.clone())],
         }).unwrap();
-        scheduler.timer(callback, 1., false).unwrap();
-        scheduler.timers[0].deadline = std::time::Instant::now();
+        scheduler.timers.add(callback, 1., false).unwrap();
+        scheduler.timers.expire();
         let _keep = (1..if full { async_state::MAX_ASYNC } else { 1 })
             .map(|_| scheduler.promise().unwrap()).collect::<Vec<_>>();
         let before = scheduler.allocations;
@@ -3799,8 +3795,8 @@ mod joined_turn {
         if timer {
             let callback = native.asynchronous
                 .callable(async_state::Callable::Function { function: 0, captures: inputs }).unwrap();
-            native.asynchronous.timer(callback, 1., false).unwrap();
-            native.asynchronous.timers[0].deadline = std::time::Instant::now();
+            native.asynchronous.timers.add(callback, 1., false).unwrap();
+            native.asynchronous.timers.expire();
         } else {
             execute_arguments(&package.functions, 0, &inputs, &[], &[], &mut [], &mut [], 0,
                 &mut metrics, &mut 0, &mut native, &package.assets, Some(&abi)).unwrap();
@@ -3952,10 +3948,10 @@ mod joined_turn {
             function: 0, registers: Default::default(), pc: 1, await_pc: 0, destination: 0,
             ready_order, registered_order: 1, waiting: Some(stranger.clone()), completion: stranger.clone(),
         };
-        s.enqueue_await(task(1), None);
+        s.enqueue_await(task(1));
         assert!(s.take_turn(&parent).is_none());
         s.tasks.clear();
-        while s.tasks.len() < async_state::MAX_ASYNC - 2 { s.enqueue_await(task(0), None); }
+        while s.tasks.len() < async_state::MAX_ASYNC - 2 { s.tasks.push_back(task(0)); }
         s.forget_discard_proof();
         assert!(s.take_turn(&parent).is_none());
         s.tasks.clear();
@@ -3964,7 +3960,7 @@ mod joined_turn {
         // The waiting caller still occupies one of the task slots.
         while s.tasks.len() < async_state::MAX_ASYNC - 1 {
             assert!(!s.tasks_full());
-            s.enqueue_await(task(0), None);
+            s.tasks.push_back(task(0));
         }
         assert!(s.tasks_full());
         assert!(matches!(s.return_turn(), (true, None)));
@@ -4025,8 +4021,8 @@ fn private_child_gets_the_first_repeat_only_after_real_suspension() {
     let callback = scheduler.callable(async_state::Callable::Function {
         function: 0, captures: Vec::new(),
     }).unwrap();
-    scheduler.timer(callback, 1., false).unwrap();
-    scheduler.timers[0].deadline = std::time::Instant::now();
+    scheduler.timers.add(callback, 1., false).unwrap();
+    scheduler.timers.expire();
     poll(&package, &mut [], &mut [], 0, &mut Metrics::default(), &mut 0,
         &mut native, Some(&abi)).unwrap();
     assert!(native.asynchronous.tasks.is_empty());
@@ -4085,8 +4081,8 @@ fn timer_owner_queues_after_an_earlier_child_and_reports_its_own_rejection() {
     let callback = scheduler.callable(async_state::Callable::Function {
         function: 0, captures: vec![Value::Bool(false)],
     }).unwrap();
-    scheduler.timer(callback, 1., false).unwrap();
-    scheduler.timers[0].deadline = std::time::Instant::now();
+    scheduler.timers.add(callback, 1., false).unwrap();
+    scheduler.timers.expire();
     let error = poll(&package, &mut [], &mut [], 0, &mut Metrics::default(), &mut 0,
         &mut native, Some(&abi)).unwrap_err();
     assert!(matches!(error.error, ExecutionError::Thrown(Value::Bool(false))), "{error:?}");
@@ -4187,9 +4183,18 @@ impl Turn<'_> {
     }
 
     #[inline(never)]
-    fn adopt(&mut self, index: usize) -> JobResult {
-        self.native.asynchronous.run_adoption(index);
-        if *self.live_strings + self.native.retained_storage_bytes() > MAX_STRING_STORAGE_BYTES {
+    fn adopt(&mut self) -> JobResult {
+        if let Err(error) = self.native.asynchronous.run_adoption() {
+            return Err(self.fail(error.into(), 0, 0));
+        }
+        self.job_storage()
+    }
+
+    // The bound is enough far below the limit.
+    fn job_storage(&mut self) -> JobResult {
+        if *self.live_strings + self.native.retained_storage_bound(&mut None) > MAX_STRING_STORAGE_BYTES
+            && *self.live_strings + self.native.retained_storage_bytes() > MAX_STRING_STORAGE_BYTES
+        {
             return Err(self.fail("live string storage exceeds 4 MiB".into(), 0, 0));
         }
         Ok(())
@@ -4198,38 +4203,37 @@ impl Turn<'_> {
     #[cfg(not(all(target_os = "espidf", feature = "fixed-no-reactions")))]
     #[inline(never)]
     fn react(&mut self, index: usize) -> JobResult {
-        let reaction = self.native.asynchronous.reactions.remove(index).unwrap();
+        let scheduler = &mut self.native.asynchronous;
+        let Some(reaction) = scheduler.reactions.remove(index).or_else(|| match scheduler.take_aside() {
+            Some(waiters::Waiter::Reaction(reaction)) => Some(reaction),
+            _ => None,
+        }) else { unreachable!() };
         if self.native.asynchronous.forward_without_callback(&reaction) {
             drop(reaction);
-            if *self.live_strings + self.native.retained_storage_bound(&mut None) > MAX_STRING_STORAGE_BYTES
-                && *self.live_strings + self.native.retained_storage_bytes() > MAX_STRING_STORAGE_BYTES
-            {
-                return Err(self.fail("live string storage exceeds 4 MiB".into(), 0, 0));
-            }
-            return Ok(());
+            return self.job_storage();
         }
         let mut slots = std::mem::take(&mut self.slots);
         // The reaction only invokes its callee. No startup frame is executed.
         let mut machine = self.machine(0, Registers::default(), 0, 0, None, 0, None);
         let failure = machine.run_reaction(reaction, &mut slots).err()
             .map(|error| (error, machine.failure_function(), machine.failure_pc()));
-        let over = *machine.live_strings + machine.native.retained_storage_bytes() > MAX_STRING_STORAGE_BYTES;
         drop(machine);
         self.slots = slots;
         if let Some((error, function, pc)) = failure {
             return Err(self.fail(error, function, pc));
         }
-        if over {
-            return Err(self.fail("live string storage exceeds 4 MiB".into(), 0, 0));
-        }
-        Ok(())
+        self.job_storage()
     }
 
     // Only a job that follows a suspension directly may reuse its bound. A
     // dequeue only sheds roots, while any other job could add some.
     #[inline(never)]
     fn resume(&mut self, index: usize, owner: Option<usize>) -> JobResult {
-        let mut task = self.native.asynchronous.tasks.remove(index).unwrap();
+        let scheduler = &mut self.native.asynchronous;
+        let Some(mut task) = scheduler.tasks.remove(index).or_else(|| match scheduler.take_aside() {
+            Some(waiters::Waiter::Task(task)) => Some(task),
+            _ => None,
+        }) else { unreachable!() };
         if owner.is_some() && task.waiting.is_none() && self.compiled.is_some() && self.budget == 0 {
             self.native.asynchronous.note_private_resume(&task.completion);
         }
@@ -4455,7 +4459,7 @@ pub(super) fn poll_with_scratch(
             }
             #[cfg(not(all(target_os = "espidf", feature = "fixed-no-reactions")))]
             Some(async_state::Job::Reaction(index)) => turn.react(index)?,
-            Some(async_state::Job::Adopt(index)) => turn.adopt(index)?,
+            Some(async_state::Job::Adopt) => turn.adopt()?,
             None => {
                 if let Some(value) = turn.native.asynchronous.rejected() {
                     return Err(turn.fail(ExecutionError::Thrown(value), 0, 0));

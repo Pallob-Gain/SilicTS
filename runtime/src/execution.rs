@@ -2257,8 +2257,8 @@ impl Machine<'_> {
         }
         drop(object);
         self.retained_storage = None;
-        let other = *self.live_strings + self.invocation.register_strings + self.suspended_strings
-            + self.native.non_value_storage_bytes();
+        let other = self.native.storage_beside_values(
+            *self.live_strings + self.invocation.register_strings + self.suspended_strings);
         self.native.values.check_growth(growth, other)?;
         // Accounting cannot run application code or change the layout.
         let mut object = owner.try_borrow_mut().map_err(|_| typed_violation())?;
@@ -3442,7 +3442,7 @@ impl Machine<'_> {
             }
         }
         *cached = None;
-        Some(active.saturating_add(native.non_value_storage_bytes()))
+        Some(native.storage_beside_values(active))
     }
 
     // Keep a single native body for Map.set and Set.add, including their
@@ -3714,8 +3714,8 @@ impl Machine<'_> {
             let args = [owner, key];
             let other = if values::needs_storage_budget(OP) {
                 self.retained_storage = None;
-                *self.live_strings + self.invocation.register_strings + self.suspended_strings
-                    + self.native.non_value_storage_bytes()
+                self.native.storage_beside_values(
+                    *self.live_strings + self.invocation.register_strings + self.suspended_strings)
             } else { 0 };
             let value = self.native.values.collection_operation(OP, &args[..1 + usize::from(binary)], other)?;
             return self.assign_builtin(destination, OP, value);
@@ -3745,8 +3745,8 @@ impl Machine<'_> {
             }
             let other = if values::needs_storage_budget(OP) {
                 self.retained_storage = None;
-                *self.live_strings + self.invocation.register_strings + self.suspended_strings
-                    + self.native.non_value_storage_bytes()
+                self.native.storage_beside_values(
+                    *self.live_strings + self.invocation.register_strings + self.suspended_strings)
             } else {
                 0
             };
@@ -4387,8 +4387,7 @@ impl Machine<'_> {
                 let args = struct_inputs(c, registers.len())
                     .filter(|args| args.len() == layout.len() + 1)
                     .ok_or_else(typed::panic::typed_violation)?;
-                let other = *live_strings + register_strings + suspended_strings
-                    + native.non_value_storage_bytes();
+                let other = native.storage_beside_values(*live_strings + register_strings + suspended_strings);
                 Some(native.values.new_struct(
                     layout, register(registers, args.start)?, &registers[args.start + 1..args.end], other,
                 )?)

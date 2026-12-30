@@ -50,18 +50,24 @@ impl Machine<'_> {
             };
             let input_count = array.borrow().items.len();
             if input_count > async_state::MAX_ASYNC
-                || self.native.asynchronous.reactions.len() + input_count > async_state::MAX_ASYNC
+                || self.native.asynchronous.reaction_count() + input_count > async_state::MAX_ASYNC
             {
-                return Err("Promise combinator exceeds pending reaction limit (256)".into());
+                return Err("Promise combinator exceeds pending reaction limit (65535)".into());
             }
             let active = *self.live_strings + self.invocation.register_strings + self.suspended_strings;
-            let other = active + self.native.non_value_storage_bytes();
-            let values = self.native.values.new_array(vec![None; input_count], other)?;
+            let other = self.native.storage_beside_values(active);
+            // A race has no list of results.
+            let values = if kind == 3 {
+                Value::Undefined
+            } else {
+                self.native.values.new_array(vec![None; input_count], other)?
+            };
             let group = Rc::new(std::cell::RefCell::new(async_state::Aggregate {
                 kind,
                 remaining: input_count,
                 values: values.clone(),
                 completion: completion.clone(),
+                blocked: Vec::new(),
             }));
             if input_count == 0 {
                 if kind == 5 {
@@ -334,17 +340,18 @@ impl Machine<'_> {
                     let group = group.borrow();
                     (group.kind, group.values.clone(), group.completion.clone())
                 };
-                // Reactions remain attached to every input even after early completion,
-                // so later rejections are observed and no user work is cancelled.
+                // Already queued reactions still drain in order. Every input
+                // was marked handled at registration, including late rejections.
                 if completion.borrow().ready() {
                     return Ok(());
                 }
                 if kind == 3 || (kind == 2 && rejected) || (kind == 5 && !rejected) {
+                    self.native.asynchronous.finish_group(&group);
                     async_state::settle(&completion, value, rejected);
                     return Ok(());
                 }
-                let other = *self.live_strings + self.invocation.register_strings + self.suspended_strings
-                    + self.native.non_value_storage_bytes();
+                let other = self.native.storage_beside_values(
+                    *self.live_strings + self.invocation.register_strings + self.suspended_strings);
                 let stored = if kind == 4 {
                     // allSettled exposes a fresh record with own data fields.
                     let object = self.native.values.new_object(None, other)?;

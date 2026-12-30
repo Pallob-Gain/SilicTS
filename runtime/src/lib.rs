@@ -37,7 +37,11 @@ mod typed;
 #[cfg(feature = "native-widgets")]
 mod ui_events;
 mod values;
+#[cfg(not(all(target_os = "espidf", feature = "fixed-no-timer-jobs")))]
+mod timers;
 mod variable;
+mod waiters;
+mod weak_list;
 pub mod video;
 mod widget_records;
 mod widgets;
@@ -3245,6 +3249,18 @@ impl NativeState {
             + self.external_retained_storage_bytes()
     }
 
+    /// The payload beside the ordinary values, plus `active`. The bounds decide
+    /// like a scan while they leave more room than one operation can need.
+    #[inline(never)]
+    fn storage_beside_values(&self, active: usize) -> usize {
+        let bound = active.saturating_add(self.owner_retained_storage_bound());
+        let external = self.external_retained_storage_bytes();
+        if bound.saturating_add(external) <= MAX_STRING_STORAGE_BYTES / 2 {
+            return bound - self.values.storage_bound() + external;
+        }
+        active.saturating_add(self.non_value_storage_bytes())
+    }
+
     // Only owner-local payloads can use a Machine's conservative cached bound.
     // Completion producers and real workers may grow their queues concurrently.
     fn owner_retained_storage_bytes(&self) -> usize {
@@ -3262,8 +3278,8 @@ impl NativeState {
     // prove room with it refresh to the exact figure.
     fn owner_retained_storage_bound(&self) -> usize {
         self.asynchronous.storage_bound()
-            + self.generator_storage_bytes()
-            + self.buffers.storage_bytes()
+            + self.generator_storage_bound()
+            + self.buffers.storage_bound()
             + self.values.storage_bound()
             + self.io.storage_bytes()
             + self.canvas.storage_bytes()
@@ -3274,6 +3290,17 @@ impl NativeState {
         #[cfg(any(not(target_os = "espidf"), feature = "generators"))]
         {
             self.generators.storage_bytes()
+        }
+        #[cfg(not(any(not(target_os = "espidf"), feature = "generators")))]
+        {
+            0
+        }
+    }
+
+    fn generator_storage_bound(&self) -> usize {
+        #[cfg(any(not(target_os = "espidf"), feature = "generators"))]
+        {
+            self.generators.storage_bound()
         }
         #[cfg(not(any(not(target_os = "espidf"), feature = "generators")))]
         {
@@ -3310,6 +3337,7 @@ impl NativeState {
             + self.thread_storage_bytes()
     }
 
+    #[inline(never)]
     fn retained_storage_bound(&self, owner_bound: &mut Option<usize>) -> usize {
         *owner_bound.get_or_insert_with(|| self.owner_retained_storage_bound())
             + self.external_retained_storage_bytes()

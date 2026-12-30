@@ -92,7 +92,7 @@ for await (const value of feed) console.log(value);
 
 `for await...of` awaits a true async iterator's next result without additionally awaiting its `value`. When adapting a synchronous iterator, values are Promise-unwrapped. Early exits perform applicable synchronous/asynchronous `return()` cleanup. This runs on the existing application owner and async scheduler, not an OS thread.
 
-Custom synchronous iteration also supports array/call spreads, Map/Set constructor input and array destructuring. Generator frames count against managed-memory limits: at most 256 live generators, with existing 256-register and 32-call-depth bounds. They cannot cross real thread owners. See [iterators and generators](iterators-and-generators.md).
+Custom synchronous iteration also supports array/call spreads, Map/Set constructor input and array destructuring. Generator frames count against managed-memory limits: at most 65,535 live generators, with existing 256-register and 32-call-depth bounds. They cannot cross real thread owners. See [iterators and generators](iterators-and-generators.md).
 
 ## RegExp string operations
 

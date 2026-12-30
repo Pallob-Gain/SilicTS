@@ -173,8 +173,8 @@ impl Runtime {
     pub fn host_disposal_probe(&self) -> impl FnOnce() -> Result<(), String> + 'static {
         let containers = self.native.values.disposal_probe();
         let tasks = &self.native.asynchronous;
-        let closures = tasks.closures.clone();
-        let cells = tasks.cells.clone();
+        let closures = tasks.closures.to_vec();
+        let cells = tasks.cells.to_vec();
         let promises: Vec<_> = tasks.promises.iter().map(std::rc::Rc::downgrade).collect();
         move || {
             containers()?;

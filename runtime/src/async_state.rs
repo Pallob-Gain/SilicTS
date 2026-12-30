@@ -7,9 +7,15 @@ use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::rc::{Rc, Weak};
 use std::time::Instant;
-#[cfg(not(all(target_os = "espidf", feature = "fixed-no-timer-jobs")))]
-use std::time::Duration;
-pub(super) const MAX_ASYNC: usize = 256;
+use super::waiters::{Waiter, Waiters, SHORT};
+use super::weak_list::{full, give_back, WeakList, SHARE};
+
+/// The most live nodes of one kind: Promises, reactions, callbacks, captured
+/// variables, suspended tasks or timers. No list reserves a place in advance
+/// and none costs more time when it is long, so memory ends a program first.
+pub(super) const MAX_ASYNC: usize = u16::MAX as usize;
+/// Settled Promises may keep this many bytes until the next sweep.
+const SETTLED_BYTES: usize = 128 * 1024;
 
 // Without iterator methods the original two-variant Callable fits in four
 // words using Vec's pointer niche. Keep that footprint by dropping the
@@ -283,9 +289,22 @@ impl PromiseState {
     }
 }
 
+impl PromiseState {
+    fn direct_bytes(&self) -> usize {
+        match self {
+            Self::String { value, .. } => value.byte_len(),
+            Self::Buffer { value, .. } => value.len(),
+            Self::Fulfilled { value, .. } | Self::Rejected { value, .. } => value.string_bytes(),
+            _ => 0,
+        }
+    }
+}
+
 #[derive(Debug)]
 pub(super) struct Promise {
     pub state: PromiseState,
+    /// The time of the settlement. An unsettled Promise keeps its chain of
+    /// waiters here.
     pub order: u64,
 }
 
@@ -297,14 +316,7 @@ impl Promise {
         self.ready() && !matches!(self.state, PromiseState::Rejected { .. }) && self.direct_bytes() == 0
     }
 
-    fn direct_bytes(&self) -> usize {
-        match &self.state {
-            PromiseState::String { value, .. } => value.byte_len(),
-            PromiseState::Buffer { value, .. } => value.len(),
-            PromiseState::Fulfilled { value, .. } | PromiseState::Rejected { value, .. } => value.string_bytes(),
-            _ => 0,
-        }
-    }
+    fn direct_bytes(&self) -> usize { self.state.direct_bytes() }
 
     // Pending adoption only becomes ready after its forwarding job. Readiness
     // checks must never clone a settled payload just to inspect its tag.
@@ -941,18 +953,6 @@ pub(super) struct Task {
     pub waiting: Option<Rc<RefCell<Promise>>>,
     pub completion: Rc<RefCell<Promise>>,
 }
-#[cfg(not(all(target_os = "espidf", feature = "fixed-no-timer-jobs")))]
-#[derive(Debug)]
-pub(super) struct Timer {
-    pub id: u64,
-    pub callback: Value,
-    pub deadline: Instant,
-    pub interval: Option<Duration>,
-    /// An animation frame callback waits for the host's next display frame,
-    /// not for its deadline; `frame_due` marks it as part of the current frame.
-    pub frame: bool,
-    pub frame_due: bool,
-}
 #[cfg(not(all(target_os = "espidf", feature = "fixed-no-reactions")))]
 #[derive(Debug)]
 pub(super) struct Aggregate {
@@ -960,6 +960,9 @@ pub(super) struct Aggregate {
     pub remaining: usize,
     pub values: Value,
     pub completion: Rc<RefCell<Promise>>,
+    // Pending inputs of a short-circuiting combinator. A link is valid only
+    // while the waiter still belongs to this aggregate.
+    pub blocked: Vec<u32>,
 }
 #[cfg(not(all(target_os = "espidf", feature = "fixed-no-reactions")))]
 #[derive(Debug)]
@@ -991,6 +994,25 @@ pub(super) struct Reaction {
     pub ready_order: u64,
     pub action: ReactionAction,
 }
+#[cfg(not(all(target_os = "espidf", feature = "fixed-no-reactions")))]
+impl Reaction {
+    fn direct_bytes(&self) -> usize {
+        let group;
+        let (value, other) = match &self.action {
+            ReactionAction::Then { fulfilled, rejected, .. } => (fulfilled, rejected),
+            ReactionAction::Finally { callback: value, .. } | ReactionAction::Preserve { value, .. } => {
+                (value, &Value::Undefined)
+            }
+            ReactionAction::Collect { group: shared, .. } => {
+                group = shared.borrow();
+                (&group.values, &Value::Undefined)
+            }
+        };
+        let mut bytes = 0;
+        for value in [value, other] { bytes += value.string_bytes(); }
+        bytes
+    }
+}
 // All pending promises on one owner share this clock. Enqueuing or
 // settling a job invalidates the idle proof at the source, even when a
 // completion only holds the clock and has no reference to the scheduler.
@@ -1008,9 +1030,20 @@ pub(super) struct QueueClock {
     // Owner-only cells. No callbacks or suspension between word accesses.
     low: std::cell::Cell<u32>,
     high: std::cell::Cell<u32>,
-    // An upper bound. Clearing a dead promise can leave a stale positive.
-    adopting: std::cell::Cell<u32>,
+    // The number of jobs in `waiters`. No fast path may pass them.
+    aside: std::cell::Cell<u32>,
     checkpoint: std::cell::Cell<Checkpoint>,
+    // A Promise may have a rejection that nobody has observed.
+    rejected: std::cell::Cell<bool>,
+    /// At least the direct bytes of every registered value. A new value adds
+    /// its own and only a scan notices the end of one, so scans are rare. The
+    /// largest number stands for an unknown figure.
+    payload: std::cell::Cell<usize>,
+    // The bytes that settled Promises received since the last sweep.
+    settled_bytes: std::cell::Cell<usize>,
+    // Every settlement can reach this clock, and the scheduler takes the
+    // waiters that it wakes.
+    waiters: RefCell<Waiters>,
 }
 
 impl QueueClock {
@@ -1040,6 +1073,40 @@ impl QueueClock {
         // has that proof. Neither can arrive at zero or u64::MAX here.
         if !REPEAT { self.checkpoint.set(Checkpoint::Stable); }
         true
+    }
+
+    #[inline]
+    fn grow(&self, bytes: usize) { self.payload.set(self.payload.get().saturating_add(bytes)); }
+
+    #[inline]
+    fn charge(&self, state: &PromiseState) {
+        let bytes = state.direct_bytes();
+        if bytes != 0 {
+            self.grow(bytes);
+            self.settled_bytes.set(self.settled_bytes.get().saturating_add(bytes));
+        }
+    }
+
+    /// The waiter becomes ready when the Promise settles. Without a Promise it
+    /// is ready now.
+    #[inline(never)]
+    fn wait_for(&self, promise: Option<&RefCell<Promise>>, waiter: Waiter) {
+        let waiters = &mut *self.waiters.borrow_mut();
+        if let Some(promise) = promise {
+            let mut promise = promise.borrow_mut();
+            debug_assert!(!promise.ready());
+            promise.order = waiters.append(promise.order as u32, waiter).into();
+        } else {
+            waiters.ready = waiters.append(waiters.ready, waiter);
+        }
+        self.aside.set(waiters.count as u32 + u32::from(waiters.lost));
+    }
+
+    /// The Promise of these waiters has settled.
+    #[inline(never)]
+    fn wake(&self, chain: u32) {
+        let waiters = &mut *self.waiters.borrow_mut();
+        waiters.ready = waiters.join(waiters.ready, chain);
     }
 
     fn remember_idle(&self, proof: Checkpoint) {
@@ -1092,15 +1159,11 @@ pub(super) struct Scheduler {
     pub(super) gc_requested: super::gc::Request,
     gc_checked_bytes: std::cell::Cell<usize>,
     gc_checked_allocations: std::cell::Cell<u64>,
-    /// The last storage scan, plus known direct growth since. A registration
-    /// adds its own payload and a cell store moves the bound by the difference.
-    /// Settlements and reactions advance the clock, which drops it.
-    storage_bound: std::cell::Cell<Option<(usize, u64, u64)>>,
     pub tasks: VecDeque<Task>,
     // Only verified fixed images may remove the fields and code for a
     // queue. AWAIT and adoption always retain their own state.
     #[cfg(not(all(target_os = "espidf", feature = "fixed-no-timer-jobs")))]
-    pub timers: Vec<Timer>,
+    pub timers: super::timers::Timers,
     // The owner's running timer holds the callback through its synchronous
     // prefix, just like the ordinary invoke path. No per-task storage.
     #[cfg(not(all(target_os = "espidf", feature = "fixed-no-timer-jobs")))]
@@ -1108,10 +1171,12 @@ pub(super) struct Scheduler {
     #[cfg(not(all(target_os = "espidf", feature = "fixed-no-reactions")))]
     pub reactions: VecDeque<Reaction>,
     pub promises: Vec<Rc<RefCell<Promise>>>,
-    pub cells: Vec<Weak<Variable>>,
-    pub closures: Vec<Weak<Callable>>,
-    #[cfg(not(all(target_os = "espidf", feature = "fixed-no-timer-jobs")))]
-    next_timer: u64,
+    // Registrations since the last sweep of `promises`, times SHARE.
+    swept_for: usize,
+    // The last sweep passed every Promise and released none.
+    clean: bool,
+    pub cells: WeakList<Variable>,
+    pub closures: WeakList<Callable>,
     clock: Rc<QueueClock>,
     // The running caller's next await already passed its lock check.
     #[cfg(feature = "threading")]
@@ -1141,6 +1206,7 @@ impl Scheduler {
         let count = self.promises.len();
         loop {
             let before = self.promises.len();
+            self.swept_for = before;
             self.prune_promises();
             if self.promises.len() == before {
                 return before != count;
@@ -1150,95 +1216,118 @@ impl Scheduler {
 
     // Recycle one fulfilled allocation during registration only. A sole
     // registry owner and no weak observers make the old identity invisible.
+    // Up to SHARE Promises are swept every time. A longer registry is swept
+    // once its registrations have paid for a complete pass.
     fn reclaim_promises(&mut self, reuse: bool) -> Option<Rc<RefCell<Promise>>> {
         self.forget_discard_proof();
+        let count = self.promises.len();
         let mut spare = None;
-        self.promises.retain(|p| {
-            if Rc::strong_count(p) != 1 {
-                return true;
+        self.swept_for += SHARE;
+        // Values do not wait for the end of a long share.
+        if self.swept_for < count && self.clock.settled_bytes.get() < SETTLED_BYTES {
+            self.clean = false;
+            // An ordinary call is the newest Promise and has just ended.
+            while self.promises.last().is_some_and(|p| !Self::keep_promise(p, reuse, &mut spare)) {
+                self.promises.pop();
             }
-            let promise = p.borrow();
-            match &promise.state {
-                PromiseState::Adopt { .. } => true,
-                PromiseState::Rejected { handled, .. } => !handled,
-                PromiseState::Number { .. }
-                | PromiseState::Bool { .. }
-                | PromiseState::Primitive { .. }
-                | PromiseState::Empty { .. }
-                | PromiseState::String { .. }
-                | PromiseState::Buffer { .. }
-                | PromiseState::Array { .. }
-                | PromiseState::Object { .. }
-                    if reuse && spare.is_none() && Rc::weak_count(p) == 0 =>
-                {
-                    // Release managed roots here, as ordinary removal would.
-                    // They may be the last owners of later registry entries.
-                    if matches!(promise.state, PromiseState::String { .. } | PromiseState::Buffer { .. }
-                        | PromiseState::Array { .. } | PromiseState::Object { .. })
-                    {
-                        drop(promise);
-                        p.borrow_mut().clear();
-                    }
-                    spare = Some(p.clone());
-                    false
-                }
-                _ => false,
-            }
-        });
+            return spare;
+        }
+        self.swept_for = 0;
+        self.clock.settled_bytes.set(0);
+        self.promises.retain(|p| Self::keep_promise(p, reuse, &mut spare));
+        self.clean = self.promises.len() == count;
+        give_back(&mut self.promises);
         spare
     }
 
-    pub fn storage_bytes(&self) -> usize {
-        let bytes = self.scan_storage_bytes();
-        self.storage_bound
-            .set(Some((bytes, self.clock.get(), self.allocations)));
-        bytes
-    }
-    fn cached_storage_bound(&self) -> Option<usize> {
-        let (bytes, clock, allocations) = self.storage_bound.get()?;
-        (clock != u64::MAX && allocations != u64::MAX
-            && clock == self.clock.get() && allocations == self.allocations).then_some(bytes)
+    #[inline]
+    fn keep_promise(p: &Rc<RefCell<Promise>>, reuse: bool, spare: &mut Option<Rc<RefCell<Promise>>>) -> bool {
+        if Rc::strong_count(p) != 1 {
+            return true;
+        }
+        let promise = p.borrow();
+        match &promise.state {
+            PromiseState::Adopt { .. } => true,
+            PromiseState::Rejected { handled, .. } => !handled,
+            PromiseState::Number { .. }
+            | PromiseState::Bool { .. }
+            | PromiseState::Primitive { .. }
+            | PromiseState::Empty { .. }
+            | PromiseState::String { .. }
+            | PromiseState::Buffer { .. }
+            | PromiseState::Array { .. }
+            | PromiseState::Object { .. }
+                if reuse && spare.is_none() && Rc::weak_count(p) == 0 =>
+            {
+                // Release managed roots here, as ordinary removal would.
+                // They may be the last owners of later registry entries.
+                if matches!(promise.state, PromiseState::String { .. } | PromiseState::Buffer { .. }
+                    | PromiseState::Array { .. } | PromiseState::Object { .. })
+                {
+                    drop(promise);
+                    p.borrow_mut().clear();
+                }
+                *spare = Some(p.clone());
+                false
+            }
+            _ => false,
+        }
     }
 
-    fn publish_storage_bound(&self, bound: Option<usize>) {
-        self.storage_bound.set(bound.map(|bytes| (bytes, self.clock.get(), self.allocations)));
+    pub fn storage_bytes(&self) -> usize {
+        if self.clock.payload.get() == 0 {
+            debug_assert!(self.promises.len() > 1000 || self.scan_storage_bytes() == 0);
+            return 0;
+        }
+        let bytes = self.scan_storage_bytes();
+        self.clock.payload.set(bytes);
+        bytes
     }
 
     /// Every cell is registered from creation to its last owner, so the bound
     /// already covers the old payload. The exact difference keeps it an upper
     /// bound in both directions.
     pub fn replace_cell_payload(&self, previous: usize, next: usize) {
-        if let Some(bytes) = self.cached_storage_bound() {
+        let bytes = self.clock.payload.get();
+        if bytes != usize::MAX {
             debug_assert!(bytes >= previous, "a cell payload was never charged");
-            self.publish_storage_bound(Some(bytes.saturating_sub(previous).saturating_add(next)));
+            self.clock.payload.set(bytes.saturating_sub(previous).saturating_add(next));
         }
     }
 
-    // No user code may run between this capture and enqueue_await. The only
-    // new payloads are the saved register roots and any separate wrapper.
-    // In-slot operands are already charged by SavedRegisters.
-    pub fn await_bound(&self, wrapper: Option<&Value>) -> Option<usize> {
-        self.cached_storage_bound().map(|bytes| bytes.saturating_add(wrapper.map_or(0, Value::string_bytes)))
+    pub fn enqueue_await(&mut self, task: Task) {
+        self.clock.grow(task.registers.direct_bytes());
+        self.push_task(task);
     }
 
-    pub fn enqueue_await(&mut self, task: Task, bound: Option<usize>) {
-        if let Some(previous) = bound {
-            self.publish_storage_bound(Some(previous.saturating_add(task.registers.direct_bytes())));
+    #[inline]
+    fn push_task(&mut self, task: Task) {
+        if self.tasks.len() >= SHORT && task.ready_order == 0 {
+            if let Some(waiting) = task.waiting.clone() {
+                return self.clock.wait_for(Some(&waiting), Waiter::Task(task));
+            }
+        }
+        if self.tasks.try_reserve(1).is_err() {
+            self.clock.waiters.borrow_mut().lost = true;
+            return self.clock.aside.set(u32::MAX);
         }
         self.tasks.push_back(task);
     }
 
     pub fn storage_bound(&self) -> usize {
-        match self.cached_storage_bound() {
-            Some(bytes) => {
-                debug_assert!(bytes >= self.scan_storage_bytes(), "async storage grew without a clock, allocation or forget");
+        match self.clock.payload.get() {
+            usize::MAX => self.storage_bytes(),
+            bytes => {
+                // A long registry would make every check of a debug build slow.
+                debug_assert!(self.promises.len().max(self.cells.len()) > 1000 || bytes >= self.scan_storage_bytes(),
+                    "async storage grew without a charge");
                 bytes
             }
-            _ => self.storage_bytes(),
         }
     }
+    #[cfg(feature = "threading")]
     pub fn forget_storage_bound(&self) {
-        self.storage_bound.set(None);
+        self.clock.payload.set(usize::MAX);
     }
     fn scan_storage_bytes(&self) -> usize {
         if self.tasks.is_empty()
@@ -1246,6 +1335,7 @@ impl Scheduler {
             && self.cells.is_empty()
             && self.closures.is_empty()
             && !self.has_reactions()
+            && !self.has_aside()
         {
             return 0;
         }
@@ -1275,25 +1365,23 @@ impl Scheduler {
         }
         #[cfg(not(all(target_os = "espidf", feature = "fixed-no-reactions")))]
         for reaction in &self.reactions {
-            match &reaction.action {
-                ReactionAction::Then {
-                    fulfilled,
-                    rejected,
-                    ..
-                } => {
-                    bytes += fulfilled.string_bytes() + rejected.string_bytes();
-                }
-                ReactionAction::Finally { callback, .. } => bytes += callback.string_bytes(),
-                ReactionAction::Preserve { value, .. } => bytes += value.string_bytes(),
-                ReactionAction::Collect { group, .. } => {
-                    bytes += group.borrow().values.string_bytes();
-                }
+            bytes += reaction.direct_bytes();
+        }
+        if self.has_aside() {
+            for waiter in self.clock.waiters.borrow().iter() {
+                bytes += match waiter {
+                    Waiter::Task(task) => task.registers.direct_bytes(),
+                    #[cfg(not(all(target_os = "espidf", feature = "fixed-no-reactions")))]
+                    Waiter::Reaction(reaction) => reaction.direct_bytes(),
+                    Waiter::Adopter(..) => 0,
+                };
             }
         }
         bytes
     }
     pub fn check_storage(&self) -> Result<()> {
-        let bytes = self.storage_bytes();
+        let mut bytes = self.storage_bound();
+        if bytes >= super::MAX_STRING_STORAGE_BYTES * 3 / 4 { bytes = self.storage_bytes(); }
         let previous_bytes = self.gc_checked_bytes.replace(bytes);
         let previous_allocations = self.gc_checked_allocations.replace(self.allocations);
         if bytes >= super::MAX_STRING_STORAGE_BYTES * 3 / 4
@@ -1328,7 +1416,7 @@ impl Scheduler {
 
     pub(super) fn start_private(&mut self, parent: &Rc<RefCell<Promise>>) -> bool {
         if self.private_call.is_some() || !self.tasks.is_empty() || self.has_reactions()
-            || self.may_adopt() || !matches!(&self.promises[..], [only] if Rc::ptr_eq(only, parent))
+            || self.has_aside() || !matches!(&self.promises[..], [only] if Rc::ptr_eq(only, parent))
             || !matches!(&parent.borrow().state, PromiseState::Pending { .. })
         { return false; }
         // The sole registry entry has a live strong owner, so the usual
@@ -1471,7 +1559,7 @@ impl Scheduler {
     ) -> Option<(u64, u64)> {
         let link = self.private_call.as_ref()?;
         if !Rc::ptr_eq(&link.owner, completion) || !matches!(self.promises.as_slice(),
-            [only] if Rc::ptr_eq(only, completion)) || self.has_reactions() || self.may_adopt()
+            [only] if Rc::ptr_eq(only, completion)) || self.has_reactions() || self.has_aside()
         {
             return None;
         }
@@ -1608,15 +1696,19 @@ impl Scheduler {
         self.promises.len() + self.plain_calls + self.tasks.len() < MAX_ASYNC - 16
     }
 
-    #[inline]
-    fn require_promise_slot(&self) -> Result<()> {
-        // Only inspect queued tasks close to the limit. Deriving the count
-        // from the queue also handles cancellation, teardown and direct clears.
-        if !self.promise_slot_guaranteed()
+    // Only inspect queued tasks close to the limit. Deriving the count
+    // from the queue also handles cancellation, teardown and direct clears.
+    fn promise_slots_taken(&self) -> bool {
+        !self.promise_slot_guaranteed()
             && self.promises.len() + self.plain_calls + self.unqueued_private()
                 + self.tasks.iter().filter(|t| t.waiting.is_none()).count() >= MAX_ASYNC
-        {
-            Err("live promise limit exceeded (256)".into())
+    }
+
+    // A long registry can still hold settled Promises without an owner.
+    #[inline]
+    fn require_promise_slot(&mut self) -> Result<()> {
+        if self.promise_slots_taken() && (!self.release_settled_promises() || self.promise_slots_taken()) {
+            Err(full("live promise limit exceeded (65535)"))
         } else {
             Ok(())
         }
@@ -1625,6 +1717,9 @@ impl Scheduler {
     fn register_promise(&mut self, state: PromiseState) -> Result<Rc<RefCell<Promise>>> {
         let spare = self.reclaim_promises(true);
         self.require_promise_slot()?;
+        if self.promises.try_reserve(1).is_err() {
+            return Err(full("out of memory for another Promise"));
+        }
         // Preserve the pending-then-settle order and the logical allocation
         // counter used for quota invalidation and GC, even when reusing storage.
         let order = if matches!(state, PromiseState::Pending { .. }) {
@@ -1632,6 +1727,8 @@ impl Scheduler {
         } else {
             self.next_order()
         };
+        if matches!(state, PromiseState::Rejected { .. }) { self.clock.rejected.set(true); }
+        self.clock.charge(&state);
         let initial = RefCell::new(Promise { state, order });
         let p = if let Some(mut spare) = spare {
             *Rc::get_mut(&mut spare).expect("exclusive pruned promise") = initial;
@@ -1664,27 +1761,8 @@ impl Scheduler {
         { false }
     }
 
-    fn may_adopt(&self) -> bool {
-        let count = self.clock.adopting.get() as usize;
-        debug_assert!(count >= self.promises.iter()
-            .filter(|p| matches!(p.borrow().state, PromiseState::Adopt { .. })).count());
-        count != 0
-    }
-
-    // A forwarded promise waiting for its source still counts even when
-    // there is no runnable adoption job. Only an empty scan can heal to 0.
-    fn has_ready_adoption(&self) -> bool {
-        if !self.may_adopt() { return false; }
-        let mut found = false;
-        for p in &self.promises {
-            if let PromiseState::Adopt { next, forwarding, .. } = &p.borrow().state {
-                found = true;
-                if !forwarding || next.borrow().ready() { return true; }
-            }
-        }
-        if !found { self.clock.adopting.set(0); }
-        false
-    }
+    #[inline(always)]
+    fn has_aside(&self) -> bool { self.clock.aside.get() != 0 }
 
     pub fn has_ready_microtask(&self) -> bool {
         if self.idle_checkpoint() {
@@ -1692,7 +1770,7 @@ impl Scheduler {
         }
         self.tasks.iter().any(|task| ready_order(task).is_some())
             || self.has_ready_reaction()
-            || self.has_ready_adoption()
+            || self.has_aside() && self.clock.waiters.borrow().has_ready()
     }
 
     // Called only for a fulfilled Promise or an uncharged bare value. Remember an empty
@@ -1727,7 +1805,7 @@ impl Scheduler {
     #[inline(always)]
     pub(super) fn consume_lone_await(&mut self, completion: &Rc<RefCell<Promise>>) -> bool {
         if !matches!(self.promises.as_slice(), [only] if Rc::ptr_eq(only, completion))
-            || !self.tasks.is_empty() || self.has_reactions() || self.may_adopt()
+            || !self.tasks.is_empty() || self.has_reactions() || self.has_aside()
         {
             return false;
         }
@@ -1743,7 +1821,7 @@ impl Scheduler {
     // that the queue is idle and that a sweep would release nothing.
     pub(super) fn note_private_resume(&mut self, child: &Rc<RefCell<Promise>>) {
         let Some(parent) = self.tasks.front() else { return };
-        if self.tasks.len() != 1 || parent.ready_order != 0 || self.has_reactions() || self.may_adopt() {
+        if self.tasks.len() != 1 || parent.ready_order != 0 || self.has_reactions() || self.has_aside() {
             return;
         }
         match (self.promises.as_slice(), &parent.waiting) {
@@ -1776,7 +1854,7 @@ impl Scheduler {
     /// Commit only after repeat_ready() or the equivalent exact slot check.
     #[inline(always)]
     pub(super) fn consume_stable_repeat(&mut self) {
-        debug_assert!(self.stable_checkpoint() && self.require_promise_slot().is_ok());
+        debug_assert!(self.stable_checkpoint() && !self.promise_slots_taken());
         self.consume_stable_pair::<true>();
     }
 
@@ -1825,10 +1903,9 @@ impl Scheduler {
     }
 
     pub(super) fn consume_scalar_transition(&mut self) -> Result<bool> {
-        let before = self.promises.len();
         let consumed = self.consume_ready_await(None)?;
         // consume_ready_await only certified Idle for a non-sentinel order.
-        if consumed && self.promises.len() == before && self.idle_checkpoint() {
+        if consumed && self.clean && self.idle_checkpoint() {
             self.clock.checkpoint.set(Checkpoint::Stable);
         }
         Ok(consumed)
@@ -1886,39 +1963,44 @@ impl Scheduler {
         (registered, if promise.ready() { registered } else { 0 })
     }
     pub fn callable(&mut self, c: Callable) -> Result<Value> {
-        self.closures.retain(|v| v.strong_count() > 0);
-        if self.closures.len() >= MAX_ASYNC && self.release_settled_promises() {
-            self.closures.retain(|v| v.strong_count() > 0);
+        if !self.closures.reserve() {
+            return Err(full("out of memory for another callback"));
         }
         if self.closures.len() >= MAX_ASYNC {
-            return Err("live callback limit exceeded (256)".into());
+            self.release_settled_promises();
+            self.closures.clean();
+            if self.closures.len() >= MAX_ASYNC {
+                return Err(full("live callback limit exceeded (65535)"));
+            }
         }
-        let bound = self.cached_storage_bound().map(|bytes| bytes.saturating_add(c.captured_bytes()));
+        self.clock.grow(c.captured_bytes());
         let c = Rc::new(c);
         self.closures.push(Rc::downgrade(&c));
         self.allocations = self.allocations.saturating_add(1);
-        self.publish_storage_bound(bound);
         Ok(Value::Callable(c))
     }
     pub fn cell(&mut self, value: Value) -> Result<Value> {
-        self.cells.retain(|v| v.strong_count() > 0);
-        if self.cells.len() >= MAX_ASYNC && self.release_settled_promises() {
-            self.cells.retain(|v| v.strong_count() > 0);
+        if !self.cells.reserve() {
+            return Err(full("out of memory for another captured variable"));
         }
         if self.cells.len() >= MAX_ASYNC {
-            return Err("live captured variable limit exceeded (256)".into());
+            self.release_settled_promises();
+            self.cells.clean();
+            if self.cells.len() >= MAX_ASYNC {
+                return Err(full("live captured variable limit exceeded (65535)"));
+            }
         }
-        let bound = self.cached_storage_bound().map(|bytes| bytes.saturating_add(value.string_bytes()));
+        self.clock.grow(value.string_bytes());
         let c = CellRef::new(value);
         self.cells.push(CellRef::downgrade(&c));
         self.allocations = self.allocations.saturating_add(1);
-        self.publish_storage_bound(bound);
         Ok(Value::Cell(c))
     }
     // Teardown only, after clearing every registered promise.
     pub fn clear_jobs(&mut self) {
         self.private_call = None;
-        self.clock.adopting.set(0);
+        self.clock.waiters.borrow_mut().clear();
+        self.clock.aside.set(0);
         #[cfg(not(all(target_os = "espidf", feature = "fixed-no-timer-jobs")))]
         self.timers.clear();
         #[cfg(not(all(target_os = "espidf", feature = "fixed-no-reactions")))]
@@ -1939,124 +2021,52 @@ impl Scheduler {
 
 #[cfg(not(all(target_os = "espidf", feature = "fixed-no-timer-jobs")))]
 impl Scheduler {
-    pub fn timer(&mut self, callback: Value, delay: f64, repeat: bool) -> Result<Value> {
-        self.add_timer(callback, delay, repeat, false)
-    }
-    /// Run `callback` at the next display frame, after the frames already begun.
-    pub fn animation_frame(&mut self, callback: Value) -> Result<Value> {
-        self.add_timer(callback, 0., false, true)
-    }
-    fn add_timer(&mut self, callback: Value, delay: f64, repeat: bool, frame: bool) -> Result<Value> {
-        if !matches!(callback, Value::Callable(_)) {
-            return Err(if frame { "animation frame callback must be a function" } else { "timer callback must be a function" }.into());
-        }
-        if self.timers.len() >= MAX_ASYNC {
-            return Err("active timer limit exceeded (256)".into());
-        }
-        let ms = if !delay.is_finite() || delay < 1. || delay > 2147483647. {
-            1
-        } else {
-            delay.trunc() as u64
-        };
-        let duration = Duration::from_millis(ms);
-        self.next_timer = self
-            .next_timer
-            .checked_add(1)
-            .filter(|id| *id <= 9007199254740991)
-            .ok_or("timer identifier limit exceeded")?;
-        let id = self.next_timer;
-        self.timers.push(Timer {
-            id,
-            callback,
-            deadline: Instant::now() + duration,
-            interval: repeat.then_some(duration),
-            frame,
-            frame_due: false,
-        });
-        Ok(Value::Number(id as f64))
-    }
-    /// True while animation frame callbacks wait for a display frame.
-    pub fn frames_requested(&self) -> bool {
-        self.timers.iter().any(|t| t.frame)
-    }
-    /// Deadline of the earliest timeout or interval. Frame callbacks wait for
-    /// the host's next display frame instead.
-    pub fn next_deadline(&self) -> Option<Instant> {
-        self.timers.iter().filter(|t| !t.frame).map(|t| t.deadline).min()
-    }
-    /// True while callbacks of the current frame have not run yet.
-    pub fn frame_pending(&self) -> bool {
-        self.timers.iter().any(|t| t.frame_due)
-    }
+    pub fn frames_requested(&self) -> bool { self.timers.frames_requested() }
+    pub fn next_deadline(&self) -> Option<Instant> { self.timers.next_deadline() }
+    pub fn frame_pending(&self) -> bool { self.timers.frame_pending() }
     /// Make every frame callback requested so far due, with the frame's time.
-    /// Callbacks they request in turn wait for the following frame.
     pub fn begin_frame(&mut self, time_ms: f64) -> bool {
         self.frame_time = time_ms;
-        let mut any = false;
-        for timer in self.timers.iter_mut().filter(|t| t.frame) {
-            timer.frame_due = true;
-            any = true;
-        }
-        any
+        self.timers.begin_frame()
     }
     pub fn ready(&self) -> bool {
-        self.has_ready_microtask()
-            || self.timers.iter()
-                .any(|t| if t.frame { t.frame_due } else { t.deadline <= Instant::now() })
+        self.has_ready_microtask() || self.timers.frame_pending()
+            || self.timers.next_deadline().is_some_and(|deadline| deadline <= Instant::now())
     }
     pub fn pending(&self) -> bool {
         // Frames come only from a display host; waiting for one does not
         // keep a headless host alive.
-        self.has_ready_microtask() || self.timers.iter().any(|t| !t.frame || t.frame_due)
+        self.has_ready_microtask() || self.timers.frame_pending() || self.timers.next_deadline().is_some()
     }
     // Drain a frame in request order, separated by microtask checkpoints.
     // Only one non-frame timeout starts a new task in each poll.
     pub fn take_timer(&mut self, ran_timer: &mut bool) -> Option<(Value, Option<Value>)> {
-        if let Some(index) = self.timers.iter().position(|t| t.frame_due) {
-            return Some((self.timers.remove(index).callback, Some(Value::Number(self.frame_time))));
+        if let Some(callback) = self.timers.take_frame() {
+            return Some((callback, Some(Value::Number(self.frame_time))));
         }
-        if *ran_timer { return None; }
-        *ran_timer = true;
-        let now = Instant::now();
-        let index = self.timers.iter().enumerate()
-            .filter(|(_, t)| !t.frame && t.deadline <= now)
-            .min_by_key(|(_, t)| (t.deadline, t.id))?.0;
-        let callback = if let Some(interval) = self.timers[index].interval {
-            self.timers[index].deadline = now + interval;
-            self.timers[index].callback.clone()
-        } else {
-            self.timers.remove(index).callback
-        };
-        Some((callback, None))
+        if std::mem::replace(ran_timer, true) { return None; }
+        self.timers.take().map(|callback| (callback, None))
     }
 }
 
 impl Scheduler {
     #[cfg(test)]
-    pub fn adoption_job(&self) -> Option<(usize, (u64, u64))> {
-        self.next_adoption(&mut ReadyRun::default())
+    pub fn adoption_job(&self) -> Option<(u64, u64)> {
+        self.clock.waiters.borrow().first().filter(|(job, _)| *job == Job::Adopt).map(|(_, key)| key)
     }
 
-    fn next_adoption(&self, run: &mut ReadyRun) -> Option<(usize, (u64, u64))> {
-        if !self.may_adopt() { return None; }
-        if run.remaining != 0 {
-            let i = run.start as usize;
-            return adoption_order(&self.promises[i].borrow()).map(|key| (i, key));
-        }
-        let mut found = false;
-        let job = run.scan(self.promises.iter().enumerate().filter_map(|(i, p)| {
-            let promise = p.borrow();
-            found |= matches!(promise.state, PromiseState::Adopt { .. });
-            adoption_order(&promise).map(|key| (i, key))
-        }));
-        if !found { self.clock.adopting.set(0); }
-        job
+    /// Takes the next waiter that is in no queue.
+    #[inline(never)]
+    pub(super) fn take_aside(&self) -> Option<Waiter> {
+        let mut waiters = self.clock.waiters.borrow_mut();
+        let waiter = waiters.pop();
+        self.clock.aside.set(waiters.count as u32 + u32::from(waiters.lost));
+        waiter
     }
+
     #[cfg(not(all(target_os = "espidf", feature = "fixed-no-reactions")))]
     // Run only the selected forwarding job. A missing handler invokes no
     // application code and cannot add payload besides the copied settlement.
-    // Removing the reaction can only release roots, so a current bound can
-    // safely follow the clock even for a long chain of forwarding jobs.
     pub fn forward_without_callback(&self, reaction: &Reaction) -> bool {
         let source = reaction.waiting.borrow();
         let (callback, completion) = match &reaction.action {
@@ -2072,11 +2082,7 @@ impl Scheduler {
         {
             return false;
         }
-        let prior = self.cached_storage_bound();
         forward_settlement(completion, &source);
-        if let Some(bytes) = prior {
-            self.publish_storage_bound(Some(bytes.saturating_add(source.direct_bytes())));
-        }
         true
     }
 
@@ -2086,57 +2092,90 @@ impl Scheduler {
         waiting: Rc<RefCell<Promise>>,
         action: ReactionAction,
     ) -> Result<()> {
-        if self.reactions.len() >= MAX_ASYNC {
-            return Err("pending Promise reaction limit exceeded (256)".into());
+        if self.reaction_count() >= MAX_ASYNC {
+            return Err(full("pending Promise reaction limit exceeded (65535)"));
         }
         let (registered_order, ready_order) = self.register_wait(&waiting);
-        self.reactions.push_back(Reaction {
+        let promise = waiting.clone();
+        let reaction = Reaction {
             waiting,
             registered_order,
             ready_order,
             action,
-        });
+        };
+        self.clock.grow(reaction.direct_bytes());
+        // A winner may detach blocked siblings. Keep them out of the queue
+        // whose indices the current Microtasks cursor has already cached.
+        if ready_order == 0 && (self.reactions.len() >= SHORT ||
+            matches!(&reaction.action, ReactionAction::Collect { group, .. } if matches!(group.borrow().kind, 2 | 3 | 5))) {
+            self.clock.wait_for(Some(&promise), Waiter::Reaction(reaction));
+        } else if self.reactions.try_reserve(1).is_ok() {
+            self.reactions.push_back(reaction);
+        } else {
+            return Err(full("out of memory for another Promise reaction"));
+        }
         Ok(())
+    }
+
+    #[cfg(not(all(target_os = "espidf", feature = "fixed-no-reactions")))]
+    pub fn reaction_count(&self) -> usize {
+        self.reactions.len() + if self.has_aside() { self.clock.waiters.borrow().reactions } else { 0 }
+    }
+    #[cfg(not(all(target_os = "espidf", feature = "fixed-no-reactions")))]
+    pub fn finish_group(&self, group: &Rc<RefCell<Aggregate>>) {
+        let links = {
+            let mut group = group.borrow_mut();
+            group.values = Value::Undefined;
+            std::mem::take(&mut group.blocked)
+        };
+        if links.is_empty() { return; }
+        let mut waiters = self.clock.waiters.borrow_mut();
+        waiters.detach(group, links);
+        self.clock.aside.set(waiters.count as u32 + u32::from(waiters.lost));
     }
     #[cfg(not(all(target_os = "espidf", feature = "fixed-no-reactions")))]
     #[cfg(test)]
     pub fn reaction_job(&self) -> Option<(usize, (u64, u64))> {
         ReadyRun::default().pick(&self.reactions, reaction_order)
     }
-    pub fn run_adoption(&mut self, index: usize) {
-        let promise = self.promises[index].clone();
+    pub fn run_adoption(&mut self) -> Result<()> {
+        let Some(Waiter::Adopter(promise, _)) = self.take_aside() else {
+            return Err(full("out of memory for another waiting job"));
+        };
         let (next, forwarding, handled) = match &promise.borrow().state {
             PromiseState::Adopt {
                 next,
                 forwarding,
                 handled,
             } => (next.clone(), *forwarding, *handled),
-            _ => return,
+            _ => return Ok(()),
         };
         let order = self.next_order();
         if !forwarding {
             next.borrow_mut().mark_handled();
-            let mut p = promise.borrow_mut();
-            let PromiseState::Adopt { forwarding, .. } = &mut p.state else {
-                unreachable!()
-            };
-            *forwarding = true;
-            p.order = order;
+            if let PromiseState::Adopt { forwarding, .. } = &mut promise.borrow_mut().state { *forwarding = true; }
+            let waiter = Waiter::Adopter(promise, order);
+            let ready = next.borrow().ready();
+            self.clock.wait_for((!ready).then_some(&*next), waiter);
         } else {
             // The forwarded value belongs to the source. Whether a rejection
             // has been observed belongs to this particular adopting promise.
             let mut state = next.borrow().state.clone();
             state.set_handled(handled);
-            let mut p = promise.borrow_mut();
-            p.state = state;
-            p.order = order;
-            let count = self.clock.adopting.get();
-            debug_assert!(count > 0);
-            if count != u32::MAX { self.clock.adopting.set(count - 1); }
+            if matches!(state, PromiseState::Rejected { .. }) { self.clock.rejected.set(true); }
+            self.clock.charge(&state);
+            let mut promise = promise.borrow_mut();
+            promise.state = state;
+            let chain = std::mem::replace(&mut promise.order, order) as u32;
+            if chain != 0 { self.clock.wake(chain); }
         }
+        Ok(())
     }
+    // A checkpoint may be the last one for a long time, so it sweeps more.
     pub fn rejected(&mut self) -> Option<Value> {
+        self.swept_for += 7 * SHARE;
         self.prune_promises();
+        if !self.clock.rejected.get() { return None; }
         for p in &self.promises {
             let promise = p.borrow();
             if let PromiseState::Rejected {
@@ -2150,6 +2189,7 @@ impl Scheduler {
                 return Some(reason);
             }
         }
+        self.clock.rejected.set(false);
         None
     }
 }
@@ -2183,11 +2223,16 @@ fn settle_with(
         return;
     };
     let state = state(clock, *handled);
+    if matches!(state, PromiseState::Rejected { handled: false, .. }) { clock.rejected.set(true); }
+    clock.charge(&state);
     let order = clock.get().saturating_add(1);
     clock.set(order);
+    // Its waiters stay with a Promise that follows another one.
+    let chain = if matches!(state, PromiseState::Adopt { .. }) { None } else { Some(pending.order as u32) };
+    if let Some(chain @ 1..) = chain { clock.wake(chain); }
     drop(pending);
     let mut promise = p.borrow_mut();
-    promise.order = order;
+    if chain.is_some() { promise.order = order; }
     promise.state = state;
 }
 
@@ -2239,7 +2284,8 @@ pub(super) fn adopt(p: &Rc<RefCell<Promise>>, next: Rc<RefCell<Promise>>) {
                 handled,
             }
         } else {
-            clock.adopting.set(clock.adopting.get().saturating_add(1));
+            let waiter = Waiter::Adopter(p.clone(), clock.get().saturating_add(1));
+            clock.wait_for(None, waiter);
             PromiseState::Adopt {
                 next,
                 forwarding: false,
@@ -2274,15 +2320,15 @@ impl Drop for Scheduler {
     }
 }
 
-fn adoption_order(promise: &Promise) -> Option<(u64, u64)> {
-    let PromiseState::Adopt { next, forwarding, .. } = &promise.state else { return None };
-    let order = promise.order;
+pub(super) fn adoption_order(promise: &Promise, order: u64) -> Option<(u64, u64)> {
+    // A collection or the teardown can have cleared the Promise.
+    let PromiseState::Adopt { next, forwarding, .. } = &promise.state else { return Some((order, order)) };
     if !forwarding { return Some((order, order)); }
     let next = next.borrow();
     next.ready().then_some((order.max(next.order), order))
 }
 
-/// One checkpoint-local FIFO for all three kinds of ready jobs. Each
+/// One checkpoint-local FIFO for the ready jobs of both queues. Each
 /// two-bit tag selects the next element of a proven run. Payloads stay
 /// in their typed owner queues; no extra Rc, heap allocation or per-job
 /// index is needed. The cursor is discarded at the end of the turn.
@@ -2291,17 +2337,16 @@ pub(super) struct Microtasks {
     tasks: ReadyRun,
     #[cfg(not(all(target_os = "espidf", feature = "fixed-no-reactions")))]
     reactions: ReadyRun,
-    adoptions: ReadyRun,
-    adoption_tail: u64,
     bits: u32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Job {
+    // The index in the queue, or `waiters::ASIDE`.
     Resume(usize),
     #[cfg(not(all(target_os = "espidf", feature = "fixed-no-reactions")))]
     Reaction(usize),
-    Adopt(usize),
+    Adopt,
 }
 
 type Candidate = (usize, (u64, u64));
@@ -2310,59 +2355,52 @@ impl Microtasks {
     const RESUME: u32 = 1;
     #[cfg(not(all(target_os = "espidf", feature = "fixed-no-reactions")))]
     const REACTION: u32 = 2;
-    const ADOPT: u32 = 3;
 
     // Equal keys, including a saturated clock, preserve the original
-    // task-before-reaction-before-adoption order.
+    // task-before-reaction order.
     #[inline]
-    fn earliest(task: Option<Candidate>, reaction: Option<Candidate>, adoption: Option<Candidate>) -> Option<Job> {
-        if let Some((i, key)) = adoption {
-            if task.is_none_or(|(_, t)| key < t) && reaction.is_none_or(|(_, r)| key < r) {
-                return Some(Job::Adopt(i));
-            }
-        }
+    fn earliest(task: Option<Candidate>, reaction: Option<Candidate>) -> Option<Job> {
         #[cfg(not(all(target_os = "espidf", feature = "fixed-no-reactions")))]
         if let Some((i, key)) = reaction {
             if task.is_none_or(|(_, t)| key < t) { return Some(Job::Reaction(i)); }
         }
+        let _ = reaction;
         task.map(|(i, _)| Job::Resume(i))
     }
 
     #[inline]
     pub fn take(&mut self, owner: &Scheduler) -> Option<Job> {
-        if self.adoptions.remaining == 0 {
-            if self.bits != 0 { return Some(self.front()); }
-            // The last job in a reaction chain needs no merge or order
-            // comparison. A cached run is already ordered against newer
-            // settlements, including those appended while draining it.
-            #[cfg(not(all(target_os = "espidf", feature = "fixed-no-reactions")))]
-            if owner.tasks.is_empty() && !owner.reactions.is_empty() && !owner.may_adopt() {
-                if self.reactions.remaining != 0 {
-                    return Some(Job::Reaction(self.reactions.pop()));
-                }
-                if owner.reactions.len() == 1 {
-                    let r = &owner.reactions[0];
-                    return (r.ready_order != 0 || r.waiting.borrow().ready()).then_some(Job::Reaction(0));
-                }
+        if self.bits != 0 { return Some(self.front()); }
+        // The last job in a reaction chain needs no merge or order
+        // comparison. A cached run is already ordered against newer
+        // settlements, including those appended while draining it.
+        #[cfg(not(all(target_os = "espidf", feature = "fixed-no-reactions")))]
+        if owner.tasks.is_empty() && !owner.reactions.is_empty() && !owner.has_aside() {
+            if self.reactions.remaining != 0 {
+                return Some(Job::Reaction(self.reactions.pop()));
             }
-            // Sole owners need no cursor, merge or registry scan. An
-            // existing run still needs to be consumed before this path.
-            if self.tasks.remaining == 0 && owner.tasks.len() <= 2
-                && !owner.has_reactions() && !owner.may_adopt()
-            {
-                let first = owner.tasks.front()?;
-                // The most common nested suspension queues a ready
-                // child followed by its blocked caller. Neither a run
-                // nor an adoption cursor is needed for one eligible job.
-                let Some(second) = owner.tasks.get(1) else {
-                    return ready_order(first).map(|_| Job::Resume(0));
-                };
-                if second.ready_order == 0 && second.waiting.is_none() {
-                    return ready_order(first).map(|_| Job::Resume(0));
-                }
-                if first.ready_order == 0 && first.waiting.is_none() {
-                    return ready_order(second).map(|_| Job::Resume(1));
-                }
+            if owner.reactions.len() == 1 {
+                let r = &owner.reactions[0];
+                return (r.ready_order != 0 || r.waiting.borrow().ready()).then_some(Job::Reaction(0));
+            }
+        }
+        // Sole owners need no cursor, merge or registry scan. An
+        // existing run still needs to be consumed before this path.
+        if self.tasks.remaining == 0 && owner.tasks.len() <= 2
+            && !owner.has_reactions() && !owner.has_aside()
+        {
+            let first = owner.tasks.front()?;
+            // The most common nested suspension queues a ready
+            // child followed by its blocked caller. Neither a run
+            // nor a merge is needed for one eligible job.
+            let Some(second) = owner.tasks.get(1) else {
+                return ready_order(first).map(|_| Job::Resume(0));
+            };
+            if second.ready_order == 0 && second.waiting.is_none() {
+                return ready_order(first).map(|_| Job::Resume(0));
+            }
+            if first.ready_order == 0 && first.waiting.is_none() {
+                return ready_order(second).map(|_| Job::Resume(1));
             }
         }
         self.select(owner)
@@ -2370,50 +2408,32 @@ impl Microtasks {
 
     #[inline(never)]
     fn select(&mut self, owner: &Scheduler) -> Option<Job> {
-        // Settlements and new waits always sort after cached unsaturated
-        // jobs. Pruning or collection may compact the registry, and
-        // reifying a private child inserts it just after its sole parent.
-        // This shifts a contiguous run of live adopters as a unit. Check
-        // its last index and unique order without keeping a raw pointer.
-        if self.adoptions.remaining != 0 {
-            let last = self.adoptions.last();
-            if owner.promises.get(last).is_none_or(|p| {
-                let p = p.borrow();
-                p.order != self.adoption_tail || !matches!(p.state, PromiseState::Adopt { .. })
-            }) {
-                self.adoptions = ReadyRun::default();
-                self.bits = 0;
-            }
-        }
-        if self.bits != 0 { return Some(self.front()); }
-
+        // Settlements and new waits always sort after cached unsaturated jobs.
         let mut task = self.tasks.pick(&owner.tasks, ready_order);
         #[cfg(not(all(target_os = "espidf", feature = "fixed-no-reactions")))]
         let mut reaction = self.reactions.pick(&owner.reactions, reaction_order);
         #[cfg(all(target_os = "espidf", feature = "fixed-no-reactions"))]
         let reaction = None;
-        let mut adoption = owner.next_adoption(&mut self.adoptions);
-        let first = Self::earliest(task, reaction, adoption)?;
-        if self.adoptions.remaining != 0 {
-            self.adoption_tail = owner.promises[self.adoptions.last()].borrow().order;
+        let aside = if owner.has_aside() { owner.clock.waiters.borrow().first() } else { None };
+        if let Some((job, key)) = aside {
+            if [task, reaction].iter().flatten().all(|(_, queued)| key < *queued) { return Some(job); }
         }
+        let first = Self::earliest(task, reaction)?;
 
         // Homogeneous runs fit in a single repeated bit pattern. No
-        // second walk to reread all the already-proven order keys.
+        // second walk to reread all the already-proven order keys. A waiter
+        // outside of the queues can stand between any two of these jobs.
         match first {
-            Job::Resume(_) if reaction.is_none() && adoption.is_none() =>
-                return Some(self.batch(first, Self::RESUME, self.tasks.remaining)),
+            Job::Resume(_) if reaction.is_none() || aside.is_some() =>
+                return Some(self.batch(first, Self::RESUME, self.tasks.remaining, aside.is_some())),
             #[cfg(not(all(target_os = "espidf", feature = "fixed-no-reactions")))]
-            Job::Reaction(_) if task.is_none() && adoption.is_none() =>
-                return Some(self.batch(first, Self::REACTION, self.reactions.remaining)),
-            Job::Adopt(_) if task.is_none() && reaction.is_none() =>
-                return Some(self.batch(first, Self::ADOPT, self.adoptions.remaining)),
+            Job::Reaction(_) if task.is_none() || aside.is_some() =>
+                return Some(self.batch(first, Self::REACTION, self.reactions.remaining, aside.is_some())),
             _ => {}
         }
         let mut ti = self.tasks.start as usize;
         #[cfg(not(all(target_os = "espidf", feature = "fixed-no-reactions")))]
         let mut ri = self.reactions.start as usize;
-        let mut ai = self.adoptions.start as usize;
         let mut winner = first;
         for shift in (0..32).step_by(2) {
             // Stop on exhaustion of any selected run. Its unexamined
@@ -2434,23 +2454,18 @@ impl Microtasks {
                     ri += 1;
                     reaction = reaction_order(&owner.reactions[ri]).map(|key| (ri, key));
                 }
-                Job::Adopt(_) => {
-                    if self.adoptions.remaining == 0 { break; }
-                    self.bits |= Self::ADOPT << shift;
-                    if ai == self.adoptions.last() { break; }
-                    ai += 1;
-                    adoption = adoption_order(&owner.promises[ai].borrow()).map(|key| (ai, key));
-                }
+                Job::Adopt => unreachable!(),
             }
-            winner = Self::earliest(task, reaction, adoption).unwrap();
+            winner = Self::earliest(task, reaction).unwrap();
         }
         if self.bits == 0 { Some(first) } else { Some(self.front()) }
     }
 
     #[inline]
-    fn batch(&mut self, first: Job, kind: u32, count: u16) -> Job {
+    fn batch(&mut self, first: Job, kind: u32, count: u16, alone: bool) -> Job {
         if count == 0 { return first; }
-        self.bits = (kind * 0x5555_5555) & (u32::MAX >> (32 - 2 * count.min(16)));
+        let count = count.min(if alone { 1 } else { 16 });
+        self.bits = (kind * 0x5555_5555) & (u32::MAX >> (32 - 2 * count));
         self.front()
     }
 
@@ -2459,7 +2474,6 @@ impl Microtasks {
         let kind = self.bits & 3;
         self.bits >>= 2;
         match kind {
-            Self::ADOPT => Job::Adopt(self.adoptions.advance()),
             #[cfg(not(all(target_os = "espidf", feature = "fixed-no-reactions")))]
             Self::REACTION => Job::Reaction(self.reactions.pop()),
             _ => Job::Resume(self.tasks.pop()),
@@ -2467,9 +2481,9 @@ impl Microtasks {
     }
 }
 
-// Each typed queue and the promise registry have at most MAX_ASYNC
-// elements. A blocked prefix can stay in place while a later run drains.
-// New settlements cannot jump ahead of any remaining unsaturated key.
+// Each typed queue has at most MAX_ASYNC elements. A blocked prefix can stay
+// in place while a later run drains. New settlements cannot jump ahead of any
+// remaining unsaturated key.
 const _: () = assert!(MAX_ASYNC <= u16::MAX as usize);
 #[derive(Default)]
 struct ReadyRun {
@@ -2485,22 +2499,38 @@ impl ReadyRun {
             let i = if self.remaining != 0 { self.start as usize } else { 0 };
             return order(queue.get(i)?).map(|key| (i, key));
         }
-        self.scan(queue.iter().enumerate().filter_map(|(i, job)| order(job).map(|key| (i, key))))
+        self.scan(queue, order)
     }
 
-    fn scan(&mut self, entries: impl Iterator<Item = Candidate>) -> Option<Candidate> {
-        let mut first = None;
-        let mut previous = (0, 0);
-        for (i, key) in entries {
-            if first.is_none() { self.start = i as u16; }
-            if first.is_none_or(|(_, old)| key < old) { first = Some((i, key)); }
-            if key < previous {
-                // A later entry could interleave with this run.
-                self.remaining = 0;
-            } else if self.start as usize + self.remaining as usize == i && key.0 != u64::MAX {
-                self.remaining += 1;
-                previous = key;
+    // The run starts at the earliest job and ends before the first one that
+    // has an earlier job somewhere else in the queue.
+    fn scan<T>(&mut self, queue: &VecDeque<T>, order: impl Fn(&T) -> Option<(u64, u64)>) -> Option<Candidate> {
+        const NEVER: (u64, u64) = (u64::MAX, 0);
+        let (mut first, mut last, mut outside) = (None, NEVER, NEVER);
+        for (i, job) in queue.iter().enumerate() {
+            let Some(key) = order(job) else { continue };
+            match first {
+                Some((_, start)) if key >= start => {
+                    if self.start as usize + self.remaining as usize == i && key >= last && key < NEVER {
+                        self.remaining += 1;
+                        last = key;
+                    } else {
+                        outside = outside.min(key);
+                    }
+                    continue;
+                }
+                Some((_, start)) => outside = outside.min(start),
+                None => {}
             }
+            first = Some((i, key));
+            last = key;
+            self.start = i as u16;
+            self.remaining = u16::from(key < NEVER);
+        }
+        if outside < last && self.remaining != 0 {
+            let start = self.start as usize;
+            self.remaining = queue.range(start..start + self.remaining as usize)
+                .take_while(|job| order(job).is_some_and(|key| key < outside)).count() as u16;
         }
         first
     }
@@ -2515,14 +2545,6 @@ impl ReadyRun {
         // Removing the chosen task/reaction shifts its successor left.
         self.remaining -= 1;
         self.start as usize
-    }
-
-    #[inline]
-    fn advance(&mut self) -> usize {
-        // Adoption updates a promise in place; its successor does not shift.
-        let index = self.pop();
-        self.start += 1;
-        index
     }
 }
 
@@ -2546,6 +2568,7 @@ pub(super) fn ready_order(task: &Task) -> Option<(u64, u64)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::waiters::ASIDE;
 
     #[test]
     fn ready_prefix_matches_stable_selection_under_appends_and_out_of_order_settlements() {
@@ -3152,6 +3175,7 @@ mod tests {
             remaining: 2,
             values: buffer,
             completion: completion.clone(),
+            blocked: Vec::new(),
         }));
         for index in 0..2 {
             s.reaction(
@@ -3165,15 +3189,15 @@ mod tests {
         }
         // Timers retain registered callbacks; they do not create a second
         // payload charge for aliases to an existing callback.
-        s.timer(callback.clone(), 1000.0, false).unwrap();
+        s.timers.add(callback.clone(), 1000.0, false).unwrap();
         assert_storage(&s, 4 + 7 + 10 + 7 + 4 + 4 + 8 + 10);
         let Value::Cell(cell_ref) = &cell else {
             unreachable!()
         };
         *cell_ref.borrow_mut() = Value::String("changed payload".into());
         assert_storage(&s, 15 + 7 + 10 + 7 + 4 + 4 + 8 + 10);
-        s.run_adoption(1);
-        s.run_adoption(1);
+        s.run_adoption().unwrap();
+        s.run_adoption().unwrap();
         // Once adoption copies the settled string, both promises own payload.
         assert_storage(&s, 15 + 7 + 10 + 14 + 4 + 4 + 8 + 10);
         s.tasks.clear();
@@ -3266,31 +3290,37 @@ mod tests {
             assert!(matches!(jobs.take(&owner), Some(Job::Reaction(0))));
             assert!(Rc::ptr_eq(&owner.reactions.pop_front().unwrap().waiting, &ready));
         }
-        assert!(matches!(jobs.take(&owner), Some(Job::Reaction(0))));
-        assert!(Rc::ptr_eq(&owner.reactions.pop_front().unwrap().waiting, &pending));
+        // The blocked one stood behind a long queue.
+        assert_eq!(jobs.take(&owner), Some(Job::Reaction(ASIDE)));
+        assert!(matches!(owner.take_aside(), Some(Waiter::Reaction(r)) if Rc::ptr_eq(&r.waiting, &pending)));
         assert!(jobs.take(&owner).is_none());
     }
 
     // A fresh stable selection from all owner queues is the order oracle.
     // Never consume a ready run in this reference implementation.
-    fn uncached_job(s: &Scheduler) -> Option<Job> {
+    fn uncached_job(s: &Scheduler) -> Option<(Job, (u64, u64))> {
         let tasks = s.tasks.iter().enumerate().filter_map(|(i, t)|
             ready_order(t).map(|k| (Job::Resume(i), k)));
         let reactions = s.reactions.iter().enumerate().filter_map(|(i, r)|
             reaction_order(r).map(|k| (Job::Reaction(i), k)));
-        let adopters = s.promises.iter().enumerate().filter_map(|(i, p)|
-            adoption_order(&p.borrow()).map(|k| (Job::Adopt(i), k)));
-        tasks.chain(reactions).chain(adopters).min_by_key(|(_, key)| *key).map(|(job, _)| job)
+        let waiters = s.clock.waiters.borrow();
+        let aside = waiters.iter().filter_map(|w| w.key().map(|k| (w.job(), k)));
+        tasks.chain(reactions).chain(aside).min_by_key(|(_, key)| *key)
     }
 
     fn take_checked(s: &mut Scheduler, jobs: &mut Microtasks) -> Option<Job> {
         let expected = uncached_job(s);
         let selected = jobs.take(s);
-        assert_eq!(selected, expected);
+        assert_eq!(selected, expected.map(|(job, _)| job));
         match selected? {
+            Job::Resume(ASIDE) | Job::Reaction(ASIDE) =>
+                assert_eq!(s.take_aside().unwrap().key(), expected.map(|(_, key)| key)),
             Job::Resume(i) => { s.tasks.remove(i).unwrap(); }
             Job::Reaction(i) => { s.reactions.remove(i).unwrap(); }
-            Job::Adopt(i) => s.run_adoption(i),
+            Job::Adopt => {
+                assert_eq!(s.adoption_job(), expected.map(|(_, key)| key));
+                s.run_adoption().unwrap();
+            }
         }
         selected
     }
@@ -3325,7 +3355,7 @@ mod tests {
             function: 1, registers: SavedRegisters::Dense(vec![None; 40].into_boxed_slice(), 0),
             pc: 1, await_pc: 0, destination: 2, registered_order, ready_order,
             waiting: None, completion: owner.clone(),
-        }, None);
+        });
         assert!(s.register_dense_pair(&owner, true).is_none());
         s.join_private();
         assert!(s.register_dense_pair(&owner, true).is_none());
@@ -3352,7 +3382,7 @@ mod tests {
         assert!(s.forward_without_callback(&reaction));
         assert_eq!(s.clock.get(), before + 1);
         assert!(matches!(settlement(&done), Settlement::Fulfilled(Value::String(_))));
-        assert_eq!(s.cached_storage_bound(), Some(6));
+        assert_eq!(s.clock.payload.get(), 6);
         assert_eq!(s.storage_bytes(), 6);
         let reason = s.promise().unwrap();
         let failed = s.promise().unwrap();
@@ -3403,7 +3433,6 @@ mod tests {
             settle(p, Value::Promise(ready.clone()), false);
         }
         assert_eq!(take_checked(&mut s, &mut jobs), Some(Job::Resume(1)));
-        assert_eq!(jobs.bits & 15, Microtasks::REACTION | Microtasks::ADOPT << 2);
         // The earlier registrations become ready after the queued prefix.
         // Two pending pairs share a settlement and sort by registration.
         await_and_react(&mut s, &pending, &done);
@@ -3414,31 +3443,85 @@ mod tests {
         }
         assert!(take_checked(&mut s, &mut jobs).is_none());
         assert!(adopters.iter().all(|p| p.borrow().ready()));
-        assert_eq!(s.clock.adopting.get(), 0);
+        assert_eq!(s.clock.aside.get(), 0);
+    }
+
+    // Every operation of a scheduler in a random order, with far more waiters
+    // than a queue keeps. The oracle reads the keys of all waiting jobs.
+    #[test]
+    fn long_queues_run_every_job_in_the_order_of_settlements() {
+        let mut seed = 0x1234_5678u32;
+        let mut random = |n: usize| {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            (seed >> 8) as usize % n
+        };
+        let mut longest = 0;
+        for round in 0..60 {
+            let mut s = Scheduler::default();
+            let mut jobs = Microtasks::default();
+            let done = s.promise().unwrap();
+            let sources: Vec<_> = (0..1 + round).map(|_| s.promise().unwrap()).collect();
+            let (mut waiting, mut run) = (0, 0);
+            for _ in 0..600 {
+                let source = &sources[random(sources.len())];
+                match random(8) {
+                    0..=2 => {
+                        let (registered_order, ready_order) = s.register_wait(source);
+                        s.push_task(Task {
+                            function: 0, registers: SavedRegisters::default(), pc: 1, await_pc: 0, destination: 0,
+                            registered_order, ready_order, waiting: Some(source.clone()), completion: done.clone(),
+                        });
+                        waiting += 1;
+                    }
+                    3 | 4 => {
+                        s.reaction(source.clone(), ReactionAction::Finally {
+                            callback: Value::Undefined, completion: done.clone(),
+                        }).unwrap();
+                        waiting += 1;
+                    }
+                    5 => settle(source, Value::Null, false),
+                    6 if random(3) == 0 => settle(source, Value::Promise(sources[random(sources.len())].clone()), false),
+                    _ => {
+                        // The host starts a new checkpoint now and then.
+                        if random(4) == 0 { jobs = Microtasks::default(); }
+                        let ready = uncached_job(&s).is_some();
+                        assert_eq!(s.has_ready_microtask(), ready);
+                        run += usize::from(matches!(take_checked(&mut s, &mut jobs), Some(Job::Resume(_) | Job::Reaction(_))));
+                    }
+                }
+                longest = longest.max(s.clock.aside.get());
+                assert_eq!(waiting, run + s.tasks.len() + s.reactions.len() + s.clock.waiters.borrow().iter()
+                    .filter(|w| !matches!(w, Waiter::Adopter(..))).count());
+            }
+            // A cycle of adoptions can never settle.
+            for source in &sources { settle(source, Value::Null, false); }
+            jobs = Microtasks::default();
+            while let Some(job) = take_checked(&mut s, &mut jobs) { run += usize::from(job != Job::Adopt); }
+            if sources.iter().all(|p| p.borrow().ready()) {
+                assert_eq!((waiting, s.clock.aside.get()), (run, 0));
+            }
+        }
+        assert!(longest > 200, "{longest}");
     }
 
     #[test]
-    fn microtask_fifo_revalidates_adoptions_after_registry_compaction() {
+    fn adoptions_keep_their_order_when_the_registry_changes() {
         let mut s = Scheduler::default();
         let mut jobs = Microtasks::default();
         let old = s.settled_promise(Value::Number(1.), false).unwrap();
         let ready = s.settled_promise(Value::Number(4.), false).unwrap();
         let adopters: Vec<_> = (0..6).map(|_| s.promise().unwrap()).collect();
         for p in &adopters { settle(p, Value::Promise(ready.clone()), false); }
-        assert_eq!(take_checked(&mut s, &mut jobs), Some(Job::Adopt(2)));
-        assert_ne!(jobs.bits, 0);
+        assert_eq!(take_checked(&mut s, &mut jobs), Some(Job::Adopt));
         drop(old);
-        // Recycle the leading registry slot, replacing the old tail index
-        // with another adoption. Its different order must invalidate the run.
         let extra = s.promise().unwrap();
         settle(&extra, Value::Promise(ready.clone()), false);
-        assert_eq!(take_checked(&mut s, &mut jobs), Some(Job::Adopt(2)));
-        // Simulate a collection removing an adopter mid-run.
-        s.promises.remove(3).borrow_mut().clear();
-        assert_eq!(take_checked(&mut s, &mut jobs), Some(Job::Adopt(3)));
+        s.promises.swap(1, 4);
         while take_checked(&mut s, &mut jobs).is_some() {}
+        let orders: Vec<_> = adopters.iter().chain([&extra]).map(|p| p.borrow().order).collect();
+        assert!(orders.is_sorted(), "{orders:?}");
         assert!(extra.borrow().ready());
-        assert_eq!(s.clock.adopting.get(), 0);
+        assert_eq!(s.clock.aside.get(), 0);
     }
 
     #[test]
@@ -3530,7 +3613,7 @@ mod tests {
     }
 
     #[test]
-    fn microtask_fifo_revalidates_adoptions_after_private_child_materializes() {
+    fn microtask_fifo_keeps_adoptions_in_order_after_private_child_materializes() {
         let mut s = Scheduler::default();
         let mut jobs = Microtasks::default();
         let parent = s.promise().unwrap();
@@ -3554,16 +3637,14 @@ mod tests {
         for p in &adopters { settle(p, Value::Promise(source.clone()), false); }
 
         assert_eq!(take_checked(&mut s, &mut jobs), Some(Job::Resume(0)));
-        assert_eq!(jobs.adoptions.remaining, 2);
-        // The child returns a promise. Inserting it at index 1 moves the
-        // cached adopters from 2,3 to 3,4 but must not move it ahead of them.
+        // The child returns a promise. Its place in the registry must not
+        // move it ahead of the older adopters.
         let count = s.promise_count();
         s.finish_job(&parent, Value::Promise(source), false);
         assert_eq!(s.promise_count(), count);
         assert!(Rc::ptr_eq(s.tasks[0].waiting.as_ref().unwrap(), &s.promises[1]));
-        for index in [3, 4, 1, 3, 4, 1] {
-            assert_eq!(take_checked(&mut s, &mut jobs), Some(Job::Adopt(index)));
-        }
+        for _ in 0..6 { assert_eq!(take_checked(&mut s, &mut jobs), Some(Job::Adopt)); }
+        assert!(adopters[1].borrow().order < s.promises[1].borrow().order);
         assert_eq!(take_checked(&mut s, &mut jobs), Some(Job::Resume(0)));
         assert!(take_checked(&mut s, &mut jobs).is_none());
     }
@@ -3584,7 +3665,7 @@ mod tests {
         await_and_react(&mut s, &ready, &done);
         assert_eq!(take_checked(&mut s, &mut jobs), Some(Job::Resume(0)));
         assert_eq!(take_checked(&mut s, &mut jobs), Some(Job::Reaction(0)));
-        for expected in [Job::Resume(0), Job::Reaction(0), Job::Adopt(2)] {
+        for expected in [Job::Resume(0), Job::Reaction(0), Job::Adopt] {
             assert_eq!(take_checked(&mut s, &mut jobs), Some(expected));
             assert_eq!(jobs.bits, 0);
         }
@@ -3686,8 +3767,8 @@ mod tests {
         assert_eq!(s.register_wait(&adopted), (5, 0));
         assert!(!adopted.borrow().ready());
         for expected in [false, true] {
-            let (index, _) = s.adoption_job().unwrap();
-            s.run_adoption(index);
+            assert!(s.adoption_job().is_some());
+            s.run_adoption().unwrap();
             assert_eq!(adopted.borrow().ready(), expected);
         }
         assert_eq!(adopted.borrow().order, 7);
@@ -3736,8 +3817,8 @@ mod tests {
             let adopted = scheduler.promise().unwrap();
             settle(&adopted, Value::Promise(source.clone()), false);
             for _ in 0..2 {
-                let (i, _) = scheduler.adoption_job().unwrap();
-                scheduler.run_adoption(i);
+                assert!(scheduler.adoption_job().is_some());
+                scheduler.run_adoption().unwrap();
             }
             for p in [&source, &adopted] {
                 assert!(!matches!(p.borrow().state, PromiseState::Fulfilled { .. }));
@@ -3778,8 +3859,8 @@ mod tests {
             settle(&forwarded, Value::Promise(deferred.clone()), false);
             assert_eq!(Rc::strong_count(&scheduler.clock), 1);
             for _ in 0..2 {
-                let (index, _) = scheduler.adoption_job().unwrap();
-                scheduler.run_adoption(index);
+                assert!(scheduler.adoption_job().is_some());
+                scheduler.run_adoption().unwrap();
             }
             for promise in [&direct, &deferred, &forwarded] {
                 let before = scheduler.clock.get();
@@ -3823,8 +3904,8 @@ mod tests {
                 if registered == Some(stage) {
                     s.register_wait(&adopted);
                 }
-                let (index, _) = s.adoption_job().unwrap();
-                s.run_adoption(index);
+                assert!(s.adoption_job().is_some());
+                s.run_adoption().unwrap();
                 assert_eq!(adopted.borrow().ready(), stage == 2);
             }
             assert_storage(&s, 6);
@@ -3956,11 +4037,9 @@ mod tests {
         assert!(Rc::ptr_eq(&live[0], &same));
         assert_eq!(s.allocations, MAX_ASYNC as u64);
         assert_eq!(s.clock.get(), MAX_ASYNC as u64);
-        let old = live.remove(17);
-        let address = Rc::as_ptr(&old);
-        drop(old);
+        // One Promise without an owner makes room before the next one fails.
+        drop(live.remove(17));
         let pending = s.promise().unwrap();
-        assert_eq!(Rc::as_ptr(&pending), address);
         assert!(matches!(
             pending.borrow().state,
             PromiseState::Pending { clock: Some(_), .. }
@@ -3969,6 +4048,27 @@ mod tests {
         assert_eq!(s.allocations, MAX_ASYNC as u64 + 1);
         settle(&pending, Value::Number(9.0), false);
         assert_eq!(pending.borrow().order, MAX_ASYNC as u64 + 1);
+    }
+
+    #[test]
+    fn a_long_registry_keeps_few_settled_promises_and_releases_them_when_idle() {
+        let mut s = Scheduler::default();
+        let live: Vec<_> = (0..500).map(|_| s.promise().unwrap()).collect();
+        let text = Rc::new(crate::ErrorValue { name: "Error", message: "payload".into(), errors: None });
+        let owners = || Rc::strong_count(&text) - 1;
+        for i in 0..2000 {
+            let first = s.settled_promise(Value::Error(text.clone()), false).unwrap();
+            let last = s.settled_promise(Value::Error(text.clone()), false).unwrap();
+            drop(last);
+            assert!(owners() <= 500 / (SHARE - 1) + 2, "{} at {i}", owners());
+            drop(first);
+        }
+        // The next call reuses the newest one at once.
+        let newest = Rc::as_ptr(&s.settled_promise(Value::Null, false).unwrap());
+        assert_eq!(Rc::as_ptr(&s.promise().unwrap()), newest);
+        // An idle owner has nothing to register, so its checkpoints sweep.
+        for _ in 0..500 / (8 * SHARE) + 1 { assert!(s.rejected().is_none()); }
+        assert_eq!((s.promises.len(), owners()), (live.len(), 0));
     }
 
     #[test]
@@ -4141,9 +4241,9 @@ mod tests {
         });
         assert!(!s.consume_lone_await(&owner));
         s.tasks.clear();
-        s.clock.adopting.set(1);
+        s.clock.aside.set(1);
         assert!(!s.consume_lone_await(&owner));
-        s.clock.adopting.set(0);
+        s.clock.aside.set(0);
         assert_eq!((s.allocations, s.clock.get()), before);
         s.reaction(owner.clone(), ReactionAction::Finally {
             callback: Value::Undefined, completion: owner.clone(),
@@ -4212,10 +4312,10 @@ mod tests {
         s.note_private_resume(&child);
         assert!(!s.repeat_ready());
         s.reactions.clear();
-        s.clock.adopting.set(1);
+        s.clock.aside.set(1);
         s.note_private_resume(&child);
         assert!(!s.repeat_ready());
-        s.clock.adopting.set(0);
+        s.clock.aside.set(0);
         drop(s.promise().unwrap());
         s.note_private_resume(&child);
         assert!(!s.repeat_ready());
@@ -4236,7 +4336,9 @@ mod tests {
         let keep = (0..MAX_ASYNC - 1).map(|_| s.promise().unwrap()).collect::<Vec<_>>();
         assert!(s.consume_ready_await(None).unwrap());
         assert!(!s.repeat_ready());
-        assert!(s.consume_repeated_discard().unwrap());
+        // Only a pass over the whole registry proves that nothing is left.
+        let waits = (0..).find(|_| s.consume_repeated_discard().unwrap() && s.repeat_ready()).unwrap();
+        assert!(waits <= MAX_ASYNC / SHARE);
         let before = (s.allocations, s.clock.get());
         assert!(s.repeat_ready());
         assert_eq!((s.allocations, s.clock.get()), before);
@@ -4356,41 +4458,38 @@ mod tests {
         let Value::Cell(cell) = &cell else { unreachable!() };
         *cell.borrow_mut() = Value::Null;
         let input = Value::String("wrapper".into());
-        let bound = s.await_bound(Some(&input));
         let waiting = s.settled_promise(input, false).unwrap();
         let (registered_order, ready_order) = s.register_wait(&waiting);
         s.enqueue_await(Task {
             function: 0, pc: 1, await_pc: 0, destination: 0,
             registers: SavedRegisters::save(vec![Some(Value::String("saved".into()))], false),
             ready_order, registered_order, waiting: Some(waiting), completion: completion.clone(),
-        }, bound);
+        });
         assert_eq!(s.storage_bound(), 6 + 7 + 5); // Kept the old conservative charge.
         assert_eq!(s.storage_bytes(), 7 + 5);
         settle(&completion, Value::String("new".into()), false);
-        assert!(s.await_bound(Some(&Value::Null)).is_none());
         assert_eq!(s.storage_bound(), 7 + 5 + 3);
-        s.forget_storage_bound();
-        assert!(s.await_bound(Some(&Value::Undefined)).is_none());
     }
 
     #[test]
-    fn adoption_hint_survives_forwarding_and_cleared_cycles() {
+    fn every_adoption_is_counted_until_it_settles_or_the_owner_ends() {
         let mut native = crate::NativeState::default();
         let s = &mut native.asynchronous;
         let a = s.promise().unwrap();
         let b = s.promise().unwrap();
         settle(&a, Value::Promise(b.clone()), false);
         settle(&b, Value::Promise(a.clone()), false);
+        let probe = Rc::downgrade(&a);
         drop((a, b));
-        // The collector preserves these scheduler obligations until they
-        // are retired. Simulate its clear operation to exercise stale hints.
+        // The collector preserves these scheduler obligations.
         native.collect_cycles();
         let s = &mut native.asynchronous;
-        assert_eq!(s.clock.adopting.get(), 2);
+        assert_eq!(s.clock.aside.get(), 2);
         assert!(s.has_ready_microtask());
         for p in &s.promises { p.borrow_mut().clear(); }
-        assert!(s.consume_ready_await(None).unwrap());
-        assert_eq!(s.clock.adopting.get(), 0);
+        s.promises.clear();
+        s.clear_jobs();
+        assert_eq!((s.clock.aside.get(), probe.strong_count()), (0, 0));
 
         let mut seed = 1234u32;
         for _ in 0..32 {
@@ -4401,9 +4500,7 @@ mod tests {
                 match (seed >> 16) % 5 {
                     0 => settle(p, Value::Null, false),
                     1 => settle(p, Value::Promise(roots[(seed as usize >> 8) & 15].clone()), false),
-                    2 => if let Some((i, _)) = s.adoption_job() { s.run_adoption(i); },
-                    // Clearing pending targets can only prevent forwarding.
-                    3 if !p.borrow().ready() => p.borrow_mut().clear(),
+                    2 => if s.adoption_job().is_some() { s.run_adoption().unwrap(); },
                     _ => { let _ = s.consume_ready_await(None); },
                 }
                 let mut actual = 0;
@@ -4414,12 +4511,12 @@ mod tests {
                         ready |= !*forwarding || next.borrow().ready();
                     }
                 }
-                assert!(s.clock.adopting.get() >= actual);
+                assert_eq!(s.clock.aside.get(), actual);
                 assert_eq!(s.has_ready_microtask(), ready);
                 assert_eq!(s.adoption_job().is_some(), ready);
-                if actual == 0 { assert_eq!(s.clock.adopting.get(), 0); }
             }
             for p in &roots { p.borrow_mut().clear(); }
+            s.clear_jobs();
             drop(roots);
             s.prune_promises();
         }
@@ -4449,11 +4546,11 @@ mod tests {
         assert!(s.consume_ready_await(Some(&waiting)).unwrap());
         settle(&completion, Value::Promise(pending.clone()), false);
         assert!(!s.consume_ready_await(None).unwrap());
-        s.run_adoption(s.adoption_job().unwrap().0);
+        s.run_adoption().unwrap();
         assert!(s.consume_ready_await(None).unwrap());
         settle(&pending, Value::Null, false);
         assert!(s.has_ready_microtask());
-        s.run_adoption(s.adoption_job().unwrap().0);
+        s.run_adoption().unwrap();
         assert!(s.consume_ready_await(None).unwrap());
         s.clock.set(u64::MAX);
         assert!(s.consume_ready_await(None).unwrap());
@@ -4475,7 +4572,7 @@ mod tests {
         let Value::Cell(slot) = &cell else { unreachable!() };
         *slot.borrow_mut() = Value::String("abcdef".into());
         scheduler.replace_cell_payload(3, 6);
-        assert_eq!(scheduler.cached_storage_bound(), Some(6));
+        assert_eq!(scheduler.clock.payload.get(), 6);
         assert_eq!(scheduler.storage_bound(), 6);
         // Creating a promise counts an allocation; settling it advances the clock.
         let promise = scheduler.promise().unwrap();
@@ -4489,7 +4586,7 @@ mod tests {
         // An invalid figure stays invalid instead of moving from an old total.
         scheduler.forget_storage_bound();
         scheduler.replace_cell_payload(0, 5);
-        assert_eq!(scheduler.cached_storage_bound(), None);
+        assert_eq!(scheduler.clock.payload.get(), usize::MAX);
     }
 
     #[test]
@@ -4497,22 +4594,91 @@ mod tests {
         let mut s = Scheduler::default();
         assert_eq!(s.storage_bytes(), 0);
         let cell = s.cell(Value::String("abc".into())).unwrap();
-        assert_eq!(s.cached_storage_bound(), Some(3));
+        assert_eq!(s.clock.payload.get(), 3);
         let closure = s.callable(Callable::Function {
             function: 0, captures: vec![cell.clone(), Value::String("four".into())].into(),
         }).unwrap();
-        assert_eq!(s.cached_storage_bound(), Some(7));
+        assert_eq!(s.clock.payload.get(), 7);
         assert_eq!(s.scan_storage_bytes(), 7);
         // Dropped owners leave a conservative figure until the next scan.
         drop((cell, closure));
         assert_eq!(s.scan_storage_bytes(), 0);
         assert_eq!(s.storage_bound(), 7);
         assert_eq!(s.storage_bytes(), 0);
-        // Saturated counters can no longer tell two registrations apart.
-        s.allocations = u64::MAX - 1;
-        assert_eq!(s.storage_bytes(), 0);
-        let _cell = s.cell(Value::String("abc".into())).unwrap();
-        assert_eq!(s.cached_storage_bound(), None);
-        assert_eq!(s.storage_bound(), 3);
+    }
+
+    // Settlements, copies through adoptions and reactions, suspended frames
+    // and captured values all add their text. The end of one is only seen by
+    // a scan.
+    #[test]
+    fn every_new_payload_extends_the_bound() {
+        let mut seed = 77u32;
+        let mut random = |n: usize| {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            (seed >> 8) as usize % n
+        };
+        for _ in 0..40 {
+            let mut s = Scheduler::default();
+            let mut promises: Vec<_> = (0..12).map(|_| s.promise().unwrap()).collect();
+            let mut kept = Vec::new();
+            for _ in 0..300 {
+                let text = Value::String("x".repeat(random(50)).into());
+                let i = random(promises.len());
+                let p = promises[i].clone();
+                match random(12) {
+                    0 | 1 => settle(&p, text, random(4) == 0),
+                    2 => settle(&p, Value::Promise(promises[random(12)].clone()), false),
+                    3 => promises[i] = s.promise().unwrap(),
+                    4 => promises[i] = s.settled_promise(text, false).unwrap(),
+                    5 => kept.push(s.cell(text).unwrap()),
+                    6 => kept.push(s.callable(Callable::Function { function: 0, captures: vec![text].into() }).unwrap()),
+                    7 => s.reaction(p, ReactionAction::Preserve {
+                        value: text, rejected: false, completion: promises[random(12)].clone(),
+                    }).unwrap(),
+                    8 => s.reaction(p, ReactionAction::Finally {
+                        callback: Value::Undefined, completion: promises[random(12)].clone(),
+                    }).unwrap(),
+                    9 => {
+                        let (registered_order, ready_order) = s.register_wait(&p);
+                        s.enqueue_await(Task {
+                            function: 0, pc: 1, await_pc: 0, destination: 0,
+                            registers: SavedRegisters::save(vec![Some(text)], false),
+                            ready_order, registered_order, waiting: Some(p), completion: promises[random(12)].clone(),
+                        });
+                    }
+                    10 => { kept.pop(); }
+                    _ => match Microtasks::default().take(&s) {
+                        Some(Job::Adopt) => s.run_adoption().unwrap(),
+                        Some(Job::Reaction(i)) => {
+                            let reaction = s.reactions.remove(i).or_else(|| match s.take_aside() {
+                                Some(Waiter::Reaction(reaction)) => Some(reaction),
+                                _ => None,
+                            }).unwrap();
+                            s.forward_without_callback(&reaction);
+                        }
+                        Some(Job::Resume(i)) => if s.tasks.remove(i).is_none() { s.take_aside().unwrap(); },
+                        None => {}
+                    },
+                }
+                let exact = s.scan_storage_bytes();
+                assert!(s.clock.payload.get() >= exact);
+                if random(20) == 0 { assert_eq!((s.storage_bytes(), s.clock.payload.get()), (exact, exact)); }
+            }
+        }
+    }
+
+    #[test]
+    fn settled_values_do_not_wait_for_the_end_of_a_share() {
+        let mut s = Scheduler::default();
+        let mut waiting: Vec<_> = (0..4000).map(|_| s.promise().unwrap()).collect();
+        let mut most = 0;
+        for _ in 0..200 {
+            drop(s.settled_promise(Value::String("x".repeat(10_000).into()), false).unwrap());
+            // A live Promise in between hides the settled one from the tail.
+            waiting.push(s.promise().unwrap());
+            most = most.max(s.scan_storage_bytes());
+        }
+        assert!(most <= SETTLED_BYTES + 10_000, "{most}");
+        assert_eq!(waiting.len(), 4200);
     }
 }

@@ -5,6 +5,83 @@ use crate::async_state::{Callable, PromiseState, Reaction, ReactionAction, Settl
 use crate::tests::{function, instruction};
 use std::cell::{Cell, RefCell};
 
+#[test]
+fn early_completion_releases_the_result_even_if_an_input_never_settles() {
+    let f = function(vec![instruction(16, 0, 0, 0)], 1);
+    aot_scalar_tests::with_function_machine(&[f], vec![None], 0, None, |m| {
+        let pending = m.native.asynchronous.promise().unwrap();
+        let mut spare = Vec::new();
+        for i in 0..600 {
+            let kind = [2, 3, 5][i % 3];
+            let rejected = kind == 2;
+            let winner = m.native.asynchronous.settled_promise(Value::String("winner".into()), rejected).unwrap();
+            m.registers[0] = Some(m.native.values.new_array(vec![
+                Some(Value::Promise(pending.clone())), Some(Value::Promise(winner)),
+                Some(Value::Promise(pending.clone())),
+            ], 0).unwrap());
+            let Value::Promise(output) = m.promise_operation(kind, 1 << 16).unwrap() else { panic!() };
+            output.borrow_mut().mark_handled();
+            m.registers[0] = None;
+            let s = &mut m.native.asynchronous;
+            let (job, _) = s.reaction_job().unwrap();
+            let reaction = s.reactions.remove(job).unwrap();
+            m.run_reaction(reaction, &mut spare).unwrap();
+            assert!(output.borrow().ready());
+            let weak = Rc::downgrade(&output);
+            drop(output);
+            let s = &mut m.native.asynchronous;
+            s.release_settled_promises();
+            assert!(weak.upgrade().is_none(), "winner kept at pass {i}");
+            assert_eq!(s.reaction_count(), 0);
+            assert_eq!(pending.borrow().order, 0);
+        }
+        async_state::settle(&pending, Value::String("late rejection".into()), true);
+        assert_eq!(m.native.asynchronous.rejected(), None);
+    });
+}
+
+#[test]
+fn winning_any_preserves_reused_waiters_and_ready_siblings() {
+    let f = function(vec![instruction(16, 0, 0, 0)], 1);
+    aot_scalar_tests::with_function_machine(&[f], vec![None], 0, None, |m| {
+        let first = m.native.asynchronous.promise().unwrap();
+        let shared = m.native.asynchronous.promise().unwrap();
+        let winner = m.native.asynchronous.promise().unwrap();
+        let late = m.native.asynchronous.promise().unwrap();
+        let mut spare = Vec::new();
+        let group = |m: &mut Machine<'_>, inputs: &[&Rc<RefCell<async_state::Promise>>]| {
+            let items = inputs.iter().map(|p| Some(Value::Promise((*p).clone()))).collect();
+            m.registers[0] = Some(m.native.values.new_array(items, 0).unwrap());
+            let Value::Promise(output) = m.promise_operation(5, 1 << 16).unwrap() else { panic!() };
+            output
+        };
+        let run = |m: &mut Machine<'_>, spare: &mut Vec<Option<Value>>| {
+            let Some(crate::waiters::Waiter::Reaction(job)) = m.native.asynchronous.take_aside() else { panic!() };
+            m.run_reaction(job, spare).unwrap();
+        };
+        let before = group(m, &[&shared]);
+        let output = group(m, &[&first, &shared, &winner, &late]);
+        async_state::settle(&first, Value::String("first".into()), true);
+        run(m, &mut spare);
+        // This group reuses the first slot. The blocked sibling of the winner
+        // now sits between two unrelated waiters of the same pending input.
+        let after = group(m, &[&shared]);
+        async_state::settle(&winner, Value::Number(1.0), false);
+        async_state::settle(&late, Value::Null, false);
+        run(m, &mut spare);
+        assert_eq!(m.native.asynchronous.reaction_count(), 3);
+        run(m, &mut spare);
+        assert!(matches!(async_state::settlement(&output), Settlement::Fulfilled(Value::Number(1.0))));
+        async_state::settle(&shared, Value::Number(2.0), false);
+        run(m, &mut spare);
+        assert!(before.borrow().ready() && !after.borrow().ready());
+        run(m, &mut spare);
+        assert!(after.borrow().ready());
+        assert_eq!(m.native.asynchronous.reaction_count(), 0);
+        assert_eq!(m.native.asynchronous.rejected(), None);
+    });
+}
+
 thread_local! {
     static INVOCATIONS: Cell<u32> = const { Cell::new(0) };
 }
@@ -256,8 +333,8 @@ fn async_then_and_decline_reserve_one_inner_identity_and_keep_both_adoption_jobs
             assert!(!Rc::ptr_eq(&inner, &outer));
             let peer = s.next_order();
             for expected_ready in [false, true] {
-                let (index, _) = s.adoption_job().unwrap();
-                s.run_adoption(index);
+                assert!(s.adoption_job().is_some());
+                s.run_adoption().unwrap();
                 assert_eq!(outer.borrow().ready(), expected_ready);
             }
             assert!(inner.borrow().order < peer && peer < outer.borrow().order);
@@ -453,8 +530,8 @@ fn scalar_finally_keeps_the_peer_preserve_and_adoption_turns_for_both_outcomes()
                     m.run_reaction(preserve, &mut spare).unwrap();
                     let s = &mut m.native.asynchronous;
                     for ready in [false, true] {
-                        let index = s.adoption_job().unwrap().0;
-                        s.run_adoption(index);
+                        assert!(s.adoption_job().is_some());
+                        s.run_adoption().unwrap();
                         assert_eq!(outer.borrow().ready(), ready);
                     }
                     let original = match async_state::settlement(&outer) {

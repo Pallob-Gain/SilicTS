@@ -13,14 +13,22 @@ use std::cell::RefCell;
 use std::mem::size_of;
 use std::rc::Rc;
 
+// The limits of the graph for up to MAX_NODES registered nodes. More nodes
+// raise all three.
 #[cfg(not(all(target_os = "espidf", feature = "fixed-no-cycle-collector")))]
 const MAX_NODES: usize = 4096;
 #[cfg(not(all(target_os = "espidf", feature = "fixed-no-cycle-collector")))]
 const MAX_EDGES: usize = 32768;
 #[cfg(not(all(target_os = "espidf", feature = "fixed-no-cycle-collector")))]
 const MAX_SCRATCH_BYTES: usize = 512 * 1024;
+/// The fewest allocations between two collections without pressure. A larger
+/// graph waits for a quarter of its nodes, so an allocation never pays for
+/// more than about four nodes.
 #[cfg(not(all(target_os = "espidf", feature = "fixed-no-cycle-collector")))]
 const ALLOCATION_INTERVAL: u64 = 64;
+/// A list this long is close to its hard limit.
+#[cfg(not(all(target_os = "espidf", feature = "fixed-no-cycle-collector")))]
+const NODE_PRESSURE: usize = async_state::MAX_ASYNC - 1024;
 // One fewer containers admit another without a request or a quota decision.
 // An image that has nothing to release early keeps only the quota.
 pub(super) const CONTAINER_PRESSURE: usize = if cfg!(all(target_os = "espidf",
@@ -156,15 +164,27 @@ pub(super) struct State {
     // Low word of the allocation count that ends the quiet window. Below it,
     // and with no request pending, the collection rule cannot start a
     // collection (see collect_cycles_if_needed). The rule places it at most
-    // 1,088 allocations ahead, and one owner operation cannot create 2^29
+    // 128 allocations ahead, and one owner operation cannot create 2^29
     // nodes before the next poll, so the wrapping distance is exact.
     quiet_low: u32,
+    // The nodes that the last collection left, the storage that starts the
+    // next one, and the requests since then that a large graph has put off.
+    survivors: usize,
+    full_at: usize,
+    postponed: usize,
     pub attempts: u64,
     pub completed: u64,
     pub deferred: u64,
     pub reclaimed: u64,
     pub last: CollectionStats,
     pub peak_scratch: usize,
+}
+
+#[cfg(not(all(target_os = "espidf", feature = "fixed-no-cycle-collector")))]
+impl State {
+    fn interval(&self) -> u64 {
+        ALLOCATION_INTERVAL.max(self.survivors as u64 / 4)
+    }
 }
 
 #[cfg(not(all(target_os = "espidf", feature = "fixed-no-cycle-collector")))]
@@ -468,6 +488,8 @@ struct Graph {
     ids: LocalMap<(u8, usize), usize>,
     edges: Vec<usize>,
     queue: Vec<usize>,
+    // Registered nodes above MAX_NODES.
+    extra: usize,
 }
 #[cfg(not(all(target_os = "espidf", feature = "fixed-no-cycle-collector")))]
 impl Graph {
@@ -478,7 +500,7 @@ impl Graph {
             + self.ids.capacity() * (size_of::<((u8, usize), usize)>() + 2)
     }
     fn check_scratch(&self) -> GcResult<()> {
-        if self.scratch_bytes() > MAX_SCRATCH_BYTES {
+        if self.scratch_bytes() > MAX_SCRATCH_BYTES + self.extra * (MAX_SCRATCH_BYTES / MAX_NODES) * 2 {
             Err("cycle collector scratch limit")
         } else {
             Ok(())
@@ -490,15 +512,16 @@ impl Graph {
             self.nodes[id].registry_holds += usize::from(registry_hold);
             return Ok(id);
         }
-        if self.nodes.len() >= MAX_NODES {
+        if self.nodes.len() >= MAX_NODES + 2 * self.extra {
             return Err("cycle collector node limit");
         }
         if self.nodes.len() == self.nodes.capacity() {
+            let more = 64.max(self.nodes.len() / 4);
             self.nodes
-                .try_reserve_exact(64)
+                .try_reserve_exact(more)
                 .map_err(|_| "cycle collector allocation failed")?;
             self.ids
-                .try_reserve(64)
+                .try_reserve(more)
                 .map_err(|_| "cycle collector allocation failed")?;
             self.queue
                 .try_reserve_exact(self.nodes.capacity().saturating_sub(self.queue.len()))
@@ -522,12 +545,12 @@ impl Graph {
         // Leaves cannot retain a candidate. Their ordinary Rc owners
         // determine their lifetime, even when one owner is a dead cycle.
         if target.terminal() { return Ok(()); }
-        if self.edges.len() >= MAX_EDGES {
+        if self.edges.len() >= MAX_EDGES + self.extra * (MAX_EDGES / MAX_NODES) {
             return Err("cycle collector edge limit");
         }
         if self.edges.len() == self.edges.capacity() {
             self.edges
-                .try_reserve_exact(256)
+                .try_reserve_exact(256.max(self.edges.len() / 4))
                 .map_err(|_| "cycle collector allocation failed")?;
         }
         let id = self.intern(target, false)?;
@@ -799,21 +822,39 @@ impl NativeState {
         let allocations = self.gc_allocations();
         let count = self.tracked_gc_nodes();
         let containers = self.values.container_slots();
+        let nodes = [
+            self.asynchronous.cells.len(),
+            self.asynchronous.closures.len(),
+            self.asynchronous.promises.len(),
+            self.generator_gc_stats().0,
+        ]
+        .into_iter()
+        .fold(0, usize::max);
         // Being close to a node quota does not itself mean the graph changed.
         // Retry that pressure only after another allocation; otherwise every
         // managed read on a large, fully reachable heap would rescan it.
         let node_pressure = allocations != self.gc.attempted_at
-            && (containers >= CONTAINER_PRESSURE
-                || self.asynchronous.cells.len() >= 248
-                || self.asynchronous.closures.len() >= 248
-                || self.asynchronous.promises.len() >= 248
-                || self.generator_gc_stats().0 >= 248);
-        let pressure = self.gc_requested() || node_pressure;
-        if count == 0
-            || !pressure
-                && (count < 64
-                    || allocations.saturating_sub(self.gc.attempted_at) < ALLOCATION_INTERVAL)
+            && (containers >= CONTAINER_PRESSURE || nodes >= NODE_PRESSURE);
+        let mut pressure = self.gc_requested() || node_pressure;
+        let since = allocations.saturating_sub(self.gc.attempted_at);
+        let interval = self.gc.interval();
+        // A long interval must not let the texts of dead cycles pile up.
+        let full = interval > ALLOCATION_INTERVAL
+            && (pressure || since >= ALLOCATION_INTERVAL)
+            && self.owner_retained_storage_bound() >= self.gc.full_at
+            && self.owner_retained_storage_bytes() >= self.gc.full_at;
+        // Close to a quota every allocation can ask for a collection. A graph
+        // that needs milliseconds answers only a part of these requests.
+        if pressure
+            && !full
+            && self.gc.survivors > MAX_NODES
+            && self.gc.postponed < self.gc.survivors / 512
         {
+            self.gc.postponed += 1;
+            self.clear_gc_requests();
+            pressure = false;
+        }
+        if count == 0 || !pressure && !full && (count < 64 || since < interval) {
             // No graph to reclaim. Consume the value pressure notification
             // so a full heap of scalar leaves stays quiet between allocations.
             // A new allocation at pressure signals again, and a promotion
@@ -827,22 +868,16 @@ impl NativeState {
             // changes only by collecting. Until `allocations` reaches the
             // window's end, no node threshold, count or interval rule can
             // change this decision; pressure flags are checked on every call.
-            let headroom = [
-                CONTAINER_PRESSURE.saturating_sub(containers),
-                248usize.saturating_sub(self.asynchronous.cells.len()),
-                248usize.saturating_sub(self.asynchronous.closures.len()),
-                248usize.saturating_sub(self.asynchronous.promises.len()),
-                248usize.saturating_sub(self.generator_gc_stats().0),
-            ]
-            .into_iter()
-            .min()
-            .unwrap_or(0)
-            .max(1);
-            let skipping = self
-                .gc
-                .attempted_at
-                .saturating_add(ALLOCATION_INTERVAL)
-                .max(allocations.saturating_add(64usize.saturating_sub(count) as u64));
+            let headroom = CONTAINER_PRESSURE
+                .saturating_sub(containers)
+                .min(NODE_PRESSURE.saturating_sub(nodes))
+                .max(1);
+            let mut due = self.gc.attempted_at.saturating_add(interval);
+            if interval > ALLOCATION_INTERVAL {
+                due = due.min(allocations.saturating_add(ALLOCATION_INTERVAL));
+            }
+            let skipping =
+                due.max(allocations.saturating_add(64usize.saturating_sub(count) as u64));
             // A saturated count leaves an empty window.
             let window = if allocations < self.gc.attempted_at {
                 0
@@ -865,7 +900,7 @@ impl NativeState {
         self.clear_gc_requests();
         // Reclaimed cycles lower the exact figure; rescan at the next use.
         self.values.forget_storage_bound();
-        let mut graph = Graph::default();
+        let mut graph = Graph { extra: self.tracked_gc_nodes().saturating_sub(MAX_NODES), ..Graph::default() };
         let result = graph
             .seed(self)
             .and_then(|_| graph.trace())
@@ -890,8 +925,16 @@ impl NativeState {
             self.values.arrays.retain(|v| v.strong_count() > 0);
             self.values.tables.retain(|v| v.strong_count() > 0);
             self.values.iterators.retain(|v| v.strong_count() > 0);
-            self.asynchronous.cells.retain(|v| v.strong_count() > 0);
-            self.asynchronous.closures.retain(|v| v.strong_count() > 0);
+            self.asynchronous.cells.clean();
+            self.asynchronous.closures.clean();
+            #[cfg(any(not(target_os = "espidf"), feature = "generators"))]
+            self.generators.frames.clean();
+        }
+        self.gc.survivors = self.tracked_gc_nodes();
+        self.gc.postponed = 0;
+        if self.gc.interval() > ALLOCATION_INTERVAL {
+            let bytes = self.owner_retained_storage_bytes();
+            self.gc.full_at = bytes + super::MAX_STRING_STORAGE_BYTES.saturating_sub(bytes) / 4;
         }
         self.gc.peak_scratch = self.gc.peak_scratch.max(stats.scratch_bytes);
         self.gc.last = stats;
@@ -1028,7 +1071,7 @@ fn pending_requests_close_the_quiet_window_at_every_reachable_distance() {
     native.values.allocations = allocations.into();
     // Any distance a poll can see: the longest window, and 2^29 - 1
     // allocations made by one operation after the window closed.
-    for distance in [1088, 1, 0, -1, -64, 1 - (1 << 29)] {
+    for distance in [1 << 17, 1, 0, -1, -64, 1 - (1 << 29)] {
         native.gc.quiet_low = allocations.wrapping_add_signed(distance);
         for pending in 0..8 {
             native.values.gc_requested.set(pending & 1 != 0);
@@ -1094,7 +1137,6 @@ impl NativeState {
             .closures
             .iter()
             .filter_map(std::rc::Weak::upgrade)
-            .map(Some)
             .collect();
         #[cfg(any(not(target_os = "espidf"), feature = "generators"))]
         self.generators.clear();
@@ -1111,25 +1153,12 @@ impl NativeState {
         self.asynchronous.cells.clear();
         self.asynchronous.closures.clear();
         drop(cells);
-        // Direct immutable callback chains cannot form cycles without one of
-        // the mutable links cleared above. Drop parent pins before child pins,
-        // keeping callback destruction bounded independently of chain depth.
-        loop {
-            let mut released = false;
-            for callback in &mut callbacks {
-                if callback
-                    .as_ref()
-                    .is_some_and(|callback| Rc::strong_count(callback) == 1)
-                {
-                    drop(callback.take());
-                    released = true;
-                }
-            }
-            if !released {
-                break;
-            }
+        // A callback captures only older ones for good. So drop the newest pins
+        // first, which keeps the destruction independent of the chain depth.
+        while let Some(callback) = callbacks.pop() {
+            drop(callback);
         }
-        // Any remaining pins have outside owners; their values remain owned,
+        // Any remaining callbacks have outside owners; their values remain owned,
         // with this runtime's mutable storage already invalidated.
     }
 }

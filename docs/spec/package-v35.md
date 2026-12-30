@@ -22,8 +22,8 @@ check. `cancelAnimationFrame` uses opcode 47 (`CLEAR_TIMER`) unchanged.
 
 ## Scheduling
 
-An animation frame callback is a timer in the same bounded table: the 256 active
-timer limit counts timeouts, intervals and frames together, and identities come
+An animation frame callback is a timer in the same bounded table: the limit of 65,535
+active timers counts timeouts, intervals and frames together, and identities come
 from the same counter. As with `clearTimeout` and `clearInterval`, any of the
 three clear functions cancels any of the three kinds.
 

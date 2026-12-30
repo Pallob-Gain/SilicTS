@@ -138,8 +138,9 @@ test('a suspended next reserves its own Promise slot before invoking the executo
 	// against an observable source that must use ordinary method dispatch.
 	const full = `
 async function consume() {
-	const keep: Promise<int>[] = [];
-	for (let i = 0; i < 253; i++) keep.push(Promise.resolve(i));
+	// Each reaction keeps one Promise. No long list slows a debug build down.
+	const never = new Promise<int>(() => {});
+	for (let i = 0; i < 65531; i++) never.then(n => n);
 	let pos = 0;
 	const stream = {
 		[Symbol.asyncIterator]() {
@@ -150,23 +151,23 @@ async function consume() {
 			} };
 		}
 	};
-	console.log('full', keep.length);
+	console.log('full');
 	for await (const n of stream) console.log('yield', n);
-	console.log('size', keep.length);
+	console.log('end');
 }
 await consume();
 `;
-	for (const source of [full, full.replace("console.log('full', keep.length);",
-		"const alias = stream; if (alias === stream) console.log('full', keep.length);")]) {
+	for (const source of [full, full.replace("console.log('full');",
+		"const alias = stream; if (alias === stream) console.log('full');")]) {
 		const { binary } = compileSourceArtifact(source, { fileName: 'quota.ts' });
 		await writeFile(file, binary);
 		const result = spawnSync(runtime, [file], { input: 'reset\nquit\n', encoding: 'latin1', windowsHide: true, timeout: 10000 });
 		assert.ifError(result.error);
 		assert.equal(result.status, 1, result.stderr);
 		const frames = decodeOutput(result.stdout);
-		assert.deepEqual(frames.flatMap(frame => frame.logs), ['full 253', 'full 253']);
+		assert.deepEqual(frames.flatMap(frame => frame.logs), ['full', 'full']);
 		for (const frame of frames.filter(frame => frame.faulted))
-			assert.equal(frame.failure.message, 'live promise limit exceeded (256)');
+			assert.equal(frame.failure.message, 'live promise limit exceeded (65535)');
 	}
 });
 
@@ -176,15 +177,16 @@ test('consecutive cold steps release their temporary cells before the next suspe
 	const dir = await mkdtemp(join(tmpdir(), 'silicts-step-cells-'));
 	t.after(() => rm(dir, { recursive: true, force: true }));
 	const file = join(dir, 'steps.uvm');
-	// Retain 255 distinct mutable cells to leave exactly one slot for pos.
+	// Retain 65534 distinct mutable cells to leave exactly one slot for pos.
 	const stream = `
-function hold(i: int): () => int {
+function hold(i: int, next: () => int): () => int {
 	let x = i, y = i, z = i;
-	return () => { x++; y++; z++; return x + y + z; };
+	return () => { x++; y++; z++; return x < 0 ? next() : x + y + z; };
 }
+function pair(): () => int { let x = 1, y = 2; return () => { x++; y++; return x + y; }; }
 async function consume() {
-	const keep: (() => int)[] = [];
-	for (let i = 0; i < 85; i++) keep.push(hold(i));
+	let keep = pair();
+	for (let i = 0; i < 21844; i++) keep = hold(i, keep);
 	let pos = 0;
 	const stream = {
 		[Symbol.asyncIterator]() {
@@ -195,15 +197,15 @@ async function consume() {
 			} };
 		}
 	};
-	console.log('cells', keep.length);
+	console.log('cells');
 	for await (const n of stream) console.log('yield', n);
-	console.log('after', keep[84]());
+	console.log('after', keep());
 }
 await consume();
 `;
-	const logs = ['cells 85', 'yield 0', 'yield 1', 'yield 2', 'yield 3', 'after 255'];
+	const logs = ['cells', 'yield 0', 'yield 1', 'yield 2', 'yield 3', 'after 65532'];
 	for (const full of [false, true]) {
-		const source = full ? stream.replace('i < 85', 'i < 86') : stream;
+		const source = full ? stream.replace('i < 21844', 'i < 21845') : stream;
 		const { binary } = compileSourceArtifact(source, { fileName: 'cells.ts' });
 		await writeFile(file, binary);
 		const result = spawnSync(runtime, [file], { input: 'reset\nquit\n', encoding: 'latin1', windowsHide: true, timeout: 10000 });
@@ -211,7 +213,7 @@ await consume();
 		assert.equal(result.status, full ? 1 : 0, result.stderr);
 		const frames = decodeOutput(result.stdout);
 		if (full) {
-			assert.equal(frames.find(frame => frame.faulted)?.failure.message, 'live captured variable limit exceeded (256)');
+			assert.equal(frames.find(frame => frame.faulted)?.failure.message, 'live captured variable limit exceeded (65535)');
 		} else {
 			assert.deepEqual(frames.flatMap(frame => frame.logs), [...logs, ...logs]);
 		}

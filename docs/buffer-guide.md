@@ -85,7 +85,7 @@ Values can pass through ordinary helpers and supported closures/async continuati
 
 ## Bounds and unsupported forms
 
-One backing allocation is limited to 1 MiB, with at most 256 live backing stores and 1024 live views. Backing bytes are charged once even when shared by several views, and count toward the runtime's combined 4 MiB managed-payload limit. These are maximum permitted allocations, not a promise that an embedded target has that much free heap. A small retained subarray keeps its entire backing allocation alive. Reset/disposal releases application memory, including values retained by scheduled work.
+One backing allocation is limited to 1 MiB, with at most 65,535 live backing stores and as many live views. Backing bytes are charged once even when shared by several views, and count toward the runtime's combined 4 MiB managed-payload limit. These are maximum permitted allocations, not a promise that an embedded target has that much free heap. A small retained subarray keeps its entire backing allocation alive. Reset/disposal releases application memory, including values retained by scheduled work.
 
 Invalid DataView/Buffer field offsets, alignment, numeric write ranges, oversized allocations, and unsupported runtime encodings cause fatal VM traps under the existing runtime policy. They bypass application catch/finally; explicit application `throw` remains catchable. In UVM13, out-of-range typed-array indexed reads return `undefined`, distinct from `null`. Out-of-range indexed writes are ignored. Legacy immutable SerialBuffer indexing still traps. Check bounds before accessing untrusted packet fields.
 
