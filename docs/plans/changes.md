@@ -2003,6 +2003,8 @@ measured them.
   `interface Shape { size: i32 }`, and a text fits an `interface Empty {}`. A direct read of
   such a value stopped the program. An access whose type fits a class object, a tuple or a
   text of the same place now stays general.
+- **Optional chains.** `find(id)?.pin` gives undefined for a record without the optional
+  `pin`, as it does for a missing record.
 - **Map and Set.** Records keep their direct fields as values and as keys. A loop over a
   `Map` with 7 reads and 1 write has none left (1,986 to 1,796 bytes).
 - **Tuples and cursors.** Each slot of a tuple is a member of its own. `new Map(pairs)`,

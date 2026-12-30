@@ -279,7 +279,7 @@ test('disabled build flags remove inherited calls, data and helper chains withou
 	await compareTyped(t, source, ['kept', '1'], () => {});
 });
 
-test('a captured flag, mutable binding or shadowed parameter is not a build-time switch', () => {
+test('only a constant flag is a build-time switch, not a mutable binding or a shadowed parameter', () => {
 	const { binary } = artifact(`
 		const flag = false;
 		function read() { if (flag) return 'CAPTURED_VALUE'; return 'default'; }
@@ -289,7 +289,8 @@ test('a captured flag, mutable binding or shadowed parameter is not a build-time
 		if (mutable) console.log('MUTABLE_VALUE');
 		console.log(dynamic(true), dynamic(false));
 	`);
-	for (const text of ['CAPTURED_VALUE', 'PARAMETER_VALUE', 'MUTABLE_VALUE']) assert.ok(binary.includes(text), text);
+	for (const text of ['PARAMETER_VALUE', 'MUTABLE_VALUE']) assert.ok(binary.includes(text), text);
+	assert.ok(!binary.includes('CAPTURED_VALUE'));
 });
 
 test('mixed SDK pruning retains GPIO and the live override without dormant driver dependencies', () => {

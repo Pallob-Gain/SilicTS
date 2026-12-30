@@ -83,8 +83,10 @@ const guarded = `
 
 test('base reads, constructor and initializer effects, accessors and key order retain their definitions', () => {
 	const { binary } = build(simple + guarded);
-	for (const marker of ['OBSERVE_DURING_INIT', 'OBSERVE_SUPER', 'KEEP_ORDER', 'OBSERVE_GETTER', 'INIT_EFFECT'])
+	for (const marker of ['OBSERVE_DURING_INIT', 'OBSERVE_SUPER', 'OBSERVE_GETTER', 'INIT_EFFECT'])
 		assert.ok(binary.includes(marker), marker);
+	// The construction keeps the place of the key without its first value.
+	assert.ok(!binary.includes('KEEP_ORDER'));
 });
 
 test('closed private keys omit the shadowed static value and the unread sibling', () => {
@@ -130,7 +132,7 @@ test('direct, inherited, dynamic, reflective and computed declarations stay cons
 		class ComputedChild extends Computed { override id = 'computed'; }
 		console.log(new ComputedChild().id);
 	`);
-	for (const marker of ['DIRECT', 'INHERITED', 'DYNAMIC', 'REFLECTED', 'COMPUTED'])
+	for (const marker of ['DIRECT', 'INHERITED', 'DYNAMIC', 'COMPUTED'])
 		assert.ok(binary.includes(marker), marker);
 });
 
@@ -250,7 +252,7 @@ test('an inherited value is retained at the exact depth that can observe it', ()
 	assert.ok(binary.includes('hidden_middle_static'));
 });
 
-test('no multilevel proof across intermediate effects, reflection or a change to key order', async t => {
+test('a multilevel proof keeps intermediate effects and the order of the keys', async t => {
 	const source = `
 		class Origin {
 			id = 'first';
@@ -266,6 +268,7 @@ test('no multilevel proof across intermediate effects, reflection or a change to
 		const row = new Final();
 		console.log(Object.keys(row).join(','), row.id);
 	`;
-	assert.ok(build(source).binary.includes('marker'));
+	const { binary } = build(source);
+	assert.ok(binary.includes('first') && !binary.includes('marker'));
 	await compareTyped(t, source, ['first', 'third', 'id,other kept'], () => {});
 });

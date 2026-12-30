@@ -152,21 +152,23 @@ test('multi-argument numeric arrows use live captures and preserve argument eval
 });
 
 test('reused local arrows lift immutable scalars and forward live cells to one callable body', async t => {
+	// A constant number needs no variable, so these values come from one that changes.
 	const { binary, body } = compile(`
+		let two: i32 = 1; two++;
 		function late() { const f = (x: f64) => x + b; let b: f64 = 2; return f(5); }
-		function costly() { const b = 2; const f = (x: f64) => x * b + b + x; return f(5); }
-		function broad() { const b = 2; const f = (x: f64) => x * b; return f(5) + f(6) + f(7); }
+		function costly() { const b = two; const f = (x: f64) => x * b + b + x; return f(5); }
+		function broad() { const b = two; const f = (x: f64) => x * b; return f(5) + f(6) + f(7); }
 		function alias() { let b: f64 = 2; const f = (x: f64) => b *= x; const box = { f }; return box.f(5) + f(2); }
 		function convert() { let gain: u8 = 3; const f = (x: f64) => x + Number(gain); return f(2); }
 		function mixed() {
-			const scale = 3;
+			const scale = two + 1;
 			let total: f64 = 0;
 			const add = (x:f64) => { total += x * scale; return total; };
 			return add(1) + add(2) + add(3);
 		}
 		function shadow() {
 			let count: f64 = 1;
-			const offset = 4, scale = 5;
+			const offset = two + 2, scale = two + 3;
 			const f = (x:f64, y:f64) => scale * (x+y) + offset;
 			{ const scale = 11, offset = 9; return f(count++,++count) + scale + offset; }
 		}

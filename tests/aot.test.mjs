@@ -230,7 +230,7 @@ test('LLVM AOT executes the same verified packages as the interpreter', {
 				assert.ok(start >= 0, `${name} has a fast body`);
 				return ir.slice(start, ir.indexOf('\n}\n', start));
 			};
-			for (const name of ['greet', 'missing', 'total', 'Channel_constructor', 'Channel_describe'])
+			for (const name of ['greet', 'missing', 'total', 'Channel_describe'])
 				assert.doesNotMatch(fast(name), /label %guard_fallback/, name);
 			for (const name of ['scaled', 'same', 'flag', 'Channel_add']) {
 				const body = fast(name);

@@ -236,7 +236,7 @@ test('binary views distinguish element loads from explicit byte offsets', () => 
 });
 
 test('machine console formatting preserves u64 arithmetic beyond the exact range of binary64', () => {
-	const { code } = compile('const x:u64=0xffffffffffffffff; console.log(x+0);')('startup');
+	const { code } = compile('let x:u64=0xfffffffffffffffe; x++; console.log(x+0);')('startup');
 	assert.ok(selects(code, M.ADD, 7));
 	assert.ok(!selects(code, M.CONVERT, 0));
 });

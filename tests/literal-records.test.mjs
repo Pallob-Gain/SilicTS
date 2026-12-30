@@ -312,6 +312,19 @@ test('scripts hold records that differ', t => compareAll(t, [
 	'35.5 true'],
 ]));
 
+test('an optional chain finds undefined for a missing record and for a missing field', t => compareAll(t, [
+	['number', `interface Led { id: i32; pin?: i32 } const l: Led[] = [{ id: 1, pin: 4 }, { id: 2 }]; for (const id of [1, 2, 3]) { const x = l.find(x => x.id === id); console.log(x?.pin ?? -1, x?.pin === undefined, x?.id ?? 0); }`,
+		'4 false 1', '-1 true 2', '-1 true 0'],
+	['boolean', `interface Led { id: i32; on?: boolean } const l: Led[] = [{ id: 1, on: true }, { id: 2 }, { id: 4, on: false }]; for (const id of [1, 2, 3, 4]) { const x = l.find(x => x.id === id); console.log(x?.on ?? 'none', x?.on ? 1 : 0); }`,
+		'true 1', 'none 0', 'none 0', 'false 0'],
+	['deeper', `interface P { n?: i32 } interface Led { id: i32; p?: P } const l: Led[] = [{ id: 1, p: { n: 4 } }, { id: 2 }, { id: 4, p: {} }]; for (const id of [1, 2, 3, 4]) { const x = l.find(x => x.id === id); console.log(x?.p?.n ?? -1, (x?.p?.n ?? 2) * 2); }`,
+		'4 8', '-1 4', '-1 4', '-1 4'],
+	['store', `interface Led { id: i32; pin?: i32 } const l: Led[] = [{ id: 1, pin: 4 }, { id: 2 }]; for (const id of [1, 2, 3]) { const x = l.find(x => x.id === id); if (x) x.pin = (x?.pin ?? 1) + 1; console.log(x?.pin ?? -1); } console.log(JSON.stringify(l));`,
+		'5', '2', '-1', '[{"id":1,"pin":5},{"id":2,"pin":2}]'],
+	['result', `interface Led { id: i32; pin?: i32 } const search = (id: i32): Led | undefined => { for (const led of [{ id: 1, pin: 4 }, { id: 2 }]) if (led.id === id) return led; return undefined; }; console.log(search(1)?.pin ?? -1, search(2)?.pin ?? -1, search(3)?.pin ?? -1);`,
+		'4 -1 -1'],
+]));
+
 test('a read of a missing number stops the program', async t => {
 	const source = 'interface R { x: i32; y?: i32 } const l: R[] = [{ x: 1, y: 2 }, { x: 3 }]; for (const r of l) console.log(r.x + r.y!);';
 	await compareTyped(t, source, ['3'], () => {}, 'panic: unwrap of null or undefined');

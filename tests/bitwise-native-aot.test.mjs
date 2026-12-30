@@ -97,9 +97,12 @@ test('explicit i32.wrap retains Number bitwise semantics and masks shift counts'
 
 test('signed chains reuse low words and fold wrapped and fractional constants', { timeout: 300000 }, async t => {
 	await compareTyped(t, `
-		const signed = (i32.wrap(0x100000003) | i32.wrap(-2147483648.25)) >> 1;
-		const packed = ((signed << -31) | 1) >>> 0;
-		console.log(signed, packed, i32.wrap(packed) | 0, ~(i32.wrap(packed) & -3));
+		function chain(low: i32) {
+			const signed = (low | i32.wrap(-2147483648.25)) >> 1;
+			const packed = ((signed << -31) | 1) >>> 0;
+			console.log(signed, packed, i32.wrap(packed) | 0, ~(i32.wrap(packed) & -3));
+		}
+		chain(i32.wrap(0x100000003));
 	`, ['-1073741823 2147483651 -2147483645 2147483646'], ir => {
 		assert.doesNotMatch(ir, /call i32 @uvm_aot_primitive_op\(/);
 		assert.match(ir, /ashr i32 %left_\d+,/);

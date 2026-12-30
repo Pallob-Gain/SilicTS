@@ -31,6 +31,14 @@ function showsRecord(compiler, site, receiver) {
 		checker.getPropertiesOfType(checker.getApparentType(type)).every(member => member.flags & ts.SymbolFlags.Optional || owns(member.name)));
 	return !owners.length || !isOther(checker.getNonNullableType(checker.getTypeAtLocation(receiver)));
 }
+/**
+ * Whether `a?.n` reads an optional field. Its type does not tell whether the
+ * a or the n is missing, so this read finds undefined in a record without n.
+ */
+function isOptionalRead(checker, access, key) {
+	const field = ts.isOptionalChain(access) && checker.getPropertyOfType(checker.getNonNullableType(checker.getTypeAtLocation(access.expression)), key);
+	return !!field && (field.flags & ts.SymbolFlags.Optional) !== 0;
+}
 const isScript = node => (node.flags & ts.NodeFlags.JavaScriptFile) !== 0;
 
 /**
@@ -79,7 +87,8 @@ export function literalRecords(compiler, sites, { fields, slots: patternReads, l
 			if (kind !== REFERENCE && all.some(access => isWrite(outer(access)) && !checkField(access, key, kind, true))) kind = REFERENCE;
 			if (found.length < shapes.length) {
 				missing.add(key);
-				if (kind !== REFERENCE && (scripts || fits(kind).length < all.length || all.some(access => isPlainStore(outer(access))))) kind = REFERENCE;
+				if (kind !== REFERENCE && (scripts || fits(kind).length < all.length ||
+					all.some(access => isPlainStore(outer(access)) || isOptionalRead(compiler.checker, access, key)))) kind = REFERENCE;
 				if (kind === REFERENCE && all.length) wanted.push([key, all]);
 			}
 			kinds.set(key, kind);
