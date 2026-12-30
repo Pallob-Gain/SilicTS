@@ -3345,17 +3345,22 @@ impl Machine<'_> {
 
     #[cfg(any(not(target_os = "espidf"), feature = "number-lists"))]
     fn push_number(&mut self, receiver: usize, source: usize) -> Result<Value> {
-        let count = self.push_item(receiver, Err(source))?;
+        let count = self.push_item(|registers| {
+            let item = register(registers, source)?;
+            typed::list::PendingPush::prepare(register(registers, receiver)?, item)
+        })?;
         self.sequence_count(count)
     }
 
     /// The same push of a value that never reached the frame.
     #[cfg(any(not(target_os = "espidf"), feature = "number-lists"))]
-    pub(super) fn push_bits(&mut self, receiver: usize, value: &Value) -> i32 {
+    pub(super) fn push_bits(&mut self, receiver: usize, kind: u32, bits: u64) -> i32 {
         if self.native.collect_cycles_if_needed() {
             self.retained_storage = None;
         }
-        match self.push_item(receiver, Ok(value)) {
+        match self.push_item(|registers| {
+            typed::list::PendingPush::native(register(registers, receiver)?, kind, bits)
+        }) {
             Ok(_) => OK,
             Err(error) => self.trap(error),
         }
@@ -3363,12 +3368,11 @@ impl Machine<'_> {
 
     #[cfg(any(not(target_os = "espidf"), feature = "number-lists"))]
     #[inline]
-    fn push_item(&mut self, receiver: usize, item: std::result::Result<&Value, usize>) -> Result<usize> {
-        let item = match item {
-            Ok(value) => value,
-            Err(source) => register(&self.registers, source)?,
-        };
-        let push = typed::list::PendingPush::prepare(register(&self.registers, receiver)?, item)?;
+    fn push_item(
+        &mut self,
+        prepare: impl FnOnce(&[Option<Value>]) -> Result<typed::list::PendingPush<'_>>,
+    ) -> Result<usize> {
+        let push = prepare(&self.registers)?;
         const GROWTH: usize = std::mem::size_of::<f64>();
         let active = *self.live_strings + self.invocation.register_strings + self.suspended_strings;
         let bound = self.native.retained_storage_bound(&mut self.retained_storage);
@@ -7222,6 +7226,14 @@ mod accounting_tests {
                         target
                     }).into_iter();
                     let (checked, native) = (lists.next().unwrap(), lists.next().unwrap());
+                    // Truncation of a wider ABI kind must never turn a bad
+                    // request into a valid push. Both lists stay empty here.
+                    if list == kind {
+                        let ctx = (machine as *mut Machine<'_>).cast();
+                        let invalid = u32::from(kind) + 256;
+                        assert_ne!(unsafe { aot::uvm_aot_seq_push_bits(ctx, native as u32, invalid, bits(kind)) }, OK);
+                        assert!(machine.error.take().is_some());
+                    }
                     machine.assign(5, word(kind, bits(kind))).unwrap();
                     let status = machine.perform::<84>(2, checked, 1 << 16 | 6);
                     let failure = format!("{:?}", machine.error.take());

@@ -450,6 +450,17 @@ impl List {
 pub(crate) struct PendingPush<'a>(&'a List, u64);
 
 impl<'a> PendingPush<'a> {
+    /// The native operand is already encoded. Check the full ABI kind before
+    /// committing the exact bits, including negative zero and NaN payloads.
+    #[inline]
+    pub(crate) fn native(receiver: &'a Value, kind: u32, bits: u64) -> Result<Self> {
+        match receiver {
+            Value::List(list) if kind == 10 => Ok(Self(list, bits)),
+            Value::PrimitiveList(list) if kind == u32::from(list.kind) => Ok(Self(&list.words, bits)),
+            _ => Err(panic::typed_violation()),
+        }
+    }
+
     #[inline]
     pub(crate) fn prepare(receiver: &'a Value, value: &Value) -> Result<Self> {
         match (receiver, value) {

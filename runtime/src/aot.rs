@@ -1784,11 +1784,7 @@ pub unsafe extern "C" fn uvm_aot_field_get_open(
 #[cfg(any(not(target_os = "espidf"), feature = "number-lists"))]
 #[no_mangle]
 pub unsafe extern "C" fn uvm_aot_seq_push_bits(ctx: *mut Context, receiver: u32, kind: u32, bits: u64) -> i32 {
-    let value = match kind {
-        10 => super::Value::Number(f64::from_bits(bits)),
-        kind => super::Value::primitive(super::primitives::Primitive { kind: kind as u8, bits }),
-    };
-    machine(ctx).push_bits(receiver as usize, &value)
+    machine(ctx).push_bits(receiver as usize, kind, bits)
 }
 
 /// A list literal of machine constants, emitted once per literal.
