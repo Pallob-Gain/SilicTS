@@ -2105,6 +2105,17 @@ longer loads the same text twice: `main` needs 98,503 instead of 98,593 instruct
 `numeric-editor` passes in the main checkout. All tests of
 `cargo test --workspace --release` passed.
 
+**Texts of a loop.** `state === 'idle'`, `c === 'x'`, `text[i]`, `charCodeAt` and `length`
+copied each text into the frame and called the runtime several times. `aot/src/scalar/texts.rs`
+now compares a literal with constants of its length and first bytes, reads ASCII characters
+through a window on the text and keeps the character in a native local. A literal that nothing
+else reads is not stored. The frame still accounts for its length, so the storage limit stops
+a program at the same instruction. A variable that only gets literals is read and assigned in
+its cell. `slice`, `substring`, `indexOf`, `includes`, `startsWith`, `endsWith` and `parseInt`
+read the bytes of the text themselves. A `switch` over characters or over a module variable
+copies no text. Text operations and `Math` functions no longer close
+the windows on lists. The rules are in the [ABI](../spec/aot-abi-v10.md#texts-of-a-loop).
+
 **Ownership audit.** `node tools/check-ownership-asan.mjs` stopped, because the compiler now
 removes the copies that D7 lends. The compiler option `keepCopies` keeps them for this tool
 only. With it the tool passes again, and normal packages do not change.

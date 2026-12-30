@@ -120,6 +120,15 @@ UVM_INLINE uint32_t uvm_str_eq_lit(const uvm_sref *a, const uvm_str *literal) {
 #define UVM_ADD_DECLINE (-1)
 #define UVM_STRING_LIMIT 65536u
 #define FNV_SEED 2166136261u
+#define UVM_FIND_DECLINE (-2)
+#define UVM_PARSE_DECLINE (-2147483647 - 1)
+// The first byte of an inline text with one ASCII character.
+#define UVM_ONE_BYTE 0x13u
+#ifndef UVM_STRIDE
+#define UVM_STRIDE (sizeof(uintptr_t) == 8 ? 32u : 16u)
+#define UVM_CELL_OFFSET sizeof(uintptr_t)
+#define UVM_CELL_VALUE 0u
+#endif
 
 static inline const uvm_sref *payload(const uint8_t *slot) {
 	return (const uvm_sref *)(slot + sizeof(uintptr_t));
@@ -431,7 +440,7 @@ UVM_INLINE int32_t uvm_str_integer(void *ctx, uintptr_t *charge, uint8_t *dst,
 // and has the same charge, so the usual loop step replaces it in place. All
 // writers keep the unused inline bytes zero.
 UVM_INLINE int32_t store_ascii(void *ctx, uintptr_t *charge, uint8_t *dst, uint32_t byte) {
-	const uint32_t lengths = 1u | 1u << 1 | 1u << 4;
+	const uint32_t lengths = UVM_ONE_BYTE;
 	uint32_t hash = (FNV_SEED ^ byte) * 16777619u;
 	uint8_t *target = dst + sizeof(uintptr_t);
 	if (dst[0] == 3 && target[0] == lengths) {
@@ -482,6 +491,332 @@ UVM_INLINE int32_t uvm_str_next(void *ctx, uintptr_t *charge, uint8_t *dst,
 	if (offset >= text.len) return UVM_ADD_DECLINE;
 	if (text.bytes[offset] > 127) return store_wide(ctx, charge, dst, text.bytes + offset);
 	return store_ascii(ctx, charge, dst, text.bytes[offset]);
+}
+
+static inline uint32_t first_word(const void *at) {
+	uint32_t word;
+	__builtin_memcpy(&word, __builtin_assume_aligned(at, 4), sizeof(word));
+	return word;
+}
+
+static __attribute__((noinline)) uint32_t same_record(const uvm_str *a, const uvm_sref *literal) {
+	uvm_sview x, y;
+	record_view(&x, a);
+	uvm_sview_of(&y, literal);
+	return equal_bytes(&x, &y);
+}
+
+// The length and the words are constants of the literal, so each use keeps
+// only the tests for its length. `first` and `second` are the inline form of
+// a literal of at most six bytes, and the first eight bytes of a longer one.
+UVM_INLINE uint32_t uvm_str_is(const uvm_sref *a, const uvm_sref *literal, uint32_t len,
+	uint32_t first, uint32_t second) {
+	if (a->word & 1u) {
+		return len <= 6 && first_word(a) == first && (len < 4 || first_word((const uint8_t *)a + 4) == second);
+	}
+	const uvm_str *text = (const uvm_str *)a->word;
+	if (len > 8 && a->word == literal->word) return 1;
+	if (text->len != len) return 0;
+	if (len > 8) return same_record(text, literal);
+	if (len <= 6) {
+		first = first >> 8 | second << 24;
+		second >>= 8;
+	}
+	if (len >= 4 && first_word(text->bytes) != first) return 0;
+	if (len == 8) return first_word(text->bytes + 4) == second;
+	uint32_t at = len & 4u, rest = at ? second : first;
+	if ((len & 3u) > 0 && text->bytes[at] != (uint8_t)rest) return 0;
+	if ((len & 3u) > 1 && text->bytes[at + 1] != (uint8_t)(rest >> 8)) return 0;
+	return (len & 3u) < 3 || text->bytes[at + 2] == (uint8_t)(rest >> 16);
+}
+
+UVM_INLINE uint32_t uvm_str_is_byte(const uvm_sref *a, uint32_t byte) {
+	if (a->word & 1u) return first_word(a) == (UVM_ONE_BYTE | byte << 8);
+	const uvm_str *text = (const uvm_str *)a->word;
+	return text->len == 1 && text->bytes[0] == byte;
+}
+
+UVM_INLINE uint32_t uvm_str_count(const uvm_sref *a, uint32_t bytes) {
+	if (bytes) return byte_count(a);
+	return (a->word & 1u) ? (uint32_t)(a->word >> 4) & 15u : ((const uvm_str *)a->word)->units;
+}
+
+// The byte offset of a UTF-16 index, which a search limits to the text. It is
+// unknown in the middle of a text with other characters than ASCII.
+static inline int32_t place_of(const uvm_sview *text, int32_t from) {
+	uint32_t at = from < 0 ? 0 : (uint32_t)from;
+	if (at >= text->units) return (int32_t)text->len;
+	return at && text->len != text->units ? UVM_FIND_DECLINE : (int32_t)at;
+}
+
+// The first place of `needle` at or behind `from`, or -1. A complete UTF-8
+// character never matches inside of another one.
+__attribute__((noinline)) int32_t uvm_str_find(const uvm_sref *a, const uvm_sref *needle, int32_t from) {
+	uvm_sview text, word;
+	uvm_sview_of(&text, a);
+	uvm_sview_of(&word, needle);
+	int32_t at = place_of(&text, from);
+	if (at < 0) return at;
+	const uint8_t *place = text.bytes + at;
+	if (word.len > text.len - (uint32_t)at) return -1;
+	if (word.len) {
+		uint32_t rest = word.len - 1;
+		const uint8_t *end = text.bytes + text.len - rest;
+		while (*place != *word.bytes || (rest && __builtin_memcmp(place + 1, word.bytes + 1, rest)))
+			if (++place == end) return -1;
+	}
+	at = (int32_t)(place - text.bytes);
+	return text.len == text.units ? at : (int32_t)uvm_units(text.bytes, (uint32_t)at);
+}
+
+// Does `needle` start at this place, or end there?
+__attribute__((noinline)) int32_t uvm_str_fits(const uvm_sref *a, const uvm_sref *needle, int32_t from, uint32_t ends) {
+	uvm_sview text, word;
+	uvm_sview_of(&text, a);
+	uvm_sview_of(&word, needle);
+	int32_t at = place_of(&text, from);
+	if (at < 0) return at;
+	if (word.len > (ends ? (uint32_t)at : text.len - (uint32_t)at)) return 0;
+	return !__builtin_memcmp(text.bytes + at - (ends ? word.len : 0), word.bytes, word.len);
+}
+
+// The value of a decimal integer in front of a text. A sign other than minus,
+// a space, a hexadecimal number, negative zero, no digit and more than nine
+// digits need the checked conversion.
+__attribute__((noinline)) int32_t uvm_str_whole(const uvm_sref *a) {
+	uvm_sview text;
+	uvm_sview_of(&text, a);
+	const uint8_t *at = text.bytes, *end = at + text.len;
+	int negative = at != end && *at == '-';
+	at += negative;
+	if (end - at > 1 && *at == '0' && (at[1] | 32) == 'x') return UVM_PARSE_DECLINE;
+	uint32_t value = 0, count = 0;
+	for (; at != end && (uint8_t)(*at - '0') < 10; ++at) {
+		if (++count > 9) return UVM_PARSE_DECLINE;
+		value = value * 10 + (*at - '0');
+	}
+	if (!count || (negative && !value)) return UVM_PARSE_DECLINE;
+	return negative ? -(int32_t)value : (int32_t)value;
+}
+
+// The piece of an ASCII text between two places. `relative` counts a negative
+// place from the end, otherwise the smaller place comes first.
+__attribute__((noinline)) int32_t uvm_str_cut(void *ctx, uintptr_t *charge, uint8_t *dst, const uvm_sref *src,
+	int32_t from, int32_t end, uint32_t relative) {
+	uvm_sview text;
+	uvm_sview_of(&text, src);
+	if (text.len != text.units) return UVM_ADD_DECLINE;
+	int32_t size = (int32_t)text.len;
+	if (relative && from < 0) from += size;
+	if (relative && end < 0) end += size;
+	from = from < 0 ? 0 : from > size ? size : from;
+	end = end < 0 ? 0 : end > size ? size : end;
+	if (from > end) {
+		int32_t first = end;
+		if (!relative) end = from;
+		from = first;
+	}
+	uint32_t len = (uint32_t)(end - from);
+	if (len == text.len) return replace_string(ctx, charge, dst, src, len);
+	const uint8_t *bytes = text.bytes + from;
+	if (len > 6) {
+		const uvm_sview empty = {bytes, 0, 0, FNV_SEED, 0};
+		const uvm_sview piece = {bytes, len, len, 0, 0};
+		// The slot can have the only owner of the whole text.
+		return join_views(ctx, charge, dst, &empty, &piece, 0, payload(dst)->word != src->word);
+	}
+	uvm_sref value = {0};
+	uint8_t *p = (uint8_t *)&value;
+	uint32_t hash = FNV_SEED;
+	p[0] = (uint8_t)(1u | len << 1 | len << 4);
+	for (uint32_t i = 0; i < len; ++i) {
+		p[i + 1] = bytes[i];
+		hash = (hash ^ bytes[i]) * 16777619u;
+	}
+	__builtin_memcpy(p + 8, &hash, sizeof(hash));
+	return replace_string(ctx, charge, dst, &value, len);
+}
+
+// The code of a text with one ASCII character, else -1.
+UVM_INLINE int32_t uvm_str_ascii(const uvm_sref *a) {
+	uint32_t word = first_word(a);
+	if (a->word & 1u) return (word & 0xffu) == UVM_ONE_BYTE ? (int32_t)(word >> 8 & 0xffu) : -1;
+	const uvm_str *text = (const uvm_str *)a->word;
+	return text->len == 1 ? text->bytes[0] : -1;
+}
+
+// The length of a short text that nothing has to release, else -1.
+UVM_INLINE int32_t uvm_str_light(const uvm_sref *a) {
+	if (a->word & 1u) return (int32_t)byte_count(a);
+	const uvm_str *text = (const uvm_str *)a->word;
+	return (text->header.rc & UVM_IMMORTAL) && text->len <= UVM_TEXT_WAIT ? (int32_t)text->len : -1;
+}
+
+// Nobody reads the text of such a slot. It only gets the length that the
+// frame has to account for.
+static void settle_row(uvm_invocation *at, uvm_text_row *row, uint8_t *dst) {
+	uint32_t len = (uint32_t)row->want;
+	at->charge += (uintptr_t)len - (uint32_t)row->held;
+	row->held = row->want;
+	uvm_sref *target = (uvm_sref *)(dst + sizeof(uintptr_t));
+	uint64_t zeros = 1u | len << 1 | len << 4;
+	if (len > 6) target->word = (uintptr_t)row->record;
+	else __builtin_memcpy(target, &zeros, sizeof(zeros));
+	dst[0] = 3;
+}
+
+static inline uint8_t *slot_at(const uvm_invocation *at, uint32_t reg) {
+	return at->slots + (uintptr_t)(at->base + reg) * UVM_STRIDE;
+}
+
+static inline uint8_t *variable_at(const uvm_invocation *at, uint32_t reg) {
+	return *(uint8_t **)(slot_at(at, reg) + UVM_CELL_OFFSET) + UVM_CELL_VALUE;
+}
+
+__attribute__((noinline)) void uvm_str_follow(uvm_invocation *at, uvm_text_rows *rows) {
+	for (uint32_t i = 0; i < rows->count; ++i) {
+		uvm_text_row *row = &rows->rows[i];
+		if (row->want != row->held) settle_row(at, row, slot_at(at, rows->registers[i]));
+	}
+	rows->pending = 0;
+}
+
+static inline void forget_covered(uvm_text_rows *rows) {
+	for (uint32_t i = 0; i < UVM_TEXT_VARIABLES; ++i) rows->covered[i] = 0;
+}
+
+// Give the slot of this row the text `src`, or any text of one byte for null.
+// Returns 0 or the status of a storage error.
+__attribute__((noinline)) int32_t uvm_str_hold(void *ctx, uvm_invocation *at, uvm_text_rows *rows,
+	uint32_t index, const uvm_sref *src) {
+	uvm_str_follow(at, rows);
+	uvm_text_row *row = &rows->rows[index];
+	uint8_t *dst = slot_at(at, rows->registers[index]);
+	int32_t len = src ? uvm_str_light(src) : 1;
+	if (row->held < 0) row->held = row->want = dst[0] == 3 ? uvm_str_light(payload(dst)) : 0;
+	if (row->held >= 0 && len >= 0) {
+		int64_t more = len - row->held;
+		if (more > 0) {
+			// The check can also find lower bounds for the variables.
+			int64_t left = uvm_aot_strings_grow(ctx, at->charge);
+			if (left < 0) return (int32_t)-left;
+			forget_covered(rows);
+			rows->room = left >= UVM_TEXT_ROWS * UVM_TEXT_WAIT ? UVM_TEXT_ROOM : UVM_TEXT_COVERED;
+			if (left < more) goto exact;
+		}
+		row->want = len;
+		if (len > 6) row->record = (const uvm_str *)src->word;
+		settle_row(at, row, dst);
+		return 0;
+	}
+exact:;
+	uvm_sref one = {0};
+	*(uint8_t *)&one = UVM_ONE_BYTE;
+	rows->room = 0;
+	int32_t status = replace_string(ctx, &at->charge, dst, src ? src : &one, ~0u);
+	row->held = row->want = uvm_str_light(payload(dst));
+	return status;
+}
+
+static __attribute__((noinline)) int32_t get_any(void *ctx, uvm_invocation *at, uvm_text_rows *rows, uint32_t operands) {
+	uint32_t cell = operands >> 16;
+	uvm_text_row *row = &rows->rows[operands & 0xffu];
+	const uint8_t *value = variable_at(at, cell);
+	if (value[0] != 3) {
+		uvm_str_follow(at, rows);
+		rows->room = 0;
+		row->held = row->want = -1;
+		return uvm_aot_cell_get(ctx, rows->registers[operands & 0xffu], cell, 0);
+	}
+	const uvm_sref *src = payload(value);
+	int32_t len = uvm_str_light(src);
+	if (len < 0 || (len != row->held && (row->held < 0 || rows->room != UVM_TEXT_ROOM)))
+		return uvm_str_hold(ctx, at, rows, operands & 0xffu, src);
+	row->want = len;
+	if (len > 6) row->record = (const uvm_str *)src->word;
+	if (len != row->held) rows->pending = 1;
+	return 0;
+}
+
+// The register of this row gets the text of a captured variable. All of its
+// readers look at the variable itself. `operands` has the row and the
+// register of the variable.
+UVM_INLINE int32_t uvm_str_get(void *ctx, uvm_invocation *at, uvm_text_rows *rows, uint32_t operands) {
+	uvm_text_row *row = &rows->rows[operands & 0xffu];
+	const uint8_t *value = variable_at(at, operands >> 16);
+	if (value[0] == 3 && row->want >= 0 && rows->room == UVM_TEXT_ROOM) {
+		const uvm_sref *src = payload(value);
+		int32_t len = uvm_str_light(src);
+		if (len >= 0) {
+			row->want = len;
+			if (len > 6) row->record = (const uvm_str *)src->word;
+			if (len != row->held) rows->pending = 1;
+			return 0;
+		}
+	}
+	return get_any(ctx, at, rows, operands);
+}
+
+static __attribute__((noinline)) int32_t set_any(void *ctx, uvm_invocation *at, uvm_text_rows *rows,
+	uint32_t operands, const uvm_sref *src) {
+	uint32_t cell = operands >> 16 & 0xffu, from = operands >> 24, index = operands & 0xffu, len = byte_count(src);
+	uint32_t *covered = &rows->covered[operands >> 8 & 0xffu];
+	uint8_t *dst = variable_at(at, cell);
+	if (!rows->room) {
+		forget_covered(rows);
+		rows->room = UVM_TEXT_COVERED;
+	}
+	if (dst[0] == 3) {
+		uint32_t old = byte_count(payload(dst));
+		if (old > *covered) *covered = old;
+		if (len <= *covered) {
+			copy_string(dst, src, 1);
+			return 0;
+		}
+	}
+	// The register already has the length of the literal.
+	uvm_str_follow(at, rows);
+	int32_t status;
+	if (index < UVM_TEXT_ROWS) {
+		uint8_t *slot = slot_at(at, from);
+		status = replace_string(ctx, &at->charge, slot, src, len);
+		if (status) return status;
+		rows->rows[index].held = rows->rows[index].want = uvm_str_light(payload(slot));
+	}
+	status = uvm_aot_cell_set(ctx, cell, from, 0);
+	forget_covered(rows);
+	*covered = len;
+	rows->room = UVM_TEXT_COVERED;
+	return status;
+}
+
+// Assign a literal to a captured variable. The storage bounds cover `covered`
+// bytes for it, and at least its present text. Only a longer text needs the
+// checked store, which reads the slot of the literal. `operands` has its row or
+// UVM_TEXT_ROWS, the number and the register of the variable, and its register.
+UVM_INLINE int32_t uvm_str_set(void *ctx, uvm_invocation *at, uvm_text_rows *rows,
+	uint32_t operands, const uvm_sref *src) {
+	uint32_t *covered = &rows->covered[operands >> 8 & 0xffu];
+	uint8_t *dst = variable_at(at, operands >> 16 & 0xffu);
+	if (rows->room && dst[0] == 3) {
+		uvm_sref *target = (uvm_sref *)(dst + sizeof(uintptr_t));
+		int32_t old = uvm_str_light(target), len = uvm_str_light(src);
+		// Neither text has an owner to count.
+		if (old >= 0 && len >= 0 && ((uint32_t)len <= *covered || len <= old)) {
+			if ((uint32_t)old > *covered) *covered = (uint32_t)old;
+			__builtin_memcpy(target, src, 12);
+			return 0;
+		}
+	}
+	return set_any(ctx, at, rows, operands, src);
+}
+
+// Give a slot of one byte that owns nothing this character.
+UVM_INLINE void uvm_str_put(uint8_t *dst, uint32_t byte) {
+	uint64_t text = UVM_ONE_BYTE | byte << 8;
+	uint32_t hash = (FNV_SEED ^ byte) * 16777619u;
+	__builtin_memcpy(dst + sizeof(uintptr_t), &text, sizeof(text));
+	__builtin_memcpy(dst + sizeof(uintptr_t) + 8, &hash, sizeof(hash));
 }
 
 // The common case needs only 32-bit arithmetic. Decimal chunks beyond

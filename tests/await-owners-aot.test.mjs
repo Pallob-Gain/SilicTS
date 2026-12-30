@@ -101,7 +101,9 @@ main();`, '91'],
 for (const [title, [text, line]] of Object.entries(kept))
 	test('an await releases a list after ' + title, { timeout: 360000 }, t => compareTyped(t, long + text, [line], () => {}));
 
-test('an await releases a list after only the timer callback held its Promise', { timeout: 360000 }, async t => {
+// EOF lets all timers finish. An immediate reset or quit can discard the
+// continuation, and the same jobs may be grouped into different snapshots.
+async function compareTimer(t, source, expected) {
 	let clang;
 	try { clang = findClang(); } catch (error) {
 		if (process.env.UVM_REQUIRE_LLVM === '1') throw error;
@@ -111,7 +113,22 @@ test('an await releases a list after only the timer callback held its Promise', 
 	const dir = await mkdtemp(resolve('out', 'await-timer-'));
 	t.after(() => rm(dir, { recursive: true, force: true }));
 	const input = join(dir, 'app.uvm'), output = join(dir, process.platform === 'win32' ? 'app.exe' : 'app.native');
-	await writeFile(input, compileSource(long + `
+	await writeFile(input, compileSource(source, { fileName: 'timer.ts' }));
+	const { runtime } = await buildAot({ input, output, clang, fixedShape: true }, { quiet: true, build: process.env.UVM_TEST_AOT_NO_BUILD !== '1' });
+	const totals = [];
+	for (const [program, ...args] of [[runtime, input], [output]]) {
+		const result = spawnSync(program, args, { input: '', encoding: 'latin1', windowsHide: true, timeout: 15000 });
+		assert.ifError(result.error);
+		assert.equal(result.status, 0, result.stderr);
+		const frames = decodeOutput(result.stdout);
+		assert.deepEqual(frames.map(frame => frame.failure).filter(Boolean), []);
+		assert.deepEqual(frames.flatMap(frame => frame.logs), expected, result.stderr);
+		totals.push(frames.reduce((total, frame) => total + frame.metrics.instructions, 0));
+	}
+	assert.equal(totals[1], totals[0], 'fixed AOT vs interpreter across the entire timer run');
+}
+
+test('an await releases a list after only the timer callback held its Promise', { timeout: 360000 }, t => compareTimer(t, long + `
 async function load(): Promise<string[]> { return long.slice(); }
 async function nothing(): Promise<string[]> { return []; }
 async function main(): Promise<void> {
@@ -124,14 +141,30 @@ async function main(): Promise<void> {
 		console.log(sum + long.slice().length);
 	}, 2);
 }
-main();`, { fileName: 'timer.ts' }));
-	const { runtime } = await buildAot({ input, output, clang, fixedShape: true }, { quiet: true, build: process.env.UVM_TEST_AOT_NO_BUILD !== '1' });
-	for (const [program, ...args] of [[runtime, input], [output]]) {
-		const result = spawnSync(program, args, { input: '', encoding: 'latin1', windowsHide: true, timeout: 15000 }), frames = decodeOutput(result.stdout);
-		assert.deepEqual(frames.map(frame => frame.failure).filter(Boolean), []);
-		assert.deepEqual(frames.flatMap(frame => frame.logs), ['91'], result.stderr);
+main();`, ['91']));
+
+test('text state survives interleaved timer and Promise resumes in a loop', { timeout: 360000 }, t => compareTimer(t, `
+let phase = 'one';
+async function wait(n: i32): Promise<string> {
+	let log = '';
+	for (let i = 0; i < n; i++) {
+		if (phase === 'one') phase = 'two';
+		else if (phase === 'two') {
+			phase = 'three-and-more';
+			await Promise.resolve();
+			if (phase === 'three-and-more') log += 'k';
+		} else {
+			log += phase.length;
+			phase = 'one';
+			await new Promise<void>(r => { setTimeout(r, 1); });
+		}
+		for (const c of 'a-b') if (c === '-') log += '.';
 	}
-});
+	return log;
+}
+wait(10).then(r => { console.log(r, phase); });
+wait(4).then(r => { console.log(r, phase); });
+`, ['14..k.14. one', '...k.14..k.14..k. three-and-more']));
 
 // The small async helpers run inside of their callers unless the program keeps its
 // calls. Without calls, the owners of the first program lie so close that masks name them.

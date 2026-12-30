@@ -120,11 +120,12 @@ test('loops use shared scalars without runtime calls', { timeout: 600000 }, t =>
 	`;
 	return compareTyped(t, source, model(source), ir => {
 		assert.doesNotMatch(ir, /call i32 @uvm_aot_cell_get\(/);
-		// The module initialization stores one text and the loop stores three.
-		// Only a longer text needs the runtime.
+		// The module initialization stores one text. The loop assigns three
+		// literals in place. Only a longer text needs the runtime.
 		const stores = name => ir.split(/^define /m).slice(1).map(body => body.split(`call i32 @${name}(`).length - 1).filter(Boolean).sort();
-		assert.deepEqual(stores('uvm_str_assign'), [1, 3]);
-		assert.deepEqual(stores('uvm_aot_cell_set'), [1, 3]);
+		assert.deepEqual(stores('uvm_str_assign'), [1]);
+		assert.deepEqual(stores('uvm_aot_cell_set'), [1]);
+		assert.deepEqual(stores('uvm_str_set'), [3]);
 		assert.match(ir, /%captured_\d+_ref = getelementptr/);
 	}, undefined, result => compareCountdown(result, model(source)));
 });

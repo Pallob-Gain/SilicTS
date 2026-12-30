@@ -117,7 +117,7 @@ pub(super) fn read(function: &Function, op: Operation) -> Option<Read> {
 }
 
 /// A successful helper left a verified scalar in the destination slot.
-fn reload(out: &mut String, dst: usize, kind: Kind, prefix: &str, xtensa: bool, next: &str) {
+pub(super) fn reload(out: &mut String, dst: usize, kind: Kind, prefix: &str, xtensa: bool, next: &str) {
     let dest = slot(out, prefix, dst, xtensa);
     let (offset, ty, align) = match kind {
         Kind::Bool => (1, "i8", 1),

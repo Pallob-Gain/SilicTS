@@ -218,6 +218,11 @@ impl Place {
     }
 }
 
+/// Whether this instruction leaves the captured variables with texts alone.
+pub(super) fn keeps_variables(p: &Program, f: &Function, analysis: &Analysis, pc: usize) -> bool {
+    Place::Variable.cleared(p, f, analysis, pc).is_none()
+}
+
 /// Each slot's label names one live representative of an equivalence
 /// class, or an immutable pool item above the register range. Labels
 /// are local to one edge. They do not encode a type or an address.
@@ -256,7 +261,7 @@ fn intersect(old: &mut [usize], other: &[usize]) -> bool {
 /// even through different temporaries. Include loop entry in the proof:
 /// a back edge alone cannot eliminate the first quota-bearing copy.
 fn available_copies(
-    p: &Program, f: &Function, analysis: &Analysis,
+    p: &Program, f: &Function, analysis: &Analysis, dead: &BTreeSet<usize>,
     writes_at: &mut [BTreeSet<usize>], same_receiver: &mut BTreeSet<usize>,
 ) -> BTreeSet<usize> {
     use crate::values::successors;
@@ -269,7 +274,7 @@ fn available_copies(
         || f.blocks.iter().any(|b| matches!(b.operation, Operation::Value { opcode: 55, b: 214 | 216, .. }))
     { return BTreeSet::new(); }
     let copies: Vec<_> = (0..n).map(|pc| {
-        let (slot, owner) = candidate(p, f, analysis, pc)?;
+        let (slot, owner) = candidate(p, f, analysis, pc).filter(|_| !dead.contains(&pc))?;
         let Operation::Value { b, .. } = f.blocks[pc].operation else { unreachable!() };
         Some((slot, owner.unwrap_or(f.registers + b)))
     }).collect();
@@ -520,10 +525,13 @@ impl Roots<'_> {
 impl Staged {
     #[cfg(test)]
     pub(super) fn plan(p: &Program, f: &Function, analysis: &Analysis) -> Self {
-        Self::plan_native(p, f, analysis, false)
+        Self::plan_native(p, f, analysis, false, &BTreeSet::new())
     }
 
-    pub(super) fn plan_native(p: &Program, f: &Function, analysis: &Analysis, direct_strings: bool) -> Self {
+    /// The slots of `dead` copies hold no text that anything could reuse.
+    pub(super) fn plan_native(
+        p: &Program, f: &Function, analysis: &Analysis, direct_strings: bool, dead: &BTreeSet<usize>,
+    ) -> Self {
         use Operation::{Branch, Jump, Value};
 
         let mut staged = Self::default();
@@ -579,7 +587,7 @@ impl Staged {
                 dead &= dead - 1;
             }
         }
-        staged.redundant = available_copies(p, f, analysis, &mut writes_at, &mut staged.same_receiver);
+        staged.redundant = available_copies(p, f, analysis, dead, &mut writes_at, &mut staged.same_receiver);
         // Dynamic loop flags live on the native stack for one invocation. A
         // body that resumes starts with clear flags and repeats each copy. A
         // generator keeps its copies.
@@ -618,7 +626,7 @@ impl Staged {
                     && [a, b, c].iter().all(|&r| f.verified_tags.get(r) == Some(&Some(3))) =>
                     [Some(a), Some(b), Some(c)],
                 _ => {
-                    let Some((slot, owner)) = candidate(p, f, analysis, pc) else { continue };
+                    let Some((slot, owner)) = candidate(p, f, analysis, pc).filter(|_| !dead.contains(&pc)) else { continue };
                     [Some(slot), owner, None]
                 }
             };
