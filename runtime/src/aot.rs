@@ -1168,7 +1168,10 @@ impl Package {
     pub fn aot_exact_imports(&self) -> impl Iterator<Item = (usize, &'static crate::native::Binding)> + '_ {
         self.native_imports.iter().enumerate().filter_map(|(id, import)| match import {
             crate::native::Import::External(binding)
-                if matches!(binding.invoke, crate::native::Invoke::V2(_)) => Some((id, *binding)),
+                // Callback arguments enter the application and cannot use the
+                // scalar ABI adapter, which borrows the caller's registers.
+                if matches!(binding.invoke, crate::native::Invoke::V2(_))
+                    && !binding.parameters.last().is_some_and(|p| p.is_callback()) => Some((id, *binding)),
             _ => None,
         })
     }

@@ -15,6 +15,7 @@ import { isProjectedCatchBinding } from './exception-types.mjs';
 import { isLengthKey, isList, keyTypes, readsLength } from './length-keys.mjs';
 import { presentType } from './optional-types.mjs';
 import { isCreatedField } from './script-numbers.mjs';
+import { callbackMatches, nativeCallbackContracts } from './native-callbacks.mjs';
 import { ConstructorOverrides } from './constructor-overrides.mjs';
 
 export const lentIssue = name => `${name} is mutable and invariant: a function of another record reads this.${name} with another type. Write the function in this record, or give the field the same type in both records`;
@@ -94,6 +95,7 @@ class SoundValidator {
 				return [name && checker.getSymbolAtLocation(name) || symbol, entry];
 			})) };
 		this.program = program; this.checker = checker; this.options = options;
+		this.nativeCallbacks = nativeCallbackContracts(program, options.nativeBindings);
 		this.types = new SoundTypes(this.checker, options);
 		const errorSymbol=[...(options.trustedIntrinsics?.keys() ?? [])].find(symbol=>symbol.name==='Error' && symbol.declarations?.some(node=>ts.isInterfaceDeclaration(node)));
 		this.errorType=errorSymbol && this.types.type(this.checker.getDeclaredTypeOfSymbol(errorSymbol));
@@ -1187,6 +1189,13 @@ class SoundValidator {
 		if (ts.isNewExpression(node)) this.checkStaticConstruction(node);
 		if(ts.isCallExpression(node))this.checkDecoratorInitialization(node);
 		const intrinsic = this.types.intrinsic(node.expression), signature = this.checker.getResolvedSignature(node);
+		const binding = this.nativeCallbacks?.get(signature?.declaration);
+		if (binding) {
+			const value = node.arguments?.at(-1);
+			if (!value || binding.parameters.length !== node.arguments.length || !callbackMatches(value, binding.callback, this))
+				this.error(value ?? node, SOUND_CODES.assignment, `Native callback requires a direct synchronous (value: i32) => ${binding.callback} function or a const reference to one`);
+			else if (this.options.facts) (this.options.facts.nativeCallbacks ??= new WeakMap()).set(node, binding);
+		}
 		if (intrinsic?.kind === "snapshot-props" && node.arguments?.[intrinsic.argument]) {
 			const argument = node.arguments[intrinsic.argument], issue = this.snapshotDataIssue(this.types.expression(argument), argument);
 			if (issue) this.error(argument, SOUND_CODES.unsupported, "SSR snapshot: " + issue);

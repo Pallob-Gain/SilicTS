@@ -670,7 +670,17 @@ impl Machine<'_> {
             (self.take_registers(), strings, Some(caller))
         } else {
             let mut slots = Vec::new();
-            slots.reserve_exact(target.registers);
+            if slots.try_reserve_exact(target.registers).is_err() {
+                // Neither allocation consumed arguments or installed a frame.
+                self.retained_storage = retained_storage;
+                if joined {
+                    self.native.asynchronous.abandon_private_entry();
+                } else if let Some(promise) = completion {
+                    self.native.asynchronous.reject_reservation(&promise);
+                    return Ok(Value::Promise(promise));
+                }
+                return Err("call frame allocation failed".into());
+            }
             slots.resize_with(target.registers, || None);
             let strings = Self::fill_call_registers(
                 target, &self.registers, &mut slots, captures, receiver, &mut values,
@@ -2333,6 +2343,36 @@ fn handoff_profile_counts_only_adjacent_resumed_waiters() {
         assert_eq!(span("handoff-active").1, count);
         assert!(ticks <= span("handoff-active").2 && ticks <= span("pick").2);
     }
+}
+
+#[cfg(test)]
+#[test]
+fn failed_child_frame_reservation_rejects_only_the_new_completion() {
+    use crate::tests::{function, instruction};
+    let parent = function(vec![instruction(41, 0, 1, 0), instruction(16, 0, 0, 0)], 1);
+    // A deliberately impossible capacity fails before touching the allocator.
+    let mut child = function(vec![instruction(16, 0, 0, 0)], isize::MAX as usize);
+    child.is_async = true;
+    let mut package = crate::tests::fixture();
+    package.functions = vec![parent, child];
+    let mut native = NativeState::default();
+    execute_arguments(
+        &package.functions, 0, &[], &[], &[], &mut [], &mut [], 0, &mut Metrics::default(),
+        &mut 0, &mut native, &package.assets, None,
+    ).unwrap();
+    assert!(native.asynchronous.tasks.is_empty());
+    assert_eq!(native.asynchronous.depth, 0);
+    assert!(matches!(native.asynchronous.rejected(), Some(Value::Error(e)) if e.name == "OutOfMemoryError"));
+    assert!(native.asynchronous.rejected().is_none());
+
+    // Start with only the owner in the registry.
+    let mut scheduler = async_state::Scheduler::default();
+    let parent = scheduler.promise().unwrap();
+    assert!(scheduler.start_private(&parent));
+    scheduler.abandon_private_entry();
+    assert!(!scheduler.has_private_call());
+    assert!(scheduler.start_private(&parent));
+    scheduler.abandon_private_entry();
 }
 
 #[cfg(test)]

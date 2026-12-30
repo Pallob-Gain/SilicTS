@@ -7,7 +7,7 @@ import { gunzipSync } from 'node:zlib';
 import { spawnSync } from 'node:child_process';
 import { checkPlatformNeeds, libraryPlatformNeeds, nativeLibraries, SDK_LIBRARY_PREFIX } from '../compiler/libraries.mjs';
 import { declarations, discoverBindings, disposeSymbol, nativeType, wrappers } from './bindgen.mjs';
-import { hostWordBits, nativeWordType } from '../compiler/native-signatures.mjs';
+import { callbackResult, hostWordBits, nativeWordType } from '../compiler/native-signatures.mjs';
 import { primitiveKind } from './native-numerics.mjs';
 
 const root=path.resolve(path.dirname(fileURLToPath(import.meta.url)),'..');
@@ -134,20 +134,20 @@ function bindingTargets(targets,abiVersion) {
 	if(![1,2].includes(abiVersion))throw new Error('Native library ABI must be 1 or 2');
 	return [...new Set(targets)];
 }
-async function discoverForTargets(header,{clang,className,language,includeDirectories,defines,targets,abiVersion}) {
+async function discoverForTargets(header,{clang,className,language,includeDirectories,defines,targets,abiVersion,syncCallbacks}) {
 	const wordBits=targets.includes('esp32s3') ? 32 : hostWordBits();
 	const numeric={abiVersion,wordBits,longBits:process.platform==='win32'?32:wordBits};
-	const discovered=discoverBindings(header,{clang:await clangPath(clang),className,language,includeDirectories,defines,numeric});
+	const discovered=discoverBindings(header,{clang:await clangPath(clang),className,language,includeDirectories,defines,numeric,syncCallbacks});
 	if(abiVersion===2&&targets.length>1&&discovered.exports.some(binding=>[...binding.parameters,binding.result].some(p=>nativeWordType(p.cType)||(process.platform!=='win32'&&/\blong\b/.test(p.cType)&&!/long long/.test(p.cType)))))throw new Error('Target-sized native signatures require separate host and ESP32-S3 bindings');
 	return discovered;
 }
-export async function bindLibrary(project,{header,name,sources=[],className,language='c++',clang,includeDirectories=[],defines=[],targets=['host'],abiVersion=2,platformNeeds}) {
+export async function bindLibrary(project,{header,name,sources=[],className,language='c++',clang,includeDirectories=[],defines=[],targets=['host'],abiVersion=2,syncCallbacks=[],platformNeeds}) {
 	targets=bindingTargets(targets,abiVersion);
 	project=path.resolve(project);header=path.resolve(project,header);
 	includeDirectories=includeDirectories.map(file=>path.resolve(project,file));
 	const id=identifier(name??path.basename(header,path.extname(header)));
 	if(id.startsWith(SDK_LIBRARY_PREFIX))throw new Error(`Library names starting with ${SDK_LIBRARY_PREFIX} are reserved for SDK native libraries; choose another --name`);
-	const discovered=await discoverForTargets(header,{clang,className,language,includeDirectories,defines,targets,abiVersion});
+	const discovered=await discoverForTargets(header,{clang,className,language,includeDirectories,defines,targets,abiVersion,syncCallbacks});
 	const files=[header,...sources.map(file=>path.resolve(project,file))];
 	const revision=digest(JSON.stringify({language,className,defines,files:files.map(file=>[relative(project,file),digest(fs.readFileSync(file))])}));
 	const manifest=normalizedManifest(id,{header,language,className,abiVersion,sources:files.slice(1),includeDirectories:[path.dirname(header),...includeDirectories.map(file=>path.resolve(project,file))],defines,targets,revision,rejected:discovered.rejected,platformNeeds},discovered.exports);
@@ -166,7 +166,7 @@ function inside(base,file,what) {
  * index.d.ts are written beside the header, with every path relative to that
  * directory. Nothing is written to the project lockfile or node_modules.
  */
-export async function bindSdkLibrary(project,{header,name,sources=[],className,language='c++',clang,includeDirectories=[],defines=[],targets=['host'],abiVersion=2,platformNeeds,sdkRoot=path.join(root,'sdk')}) {
+export async function bindSdkLibrary(project,{header,name,sources=[],className,language='c++',clang,includeDirectories=[],defines=[],targets=['host'],abiVersion=2,syncCallbacks=[],platformNeeds,sdkRoot=path.join(root,'sdk')}) {
 	targets=bindingTargets(targets,abiVersion);
 	project=path.resolve(project);sdkRoot=path.resolve(sdkRoot);header=path.resolve(project,header);
 	if(!fs.existsSync(header)||!fs.statSync(header).isFile())throw new Error(`SDK native header does not exist: ${header}`);
@@ -180,7 +180,7 @@ export async function bindSdkLibrary(project,{header,name,sources=[],className,l
 	sources=sources.map(file=>local(file,'SDK native source'));
 	for(const file of sources)if(!fs.statSync(file).isFile())throw new Error(`SDK native source must be a file: ${file}`);
 	includeDirectories=includeDirectories.map(file=>local(file,'SDK native include directory'));
-	const discovered=await discoverForTargets(header,{clang,className,language,includeDirectories,defines,targets,abiVersion});
+	const discovered=await discoverForTargets(header,{clang,className,language,includeDirectories,defines,targets,abiVersion,syncCallbacks});
 	const files=[header,...sources];
 	const revision=digest(JSON.stringify({language,className,defines,files:files.map(file=>[relative(sdkRoot,file),textDigest(file)])}));
 	const own=file=>relative(directory,file)||'.';
@@ -213,7 +213,7 @@ export async function addArduino(project,name,{version,recipe:recipePath,clang}=
 	return saveLibrary(project,manifest,{provider:'arduino',name,version:installed.primary.version,sha256:installed.primary.sha256,dependencies:installed.dependencies});
 }
 function registries(libraries,directory) {
-	fs.mkdirSync(directory,{recursive:true});const type={void:'Void',number:'Number',boolean:'Boolean',string:'String',buffer:'Buffer'};
+	fs.mkdirSync(directory,{recursive:true});const type={void:'Void',number:'Number',boolean:'Boolean',string:'String',buffer:'Buffer',callback_i32_i32:'CallbackI32I32',callback_i32_void:'CallbackI32Void'};
 	const rustType=name=>primitiveKind(name)?`Primitive(${primitiveKind(name)})`:type[name];
 	const bindings=libraries.flatMap(library=>library.exports.map(symbol=>({library,symbol})));
 	if(bindings.length>256)throw new Error('Native registry exceeds 256 bindings');
@@ -239,9 +239,9 @@ export function selectNativeLibraries(libraries,{target='host',usedImports=[]}={
 	return libraries;
 }
 /** Wrapper and implementation sources, include directories, definitions and claims of selected libraries. */
-export function nativeBuildInputs(project,libraries) {
+export function nativeBuildInputs(project,libraries,wrapper=library=>path.join(library.directory,'wrapper.cpp')) {
 	const result={sources:[],includeDirectories:[path.join(root,'native','include')],defines:[],needsArduino:false,arduinoLibraries:[],exclusiveDisplay:false,claimedPins:[],claimedControllers:[]};
-	for(const library of libraries){result.sources.push(path.join(library.directory,'wrapper.cpp'),...library.sources.map(file=>path.resolve(project,file)));result.includeDirectories.push(...library.includeDirectories.map(file=>path.resolve(project,file)));result.defines.push(...library.defines);result.needsArduino||=!!library.needsArduino;result.arduinoLibraries.push(...(library.arduinoLibraries??[]));result.exclusiveDisplay||=!!library.exclusiveDisplay;result.claimedPins.push(...(library.claimedPins??[]));result.claimedControllers.push(...(library.claimedControllers??[]));}
+	for(const library of libraries){result.sources.push(wrapper(library),...library.sources.map(file=>path.resolve(project,file)));result.includeDirectories.push(...library.includeDirectories.map(file=>path.resolve(project,file)));result.defines.push(...library.defines);result.needsArduino||=!!library.needsArduino;result.arduinoLibraries.push(...(library.arduinoLibraries??[]));result.exclusiveDisplay||=!!library.exclusiveDisplay;result.claimedPins.push(...(library.claimedPins??[]));result.claimedControllers.push(...(library.claimedControllers??[]));}
 	result.arduinoLibraries=[...new Set(result.arduinoLibraries)];
 	result.sources=[...new Set(result.sources)];
 	result.includeDirectories=[...new Set(result.includeDirectories)];result.defines=[...new Set(result.defines)];
@@ -254,22 +254,36 @@ export function hostCompileArguments(source,object,{includeDirectories,defines},
 export async function prepareNativeBuild(project,{target='host',directory,clang,usedImports=[]}) {
 	project=path.resolve(project);directory=path.resolve(directory);
 	const libraries=selectNativeLibraries(nativeLibraries(project),{target,usedImports});
-	const inputs=nativeBuildInputs(project,libraries);
-	const result={...registries(libraries,directory),objects:[],sources:inputs.sources,includeDirectories:inputs.includeDirectories,defines:inputs.defines,linkLibraries:target==='host'&&libraries.length&&process.platform!=='win32'?[process.platform==='darwin'?'c++':'stdc++']:[],linkArgs:[],needsArduino:inputs.needsArduino,arduinoLibraries:inputs.arduinoLibraries,exclusiveDisplay:inputs.exclusiveDisplay,claimedPins:inputs.claimedPins,claimedControllers:inputs.claimedControllers,libraries:libraries.map(library=>library.id),platformNeeds:libraries.map(libraryPlatformNeeds).sort((a,b)=>a.id<b.id?-1:a.id>b.id?1:0)};
+	// Bind-time discovery sees the whole header. For a mixed ABI2 library
+	// compile only the adapters selected by this image. Keep installed
+	// wrappers intact, including hand-written non-callback adapters.
+	const imported=new Set(usedImports);
+	const generated=new Map();
+	const linked=libraries.map(library=>{
+		if(!library.exports.some(symbol=>symbol.parameters.some(p=>callbackResult(p.type))))return library;
+		const selected={...library,exports:library.exports.filter(symbol=>imported.has(symbol.id))};
+		const file=path.join(directory,`wrapper-${library.id}.cpp`);
+		write(file,wrappers(selected).source);
+		generated.set(library.id,file);
+		return selected;
+	});
+	const inputs=nativeBuildInputs(project,linked,library=>generated.get(library.id)??path.join(library.directory,'wrapper.cpp'));
+	const result={...registries(linked,directory),objects:[],sources:inputs.sources,includeDirectories:inputs.includeDirectories,defines:inputs.defines,linkLibraries:target==='host'&&libraries.length&&process.platform!=='win32'?[process.platform==='darwin'?'c++':'stdc++']:[],linkArgs:[],needsArduino:inputs.needsArduino,arduinoLibraries:inputs.arduinoLibraries,exclusiveDisplay:inputs.exclusiveDisplay,claimedPins:inputs.claimedPins,claimedControllers:inputs.claimedControllers,libraries:libraries.map(library=>library.id),platformNeeds:libraries.map(libraryPlatformNeeds).sort((a,b)=>a.id<b.id?-1:a.id>b.id?1:0)};
 	if(target==='host'&&result.sources.length){const compiler=await clangPath(clang);for(let index=0;index<result.sources.length;index++){const source=result.sources[index],object=path.join(directory,`native-${index}${process.platform==='win32'?'.obj':'.o'}`);run(compiler,hostCompileArguments(source,object,result));result.objects.push(object);}}
 	return result;
 }
 export async function libraryCommand(args,project=process.cwd()) {
 	const [command,...rest]=args;
-	const options={sources:[],includeDirectories:[],defines:[]},positional=[];
-	const flags={'--version':'version','--recipe':'recipe','--name':'name','--class':'className','--language':'language','--clang':'clang','--source':'sources','--include':'includeDirectories','--define':'defines','--target':'targets','--abi':'abiVersion','--platform-needs':'platformNeeds'};
+	const options={sources:[],includeDirectories:[],defines:[],syncCallbacks:[]},positional=[];
+	const flags={'--version':'version','--recipe':'recipe','--name':'name','--class':'className','--language':'language','--clang':'clang','--source':'sources','--include':'includeDirectories','--define':'defines','--target':'targets','--abi':'abiVersion','--sync-callback':'syncCallbacks','--platform-needs':'platformNeeds'};
 	for(let i=0;i<rest.length;i++){const flag=flags[rest[i]];if(rest[i]==='--sdk'){if(options.sdk)throw new Error('Duplicate library option --sdk');options.sdk=true;}else if(flag){const value=rest[++i];if(!value||value.startsWith('--'))throw new Error('Missing library option value');if(flag==='targets')(options.targets??=[]).push(value);else if(Array.isArray(options[flag]))options[flag].push(value);else options[flag]=value;}else if(rest[i].startsWith('-'))throw new Error(`Unknown library option ${rest[i]}`);else positional.push(rest[i]);}
 	if(command==='add'&&options.targets)throw new Error('--target is supported by bind; Arduino target support is defined by its recipe');
+	if(command!=='bind'&&options.syncCallbacks.length)throw new Error('--sync-callback is supported only by bind');
 	if(command!=='bind'&&options.sdk)throw new Error('--sdk is supported only by bind');
 	if(options.abiVersion!==undefined){if(command!=='bind'||!['1','2'].includes(options.abiVersion))throw new Error('bind --abi must be 1 or 2');options.abiVersion=Number(options.abiVersion);}
 	// --platform-needs none, or a comma-separated list such as lwip-ipv6,lvgl-grid.
 	if(options.platformNeeds!==undefined){if(command!=='bind')throw new Error('--platform-needs is supported by bind; Arduino recipes declare platformNeeds');options.platformNeeds=options.platformNeeds==='none'?[]:options.platformNeeds.split(',');}
 	const {sdk,...settings}=options;
-	let result;if(command==='add'&&positional.length===2&&positional[0]==='arduino')result=await addArduino(project,positional[1],settings);else if(command==='bind'&&positional.length===1)result=await (sdk?bindSdkLibrary:bindLibrary)(project,{...settings,header:positional[0]});else throw new Error('Usage: silicts add arduino LIBRARY [--version VERSION] [--recipe JSON], or silicts bind HEADER --name NAME --source SOURCE [--class CLASS] [--target host|esp32s3 ...] [--platform-needs none|LIST] [--sdk]');
+	let result;if(command==='add'&&positional.length===2&&positional[0]==='arduino')result=await addArduino(project,positional[1],settings);else if(command==='bind'&&positional.length===1)result=await (sdk?bindSdkLibrary:bindLibrary)(project,{...settings,header:positional[0]});else throw new Error('Usage: silicts add arduino LIBRARY [--version VERSION] [--recipe JSON], or silicts bind HEADER --name NAME --source SOURCE [--class CLASS] [--sync-callback NAME ...] [--target host|esp32s3 ...] [--platform-needs none|LIST] [--sdk]');
 	console.log(result.sdk?`Bound ${result.exports.length} functions as SDK native library ${result.id} in ${result.directory}`:`Bound ${result.exports.length} functions as ${result.module}`);for(const rejected of result.rejected??[])console.log(`Not bound: ${rejected.name}: ${rejected.reason}`);return result;
 }

@@ -2,6 +2,13 @@
 
 # Native-performance roadmap
 
+### Direct native callbacks
+
+Support synchronous, owner-thread ABI2 callback parameters with explicit
+export selection and an exact i32 input and i32 or void result. Keep scalar
+bindings direct. Verify selection on the linked image. Retained callbacks
+and interrupt delivery would need separate ownership and scheduling rules.
+
 ### Async memory planning across targets
 
 Use the selected board's memory regions and allocation policy. The compiler

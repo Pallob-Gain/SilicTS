@@ -42,7 +42,67 @@ Supported automatic ABI2 signatures are `void` results, Boolean values, `float`/
 
 `--abi 1` retains the older binary64 `number` interface for floating-point and 8/16/32-bit integer signatures; it does not support exact 64-bit integers. Target-sized C aliases such as `long` must match the binding target, with generated width assertions checking the native build. Bind separately for targets with different widths, or use fixed-width C types for portability.
 
-Overloads, pointers with unspecified ownership, output pointers, references, callbacks, arbitrary structures, and dynamic object factories are rejected and reported. An adapter header exposing simpler functions is the supported way to bind those APIs. Apart from the buffer conventions below, `bind` does not infer pointer lengths or ownership. Native C++ exceptions become fatal native errors instead of unwinding through Rust. Native failures bypass application `catch` and `finally`, matching other fatal VM traps; explicit TypeScript throws remain catchable.
+Overloads, pointers with unspecified ownership, output pointers, references, unannotated callbacks, arbitrary structures, and dynamic object factories are rejected and reported. An adapter header exposing simpler functions is the supported way to bind those APIs. Apart from the buffer conventions below, `bind` does not infer pointer lengths or ownership. Native C++ exceptions become fatal native errors instead of unwinding through Rust. Native failures bypass application `catch` and `finally`, matching other fatal VM traps; explicit TypeScript throws remain catchable.
+
+### Synchronous callbacks
+
+Use `--sync-callback NAME` for a trusted ABI2 free function that calls back
+before it returns. For example, put the following declaration in `demo.h`.
+
+```cpp
+#include <stdint.h>
+int32_t twice(int32_t input, int32_t (*fn)(int32_t, void*), void* context);
+```
+
+In `demo.cpp`, pass the context back unchanged on each call.
+
+```cpp
+#include "demo.h"
+int32_t twice(int32_t input, int32_t (*fn)(int32_t, void*), void* context) {
+    return fn(fn(input, context), context);
+}
+```
+
+Bind the function from your project directory. Repeat `--sync-callback` for
+each eligible export.
+
+```sh
+node tools/silicts.mjs bind demo.h --name demo --source demo.cpp --target host --target esp32s3 --sync-callback twice
+```
+
+The generated declaration combines the final two C parameters into one
+TypeScript function. Captures work like ordinary synchronous calls.
+
+```ts
+import { twice } from '@silicts-libs/demo';
+
+function advance(input: i32, step: i32): i32 {
+    return twice(input, (value: i32): i32 => value + step);
+}
+console.log(advance(10, 3)); // 16
+```
+
+- Use a function declaration, inline function or immutable reference. The
+  callback takes one `i32` and returns `i32` or `void`. Async functions,
+  generators and functions requiring a receiver are rejected. Other native
+  inputs must be exact numeric scalars or booleans. The export may return
+  one of those types or `void`.
+- Call only on the owner thread, one invocation at a time. Never store the
+  function or context, invoke it from another task or interrupt, or use it
+  after the export returns. The flag asserts that the native library obeys
+  these lifetime rules. A C signature alone cannot prove them.
+- Nested callback registrations fail. Catch application errors inside the
+  callback if recovery is needed. An uncaught throw or trap stops subsequent
+  callback invocations and becomes a fatal native error on return. Native
+  code may continue until it returns, and earlier side effects remain.
+- The callback runs immediately without a Promise, job queue or worker.
+  Existing scalar exports keep their direct AOT path. When a library mixes
+  ordinary and callback exports, the builder generates a separate C++ file
+  and registry containing only the selected bindings. A firmware image
+  without callback imports omits the Rust bridge, signature validation and
+  callback state. `verify-firmware` checks the final registry and linked
+  symbols. The general-purpose desktop simulator can load either kind of
+  package.
 
 ### Buffer parameters and results
 

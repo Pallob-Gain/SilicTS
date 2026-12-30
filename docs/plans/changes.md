@@ -13,6 +13,38 @@ This file records every change made in the native-performance work so far and ev
 - Raw evidence that lived in the Claude scratch folder (`C:/Users/pallo/AppData/Local/Temp/claude/s/836346528116/scratchpad`) is temporary. Text copies are in [design/phase1-baseline-evidence/](design/phase1-baseline-evidence/) and [design/board-config-evidence/](design/board-config-evidence/). Anything else from the scratch folder is marked "evidence not preserved" below.
 - Historical references to `out/overnight-report.md` point to a local journal. The current checkout does not include it.
 
+## Synchronous native callbacks on codex_dev
+
+- ABI2 free functions opt in per export with `--sync-callback NAME`. A trailing
+  function and context become one immutable synchronous TypeScript function
+  taking i32 and returning i32 or void. Compiler checks include const aliases
+  and Promise-returning functions hidden behind void signatures.
+- The caller roots the closure across the native call. All scalar inputs are
+  copied first. Callbacks run inline on the owner and follow ordinary call
+  depth, scalar specialization and instruction accounting. A failed callback
+  suppresses further calls through that descriptor. Uncaught throws become
+  terminal native errors. Native code must never save the callback or its
+  context. Workers, interrupts and nested callback registration are excluded.
+- If neither contiguous nor separate frame storage is available, the separate
+  call path now uses a fallible reservation. A new independent Promise can
+  reject. A private call releases its link without settling the parent.
+- Mixed libraries generate per-image wrappers and registry rows for selected
+  exports only. The Rust feature excludes callback types, state, validation,
+  dispatch and the bridge on firmware without such imports. The verifier
+  independently checks the registry, manifest and linked symbols.
+- The same scalar app built with and without callback exports produced
+  byte-identical UVM40 and C++ adapter output. For the existing native-library
+  and native-numbers examples, all 16 ABI1/ABI2 exports checked against
+  `280ad9b1a` had identical signatures, declarations and generated C++.
+  The parity test also checks a direct native scalar call inside a callback.
+- Two ES3C28P images from the same test library passed `verify-firmware`
+  with release LTO off. Only `plain` appeared in the no-callback registry.
+  The final ELF had no bridge, signature checker, adapter or callback exports.
+  The application and merged images contained none of the callback error
+  strings. The second image used `twice` and `visit` and contained their
+  wrappers, the bridge and no `plain` export. These are link checks.
+  Neither image was flashed or timed on a board.
+
 ## Memory admission, waiting senders and eager initialization on codex_dev
 
 - The firmware builder and verifier now derive the same async storage report

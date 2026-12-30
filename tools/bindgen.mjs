@@ -1,7 +1,8 @@
 // uVM Clang signature discovery and native wrapper generation. No license selected.
 import { spawnSync } from 'node:child_process';
 import { resolve, basename } from 'node:path';
-import { bufferLengthType, bytePointerType, exactNativeType, exactWrappers, mutableBytePointer, ownedResultType } from './native-numerics.mjs';
+import { validCallbackBinding } from '../compiler/native-signatures.mjs';
+import { bufferLengthType, bytePointerType, callbackSignature, exactNativeType, exactWrappers, mutableBytePointer, ownedResultType } from './native-numerics.mjs';
 
 const identifier = /^[A-Za-z_][A-Za-z0-9_]*$/;
 // Parameter names that cannot name a TypeScript parameter in generated declarations.
@@ -50,9 +51,17 @@ function unsupportedReason(cType, desugared, result, numeric, owned) {
 
 // ABI2 folds a read-only byte pointer and the unsigned length immediately after it into one buffer argument.
 // `qualify` names a length typedef as the generated wrapper, at global scope, must spell it.
-function bindingParameters(declared, numeric, qualify=name=>name) {
+function bindingParameters(declared, numeric, qualify=name=>name, callback=false) {
 	const parameters=[];
 	const nameOf=(parameter,index)=>identifier.test(parameter.name??'')&&!reserved.has(parameter.name)?parameter.name:`argument${index}`;
+	if(callback) {
+		const cb=declared.at(-2), context=declared.at(-1);
+		const signature=callbackSignature(cb?.type.qualType,cb?.type.desugaredQualType);
+		if(!signature||![context.type.qualType,context.type.desugaredQualType].includes('void *'))
+			throw new Error('expected a final callback (int32_t, void *) returning int32_t or void followed by void *context');
+		const leading=bindingParameters(declared.slice(0,-2),numeric,qualify);
+		return [...leading,{name:nameOf(cb,declared.length-2),type:signature.type,cType:signature.cType,contextName:nameOf(context,declared.length-1)}];
+	}
 	for (let index=0;index<declared.length;index++) {
 		const parameter=declared[index], name=nameOf(parameter,index);
 		const pointer=numeric.abiVersion===2?bytePointerType(parameter.type.qualType,parameter.type.desugaredQualType):null;
@@ -68,8 +77,13 @@ function bindingParameters(declared, numeric, qualify=name=>name) {
 	return parameters;
 }
 
-export function discoverBindings(header,{clang,className,language='c++',includeDirectories=[],defines=[],numeric={}}={}) {
+export function discoverBindings(header,{clang,className,language='c++',includeDirectories=[],defines=[],numeric={},syncCallbacks=[]}={}) {
 	if (className && !cppName.test(className)) throw new Error('Invalid binding class name');
+	if(!Array.isArray(syncCallbacks)||syncCallbacks.some(name=>typeof name!=='string'||!identifier.test(name))||new Set(syncCallbacks).size!==syncCallbacks.length)
+		throw new Error('--sync-callback requires distinct export names');
+	if(syncCallbacks.length&&(className||numeric.abiVersion!==2))
+		throw new Error('--sync-callback requires ABI 2 free functions without --class');
+	const requested=new Set(syncCallbacks);
 	const args=['-x',language,'-Xclang','-ast-dump=json','-fsyntax-only',...(language==='c++'?['-std=c++17']:[]),
 		...includeDirectories.flatMap(path=>['-I',resolve(path)]),...defines.map(value=>`-D${value}`),resolve(header)];
 	// Headers that include <string> or <vector> produce JSON ASTs of 60..150 MiB.
@@ -100,12 +114,20 @@ export function discoverBindings(header,{clang,className,language='c++',includeD
 		if(inHeader && ((node.kind==='FunctionDecl'&&!className)||(node.kind==='CXXMethodDecl'&&classScope===className&&access==='public'))) {
 			try {
 				if(!identifier.test(node.name)||node.variadic||node.isImplicit||node.explicitlyDeleted) throw new Error('unsupported function declaration');
-				const parameters=bindingParameters((node.inner??[]).filter(item=>item.kind==='ParmVarDecl'),numeric,qualifier(node.kind==='CXXMethodDecl'?`${classScope}::`:namespace));
+				const callback=requested.has(node.name);
+				if(callback&&(classScope||node.kind!=='FunctionDecl'))throw new Error('callbacks require a free function');
+				const parameters=bindingParameters((node.inner??[]).filter(item=>item.kind==='ParmVarDecl'),numeric,qualifier(node.kind==='CXXMethodDecl'?`${classScope}::`:namespace),callback);
 				if(parameters.length>32) throw new Error('more than 32 arguments');
 				const resultType=/^(.*?)\s*\(/.exec(node.type.qualType)?.[1];
 				if(!resultType)throw new Error('Could not determine function return type');
+				// A function returning a pointer to a function or array can start
+				// with "int (*(". Its leading scalar is not the return type.
+				if(callback&&/^[^(]*\(\s*(?:[\w:]+\s*)?[*&]/.test(node.type.qualType))
+					throw new Error('callback exports cannot return a pointer or reference');
 				const result=nativeType(resultType,typedefs.get(resultType)??resultType,true,numeric);
-				exports.push({name:node.name,cName:namespace+node.name,parameters,result,method:node.kind==='CXXMethodDecl'});
+				const binding={name:node.name,cName:namespace+node.name,parameters,result,method:node.kind==='CXXMethodDecl'};
+				if(callback&&!validCallbackBinding(numeric,binding))throw new Error('callback exports require exact scalar arguments and a scalar or void result');
+				exports.push(binding);
 			}catch(error){rejected.push({name:node.name,reason:error.message});}
 		}
 		let childAccess=access;
@@ -131,6 +153,13 @@ export function discoverBindings(header,{clang,className,language='c++',includeD
 	if(kept.length>64&&olderCount<=64){
 		let room=64-olderCount;
 		kept=kept.filter(binding=>{if(!newer(binding)||room-->0)return true;rejected.push({name:binding.name,reason:'more than 64 exports; split the header or bind with a recipe'});return false;});
+	}
+	// Opt-in is a synchronous lifetime contract, never infer it from a matching
+	// signature and never silently discard a misspelled or ambiguous request.
+	for(const name of requested) {
+		const issue=rejected.find(binding=>binding.name===name);
+		if(issue||!kept.some(binding=>binding.name===name))
+			throw new Error(`--sync-callback ${name}: ${issue?.reason??'free function not found'}`);
 	}
 	return {exports:kept,rejected};
 }

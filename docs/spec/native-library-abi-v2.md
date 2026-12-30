@@ -31,6 +31,7 @@ or pointer is exposed to application code.
 | 21, 22 | u32 / i32 |
 | 23, 24 | u64 / i64 |
 | 25, 26 | f32 / f64 |
+| 32, 33 | borrowed callback taking i32 and returning i32 / void |
 
 Integers use their exact low-width two's-complement representation; unused upper
 bits must be zero. Floats use IEEE bits, including signed zero and NaN payloads.
@@ -51,6 +52,29 @@ ABI1 lifetime and disposal rules still apply: bounded inputs are borrowed only
 during the synchronous call; results and diagnostics are validated/copied before
 return; state is disposed once per mount. Pointers and callbacks require explicit
 ownership recipes. A library remains trusted native code, not a sandbox.
+
+## Borrowed callbacks
+
+The final ABI2 argument can be `callback_i32_i32` (32) or
+`callback_i32_void` (33) for an explicitly selected free function. The
+remaining parameters and result use exact numeric or boolean tags, or void
+for the result. There is no per-mount state slot for this call.
+
+`bits` is zero. `data` addresses a `uvm_native_callback_i32_v2` descriptor
+with `len` equal to its native size. It contains an opaque context and
+`int32_t (*invoke)(void*, int32_t, int32_t*)`. Both pointers must be valid
+throughout the call. Supply a writable output slot even for a void callback.
+Zero status indicates success. On failure the adapter latches the error,
+suppresses further invocations and supplies zero to the native caller for
+a value-returning callback. The original callback failure wins when the
+export returns. No exception crosses the C boundary.
+
+The descriptor, callback and context are borrowed only on the calling owner
+thread, without concurrent or nested callback registration. Retaining them,
+using them in an interrupt or invoking them from a different thread violates
+the ABI. This is a trust contract with the library. The runtime keeps the
+callable alive while the export runs and passes copied scalars across the
+boundary. See the [binding example](../native-libraries-guide.md#synchronous-callbacks).
 
 ## Generator buffer conventions
 

@@ -120,7 +120,7 @@ pub(crate) fn direct<const N: usize, const BUFFERS: usize, const MACHINE: bool>(
     unsafe { submit::<MACHINE>(binding, &arguments, state, invoke) }
 }
 
-fn encode<'a, const MACHINE: bool>(
+pub(crate) fn encode<'a, const MACHINE: bool>(
     value: &'a Value,
     expected: &Type,
     guard: &mut Option<super::super::buffers::Bytes<'a>>,
@@ -218,7 +218,7 @@ unsafe fn submit<const MACHINE: bool>(
     unsafe { finish::<MACHINE>(binding, call, status) }
 }
 
-unsafe fn finish<const MACHINE: bool>(binding: &'static Binding, call: CallV2, status: i32) -> Result<Value> {
+pub(crate) unsafe fn finish<const MACHINE: bool>(binding: &'static Binding, call: CallV2, status: i32) -> Result<Value> {
     if status != 0 {
         if call.error_len > MAX_STRING_BYTES || (call.error_len != 0 && call.error.is_null()) {
             return Err("invalid native library diagnostic".into());

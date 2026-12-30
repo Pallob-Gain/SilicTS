@@ -21,6 +21,10 @@ reduced the time from 1.098 to 0.582 µs per element. Keep the case open.
 The user has deferred further array benchmarks. Do not repeat previously
 accepted optimizations. The [async guide](../async-guide.md) records the
 new build-time estimates, reservation failure behavior and remaining bounds.
+The [native library guide](../native-libraries-guide.md#synchronous-callbacks)
+covers direct borrowed ABI2 callbacks. Keep the mixed-library exclusion
+test when changing the generator. Retained, interrupt-driven and asynchronous
+native callbacks are outside this interface.
 
 ## Previous milestone on dev_claude
 

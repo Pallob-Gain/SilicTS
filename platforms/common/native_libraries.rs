@@ -122,6 +122,8 @@ fn kind(value: &str) -> Option<Type> {
         "i64" => Type::Primitive(8),
         "f32" => Type::Primitive(9),
         "f64" => Type::Primitive(10),
+        "callback_i32_i32" => Type::CallbackI32I32,
+        "callback_i32_void" => Type::CallbackI32Void,
         _ => return None,
     })
 }
@@ -276,6 +278,9 @@ fn parse(text: &str) -> Result<Registry, String> {
             "2" => 2,
             _ => return Err(error(format!("native ABI {abi:?} must be 1 or 2"))),
         };
+        if !uvm_runtime::native::valid_callback_signature(&parameters, result, abi as u32, dispose != "-") {
+            return Err(error("invalid synchronous callback signature".into()));
+        }
         if abi == 1
             && parameters
                 .iter()

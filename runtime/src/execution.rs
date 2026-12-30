@@ -1336,6 +1336,22 @@ impl Machine<'_> {
                 }
             }
         }
+        // The worker check above also applies to borrowed native callbacks.
+        // Only selected firmware contains this branch and its trampoline.
+        #[cfg(any(not(target_os = "espidf"), feature = "native-callbacks"))]
+        if OPCODE == 35 {
+            if let Some(native::Import::External(binding)) = self.imports.get(b).copied() {
+                if binding.parameters.last().is_some_and(|t| t.is_callback()) {
+                    self.retained_storage = None;
+                    let result = self.call_with_callback(binding, c);
+                    self.retained_storage = None;
+                    return match result.and_then(|value| self.assign(a, value)) {
+                        Ok(()) => OK,
+                        Err(message) => self.trap(message),
+                    };
+                }
+            }
+        }
         // Clock reads return a scalar and cannot add owner-managed payload.
         // External completion/network/thread bytes are still checked separately
         // by retained_storage_bound, including arrivals during a platform read.
@@ -5039,6 +5055,9 @@ pub(super) fn execute_bound(
 #[cfg(any(not(target_os = "espidf"), feature = "generators"))]
 include!("generator_execution.rs");
 include!("async_execution.rs");
+#[cfg(any(not(target_os = "espidf"), feature = "native-callbacks"))]
+#[path = "native_callback.rs"]
+mod native_callback;
 include!("closure_calls.rs");
 include!("property_execution.rs");
 include!("promise_execution.rs");

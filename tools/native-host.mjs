@@ -9,6 +9,7 @@ import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { checkLibraryCollisions, installedLibraries, sdkLibraries } from '../compiler/libraries.mjs';
 import { disposeSymbol } from './bindgen.mjs';
+import { callbackResult, validCallbackBinding } from '../compiler/native-signatures.mjs';
 import { primitiveNames } from './native-numerics.mjs';
 import { hostCompileArguments, nativeBuildInputs, selectNativeLibraries } from './libraries.mjs';
 import { findClang } from './aot.mjs';
@@ -36,7 +37,8 @@ export function hostRegistryRows(libraries) {
 			const signature = [...symbol.parameters.map(parameter => parameter.type), symbol.result.type];
 			if (!/^[A-Za-z0-9._/-]{1,128}$/.test(symbol.id) || ids.has(symbol.id) || !Number.isInteger(symbol.version) || symbol.version < 1 || symbol.version > 65535
 				|| !/^[A-Za-z_][A-Za-z0-9_]*$/.test(symbol.name) || symbol.parameters.length > 32
-				|| symbol.parameters.some(parameter => !types.has(parameter.type)) || !(symbol.result.type === 'void' || types.has(symbol.result.type))
+				|| !validCallbackBinding(library,symbol) || symbol.parameters.some(parameter => !types.has(parameter.type) && !callbackResult(parameter.type))
+				|| !(symbol.result.type === 'void' || types.has(symbol.result.type))
 				|| (abi === 1 && signature.some(type => primitiveNames.includes(type))))
 				throw new Error(`Native binding ${symbol.id} of ${library.id} cannot be loaded by desktop hosts`);
 			ids.add(symbol.id);

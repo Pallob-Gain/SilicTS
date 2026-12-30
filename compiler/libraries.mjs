@@ -2,7 +2,7 @@
 // Only bounded JSON metadata is consumed; no application or package JS executes.
 import fs from 'node:fs';
 import path from 'node:path';
-import { declarations } from './native-signatures.mjs';
+import { callbackResult, declarations, validCallbackBinding } from './native-signatures.mjs';
 import { NATIVE_LIBRARIES } from '../sdk/catalog.mjs';
 
 const primitiveTypes=['u8','i8','u16','i16','u32','i32','u64','i64','f32','f64'];
@@ -80,7 +80,7 @@ function checkExports(binding) {
 		if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(symbol.name) || typeof symbol.id !== 'string' || !/^[A-Za-z0-9_.:-]{1,128}$/.test(symbol.id)
 			|| names.has(symbol.id) || !Number.isInteger(symbol.version) || symbol.version < 1 || symbol.version > 65535
 			|| !Array.isArray(symbol.parameters) || symbol.parameters.length > 32 || !['void',...types].includes(symbol.result?.type)
-			|| symbol.parameters.some(p => !types.includes(p.type))) throw new Error('Invalid native binding signature');
+			|| !validCallbackBinding(binding, symbol) || symbol.parameters.some(p => !types.includes(p?.type) && !callbackResult(p?.type))) throw new Error('Invalid native binding signature');
 		names.add(symbol.id);
 	}
 }
@@ -196,8 +196,12 @@ export function compilerLibraries(fileName) {
 	checkLibraryCollisions([...project, ...sdk]);
 	const modules = {}, natives = [];
 	const descriptors = (library, source) => {
-		for (const symbol of library.exports) natives.push({ source, export: symbol.name, id: symbol.id,
-			version: symbol.version, parameters: symbol.parameters.map(parameter => parameter.type), result: symbol.result.type, effect: 'native-library' });
+		for (const symbol of library.exports) {
+			const callback = callbackResult(symbol.parameters.at(-1)?.type);
+			natives.push({ source, export: symbol.name, id: symbol.id, version: symbol.version,
+				parameters: symbol.parameters.map(parameter => callbackResult(parameter.type) ? 'callable' : parameter.type),
+				result: symbol.result.type, effect: 'native-library', ...(callback && { callback }) });
+		}
 	};
 	// SDK std modules import their native declarations by relative path; no alias.
 	for (const library of sdk) descriptors(library, path.join(library.directory, 'index.d.ts'));

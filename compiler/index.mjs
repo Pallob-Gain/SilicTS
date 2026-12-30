@@ -249,7 +249,7 @@ function compileProgram(source, { fileName = 'app.tsx', files = {}, target, asse
 		throw new Error('UVM40 requires the SilicTS numeric declarations');
 	}
 	const soundDiagnostics = diagnostics.length ? diagnostics : validateSoundTypes(program, {
-		numerics, machineReport: report, guards: compiler.presentSteps.guards, facts: compiler.sourceFacts,
+		numerics, nativeBindings: libraries.natives, machineReport: report, guards: compiler.presentSteps.guards, facts: compiler.sourceFacts,
 		primitiveFile: path.join(sdkDirectory, 'primitives.d.ts'), trustedIntrinsics: compiler.builtins.intrinsics,
 	});
 	report.release?.();
@@ -1696,6 +1696,8 @@ class BootstrapCompiler extends Compiler {
 			} else if (type === 'buffer') {
 				if (!this.bufferLanguage.isBinary(this.checker.getTypeAtLocation(argument)) && !this.isSerialBufferType(this.checker.getTypeAtLocation(argument))) this.fail(argument, 'Native buffer parameters require a binary buffer or view');
 			} else if (type === 'callable') {
+				if (binding.callback && this.sourceFacts.nativeCallbacks?.get(node) !== binding)
+					this.fail(argument, 'Native callbacks require a direct call with a verified synchronous signature');
 				if (!this.asyncLanguage.isCallable(this.checker.getTypeAtLocation(argument))) this.fail(argument, 'Native callback parameters require a function');
 			} else if (type === 'value') {
 				this.assertRuntimeValue(argument);

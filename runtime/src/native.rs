@@ -24,6 +24,29 @@ pub enum Type {
     Handle,
     /// Bounded owned metadata trees; asynchronous replies only.
     Data,
+    #[cfg(any(not(target_os = "espidf"), feature = "native-callbacks"))]
+    CallbackI32I32,
+    #[cfg(any(not(target_os = "espidf"), feature = "native-callbacks"))]
+    CallbackI32Void,
+}
+
+#[cfg(any(not(target_os = "espidf"), feature = "native-callbacks"))]
+impl Type {
+    pub const fn is_callback(self) -> bool {
+        matches!(self, Self::CallbackI32I32 | Self::CallbackI32Void)
+    }
+}
+
+/// A callback borrows its entire context for one call. No reference to a
+/// VM buffer or mutable library state can span application reentry.
+#[cfg(any(not(target_os = "espidf"), feature = "native-callbacks"))]
+pub fn valid_callback_signature(parameters: &[Type], result: Type, abi: u32, stateful: bool) -> bool {
+    if result.is_callback() { return false; }
+    if !parameters.iter().any(|p| p.is_callback()) { return true; }
+    let Some((last, rest)) = parameters.split_last() else { return false };
+    let scalar = |t: &Type| matches!(t, Type::Primitive(1..=10) | Type::Boolean);
+    abi == 2 && !stateful && last.is_callback() && rest.iter().all(scalar)
+        && (result == Type::Void || scalar(&result))
 }
 
 #[repr(C)]
@@ -106,6 +129,8 @@ impl Drop for LibraryState {
 #[derive(Default, Debug)]
 pub struct ExternalState {
     slots: Vec<LibraryState>,
+    #[cfg(any(not(target_os = "espidf"), feature = "native-callbacks"))]
+    pub(super) in_callback: bool,
 }
 
 fn value_type(value: &Value) -> Option<Type> {
@@ -536,7 +561,11 @@ pub(super) fn validate_registry(
                 .parameters
                 .iter()
                 .chain(std::iter::once(&binding.result))
-                .any(|kind| matches!(kind, Type::Primitive(_)))
+                .any(|kind| {
+                    #[cfg(any(not(target_os = "espidf"), feature = "native-callbacks"))]
+                    if kind.is_callback() { return true; }
+                    matches!(kind, Type::Primitive(_))
+                })
             || binding.version == 0
             || binding.name.starts_with("uvm.")
             || binding.name.starts_with("silicts.thread.")
@@ -556,6 +585,11 @@ pub(super) fn validate_registry(
         }
     }
     for (index, binding) in registry.iter().enumerate() {
+        #[cfg(any(not(target_os = "espidf"), feature = "native-callbacks"))]
+        if !valid_callback_signature(binding.parameters, binding.result,
+            binding.invoke.abi_version(), binding.dispose.is_some()) {
+            return Err("invalid or duplicate native registry descriptor".into());
+        }
         if binding.name.is_empty()
             || binding.name.len() > 128
             || binding.library.is_empty()

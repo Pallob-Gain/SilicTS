@@ -2,6 +2,7 @@
 // uVM linked-firmware artifact verification. Project license not selected.
 // Inspects files only; this tool never connects to or flashes hardware.
 import { asyncMemoryArgs, validateFirmwareAsyncMemory } from './firmware-async-memory.mjs';
+import { validateFirmwareNativeCallbacks } from './firmware-native-callbacks.mjs';
 import { selectEmitter } from './ownership-audit.mjs';
 import { emittedFunction, requireCurrentPackage, TYPED_AOT_ABI_VERSION } from './aot-lowering.mjs';
 import { verifyPrelude, layoutHeader } from './aot-layout.mjs';
@@ -242,6 +243,7 @@ export async function verifyFirmware(directory,tools) {
 		root,tools.env?.CARGO_HOME,tools.rustc&&run(tools.rustc,['--print','sysroot'],tools.env).trim(),tools.env?.IDF_PATH,
 		...[tools.gcc,tools.clang].filter(Boolean).map(file=>resolve(dirname(file),'..','..')),
 	]);
+	const nativeRegistry=await assertFirmwareOutputPath(directory,join(directory,'native/native-registry.tsv'));
 	let description,asyncInputs,features,guiWidgets,driverSnapshots,fontValidation,audioDecoders,videoDecoder,derivedImage;
 	// Firmware is always checked against its verified package description.
 	{
@@ -250,7 +252,7 @@ export async function verifyFirmware(directory,tools) {
 		const scratch=fixedImage?await mkdtemp(join(tmpdir(),'silicts-fixed-')):undefined;
 		try {
 			const derived=scratch?['--emit-fixed-image',join(scratch,'application.fixed')]:[];
-			({asyncInputs,...description}=JSON.parse(run(emitter,[join(directory,'application.uvm'),'--describe',...asyncMemoryArgs,...derived,'--native-registry',join(directory,'native/native-registry.tsv')],process.env)));
+			({asyncInputs,...description}=JSON.parse(run(emitter,[join(directory,'application.uvm'),'--describe',...asyncMemoryArgs,...derived,'--native-registry',nativeRegistry],process.env)));
 			if(scratch)derivedImage=await readFile(join(scratch,'application.fixed'));
 		} finally {if(scratch)await rm(scratch,{recursive:true,force:true});}
 		validateFirmwareManifestRecords(manifest,description);
@@ -353,6 +355,7 @@ export async function verifyFirmware(directory,tools) {
 	if(manifest.ownerJobs!==undefined)validateFirmwareOwnerJobs(manifest,description,symbols);
 	validateFirmwareEntryScratch(manifest,description,symbols);
 	validateFirmwareNativeData(manifest,description,symbols);
+	validateFirmwareNativeCallbacks(manifest,description,await readFile(nativeRegistry,'utf8'),symbols);
 	validateFirmwareOwnerTurn(manifest,description,symbols,firmwareDisassembler(nm,objdump,join(directory,'firmware.elf'),tools.env));
 	validateFirmwareFixedValueSymbols(manifest,description,symbols);
 	validateFirmwareMachineLibm(manifest,description,symbols);

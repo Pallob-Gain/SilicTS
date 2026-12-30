@@ -22,6 +22,8 @@ profiling = []
 ssr = []
 # Typed native metadata materialization; host support is always available.
 native-data = []
+# Synchronous, owner-only ABI2 callbacks. The host always supports them.
+native-callbacks = []
 # Equality is selected from verified VALUE_OP selectors; host support is always available.
 bigint = ["dep:num-bigint", "dep:num-traits"]
 regexp = []

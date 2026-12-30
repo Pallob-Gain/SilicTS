@@ -1,5 +1,6 @@
 // SilicTS firmware dependency selection. Project license not yet selected.
 // Consume verified package metadata.
+import { firmwareNativeCallbacks } from './firmware-native-callbacks.mjs';
 import { TYPED_AOT_ABI_VERSION } from './aot-lowering.mjs';
 import { resolveHardwareBoard, usesOnboardDisplay } from '../hardware/catalog.mjs';
 import path from 'node:path';
@@ -813,10 +814,12 @@ export function validateFirmwareManifestRecords(manifest, description) {
  */
 export function firmwareCargoSelection({ mode = 'aot', profile = 'default', panicSites = 'device', diagnosticFeatures = [],
 	description, features = firmwareFeatures(description), guiWidgets = null, lowering, llvm = '', ownerTurn, asyncHot,
-	nativeLibraries = [], project, policies = [], audioDecoders, videoDecoder }) {
+	nativeLibraries = [], nativeRegistry = '', project, policies = [], audioDecoders, videoDecoder }) {
 	const fixed = mode === 'aot';
 	const nativeImports = description.nativeImports ?? [];
+	const nativeCallbacks = firmwareNativeCallbacks(nativeImports, nativeRegistry);
 	const cargoFeatures = [...diagnosticFeatures];
+	if (nativeCallbacks) cargoFeatures.push('native-callbacks');
 	if (fixed) cargoFeatures.push('fixed-aot');
 	if (panicSites === 'host') cargoFeatures.push('host-panic-sites');
 	if (fixed && description.asyncCheckpoints === true) cargoFeatures.push('async-idle-ack');
@@ -853,7 +856,7 @@ export function firmwareCargoSelection({ mode = 'aot', profile = 'default', pani
 	// instruction counting) are linked only when the verified package or a
 	// console reader can use them.
 	cargoFeatures.push(...firmwareOwnerTurnFeatures(ownerTurn));
-	return { cargoFeatures, keepsLists, machineLibm, cycleCollector, collectorLeaves, fixedSections, ioSelection, ownerJobs, entryScratch };
+	return { cargoFeatures, nativeCallbacks, keepsLists, machineLibm, cycleCollector, collectorLeaves, fixedSections, ioSelection, ownerJobs, entryScratch };
 }
 
 /** The selections that platforms/esp32s3/build.rs turns into cfg values. Paths of generated sources are separate. */

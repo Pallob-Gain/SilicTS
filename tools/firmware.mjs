@@ -364,7 +364,8 @@ export async function buildFirmware(options) {
 	}
 	const llvm=fastOnly?await readFile(ir,'utf8'):'';
 	let asyncHot=asyncHotPlacement(options,{fastOnly,llvm,features});
-	const {cargoFeatures,keepsLists,machineLibm,cycleCollector,collectorLeaves,fixedSections,ioSelection,ownerJobs,entryScratch}=firmwareCargoSelection({mode,profile:buildOptions.performance.profile,panicSites,diagnosticFeatures,description,features,guiWidgets,lowering,llvm,ownerTurn,asyncHot,nativeLibraries:native.libraries,project:projectRoot,policies:driverPolicies,audioDecoders,videoDecoder});
+	const nativeRegistry=await readFile(native.registryTsv,'utf8');
+	const {cargoFeatures,nativeCallbacks,keepsLists,machineLibm,cycleCollector,collectorLeaves,fixedSections,ioSelection,ownerJobs,entryScratch}=firmwareCargoSelection({mode,profile:buildOptions.performance.profile,panicSites,diagnosticFeatures,description,features,guiWidgets,lowering,llvm,ownerTurn,asyncHot,nativeRegistry,nativeLibraries:native.libraries,project:projectRoot,policies:driverPolicies,audioDecoders,videoDecoder});
 	const packageValidation=firmwarePackageValidation(mode,binary,mode==='aot'?await readFile(fixedImage):undefined);
 	if(mode==='vm') {
 		await writeFile(app,`// uVM generated interpreter package.\n#[path=${quote(native.registryRust)}] mod native_bindings;\npub fn package()->Result<uvm_runtime::Package,String>{let bytes:&'static[u8]=include_bytes!(${quote(packaged)});uvm_runtime::Package::from_reader_with_registry(std::io::Cursor::new(bytes),native_bindings::BINDINGS)}\n`);
@@ -479,6 +480,7 @@ export async function buildFirmware(options) {
 	manifest.nativeLibraryNeeds=native.platformNeeds;
 	if(ioSelection)manifest.ioSelection=ioSelection;
 	manifest.nativeData=cargoFeatures.includes('native-data');
+	if(nativeCallbacks)manifest.nativeCallbacks=nativeCallbacks;
 	manifest.audioDecoders={...audioDecoders,...(decoderDependency?{vendorVersion:decoderDependency.version,vendorSha256:decoderDependency.sha256}:{} )};
 	manifest.videoDecoder={...videoDecoder,...(videoDependency?{vendorVersion:videoDependency.version,vendorSha256:videoDependency.sha256}:{})};
 	if(networkSelection)manifest.networkSelection=networkSelection;

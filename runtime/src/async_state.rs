@@ -1483,6 +1483,15 @@ impl Scheduler {
         true
     }
 
+    // The child did not acquire a frame or run. Drop only the pending
+    // private link, never reject the parent in its place.
+    #[cold]
+    pub(super) fn abandon_private_entry(&mut self) {
+        debug_assert!(self.private_call.as_ref().is_some_and(|link|
+            matches!(link.phase, PrivatePhase::Calling) && link.parent.frame.is_none()));
+        self.private_call = None;
+    }
+
     pub(super) fn offer_turn(
         &mut self, function: usize, await_pc: usize, jobs: u16,
         frame: Option<super::execution::Registers>,

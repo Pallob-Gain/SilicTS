@@ -4,6 +4,26 @@ export function hostWordBits(arch = process.arch) {
 	return ['ia32','arm','mips','mipsel','ppc'].includes(arch) ? 32 : 64;
 }
 
+const primitiveTypes = ['u8', 'i8', 'u16', 'i16', 'u32', 'i32', 'u64', 'i64', 'f32', 'f64'];
+
+export function callbackResult(type) {
+	if (type === 'callback_i32_i32') return 'i32';
+	if (type === 'callback_i32_void') return 'void';
+}
+
+// A callback borrows the owner only until its direct, synchronous ABI2 call
+// returns. Other arguments and the return value must have an exact scalar ABI.
+export function validCallbackBinding(manifest, binding) {
+	const { parameters, result } = binding;
+	const callback = type => typeof type === 'string' && type.startsWith('callback_');
+	if (!Array.isArray(parameters) || callback(result?.type)) return false;
+	if (!parameters.some(p => callback(p?.type))) return true;
+	const scalar = type => type === 'boolean' || primitiveTypes.includes(type);
+	return manifest.abiVersion === 2 && !manifest.className && !binding.method &&
+		!!callbackResult(parameters.at(-1)?.type) && parameters.slice(0, -1).every(p => scalar(p?.type)) &&
+		(result?.type === 'void' || scalar(result?.type));
+}
+
 const spaced = value => String(value ?? '').replace(/\s+/g, ' ').trim();
 
 // Never use Clang's host typedef expansion to size an MCU pointer.
@@ -17,6 +37,8 @@ export function nativeWordType(cType) {
 // and resolve against the application target before the ABI comparison.
 export function declarations(manifest, { numerics } = {}) {
 	function type(value, parameter = false) {
+		const result = parameter && callbackResult(value.type);
+		if (result) return `(value: i32) => ${result}`;
 		if (value.type === 'buffer') return parameter ? 'SerialBuffer | ArrayBuffer | ArrayBufferView' : 'SerialBuffer';
 		if (numerics === 'machine') {
 			if (value.type === 'number') return 'f64';

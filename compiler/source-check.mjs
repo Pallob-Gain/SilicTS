@@ -10,7 +10,7 @@ import { defaultExports } from './default-exports.mjs';
 import { installListedArguments } from './listed-arguments.mjs';
 import { createBuiltinRegistry, rejectTrustedOverrides } from './builtins.mjs';
 import { BindingRegistry } from './bindings.mjs';
-import { installedLibraries, machineLibraryFiles, projectDirectory } from './libraries.mjs';
+import { compilerLibraries, machineLibraryFiles } from './libraries.mjs';
 import { hostWordBits } from './native-signatures.mjs';
 import { readNumericConfig } from './numeric-config.mjs';
 import { validateSoundTypes, previewMachineTypes } from './sound.mjs';
@@ -50,10 +50,8 @@ function checkFiles(configFile, { sdkOnly = false, virtualFiles = new Map(), num
 			[key, paths.map(entry => catalog.source(path.resolve(base, entry)))]));
 		parsed.fileNames = parsed.fileNames.map(catalog.source);
 	}
-	if (!sdkOnly) {
-		const project = installedLibraries(projectDirectory(entryFile ?? file));
-		virtualFiles = machineLibraryFiles(project, virtualFiles);
-	}
+	const libraries = sdkOnly ? undefined : compilerLibraries(entryFile ?? file);
+	if (libraries) virtualFiles = machineLibraryFiles(libraries.project, virtualFiles);
 	const host = ts.createCompilerHost(options);
 	const originalRead = host.readFile.bind(host), originalExists = host.fileExists.bind(host);
 	host.readFile = name => virtualFiles.get(path.resolve(name)) ?? originalRead(name);
@@ -88,7 +86,7 @@ function checkFiles(configFile, { sdkOnly = false, virtualFiles = new Map(), num
 	const report = machineReport(program, catalog, builtins, entry, {
 		target, pointer, softwareDouble, exactThreads, projectRoot: path.dirname(file), ...policy });
 	const diagnostics = ordinary.length ? ordinary : validateSoundTypes(program, {
-		...sound, machineReport: report?.kinds ? report : undefined,
+		...sound, nativeBindings: libraries?.natives, machineReport: report?.kinds ? report : undefined,
 	});
 	report?.release?.();
 	onReport?.(program, report);

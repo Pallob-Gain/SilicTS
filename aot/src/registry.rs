@@ -29,6 +29,8 @@ fn kind(value: &str) -> Result<Type, String> {
         "i64" => Ok(Type::Primitive(8)),
         "f32" => Ok(Type::Primitive(9)),
         "f64" => Ok(Type::Primitive(10)),
+        "callback_i32_i32" => Ok(Type::CallbackI32I32),
+        "callback_i32_void" => Ok(Type::CallbackI32Void),
         _ => Err(format!("unsupported native signature type {value}")),
     }
 }
@@ -103,7 +105,7 @@ fn parse_async(text: &str) -> Result<&'static [uvm_runtime::native_async::Bindin
         if parameters
             .iter()
             .chain(std::iter::once(&result))
-            .any(|kind| matches!(kind, Type::Primitive(_)))
+            .any(|kind| kind.is_callback() || matches!(kind, Type::Primitive(_)))
         {
             return Err("async primitive signatures are not supported".into());
         }
@@ -153,7 +155,8 @@ fn parse(text: &str) -> Result<&'static [Binding], String> {
         } else {
             1
         };
-        if !(1..=2).contains(&abi)
+        if !uvm_runtime::native::valid_callback_signature(&parameters, result, abi as u32, false)
+            || !(1..=2).contains(&abi)
             || (abi == 1
                 && parameters
                     .iter()
@@ -198,6 +201,21 @@ mod tests {
         assert_eq!(bindings[0].version, 2);
         assert_eq!(bindings[0].parameters, &[Type::Number, Type::Number]);
         assert_eq!(bindings[1].result, Type::Void);
+    }
+
+    #[test]
+    fn sync_callbacks_are_last_exact_owned_by_the_call_and_never_async() {
+        for callback in ["callback_i32_i32", "callback_i32_void"] {
+            assert!(parse(&format!("f\t1\tdemo\ti32,{callback}\ti32\t2")).is_ok());
+            for bad in [
+                format!("f\t1\tdemo\t{callback}\ti32\t1"),
+                format!("f\t1\tdemo\t{callback},i32\tvoid\t2"),
+                format!("f\t1\tdemo\tbuffer,{callback}\tvoid\t2"),
+                format!("f\t1\tdemo\t{callback},{callback}\tvoid\t2"),
+                format!("f\t1\tdemo\t\t{callback}\t2"),
+            ] { assert!(parse(&bad).is_err(), "{bad}"); }
+            assert!(parse_async(&format!("f\t1\t{callback}\tvoid")).is_err());
+        }
     }
 
     #[test]

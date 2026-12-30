@@ -1,9 +1,38 @@
 // SilicTS exact native scalar bindings. Project license not yet selected.
-import { nativeWordType } from '../compiler/native-signatures.mjs';
+import { callbackResult, nativeWordType, validCallbackBinding } from '../compiler/native-signatures.mjs';
 export const primitiveNames = ['u8','i8','u16','i16','u32','i32','u64','i64','f32','f64'];
 export function primitiveKind(name) { return primitiveNames.indexOf(name) + 1; }
 
 const spaced=value=>String(value??'').replace(/\s+/g,' ').trim();
+// Keep the declared C spelling. int32_t may be a different C++ type from int
+// on the MCU even if both are 32 bits, and function pointers must match exactly.
+export function callbackSignature(cType, desugared) {
+	for (const candidate of [cType,desugared]) {
+		const match = /^(void|(?:std::)?int32_t|int|signed int) \(\*\)\(((?:std::)?int32_t|int|signed int), void \*\)$/.exec(spaced(candidate));
+		if (match) return { cType:match[0], result:match[1], input:match[2],
+			type:match[1]==='void'?'callback_i32_void':'callback_i32_i32' };
+	}
+}
+
+// Only emitted for opted-in libraries. The bridge and error latch are on the
+// stack of this call, including when the callback reenters the same wrapper.
+const callbackBridge = `struct CallbackState {
+    uvm_native_callback_i32_v2 abi;
+    bool failed;
+};
+template<class Result, class Input>
+static Result invoke_callback(Input input, void* context) {
+    static_assert(sizeof(Input) == sizeof(int32_t), "Expected a 32-bit callback input");
+    auto& callback = *static_cast<CallbackState*>(context);
+    int32_t output = 0;
+    if (!callback.failed && callback.abi.invoke(callback.abi.context, static_cast<int32_t>(input), &output) != 0)
+        callback.failed = true;
+    if constexpr (!std::is_void<Result>::value) {
+        static_assert(sizeof(Result) == sizeof(int32_t), "Expected a 32-bit callback result");
+        return callback.failed ? 0 : static_cast<Result>(output);
+    }
+}
+`;
 const lengthTypes=new Set(['size_t','uint8_t','uint16_t','uint32_t','uint64_t','unsigned','unsigned int','unsigned long','unsigned long int',
 	'unsigned long long','unsigned long long int','unsigned char','unsigned short','unsigned short int']);
 export const bufferPointerTypes=['const uint8_t *','const unsigned char *','const void *'];
@@ -68,17 +97,25 @@ export function exactWrappers(manifest, {prefix,header,dispose}) {
 	if(manifest.language==='c')source+='}\n';
 	source+=`namespace ${prefix}_detail {\nstatic int fail(uvm_native_call_v2* call,const char* text){call->error=reinterpret_cast<const uint8_t*>(text);call->error_len=std::strlen(text);return 2;}\n`;
 	if(manifest.className)source+=`struct State { ::${manifest.className} object; };\nextern "C" void ${dispose}(void* state){\n#if defined(__cpp_exceptions) || defined(_CPPUNWIND)\ntry { delete static_cast<State*>(state); } catch (...) {}\n#else\ndelete static_cast<State*>(state);\n#endif\n}\n`;
+	if(manifest.exports.some(binding=>binding.parameters.some(p=>callbackResult(p.type))))source+=callbackBridge;
 	for(const binding of manifest.exports) {
+		if(!validCallbackBinding(manifest,binding))throw new Error('Invalid synchronous callback signature');
+		const hasCallback=callbackResult(binding.parameters.at(-1)?.type);
 		if(!/^[A-Za-z_][A-Za-z0-9_]*$/.test(binding.name)||!/^(?:[A-Za-z_][A-Za-z0-9_]*::)*[A-Za-z_][A-Za-z0-9_]*$/.test(binding.cName))throw new Error('Invalid native symbol');
 		source+=`extern "C" int32_t ${prefix}_${binding.name}(uvm_native_call_v2* call){\nif(!call||call->abi_version!=2||call->argument_count!=${binding.parameters.length}||(${binding.parameters.length}&&!call->arguments))return 2;\n#if defined(__cpp_exceptions) || defined(_CPPUNWIND)\ntry {\n#endif\n`;
 		if(manifest.className)source+=`if(!call->state)return fail(call,"Missing native library state");\nif(!*call->state){*call->state=new(std::nothrow) State();if(!*call->state)return fail(call,"Native library allocation failed");}\nauto* state=static_cast<State*>(*call->state);\n`;
 		const args=[];
 		for(const [index,p] of binding.parameters.entries()) {
 			const arg=`call->arguments[${index}]`, name=`argument_${index}`, primitive=primitiveKind(p.type);
-			const tag=primitive?16+primitive:{number:1,boolean:2,string:3,buffer:4}[p.type];
+			const tag=primitive?16+primitive:{number:1,boolean:2,string:3,buffer:4,callback_i32_i32:32,callback_i32_void:33}[p.type];
 			if(!tag)throw new Error('Invalid native ABI2 parameter');
 			source+=`if(${arg}.kind!=${tag})return fail(call,"Native argument type mismatch");\n`;
-			if(p.type==='string') {
+			if(callbackResult(p.type)) {
+				const signature=callbackSignature(p.cType);
+				if(signature?.type!==p.type)throw new Error('Invalid synchronous callback C signature');
+				source+=`if(${arg}.bits||!${arg}.data||${arg}.len!=sizeof(uvm_native_callback_i32_v2))return fail(call,"Invalid native callback");\nCallbackState callback{};\nstd::memcpy(&callback.abi,${arg}.data,sizeof(callback.abi));\nif(!callback.abi.context||!callback.abi.invoke)return fail(call,"Invalid native callback");\n`;
+				args.push(`&invoke_callback<${signature.result},${signature.input}>`, '&callback');
+			} else if(p.type==='string') {
 				source+=`if(${arg}.len>65536||(${arg}.len&&!${arg}.data))return fail(call,"Invalid native string");\nstd::string ${name}(${arg}.len?reinterpret_cast<const char*>(${arg}.data):"",${arg}.len);\nif(${name}.find('\\0')!=std::string::npos)return fail(call,"Native C string cannot contain NUL");\n`;
 				args.push(`${name}.c_str()`);
 			} else if(primitive||p.type==='number') {
@@ -97,9 +134,13 @@ export function exactWrappers(manifest, {prefix,header,dispose}) {
 				args.push(`reinterpret_cast<${p.cType}>(${arg}.data)`,`static_cast<${p.lengthCType}>(${arg}.len)`);
 			} else throw new Error('Buffer pointer/length parameters require a dedicated wrapper recipe');
 		}
-		const call=`${binding.method?'state->object.':'::'}${binding.method?binding.name:binding.cName}(${args.join(',')})`;
+		let call=`${binding.method?'state->object.':'::'}${binding.method?binding.name:binding.cName}(${args.join(',')})`;
 		const result=binding.result.type, primitive=primitiveKind(result);
-		if(result==='void')source+=`${call};\ncall->result={0,0,nullptr,0};\n`;
+		if(hasCallback) {
+			source+=`${result==='void'?'':'const auto callback_result='}${call};\nif(callback.failed)return fail(call,"Native callback failed");\n`;
+			call='callback_result';
+		}
+		if(result==='void')source+=(hasCallback?'':`${call};\n`)+'call->result={0,0,nullptr,0};\n';
 		else if(result==='boolean')source+=`call->result={2,${call}?uint64_t(1):uint64_t(0),nullptr,0};\n`;
 		else if(primitive||result==='number') {
 			const width=primitive?Number(result.slice(1)):64;

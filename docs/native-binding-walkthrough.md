@@ -246,7 +246,7 @@ node tools/silicts.mjs add arduino TFT_eSPI
 
 This uses the [TFT_eSPI recipe](../native/recipes/tft-espi.json) and [adapter header](../native/recipes/tft-espi-adapter.hpp) to select supported functions, pin configuration, Arduino dependencies, and the ESP32-S3 target. The resulting bindings use the same declaration/manifest/wrapper mechanism. Build the [TFT example](../examples/tft-espi/main.ts) and use the `firmware` command to link its physical implementation; it has no desktop emulation. Arduino target support belongs to the recipe: `add arduino` does not accept the local `bind --target` flag, and `arduino` is not a native target name.
 
-Automatic discovery supports a bounded set of signatures. Overloads, returned pointers, structs, arbitrary callbacks, and pointer/length ownership need explicit adapter work; a JSON recipe alone does not implement arbitrary conversions. The low-level ABI supports buffers and copied byte results, but the generic automatic wrapper generator does not infer those mappings. See [native-library support and limits](native-libraries-guide.md).
+Use [synchronous callbacks](native-libraries-guide.md#synchronous-callbacks) for ABI2 free functions that borrow a callback and its context during a call. Automatic discovery supports a bounded set of signatures. Overloads, returned pointers, structs, arbitrary callbacks, and pointer/length ownership need explicit adapter work; a JSON recipe alone does not implement arbitrary conversions. The low-level ABI supports buffers and copied byte results, but the generic automatic wrapper generator does not infer those mappings. See [native-library support and limits](native-libraries-guide.md).
 
 ## Rebuilding and troubleshooting
 

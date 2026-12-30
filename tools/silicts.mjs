@@ -29,7 +29,7 @@ function help() {
                          [--cpu-frequency highest|80|160|240] [--usb-dfu-on-boot enable|disable]
   node tools/silicts.mjs add arduino TFT_eSPI
   node tools/silicts.mjs add driver PATH_TO_DRIVER_DIRECTORY
-  node tools/silicts.mjs bind HEADER.h --name NAME --source IMPLEMENTATION.cpp [--target host|esp32s3 ...] [--abi 1|2] [--sdk]
+  node tools/silicts.mjs bind HEADER.h --name NAME --source IMPLEMENTATION.cpp [--target host|esp32s3 ...] [--abi 1|2] [--sync-callback NAME ...] [--sdk]
   node tools/silicts.mjs inspect PACKAGE.uvm [--runtime EXECUTABLE]
   node tools/silicts.mjs debug FIRMWARE_DIRECTORY --trace SERIAL_LOG
                          [--function ID_OR_NAME --pc PC] [0xADDRESS ...]
@@ -74,6 +74,8 @@ build writes a package-hashed .uvm.map.json sidecar; firmware retains TS line me
 USB DFU enables an OTG runtime interface for host-requested ROM DFU reboot; use UART or no console.
 add installs a pinned native library and generates its supported TypeScript/C++ bindings.
 bind generates exact-width ABI2 C/C++ bindings; targets default to host. Use --abi 1 for legacy Number signatures. Repeat --target for fixed-width portable libraries.
+bind --sync-callback NAME opts a free ABI2 export into a same-thread synchronous i32 callback.
+Repeat for each export. Neither the callback nor its context may escape the call.
 bind --sdk binds a std module's library in place beside its header under sdk/ (names start with silicts-, which projects cannot use).
 --assets embedded is the default; external writes image and font sidecars beside the package in assets/.
 --public-dir adds raw web resources at their relative URL paths; --assets also selects their storage.

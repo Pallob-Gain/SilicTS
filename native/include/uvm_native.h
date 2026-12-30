@@ -32,6 +32,17 @@ typedef struct {
     size_t len;
 } uvm_native_value_v2;
 
+/* ABI 2 argument kinds 32 (i32 -> i32) and 33 (i32 -> void).
+ * bits is zero, data points to this descriptor, len is its size in bytes.
+ * The descriptor, callback and context are borrowed for this synchronous
+ * call on its owner thread only. Never retain them or pass them to another
+ * thread. A nonzero invoke result ends callback delivery for this call.
+ * Supply an output pointer for both kinds; kind 33 ignores the value. */
+typedef struct {
+    void *context;
+    int32_t (*invoke)(void *context, int32_t input, int32_t *output);
+} uvm_native_callback_i32_v2;
+
 typedef struct {
     uint32_t abi_version;
     const uvm_native_value_v2 *arguments;
