@@ -3,8 +3,8 @@
 This example plays supported videos and their AAC-LC soundtracks in `/video` on
 the ES3C28P microSD card. It uses the same native 320×240 `Video` surface
 as the [flash example](../video/README.md). It reads files from the card
-in directory order and leaves the last successful frame visible. Reset
-the board to replay. Connect a speaker to hear the soundtrack. Playback works offline.
+in directory order. It displays the picture at 240×180 to keep the controls
+visible below it. Connect a speaker to hear the soundtrack. Playback works offline.
 
 ## Try it
 
@@ -21,6 +21,25 @@ npm run upload:card-video
 3. Open the serial monitor. The player reports each file, the number of
    frames played and any reason for skipping a file. It ignores subfolders
    and unrelated files. It never writes to or formats the card.
+
+## Touch controls
+
+Playback starts automatically and advances in SD directory order.
+
+- **Pause** freezes the picture and pauses the speaker. **Play** resumes
+  both. After the final clip, tap **Play** to replay it.
+- **Previous** goes back one file or restarts the first. **Next** advances
+  one file and wraps to the first after the last. Switching files starts playback.
+  If a file fails to open, navigation continues in the requested direction.
+- Drag the slider between **elapsed time** and **duration**. The thumb moves
+  immediately. After the last movement, the player waits 140 ms to combine
+  drag events into one seek. A paused seek shows a still preview and stays quiet.
+
+H.264 seeks land on the preceding keyframe. The converter places one every
+two seconds, so the actual time can move back by up to two seconds. Raw
+MJPEG has no index. The player counts frames once per open and keeps up to
+1 KiB of offsets for subsequent seeks. Larger MJPEG files can take longer
+to start.
 
 ## Which files play?
 

@@ -3,7 +3,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
 import ts from 'typescript';
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { readdir, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { tmpdir } from 'node:os';
 import { compileSource } from '../compiler/index.mjs';
@@ -47,7 +47,7 @@ function soundtrack(offset) {
 
 // Two video chunks with an optional audio chunk between them. The movie index
 // follows the payload. The sound handler comes first when present.
-function movie(codec, config, frames, w = 320, h = 240, withAudio = false) {
+function movie(codec, config, frames, w = 320, h = 240, withAudio = false, sync = null) {
 	const first = frames[0];
 	const gap = withAudio ? Buffer.concat([silence, silence]) : Buffer.alloc(11);
 	const payload = box('mdat', first, gap, ...frames.slice(1));
@@ -58,6 +58,7 @@ function movie(codec, config, frames, w = 320, h = 240, withAudio = false) {
 	const table = box('stbl',
 		box('stsd', words(0, 1), box(codec, entry, config)),
 		box('stts', words(0, 2, 1, 2, frames.length - 1, 3)),
+		sync ? box('stss', words(0, sync.length, ...sync)) : Buffer.alloc(0),
 		box('stsz', words(0, 0, frames.length, ...frames.map(f => f.length))),
 		box('stsc', words(0, 2, 1, 1, 1, 2, frames.length - 1, 1)),
 		box('co64', words(0, 2, 0, 8, 0, 8 + first.length + gap.length)));
@@ -178,9 +179,17 @@ const runtime = resolve(root, process.env.CARGO_TARGET_DIR ?? 'target', 'debug',
 	process.platform === 'win32' ? 'uvm-runtime.exe' : 'uvm-runtime');
 
 test('video-only file playback omits all audio operations', () => {
-	const fileName = join(root, 'examples/card-video/main.tsx');
-	const source = readFileSync(fileName, 'utf8').replace('@silicts/video/av', '@silicts/video/file');
-	const binary = compileSource(source, { fileName, target: 'ES3C28P' });
+	const binary = compileSource(`
+		import { View, render } from '@silicts/ui';
+		import { Video } from '@silicts/widgets';
+		import { createDisplay } from '@silicts/display';
+		import { createVideoRef } from '@silicts/video';
+		import { playVideoFile } from '@silicts/video/file';
+		const ref = createVideoRef();
+		function App() { return <View><Video ref={ref} width={320} height={240} /></View>; }
+		render(App, { display: createDisplay() });
+		await playVideoFile(ref.current!, '/sd/example.mp4');
+	`, { fileName: join(root, 'out/silent-video.tsx'), target: 'ES3C28P' });
 	for (const op of ['fs.open', 'video.h264.present', 'video.jpeg.present'])
 		assert.ok(binary.includes(Buffer.from('silicts.' + op)), op);
 	assert.ok(!binary.includes(Buffer.from('silicts.audio.')));
@@ -197,7 +206,7 @@ test('compiled card-video drains AAC and releases SD and decoder handles across 
 		assert.ok(!binary.includes(Buffer.from('silicts.' + op)), op);
 	// Substitute only the pixel output. Keep the actual app and compiled
 	// SDK for async SD reads, pacing, failure recovery and end-of-stream.
-	const instrumented = source.replace('await run(video.current!);', `
+	const instrumented = source.replace('await player(video.current!);', `
 		const sink: VideoSurface = {
 			width: 320, height: 240,
 			async presentJpeg(data: Buffer): Promise<void> { console.log('JPEG', data.length); },
@@ -247,6 +256,10 @@ test('compiled card-video drains AAC and releases SD and decoder handles across 
 	await writeFile(join(dir, 'skip.txt'), '');
 	const host = startHost(runtime, [app], root);
 	try {
+		// Monitor each phase separately so large synthetic packets do not
+		// consume the cleanup deadline while other native builds are running.
+		await host.waitLog(line => line.startsWith('Videos played:') || line.startsWith('Cannot open SD'));
+		await host.waitLog(line => line === 'REPLAY' || line.startsWith('Cannot open SD'));
 		await host.waitLog(line => line === 'UNMOUNTED' || line.startsWith('Cannot open SD'));
 		assert.equal(host.logs.filter(line => line === 'AVC 20').length, 2, host.logs.join(' / '));
 		assert.equal(host.logs.filter(line => line === 'AVC 6').length, 2, host.logs.join(' / '));
@@ -266,6 +279,70 @@ test('compiled card-video drains AAC and releases SD and decoder handles across 
 		assert.ok(host.logs.includes('AV1 UNIT 6'));
 		assert.equal(host.logs.filter(line => line === 'AV1 DRAINED').length, 1);
 		assert.ok(host.logs.includes('UNMOUNTED'));
+	} finally { await host.stop(); }
+});
+
+test('compiled MP4 controls preview a sync frame while paused, resume and release on stop', {timeout: 60000}, async t => {
+	const source = `
+		import * as fs from '@silicts/fs/promises';
+		import type { VideoSurface } from '@silicts/video';
+		import { VideoControls, playVideoFile } from '@silicts/video/av';
+		const controls = new VideoControls();
+		const surface: VideoSurface = {
+			width: 320, height: 240,
+			async presentJpeg(data: Buffer): Promise<void> { throw new Error('Expected AVC'); },
+			async presentH264(data: Buffer): Promise<void> {
+				const id = data[data.length - 1];
+				console.log('FRAME', id);
+				if (id === 4) {
+					console.log('STOP');
+					controls.stop();
+				}
+			},
+			async closeH264(): Promise<void> { console.log('CLOSED'); },
+		};
+		let step = 0;
+		await fs.mount('sd');
+		try {
+			await playVideoFile(surface, '/sd/seek.mp4', {
+				controls,
+				onProgress: (ms: int, total: int) => {
+					console.log('TIME', ms, total, controls.paused);
+					if (step === 0) {
+						step = 1;
+						controls.pause(true);
+						setTimeout(() => { console.log('SEEK'); controls.seek(450); }, 30);
+					} else if (step === 1) {
+						step = 2;
+						// Leave more than one frame interval for a spurious advance.
+						setTimeout(() => { console.log('RESUME'); controls.pause(false); }, 250);
+					}
+				},
+			});
+		} finally { await fs.unmount('sd'); }
+		console.log('DONE');
+	`;
+	const binary = compileSource(source, {fileName: join(root, 'out/video-controls.ts'), target: 'ES3C28P'});
+	const directory = await mkdtemp(join(tmpdir(), 'silicts-video-controls-'));
+	t.after(() => rm(directory, {recursive: true, force: true}));
+	const app = join(directory, 'app.uvm');
+	const sd = join(app + '.storage', 'sd');
+	await mkdir(sd, {recursive: true});
+	await writeFile(app, binary);
+	// PTS 0, 100, 250, 400, 550 ms. Only samples 1 and 3 are random
+	// access points, so a seek to 450 must preview 250 and resume at 400.
+	const avc = box('avcC', Buffer.from('0142c00affe100046742c00a01000268ee', 'hex'));
+	const sync = [1, 3];
+	const frames = [1, 2, 3, 4, 5].map(id => Buffer.from([0, 0, 0, 2, sync.includes(id) ? 0x65 : 0x41, id]));
+	await writeFile(join(sd, 'seek.mp4'), movie('avc1', avc, frames, 320, 240, false, sync));
+	const host = startHost(runtime, [app], root);
+	try {
+		await host.waitLog(line => line === 'DONE');
+		assert.deepEqual(host.logs.filter(line => line.startsWith('TIME ')),
+			['TIME 0 700 false', 'TIME 250 700 true', 'TIME 400 700 false']);
+		assert.deepEqual(host.logs.filter(line => !line.startsWith('TIME ')), [
+			'FRAME 1', 'SEEK', 'CLOSED', 'FRAME 3', 'RESUME', 'FRAME 4', 'STOP', 'CLOSED', 'DONE',
+		]);
 	} finally { await host.stop(); }
 });
 
@@ -293,4 +370,60 @@ test('the public MP4 reader has no display or storage dependency and JPEG-only a
 	`, options);
 	assert.ok(one.includes(Buffer.from('silicts.video.jpeg.present')));
 	assert.ok(!one.includes(Buffer.from('silicts.video.h264.present')));
+});
+
+test('card-video touchscreen buttons change files, and dragging while paused keeps the preview still', {timeout: 60000}, async t => {
+	const fileName = join(root, 'examples/card-video/main.tsx');
+	const source = readFileSync(fileName, 'utf8').replace('await player(video.current!);', `
+		const displaySink: VideoSurface = {
+			width: 320, height: 240,
+			async presentJpeg(data: Buffer): Promise<void> { console.log('PREVIEW', elapsed.value, playing.value); },
+			async presentH264(data: Buffer): Promise<void> {},
+			async closeH264(): Promise<void> {},
+		};
+		await player(displaySink);
+	`);
+	const directory = await mkdtemp(join(tmpdir(), 'silicts-video-navigation-'));
+	t.after(() => rm(directory, {recursive: true, force: true}));
+	const app = join(directory, 'app.uvm');
+	await writeFile(app, compileSource(source, { fileName, target: 'ES3C28P' }));
+	const dir = join(app + '.storage', 'sd', 'video');
+	await mkdir(dir, {recursive: true});
+	const clip = movie('jpeg', Buffer.alloc(0), Array(60).fill(jpeg), 320, 240, true);
+	for (const name of ['a', 'b', 'c']) await writeFile(join(dir, name + '.mp4'), clip);
+	// Break the middle entry in actual directory order, including on unsorted volumes.
+	const middle = (await readdir(dir))[1];
+	await writeFile(join(dir, middle), Buffer.alloc(3));
+	const host = startHost(runtime, [app], root);
+	try {
+		const widgets = () => host.snapshots.at(-1).widgets;
+		const click = label => {
+			const button = widgets().find(w => w.kind === 'Button' && w.text === label);
+			assert.ok(button, 'Missing ' + label + ' button');
+			host.child.stdin.write('click ' + button.id + '\n');
+		};
+		const first = await host.waitLog(line => line.startsWith('Opening '));
+		await host.waitLog(line => line.startsWith('PREVIEW '));
+		click('Pause');
+		const slider = widgets().find(w => w.kind === 'Slider');
+		assert.ok(slider);
+		host.child.stdin.write('change ' + slider.id + ' 25\nchange ' + slider.id + ' 50\n');
+		await host.waitLog(line => line === 'PREVIEW 0:04 false');
+		const paused = host.logs.length;
+		await new Promise(resolve => setTimeout(resolve, 250));
+		assert.ok(!host.logs.slice(paused).some(l => l.startsWith('PREVIEW ')));
+		click('Play');
+		await host.waitLog(line => line.startsWith('PREVIEW ') && line.endsWith('true'), paused);
+		const next = host.logs.length;
+		click('Next');
+		const second = await host.waitLog(line => line.startsWith('Opening ') && !line.endsWith('/' + middle), next);
+		assert.notEqual(second, first);
+		await host.waitLog(line => line.startsWith('PREVIEW '), next);
+		const prev = host.logs.length;
+		click('Previous');
+		await host.waitLog(line => line === first, prev);
+		await host.waitLog(line => line.startsWith('PREVIEW '), prev);
+		assert.equal(host.logs.filter(line => line.startsWith('Skipped ') && line.includes(middle)).length, 2);
+		assert.ok(!host.logs.some(line => /Audio skipped|Cannot open/.test(line)), host.logs.join('\n'));
+	} finally { await host.stop(); }
 });

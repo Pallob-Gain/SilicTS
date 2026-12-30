@@ -1,6 +1,6 @@
 // SilicTS streaming MP4 AAC-LC reader. Project license not selected.
-import { boxAt, bytes, decoderConfig, descriptor, find, findMedia, mediaScale, walkMp4Samples, word } from './mp4-reader';
-import type { Box, Mp4Reader } from './mp4-reader';
+import { boxAt, bytes, decoderConfig, descriptor, find, findMedia, mediaClock, walkMp4Samples, word } from './mp4-reader';
+import type { Box, Mp4Reader, Mp4ReadOptions } from './mp4-reader';
 
 export interface Mp4AacSink {
 	configure(sampleRate: int, channels: int): void;
@@ -43,12 +43,13 @@ async function audioConfig(file: Mp4Reader, table: Box): Promise<Buffer> {
 }
 
 /** Stream the first sound track, returning zero if the movie has no sound track. */
-export async function readMp4Aac(file: Mp4Reader, size: int, sink: Mp4AacSink): Promise<int> {
+export async function readMp4Aac(file: Mp4Reader, size: int, sink: Mp4AacSink,
+	options: Mp4ReadOptions = {}): Promise<int> {
 	if (size < 8) throw new Error('Invalid MP4 file size');
 	const movie = await find(file, { kind: '', start: 0, end: size }, 'moov');
 	const media = await findMedia(file, movie, 'soun');
 	if (media === null) return 0;
-	const scale = await mediaScale(file, media);
+	const clock = await mediaClock(file, media);
 	const info = await find(file, media, 'minf');
 	const table = await find(file, info, 'stbl');
 	// The sample entry may say stereo for a mono track. AudioSpecificConfig
@@ -67,7 +68,7 @@ export async function readMp4Aac(file: Mp4Reader, size: int, sink: Mp4AacSink): 
 	// within the native decoder's 4096-byte input limit.
 	const profile = 0x40 | (index << 2);
 	const layout = channels << 6;
-	return await walkMp4Samples(file, size, table, scale, 4096 - 7, async (data: Buffer, atMs: int): Promise<void> => {
+	return await walkMp4Samples(file, size, table, clock, 4096 - 7, async (data: Buffer, atMs: int): Promise<void> => {
 		const length = data.length + 7;
 		const adts = Buffer.alloc(length);
 		adts[0] = 0xff;
@@ -79,5 +80,5 @@ export async function readMp4Aac(file: Mp4Reader, size: int, sink: Mp4AacSink): 
 		adts[6] = 0xfc;
 		data.copy(adts, 7);
 		await sink.packet(adts, atMs);
-	});
+	}, 0, false, options);
 }

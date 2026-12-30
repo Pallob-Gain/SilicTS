@@ -1,6 +1,15 @@
 // SilicTS streaming MP4 sample reader. Project license not selected.
 export interface Mp4Reader { read(maximum: int, position: int): Promise<Buffer>; }
 
+export interface Mp4ReadOptions {
+	/** Start at the preceding video sync sample or AAC frame. Timestamps stay absolute. */
+	startMs?: int;
+	/** Full track length, reported before the first packet, even on a seek. */
+	duration?(ms: int): void;
+	/** Returning true stops index traversal or playback and returns the emitted count. */
+	cancelled?(): boolean;
+}
+
 /** Container metadata. Decode support and output limits belong to the selected sink. */
 export interface Mp4Format {
 	codec: string;
@@ -63,7 +72,7 @@ export async function boxAt(file: Mp4Reader, at: int, end: int): Promise<Box> {
 	return { kind: header.toString('latin1', 4, 8), start, end: at + size };
 }
 
-export async function find(file: Mp4Reader, parent: Box, kind: string, skip: int = 0): Promise<Box> {
+async function findOptional(file: Mp4Reader, parent: Box, kind: string, skip: int): Promise<Box | null> {
 	if (skip < 0 || skip > parent.end - parent.start) throw new Error('Invalid MP4 child offset');
 	let pos = parent.start + skip;
 	while (pos < parent.end) {
@@ -71,7 +80,13 @@ export async function find(file: Mp4Reader, parent: Box, kind: string, skip: int
 		if (box.kind === kind || (kind === 'stco' && box.kind === 'co64')) return box;
 		pos = box.end;
 	}
-	throw new Error('Missing MP4 box ' + kind);
+	return null;
+}
+
+export async function find(file: Mp4Reader, parent: Box, kind: string, skip: int = 0): Promise<Box> {
+	const box = await findOptional(file, parent, kind, skip);
+	if (!box) throw new Error('Missing MP4 box ' + kind);
+	return box;
 }
 
 export async function findMedia(file: Mp4Reader, movie: Box, handlerKind: string): Promise<Box | null> {
@@ -231,7 +246,19 @@ function annexB(data: Buffer, config: Codec, first: boolean, limit: int): Buffer
 class Words {
 	private data = Buffer.alloc(0);
 	private index: int = 0;
-	constructor(private file: Mp4Reader, private at: int, private end: int) {}
+	private start: int;
+	constructor(private file: Mp4Reader, private at: int, private end: int) { this.start = at; }
+	seek(index: int): void {
+		if (index < 0 || index > (this.end - this.start) / 4) throw new Error('Invalid MP4 index');
+		const position = this.start + index * 4;
+		if (position >= this.at - this.data.length && position <= this.at) {
+			this.index = this.data.length - (this.at - position);
+		} else {
+			this.at = position;
+			this.data = Buffer.alloc(0);
+			this.index = 0;
+		}
+	}
 	async next(): Promise<int> {
 		if (this.index === this.data.length) {
 			const left = this.end - this.at;
@@ -247,7 +274,11 @@ class Words {
 
 interface SampleTable { count: int; fixed: int; wide: boolean; values: Words }
 async function readTable(file: Mp4Reader, parent: Box, kind: string, stride: int): Promise<SampleTable> {
-	const box = await find(file, parent, kind);
+	return await tableAt(file, await find(file, parent, kind), stride);
+}
+
+async function tableAt(file: Mp4Reader, box: Box, stride: int): Promise<SampleTable> {
+	const kind = box.kind;
 	const length = kind === 'stsz' ? 12 : 8;
 	const header = await bytes(file, box.start, length, box.end);
 	const count = word(header, length - 4);
@@ -262,26 +293,107 @@ async function readTable(file: Mp4Reader, parent: Box, kind: string, stride: int
 	return { count, fixed, wide, values: new Words(file, start, box.end) };
 }
 
-export async function mediaScale(file: Mp4Reader, media: Box): Promise<int> {
-	const mdhd = await find(file, media, 'mdhd');
-	const head = await bytes(file, mdhd.start, 16, mdhd.end);
-	if (head[0] > 1 || (head[0] === 1 && mdhd.end - mdhd.start < 24)) throw new Error('Invalid MP4 clock version');
-	const scale = head[0] === 0 ? word(head, 12) : word(await bytes(file, mdhd.start + 20, 4, mdhd.end), 0);
-	if (!scale) throw new Error('Invalid MP4 clock');
-	return scale;
+interface MediaClock { scale: int; duration: int }
+
+function millis(ticks: i64, scale: int): int {
+	if (ticks > i64(scale) * 2147483) throw new Error('MP4 duration too long');
+	return int(ticks * 1000 / scale);
 }
 
-interface Track { table: Box; scale: int; config: Codec }
+export async function mediaClock(file: Mp4Reader, media: Box): Promise<MediaClock> {
+	const mdhd = await find(file, media, 'mdhd');
+	const length = mdhd.end - mdhd.start;
+	const head = await bytes(file, mdhd.start, length > 32 ? 32 : length, mdhd.end);
+	const long = head[0] === 1;
+	if (head[0] > 1 || length < (long ? 24 : 16)) throw new Error('Invalid MP4 clock version');
+	const scale = word(head, long ? 20 : 12);
+	if (!scale) throw new Error('Invalid MP4 clock');
+	// Some producers omit duration, set it to zero or mark it unknown (all ones).
+	// For those tracks the timing runs supply the exact duration on request.
+	let duration = 0;
+	if (long && length >= 32) {
+		const high = head.readUInt32BE(24);
+		const low = head.readUInt32BE(28);
+		if (high !== 0xffffffff || low !== 0xffffffff) {
+			if (high > 0x7fffffff) throw new Error('MP4 duration too long');
+			duration = millis(i64(high) * 65536 * 65536 + i64(low), scale);
+		}
+	} else if (!long && length >= 20) {
+		const ticks = head.readUInt32BE(16);
+		if (ticks !== 0xffffffff) duration = millis(i64(ticks), scale);
+	}
+	return { scale, duration };
+}
+
+// stss sample numbers are one-based. Without stss every sample is a sync sample.
+async function syncFrame(file: Mp4Reader, table: Box, target: int, total: int, options: Mp4ReadOptions): Promise<int> {
+	const box = await findOptional(file, table, 'stss', 0);
+	if (!box) return target;
+	const sync = await tableAt(file, box, 4);
+	if (sync.count > total) throw new Error('Invalid MP4 sync sample count');
+	let previous = 0;
+	let frame = -1;
+	for (let row = 0; row < sync.count; row++) {
+		if ((row & 127) === 0 && options.cancelled && options.cancelled()) return total;
+		const sample = await sync.values.next();
+		if (sample <= previous || sample > total) throw new Error('Invalid MP4 sync sample order');
+		if (sample - 1 <= target) frame = sample - 1;
+		previous = sample;
+	}
+	if (frame < 0) throw new Error('No preceding MP4 sync sample');
+	return frame;
+}
+
+// Seek by timing runs, never by reading/decompressing earlier payloads.
+// A timestamp returned to a caller must select the same sample on a later seek,
+// even when that sample's timestamp was rounded down to a whole millisecond.
+async function locateFrame(file: Mp4Reader, table: Box, times: SampleTable, total: int, clock: MediaClock,
+	video: boolean, options: Mp4ReadOptions): Promise<int> {
+	const start = options.startMs ?? 0;
+	let needDuration = false;
+	if (options.duration) {
+		if (clock.duration) options.duration(clock.duration);
+		else needDuration = true;
+	}
+	if (start <= 0 && !needDuration) return 0;
+	if (clock.duration && start >= clock.duration) return total;
+	const lastTick = ((i64(start) + 1) * clock.scale - 1) / 1000;
+	let frame = start > 0 ? total : 0;
+	let count = 0;
+	let ticks: i64 = 0;
+	for (let row = 0; row < times.count; row++) {
+		if ((row & 127) === 0 && options.cancelled && options.cancelled()) return total;
+		const n = await times.values.next();
+		const delta = await times.values.next();
+		if (!n || !delta || n > total - count) throw new Error('Invalid MP4 sample time');
+		const end = ticks + i64(n) * delta;
+		if (frame === total && lastTick < end) {
+			frame = count + int((lastTick - ticks) / delta);
+			if (!needDuration) break;
+		}
+		ticks = end;
+		count += n;
+	}
+	if (needDuration || frame === total) {
+		if (count !== total) throw new Error('Incomplete MP4 sample time table');
+		if (needDuration && options.duration) options.duration(millis(ticks, clock.scale));
+	}
+	times.values.seek(0);
+	if (start > 0 && video && frame < total) return await syncFrame(file, table, frame, total, options);
+	return frame;
+}
+
+interface Track { table: Box; clock: MediaClock; config: Codec }
 async function trackInfo(file: Mp4Reader, size: int): Promise<Track> {
 	if (size < 8) throw new Error('Invalid MP4 file size');
 	const root = { kind: '', start: 0, end: size };
 	const movie = await find(file, root, 'moov');
 	const media = await findMedia(file, movie, 'vide');
 	if (!media) throw new Error('No MP4 video track');
-	const scale = await mediaScale(file, media);
+	const clock = await mediaClock(file, media);
 	const info = await find(file, media, 'minf');
 	const table = await find(file, info, 'stbl');
-	return { table, scale, config: await codec(file, table) };
+	return { table, clock, config: await codec(file, table) };
 }
 
 /** Probe only the track headers. No video decoder, display or media payload needed. */
@@ -292,18 +404,18 @@ export async function probeMp4(file: Mp4Reader, size: int): Promise<Mp4Format> {
 
 /** Deliver in decode order with stts timestamps in milliseconds. A decoder may
  * buffer pictures for presentation ordering. Await each sink before reading more. */
-export async function playMp4(file: Mp4Reader, size: int, sink: Mp4Sink): Promise<int> {
+export async function playMp4(file: Mp4Reader, size: int, sink: Mp4Sink,
+	options: Mp4ReadOptions = {}): Promise<int> {
 	const info = await trackInfo(file, size);
 	const table = info.table;
 	const config = info.config;
-	const scale = info.scale;
 	const av1 = config.format.codec === 'av1';
 	const jpeg = config.format.codec === 'jpeg';
 	const limit = sink.maxSampleBytes ?? (jpeg ? 61440 : 262144);
 	if (limit < 1 || limit > maxFrame) throw new Error('Invalid MP4 sample budget');
 	if (sink.configure) sink.configure(config.format);
 	if (av1 && !sink.av1) throw new Error('AV1 video requires an AV1 decoder on this target');
-	return await walkMp4Samples(file, size, table, scale, limit, async (data: Buffer, atMs: int, first: boolean) => {
+	return await walkMp4Samples(file, size, table, info.clock, limit, async (data: Buffer, atMs: int, first: boolean) => {
 		const length = data.length;
 		const prefix = first ? config.headers.length : 0;
 		if (av1) {
@@ -324,15 +436,18 @@ export async function playMp4(file: Mp4Reader, size: int, sink: Mp4Sink): Promis
 			if (!sink.h264) throw new Error('Missing MP4 H.264 decoder');
 			await sink.h264(annexB(data, config, first, limit), atMs);
 		}
-	}, config.headers.length);
+	}, config.headers.length, true, options);
 }
 
 // Keep track-specific framing out of the bounded MP4 sample table reader.
-export async function walkMp4Samples(file: Mp4Reader, size: int, table: Box, scale: int, limit: int,
-	consume: (data: Buffer, atMs: int, first: boolean) => Promise<void>, initialBytes: int = 0): Promise<int> {
+export async function walkMp4Samples(file: Mp4Reader, size: int, table: Box, clock: MediaClock, limit: int,
+	consume: (data: Buffer, atMs: int, first: boolean) => Promise<void>, initialBytes: int,
+	video: boolean, options: Mp4ReadOptions): Promise<int> {
 	const root = { kind: '', start: 0, end: size };
 	const sizes = await readTable(file, table, 'stsz', 4);
 	const times = await readTable(file, table, 'stts', 8);
+	const first = await locateFrame(file, table, times, sizes.count, clock, video, options);
+	if (first === sizes.count) return 0;
 	const chunks = await readTable(file, table, 'stco', 4);
 	const runs = await readTable(file, table, 'stsc', 12);
 	const payload = await find(file, root, 'mdat');
@@ -345,6 +460,22 @@ export async function walkMp4Samples(file: Mp4Reader, size: int, table: Box, sca
 	let remaining = 0;
 	let delta = 0;
 	let ticks: i64 = 0;
+	// Position the timing cursor at the selected sync frame, which may be
+	// in an earlier timing run than the requested timestamp.
+	let skipTime = first;
+	while (skipTime > 0) {
+		if ((timeRow & 127) === 0 && options.cancelled && options.cancelled()) return 0;
+		if (timeRow >= times.count) throw new Error('Missing MP4 sample time');
+		timeRow++;
+		remaining = await times.values.next();
+		delta = await times.values.next();
+		if (!remaining || !delta || remaining > sizes.count - (first - skipTime))
+			throw new Error('Invalid MP4 sample time');
+		const skip = remaining < skipTime ? remaining : skipTime;
+		ticks += i64(skip) * delta;
+		remaining -= skip;
+		skipTime -= skip;
+	}
 	for (let chunk = 1; chunk <= chunks.count; chunk++) {
 		if (chunk === nextRun) {
 			perChunk = await runs.values.next();
@@ -352,12 +483,41 @@ export async function walkMp4Samples(file: Mp4Reader, size: int, table: Box, sca
 			run++;
 			nextRun = run < runs.count ? await runs.values.next() : chunks.count + 1;
 			if (nextRun <= chunk || (run < runs.count && nextRun > chunks.count)) throw new Error('Invalid MP4 chunk order');
+			// Skip complete chunks arithmetically. Their offsets and sample sizes
+			// need never be read, even when the movie has millions of samples.
+			if (frame < first) {
+				if ((run & 127) === 0 && options.cancelled && options.cancelled()) return 0;
+				const whole = int((first - frame) / perChunk);
+				const skip = whole < nextRun - chunk ? whole : nextRun - chunk;
+				chunk += skip;
+				frame += skip * perChunk;
+				chunks.values.seek((chunk - 1) * (chunks.wide ? 2 : 1));
+				if (!sizes.fixed) sizes.values.seek(frame);
+				if (chunk === nextRun) {
+					chunk--;
+					continue;
+				}
+			}
 		}
 		if (perChunk > sizes.count - frame) throw new Error('Too many MP4 samples');
 		if (chunks.wide && (await chunks.values.next()) !== 0) throw new Error('MP4 chunk offset too large');
 		let offset = await chunks.values.next();
-		if (offset < payload.start) throw new Error('Invalid MP4 chunk offset');
-		for (let i = 0; i < perChunk; i++) {
+		if (offset < payload.start || offset >= payload.end) throw new Error('Invalid MP4 chunk offset');
+		const endFrame = frame + perChunk;
+		if (frame < first && sizes.fixed) {
+			if (first - frame > (payload.end - offset) / sizes.fixed) throw new Error('Invalid MP4 chunk size');
+			offset += (first - frame) * sizes.fixed;
+			frame = first;
+		}
+		while (frame < first) {
+			if ((frame & 127) === 0 && options.cancelled && options.cancelled()) return 0;
+			const skipped = await sizes.values.next();
+			if (!skipped || skipped > payload.end - offset) throw new Error('Invalid MP4 sample size');
+			offset += skipped;
+			frame++;
+		}
+		while (frame < endFrame) {
+			if (options.cancelled && options.cancelled()) return frame - first;
 			if (!remaining) {
 				if (timeRow >= times.count) throw new Error('Missing MP4 sample time');
 				timeRow++;
@@ -365,12 +525,11 @@ export async function walkMp4Samples(file: Mp4Reader, size: int, table: Box, sca
 				delta = await times.values.next();
 				if (!remaining || !delta || remaining > sizes.count - frame) throw new Error('Invalid MP4 sample time');
 			}
-			if (ticks > i64(scale) * 2147483) throw new Error('MP4 duration too long');
-			const atMs = int(ticks * 1000 / scale);
+			const atMs = millis(ticks, clock.scale);
 			const length = sizes.fixed ? sizes.fixed : await sizes.values.next();
-			if (length > limit - (frame === 0 ? initialBytes : 0)) throw new Error('MP4 sample exceeds decoder budget');
+			if (length > limit - (frame === first ? initialBytes : 0)) throw new Error('MP4 sample exceeds decoder budget');
 			const data = await bytes(file, offset, length, payload.end);
-			await consume(data, atMs, frame === 0);
+			await consume(data, atMs, frame === first);
 			offset += length;
 			frame++;
 			ticks += delta;
@@ -378,5 +537,5 @@ export async function walkMp4Samples(file: Mp4Reader, size: int, table: Box, sca
 		}
 	}
 	if (frame !== sizes.count || timeRow !== times.count || remaining !== 0) throw new Error('Incomplete MP4 sample table');
-	return frame;
+	return frame - first;
 }

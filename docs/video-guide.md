@@ -54,11 +54,45 @@ try {
 
 | Entry point | Use |
 | --- | --- |
-| `@silicts/video/av` | `playVideoFile(surface, path, { volume: 25, mjpegFps: 7 })` plays MP4 with AAC-LC or silent MJPEG. Options are optional. |
+| `@silicts/video/av` | `playVideoFile(surface, path, { volume: 25, mjpegFps: 7 })` plays MP4 with AAC-LC or silent MJPEG. The options object can be omitted. |
 | `@silicts/video/file` | `playVideoFile(surface, path, mjpegFps = 7)` selects by extension. `playMp4File(surface, path)` and `playMjpegFile(surface, path, fps = 7)` are available for known formats. |
 | `@silicts/video/mp4` | `playMp4(surface, reader, size)` plays one video track from a seekable source. `probeMp4(reader, size)` inspects track metadata. `readMp4(reader, size, sink)` delivers compressed samples to `jpeg`, `h264` or `av1`. |
 | `@silicts/video/mjpeg` | `playMjpeg(surface, reader, maximumFrames)` reads a sequential MJPEG source at the available display rate. |
 | `@silicts/video` | `createVideoRef()` provides a mounted surface with `presentJpeg`, `presentH264` and `closeH264`. |
+
+### Playback controls
+
+Create a new `VideoControls` for each file. Give it to `playVideoFile` and
+call its methods from UI event handlers. For a touch UI, create the display
+with a touch controller as shown in [card-video](../examples/card-video/main.tsx).
+
+```ts
+import { VideoControls, playVideoFile } from '@silicts/video/av';
+
+const controls = new VideoControls();
+const playback = playVideoFile(surface, path, {
+  controls,
+  onProgress: (positionMs: int, durationMs: int) => {
+    // Update the time labels or slider here.
+  },
+});
+// UI callbacks can call controls.pause(true), controls.pause(false),
+// controls.seek(12000) or controls.stop() while playback is pending.
+await playback;
+```
+
+A seek takes an absolute time in milliseconds and preserves the pause state.
+The next picture comes from the preceding sync sample. AAC resumes using that
+picture's timestamp. Progress reports the actual position in the file.
+For H.264, the SDK resends the parameter sets after a seek. The reader skips
+whole chunks using the MP4 index and does not decode intervening frames.
+A stopped player releases its resources before its promise settles. Await it
+before starting the next file on the same surface.
+
+When using `readMp4` directly, pass a fourth argument with `startMs`,
+`duration(ms)` or `cancelled()`. Packet timestamps stay absolute. For raw
+MJPEG, interactive playback first counts frames and builds a bounded seek
+index. The original sequential reader still starts with the first frame.
 
 ### MP4 sound
 

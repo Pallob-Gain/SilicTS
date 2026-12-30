@@ -3,17 +3,17 @@ import * as fs from '../fs/index';
 import { timer } from '../system';
 import { remainingMilliseconds } from '../system/deadline';
 import { playMjpeg } from './mjpeg';
-import { playMp4 } from './mp4';
+import { playMp4, type Mp4PlaybackOptions } from './mp4';
 import type { VideoElement, VideoSurface } from './types';
 
 /** Play a classic MP4 file on a mounted drive and release the file on exit. */
 export async function playMp4File(surface: VideoSurface, path: string,
-	beforeStart?: (size: int) => Promise<void>): Promise<int> {
+	options: Mp4PlaybackOptions = {}): Promise<int> {
 	const size = (await fs.stat(path)).size;
 	if (size > 2147483647) throw new Error('MP4 file exceeds signed 32-bit offsets');
 	const file = await fs.open(path, 'r');
 	try {
-		return await playMp4(surface, { read: (bytes: int, offset: int) => file.read(bytes, offset) }, int(size), beforeStart);
+		return await playMp4(surface, { read: (bytes: int, offset: int) => file.read(bytes, offset) }, int(size), options);
 	} finally {
 		await file.close();
 	}

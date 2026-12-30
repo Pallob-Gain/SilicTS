@@ -13,6 +13,22 @@ This file records every change made in the native-performance work so far and ev
 - Raw evidence that lived in the Claude scratch folder (`C:/Users/pallo/AppData/Local/Temp/claude/s/836346528116/scratchpad`) is temporary. Text copies are in [design/phase1-baseline-evidence/](design/phase1-baseline-evidence/) and [design/board-config-evidence/](design/board-config-evidence/). Anything else from the scratch folder is marked "evidence not preserved" below.
 - Historical references to `out/overnight-report.md` point to a local journal. The current checkout does not include it.
 
+## Touch playback and SD seeking
+
+Card-video now owns a single playback session with Previous, Play/Pause,
+Next, a seek slider and elapsed/total times. MP4 seeks use timing and
+sync tables with a matching AAC packet offset. The raw MJPEG player
+indexes frame boundaries once per session with at most 1 KiB of offsets.
+Navigation skips unplayable files without caching the directory.
+
+Strict typecheck, 43 focused checks and an ES3C28P firmware build and
+verification passed. After refining navigation, both affected simulator
+checks passed again, including a corrupt clip between playable files.
+One concurrent run reached the shared 15-second test deadline during
+replay. Playback, replay and cleanup now have separate progress checks.
+The app occupies 2,051,664 bytes of its 6 MiB partition. Physical touch,
+audible sync and sustained frame rate still need a board check.
+
 ## SD video soundtracks
 
 H.264 preparation now maps the first optional audio stream to 32 kHz mono
