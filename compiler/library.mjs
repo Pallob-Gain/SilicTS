@@ -912,7 +912,12 @@ export class LibraryLanguage {
 		// Other built-ins must consume one iterator, including elisions and rest.
 		// In particular a string iterator advances by Unicode code point.
 		const collections=this.compiler.collectionLanguage;
-		const iterator=!object&&!this.array(this.compiler.checker.getTypeAtLocation(name))
+		// A default or a nested pattern may grow the source after the first
+		// exhausted read. The iterator remembers that it is already done.
+		const needsCursor = !object && name.elements.some((item, i) => i + 1 < name.elements.length &&
+			!ts.isOmittedExpression(item) && (!ts.isIdentifier(item.name) ||
+				item.initializer && !ts.isLiteralExpression(item.initializer)));
+		const iterator=!object&&(needsCursor||!this.array(this.compiler.checker.getTypeAtLocation(name)))
 			? collections.iterator(fn,value,0,name) : undefined;
 		const excluded=object&&name.elements.some(item=>item.dotDotDotToken)?this.op(fn,VALUE.ARRAY,[],name):undefined;
 		for(let index=0;index<name.elements.length;index++) {

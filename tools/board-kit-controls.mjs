@@ -442,8 +442,7 @@ export function controlJob(entry) {
 
 // Validate all results, including the two excluded timing rounds. A comparison
 // can otherwise look faster simply because an operation no longer ran.
-export function analyzeControl(bytes, entry) {
-	const { capture } = controlJob(entry);
+function verifyResults(bytes, entry) {
 	const text = Buffer.from(bytes).toString('utf8');
 	const invalid = () => { throw new Error('Inconsistent benchmark samples for ' + entry); };
 	if (/console\.error|uncaught/i.test(text)) invalid();
@@ -460,5 +459,27 @@ export function analyzeControl(bytes, entry) {
 		if (rows[line++]?.split(/\bROUNDEND /)[1] !== String(i)) invalid();
 	}
 	if (line !== rows.length) invalid();
+}
+
+export function analyzeControl(bytes, entry) {
+	const { capture } = controlJob(entry);
+	verifyResults(bytes, entry);
 	return parseCapture(bytes, { name: entry, cases: capture.cases });
+}
+
+// A paired suite may have a custom name. The source determines which
+// independent result calculation applies, even for the control image.
+function pairedEntry(suite) {
+	const entry = /^examples\/benchmark\/([\w-]+)\.ts$/.exec(suite.source)?.[1];
+	return Object.hasOwn(checks, entry) ? entry : undefined;
+}
+
+export function captureEnd(suite) {
+	return pairedEntry(suite) ? 'ROUNDEND 27' : suite.final;
+}
+
+export function analyzePairCapture(bytes, suite) {
+	const entry = pairedEntry(suite);
+	if (entry) verifyResults(bytes, entry);
+	return parseCapture(bytes, suite);
 }

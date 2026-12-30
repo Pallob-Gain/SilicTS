@@ -352,7 +352,9 @@ export function constructorPlans(compiler, classes, classUses, kindOf, scalar, v
 			const field = fields[index], first = steps.indexOf(index);
 			if (!accepts(expression, field.kind)) return false;
 			if (first >= 0) {
-				if (constant(field.expression) || isParameter(field.expression)) steps.splice(first, 1);
+				// An uninitialized field inherited from the base has an
+				// undefined slot, but no expression to evaluate for effects.
+				if (!field.expression || constant(field.expression) || isParameter(field.expression)) steps.splice(first, 1);
 				else steps[first] = { effect: field.expression };
 			}
 			field.expression = expression;

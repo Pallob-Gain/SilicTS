@@ -74,7 +74,7 @@ export class IteratorLanguage {
 	isMode(fn,record,mode,node){const result=fn.register(node);fn.emit(OP.EQ,result,record.mode,fn.loadConstant(mode,node));return result;}
 	builtinType(type){
 		const collection=this.compiler.collectionLanguage,kind=collection.kind(type),buffer=this.compiler.bufferLanguage.kind(type);
-		return ['map','set','iterator'].includes(kind)||this.lib.array(type)||this.lib.string(type)||(buffer>0&&buffer<9)||[10,12].includes(buffer);
+		return ['map','set','iterator'].includes(kind)||this.lib.array(type)||this.lib.string(type)||(buffer>=0&&buffer<9)||[10,12].includes(buffer);
 	}
 	// A private source feeds one loop or two direct sibling loops of
 	// the same kind. Keep the actual iterator whenever return() might

@@ -139,7 +139,8 @@ export function skippedResets(ir) {
 	for (const [, name, body] of ir.matchAll(/^define [^\n]*@([\w.]+)\([^\n]*\{\n([\s\S]*?)^\}/gm))
 		for (const [, pc, done] of body.matchAll(/^run_done_(\d+):\n([\s\S]*?)^  br label/gm)) {
 			const start = body.match(new RegExp(`^pc_${Number(pc) + 1}:\\n((?:  (?:;|store ).*\\n)*)`, 'm'))?.[1] ?? '';
-			for (const [reset] of start.matchAll(/^  store (?:i1 false|i32 0|ptr null), ptr %.*$/gm)) if (!done.includes(reset)) found.push(`${name} run_done_${pc}:${reset}`);
+			const stores = new Set(done.split('\n'));
+			for (const [reset] of start.matchAll(/^  store (?:i1 false|i32 0|ptr null), ptr %.*$/gm)) if (!stores.has(reset)) found.push(`${name} run_done_${pc}:${reset}`);
 		}
 	return found;
 }

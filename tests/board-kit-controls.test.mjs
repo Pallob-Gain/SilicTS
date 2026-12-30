@@ -8,7 +8,7 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { compileFile } from '../compiler/index.mjs';
-import { analyzeControl, controlJob } from '../tools/board-kit-controls.mjs';
+import { analyzeControl, analyzePairCapture, captureEnd, controlJob } from '../tools/board-kit-controls.mjs';
 import { validateSource } from '../tools/board-kit-images.mjs';
 import { FrameReader } from '../tools/protocol.mjs';
 import { runtime } from './thread-fixtures.mjs';
@@ -39,6 +39,12 @@ for (const name of ['json-rows', 'records', 'typed-memory', 'json-stringify', 'f
 		// A changed, missing or repeated result refuses the whole capture.
 		const last = cases.at(-1), row = new RegExp('CHECK 26 ' + last + ' (\\d+)');
 		const value = Number(row.exec(capture)[1]);
+		const suite = { source: 'examples/benchmark/' + name + '.ts', name: 'paired', final: 'BENCH 27 ' + last };
+		assert.equal(captureEnd(suite), 'ROUNDEND 27');
+		assert.equal(captureEnd({ ...suite, source: 'examples/benchmark/main.ts' }), suite.final);
+		assert.deepEqual(Object.keys(analyzePairCapture(capture, suite).cases), cases);
+		assert.throws(() => analyzePairCapture(capture.split('CHECK 27 ' + last)[0], suite), /Inconsistent/);
+		assert.throws(() => analyzePairCapture(capture.replace(row, 'CHECK 26 ' + last + ' ' + (value + 1)), suite), /Inconsistent/);
 		for (const bad of [capture.replace(row, 'CHECK 26 ' + last + ' ' + (value + 1)), capture.replace(row, ''),
 			capture.replace('ROUNDEND 27', ''), capture.replace('BENCH 3 ' + last, 'BENCH 4 ' + last), capture + capture])
 			assert.throws(() => analyzeControl(bad, name), /Inconsistent/);

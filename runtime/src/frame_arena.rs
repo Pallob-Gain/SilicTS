@@ -253,8 +253,10 @@ impl Registers {
         // SAFETY: see above. The slots below `clean` are initialized.
         unsafe {
             let slots = self.slots.as_mut_ptr();
-            let source = slots.add(self.base + first as usize);
-            each_lent(lent, |index| std::ptr::copy_nonoverlapping(source.add(index), slots.add(end + index), 1));
+            // A callback's base can wrap below register zero. Only the
+            // actual lent slots are guaranteed to be in the caller.
+            let start = self.base + first as usize;
+            each_lent(lent, |index| std::ptr::copy_nonoverlapping(slots.add(start + index), slots.add(end + index), 1));
             self.slots.set_len(end + size);
         }
         self.base = end;

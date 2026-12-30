@@ -9,7 +9,7 @@ import { analyzeSession, asyncPlacementEvidence, attributeCase, checkDrift, comp
 	parseCapture, renderReport } from './board-kit-analysis.mjs';
 import { allowed, buildImage, checkImage, createFolder, existing, key, output, ownershipSource, readJson, requireKit,
 	root, runTool, sourceTree, sha256, validateSource, writeJson } from './board-kit-images.mjs';
-import { analyzeControl, controlJob } from './board-kit-controls.mjs';
+import { analyzeControl, analyzePairCapture, captureEnd, controlJob } from './board-kit-controls.mjs';
 import { analyzeReference, parseReferenceId, referenceFloors, referenceJobs } from './board-kit-references.mjs';
 import { roadmapCoverage } from './board-kit-roadmap.mjs';
 import { accountingJobs, analyzeCounts } from './board-kit-counts.mjs';
@@ -150,7 +150,7 @@ export function reanalyze(folder, format) {
 
 function selectedImages(batch, spec) {
 	return batch.images.map((name, index) => ({ name, id: batch.name + '-' + index, capture: spec ?? {
-		final: batch.suite.final, timeoutSec: batch.suite.timeoutSec, rounds: batch.suite.rounds, cases: batch.suite.cases,
+		final: captureEnd(batch.suite), timeoutSec: batch.suite.timeoutSec, rounds: batch.suite.rounds, cases: batch.suite.cases,
 	} }));
 }
 
@@ -196,7 +196,7 @@ export function analyze(config, dir, separate) {
 			const { bytes, record } = verifiedRun(dir, id, images.get(name));
 			requireKit(seal.images[name].binary === record.binary, 'Image digest changed between runs');
 			records.set(name, seal.images[name]);
-			return parseCapture(bytes, batch.suite);
+			return analyzePairCapture(bytes, batch.suite);
 		});
 	}
 	for (const batch of batches) data[batch.name] = samples(batch);
@@ -415,7 +415,7 @@ async function runSession(config, base, session, referenceOnly = false) {
 						job.ng3 ? analyzeNg3(bytes, job.ng3) :
 						job.ng4 ? analyzeNg4(bytes) :
 						job.standalone ? analyzeControl(bytes, job.entry) :
-						job.entry ? analyzeProfile(bytes, job.entry) : suite && parseCapture(bytes, suite);
+						job.entry ? analyzeProfile(bytes, job.entry) : suite && analyzePairCapture(bytes, suite);
 					writeJson(join(folder, job.id + '.json'), { name: job.name, commit: images.get(job.name).commit,
 						binary: records[job.name].binary, sha256: sha256(bytes), file });
 					if (job === ownership) ownershipCapture = bytes;
