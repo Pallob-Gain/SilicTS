@@ -24,6 +24,7 @@ mod spills;
 mod cells;
 pub(crate) mod calls;
 pub(crate) use cells::empty as empty_variable;
+pub(crate) use views::keep as keep_view;
 mod states;
 mod stack_pair;
 mod rows;
@@ -34,6 +35,7 @@ mod string_add;
 mod string_writes;
 mod unboxed;
 mod checked;
+mod borrows;
 mod refs;
 pub(crate) mod keeps;
 mod aliases;
@@ -4623,18 +4625,56 @@ pub(super) fn emit(
     for pc in insertion_runs.keys() {
         writeln!(out, "  %filled_{pc} = alloca i1\n  store i1 false, ptr %filled_{pc}").unwrap();
     }
-    let polls = if single {
-        polls::Polls::plan(function, analysis, mixed_reads, &byte_loops, &dense_lookups)
-    } else {
-        polls::Polls::default()
-    };
     let stack_pairs = stack_pair::Pairs::plan(function, analysis, &sites, single && !mixed_reads);
     stack_pairs.entry(out);
     let cursor_steps = cursor::plan(function, analysis, &sites, single && !mixed_reads);
     let [row_loops, row_steps] = rows::plan(function, analysis, &sites, single && !mixed_reads);
+    // One of these can step over the label of a group.
+    let fused = stack_pairs.any() || !cursor_steps.is_empty() || !insertion_runs.is_empty()
+        || public_windows.any() || constructors.has_runs();
+    let views = if single && !mixed_reads {
+        views::Views::plan(program, function, analysis, views::Context {
+            // The accesses that follow rely on the view that each site opens.
+            taken: &|pc| field_loops.at(pc).is_some() || constructors.forwards(pc) || byte_loops.opens_field(pc)
+                || staged.load(pc).is_some(),
+            restored: &restored,
+            fused,
+            layout: native_layout.filter(|_| dispatch == crate::Dispatch::FastOnly),
+            texts: direct_strings,
+            opens: byte_loops.records().into_iter().filter(|&(pc, _)| !constructors.forwards(pc)).collect(),
+            staged: &staged,
+        })
+    } else {
+        views::Views::default()
+    };
+    views.entry(out);
+    let borrows = match native_layout.filter(|_| single && !mixed_reads && !fused && row_loops.is_empty() && row_steps.is_empty()
+        && dispatch == crate::Dispatch::FastOnly)
+    {
+        Some(layout) => borrows::Borrows::plan(&borrows::Context {
+            program, function, analysis, staged: &staged, windows: &byte_loops, views: &views, layout,
+            texts: direct_strings, ids: &native_id,
+        }),
+        None => borrows::Borrows::default(),
+    };
+    borrows.entry(out);
+    let polls = if single {
+        polls::Polls::plan(function, analysis, mixed_reads, &byte_loops, &dense_lookups, &borrows)
+    } else {
+        polls::Polls::default()
+    };
+    // UNBOX of a borrowed value, and whether the result also goes to the frame.
+    let checked_loans: BTreeMap<usize, bool> = function.blocks.iter().filter_map(|block| {
+        let Operation::Value { opcode: 70, a, b, .. } = block.operation else { return None };
+        let (pc, (_, uses)) = (block.pc, checked_slots.as_ref()?);
+        let delivered = needs_copy(pc, a) && produces(analysis.kinds[a]);
+        let needed = !delivered || restored(a) || uses.as_ref().is_none_or(|uses| uses.needs(pc + 1, a));
+        (borrows.lends(pc, b) && unboxed::direct(function, analysis, b, a, needed)).then_some((pc, needed))
+    }).collect();
     let strip_input = strips::Context {
         program, function, analysis, kernels, sites: &sites, dirty: dirty_at,
-        windows: &byte_loops, staged: &staged, fields: &field_loops, lookups: &dense_lookups,
+        windows: &byte_loops, staged: &staged, fields: &field_loops, lookups: &dense_lookups, borrows: &borrows,
+        views: &views, checked_loans: &checked_loans, layout: native_layout,
         rows: &row_loops,
     };
     let mut strips = if single && !mixed_reads {
@@ -4674,20 +4714,6 @@ pub(super) fn emit(
                 kernels[target].as_ref().is_some_and(|k| k.branching && k.depth > 1),
             _ => false,
         });
-    let views = if single && !mixed_reads {
-        views::Views::plan(program, function, analysis, views::Context {
-            taken: &|pc| field_loops.at(pc).is_some() || constructors.forwards(pc),
-            restored: &restored,
-            fused: stack_pairs.any() || !cursor_steps.is_empty() || !insertion_runs.is_empty()
-                || public_windows.any() || constructors.has_runs(),
-            layout: native_layout.filter(|_| dispatch == crate::Dispatch::FastOnly),
-            opens: byte_loops.records().into_iter().filter(|&(pc, _)| !constructors.forwards(pc)).collect(),
-            staged: &staged,
-        })
-    } else {
-        views::Views::default()
-    };
-    views.entry(out);
     // What a load that another lowering replaces leaves behind.
     let forget = |out: &mut String, pc: usize| if let Some(register) = staged.load(pc) {
         staged.forget(out, pc);
@@ -5007,6 +5033,7 @@ pub(super) fn emit(
         // A strip may leave this out. It replaces no record: the managed copies
         // in it are the ones already done, so each view pointer stays exact.
         views.reset(out, start);
+        borrows.start(out, start);
         // Only a helper of this body can leave a root, and none runs without
         // the label of its group. A strip skips the labels in its loop, but
         // the code behind it relies on them, so its entry stands for them.
@@ -5022,7 +5049,11 @@ pub(super) fn emit(
         let mut prologue = out.len();
         // A merged MOVE already replaced the only value released here.
         if start == 0 || merged_move(start - 1).is_none() {
-            constructors.releases(out, function, start);
+            if borrows.release(out, function, start) {
+                prologue = out.len();
+            } else {
+                constructors.releases(out, function, start);
+            }
         }
         stack_pairs.emit(out, start, &analysis.kinds);
         if dispatch == crate::Dispatch::FastOnly {
@@ -5224,7 +5255,10 @@ pub(super) fn emit(
         // frame whenever a callee, kernel or caught exception completes here.
         // A pinned access cannot fail. Its hit skips this group, and its miss
         // reaches the position store below before any flush or helper.
-        byte_loops.emit(out, pc);
+        byte_loops.emit(out, pc, &borrows);
+        borrows.emit(out, pc, views.opens(pc), &byte_loops);
+        // A staged load needs its operands only if it runs.
+        if staged.load(pc).is_none() && byte_loops.source(pc).is_none() { borrows.before(out, pc); }
         staged.missed(out, pc);
         // A cached collection read cannot fail. Its probe emits the PC
         // immediately before entering the checked path. If a frame write
@@ -5384,10 +5418,13 @@ pub(super) fn emit(
                     staged.skip_repeat(out, pc, &next, false);
                     byte_loops.replace(out, pc);
                     views.replace(out, a);
+                    borrows.replace(out, pc);
+                    borrows.before(out, pc);
                 }
                 if matches!(opcode, 0 | 3 | 72) && constructors.emit(out, function, pc, a, b, &next, &skip_group) {
                     continue;
                 }
+                if opcode == 3 { borrows.copy(out, pc, (a, b), &next); }
                 let next = constructors.skip_placed(out, pc, next);
                 if opcode == 72 { constructors.place_record(out, pc, (b, c), &next); }
                 if let Some((index, source)) = constructors.indexed_store(pc) {
@@ -5401,8 +5438,11 @@ pub(super) fn emit(
                     fast_status(out, &status, &status, &next);
                     continue;
                 }
-                if matches!(opcode, 81 | 83) && byte_loops.read_element(out, pc, views.opens(pc))
-                    || opcode == 84 && byte_loops.push(out, pc, &analysis.kinds) { continue; }
+                if matches!(opcode, 81 | 83) && byte_loops.read_element(out, pc, views.opens(pc), &borrows.after(pc)) {
+                    borrows.pin(out, pc);
+                    continue;
+                }
+                if opcode == 84 && byte_loops.push(out, pc, &analysis.kinds) { continue; }
                 let pinned = byte_loops.reuse_operands(out, pc);
                 if opcode == 82 {
                     if byte_loops.list_store(pc) {
@@ -5441,9 +5481,12 @@ pub(super) fn emit(
                         continue;
                     }
                     if let Some(read) = strings::read(function, block.operation) {
-                        read.emit(out, pc, a, analysis.kinds[a], gc_hint, xtensa, &next);
+                        read.emit(out, pc, a, analysis.kinds[a], gc_hint, xtensa, &next, &borrows);
                         continue;
                     }
+                }
+                if let Some(layout) = native_layout.filter(|_| opcode == 84 && c == 0 && borrows.copies(b)) {
+                    strings::element_length(out, function, (&analysis.kinds, &analysis.arrivals), pc, (a, b), layout, &next, &borrows);
                 }
                 if opcode == 55 && b == 211 && switches.emit(out, pc, a, gc_hint, xtensa,
                     needs_copy(pc, a) && analysis.kinds[a] == Kind::Primitive(1), &next)
@@ -5542,7 +5585,7 @@ pub(super) fn emit(
                     continue;
                 }
                 if opcode == 73 && (!mixed_reads && constructors.forward(out, pc, a, &next)
-                    || byte_loops.read_element(out, pc, views.opens(pc))) {
+                    || byte_loops.read_element(out, pc, views.opens(pc), &next)) {
                     continue;
                 }
                 if let Some(crate::heap::Access::ReloadAfterStore(store)) = field_loops.at(pc) {
@@ -5552,8 +5595,13 @@ pub(super) fn emit(
                     crate::heap::reuse_read(out, pc);
                 }
                 // The checked operation below is the fallback of this access.
-                views.emit(out, function, analysis, pc, native_layout);
+                if let Some(value) = views.receiver(pc).map(|_| views.input(pc)) {
+                    views.emit(out, function, analysis, pc, native_layout, &borrows, &format!("pc_{}", pc + 1));
+                    borrows.settle(out, pc);
+                    flush(out, &analysis.kinds, &value.into_iter().collect::<Vec<_>>(), pc);
+                }
                 if opcode == 55 && b == 218 && native_id(a) {
+                    borrows.class(out, pc, (a, c & 0xffff), &next);
                     // Zero is reserved for a trap. The comparison consumes the
                     // returned integer directly, including the full u32 range.
                     writeln!(out, "  %class_key_{pc} = call i32 @uvm_aot_class_id(ptr %ctx, i32 {})
@@ -5626,11 +5674,12 @@ class_ready_{pc}:
                     // A result without a native reader goes to the frame only.
                     let needed = !delivered || restored(a) || uses.as_ref().is_none_or(|uses| uses.needs(pc + 1, a));
                     if unboxed::direct(function, analysis, b, a, needed) {
-                        unboxed::emit(out, function, analysis, pc, b, a, needed, *layout, &next);
+                        unboxed::emit(out, function, analysis, pc, b, a, needed, *layout, &next, &borrows);
                     } else {
-                        unboxed::copy(out, function, analysis, pc, (a, b), *layout, &next);
+                        unboxed::copy(out, function, analysis, pc, (a, b), *layout, &next, &borrows);
                     }
                 }
+                if opcode == 70 { borrows.settle(out, pc); }
                 if delivered {
                     let name = match opcode {
                         60 => "primitive_scalar",
@@ -7507,7 +7556,7 @@ mod tests {
         let mut analysis = Analysis::plain(&f);
         analysis.resumes.push(14);
         let hints = |f: &Function| {
-            let polls = polls::Polls::plan(f, &analysis, false, &seq::Loops::default(), &lookup::Dense::default());
+            let polls = polls::Polls::plan(f, &analysis, false, &seq::Loops::default(), &lookup::Dense::default(), &borrows::Borrows::default());
             (0..f.blocks.len()).filter(|&pc| polls.hint(pc) != 0).collect::<Vec<_>>()
         };
         // 6 has both fresh and allocating predecessors. 10 and 12 must

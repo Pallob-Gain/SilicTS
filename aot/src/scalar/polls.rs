@@ -1,7 +1,7 @@
 // SilicTS fixed native collection-point analysis. Project license not selected.
 // This concerns cycle collection only. Checkpoints, failure observation,
 // cancellation and Operation::Poll are emitted exactly as before.
-use super::{lookup, seq, Analysis, Function, Operation};
+use super::{borrows::Borrows, lookup, seq, Analysis, Function, Operation};
 use crate::values::successors;
 use std::collections::VecDeque;
 use uvm_runtime::aot::GC_FRESH;
@@ -11,7 +11,7 @@ pub(super) struct Polls(Vec<bool>);
 
 impl Polls {
     pub(super) fn plan(
-        f: &Function, analysis: &Analysis, mixed: bool, buffers: &seq::Loops, dense: &lookup::Dense,
+        f: &Function, analysis: &Analysis, mixed: bool, buffers: &seq::Loops, dense: &lookup::Dense, borrows: &Borrows,
     ) -> Self {
         Self::flow(f, &analysis.resumes, |pc, incoming| {
             let op = f.blocks[pc].operation;
@@ -19,6 +19,8 @@ impl Polls {
                 // On their successful edges these helpers have polled and
                 // cannot grow storage. A skipped poll already implies freshness.
                 _ if f.clock_binding(op).is_some() => true,
+                // A borrowed record gives its class without a poll.
+                Operation::Value { opcode: 55, b: 218, .. } if borrows.tests(pc) => incoming,
                 Operation::Value { opcode: 55, b: 215 | 218, .. } => true,
                 // Text lengths, code units and searches. Their direct forms
                 // poll as well, and no result can own storage.

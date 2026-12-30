@@ -707,6 +707,11 @@ impl Staged {
         self.slots.contains(&pc)
     }
 
+    /// The copy at `pc` has a flag of its own or clears one.
+    pub(super) fn follows(&self, pc: usize) -> bool {
+        self.slots.contains(&pc) || self.on_write.contains_key(&pc)
+    }
+
     pub(super) fn redundant(&self, pc: usize) -> bool {
         self.redundant.contains(&pc)
     }

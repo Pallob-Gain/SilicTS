@@ -99,6 +99,12 @@ layout_fields!(
     invocation_states,
     invocation_reads,
     invocation_writes,
+    tag_record,
+    tag_object,
+    tag_primitive_list,
+    record_body,
+    record_block,
+    block_form,
 );
 
 pub const fn abi10(pointer_bytes: u32, features: u32) -> Layout10 {
@@ -174,6 +180,15 @@ pub const fn abi10(pointer_bytes: u32, features: u32) -> Layout10 {
         invocation_states: 8 + 5 * p,
         invocation_reads: 8 + 6 * p,
         invocation_writes: 8 + 7 * p,
+        // The elements of a list that generated code can borrow. Every tag
+        // from the buffer to the primitive list is an object.
+        tag_record: 10,
+        tag_object: 11,
+        tag_primitive_list: 14,
+        record_body: p,
+        record_block: 3 * p,
+        // Names the layout of all records in a block.
+        block_form: 0,
     }
 }
 
@@ -224,7 +239,7 @@ const _: () = {
     assert!(size_of::<Option<Value>>() == size_of::<Value>());
     assert!(align_of::<Option<Value>>() == align_of::<Value>());
     let empty = tag(None) as u32;
-    assert!(empty == 0 || empty > TARGET.tag_byte_view);
+    assert!(empty == 0 || empty > TARGET.tag_primitive_list);
     assert!(tag(Some(Value::Uninitialized)) == 16);
     assert!(tag(Some(Value::Undefined)) as u32 == TARGET.tag_undefined);
     assert!(tag(Some(Value::Null)) as u32 == TARGET.tag_null);
@@ -251,6 +266,14 @@ const _: () = {
     assert!(offset_of!(Primitive, 2) == TARGET.primitive_bits as usize);
     assert!(size_of::<Bits>() == 8 && align_of::<Bits>() == 4);
 
+    #[cfg(any(not(target_os = "espidf"), feature = "packed-records"))]
+    {
+        use crate::typed::heap::{ObjRef, FORM};
+        assert!(offset_of!(Payload<ObjRef>, 1) + ObjRef::BODY == TARGET.record_body as usize);
+        assert!(offset_of!(Payload<ObjRef>, 1) + ObjRef::BLOCK == TARGET.record_block as usize);
+        assert!(FORM == TARGET.block_form as usize);
+    }
+
     // Check payloads in Some as well. These reads are evaluated by the
     // target compiler and emit no code or data on the MCU.
     let number = ManuallyDrop::new(Some(Value::Number(-0.0)));
@@ -270,6 +293,34 @@ const _: () = {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_list_element_names_its_object_in_the_slot_tag() {
+        use crate::{record_layout::{Layout, LayoutRef}, typed, values, Value};
+        use std::{cell::RefCell, rc::Rc};
+        type Lists = typed::list::Lists;
+        let tag = |value: &Value| u32::from(unsafe { std::ptr::from_ref(value).cast::<u8>().read() });
+        let layout = LayoutRef::new(Layout::new(vec![("x".into(), 6)]).unwrap());
+        let field = [Some(Value::primitive(crate::primitives::Primitive { kind: 6, bits: 7 }))];
+        let mut values = values::Registry::default();
+        let record = values.new_struct(&layout, &Value::Undefined, &field, 0).unwrap();
+        assert_eq!(tag(&record), TARGET.tag_record);
+        let slot = std::ptr::from_ref(&record).cast::<u8>();
+        // SAFETY: These are the offsets that the assertions above check.
+        unsafe {
+            let body = slot.add(TARGET.record_body as usize).cast::<*const i32>().read();
+            assert_eq!(body.read(), 7);
+            let other = values.new_struct(&layout, &Value::Undefined, &field, 0).unwrap();
+            let form = |slot: *const u8| slot.add(TARGET.record_block as usize).cast::<*const *const u8>().read()
+                .byte_add(TARGET.block_form as usize).read();
+            assert!(!form(slot).is_null());
+            assert_eq!(form(slot), form(std::ptr::from_ref(&other).cast()));
+        }
+        assert_eq!(tag(&Value::Object(Rc::new(RefCell::new(values::Object::default())))), TARGET.tag_object);
+        let zero = Value::primitive(crate::primitives::Primitive { kind: 6, bits: 0 });
+        let lanes = Value::PrimitiveList(typed::list::PrimitiveList::new(&mut Lists::default(), &zero, 1).unwrap());
+        assert_eq!(tag(&lanes), TARGET.tag_primitive_list);
+    }
 
     #[test]
     fn layout_identity_covers_both_widths_and_the_optional_bigint_slot() {

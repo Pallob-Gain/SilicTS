@@ -23,8 +23,10 @@
 //!
 //! A strip contains no runtime call, position store, trap or checkpoint.
 //! Any operation this module does not recognize keeps the ordinary loop.
+use super::borrows::Borrows;
 use super::rows::{Rows, Step as RowStep};
-use super::{group_cost, group_successors, lookup, refs::Staged, seq, Analysis, Kernel, Kind};
+use super::views::Views;
+use super::{group_cost, group_successors, lookup, refs::Staged, seq, strings, unboxed, Analysis, Kernel, Kind};
 use crate::heap::{self, Access};
 use crate::ir::{Function, Operation, Program};
 use crate::loopemit::{definitions, map_names};
@@ -33,6 +35,7 @@ use crate::values::{reads, writes};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
 use uvm_runtime::aot::Constant;
+use uvm_runtime::kernel::layout::Layout10;
 
 const MAX_GROUPS: usize = 32;
 /// One share of the strip text of a function, in lines of IR. A length in
@@ -59,6 +62,11 @@ pub(super) struct Context<'a> {
     pub(super) dirty: &'a [Vec<usize>],
     pub(super) windows: &'a seq::Loops,
     pub(super) staged: &'a Staged,
+    pub(super) borrows: &'a Borrows,
+    pub(super) views: &'a Views,
+    /// UNBOX of a borrowed value, and whether the frame also needs the result.
+    pub(super) checked_loans: &'a BTreeMap<usize, bool>,
+    pub(super) layout: Option<Layout10>,
     pub(super) fields: &'a heap::Loops,
     pub(super) lookups: &'a lookup::Dense,
     /// Table traversals without an iterator, by the PC of the loop's poll.
@@ -172,6 +180,20 @@ enum Work {
     Lookup { key: usize },
     /// A part of the step over a borrowed table.
     Row(RowStep),
+    /// The read of an element that stays in its list.
+    Loan,
+    /// A field of a record at a known address.
+    View,
+    /// A test of the tag of a borrowed element.
+    Test,
+    /// The class of a borrowed element.
+    Class,
+    /// The number in a borrowed element.
+    Unbox,
+    /// A store of null or undefined in a slot that never owns anything.
+    Empty,
+    /// Only the ordinary loop has this group.
+    Exit,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -396,7 +418,7 @@ impl Context<'_> {
 
     /// A cached operation neither runs nor writes its result.
     fn apply(&self, facts: &mut [Fact], group: usize, work: &Work) {
-        if !matches!(work, Work::Skip) {
+        if !matches!(work, Work::Skip | Work::Exit) {
             let (start, end) = self.analysis.groups[group];
             for pc in start..end {
                 self.transfer(facts, pc);
@@ -489,11 +511,19 @@ impl Strip {
         }
         let mut works = BTreeMap::new();
         for g in (head..=last).filter(|&g| inside[g]) {
-            works.insert(g, strip.classify(ctx, groups[g], &named)?);
+            let idle = strip.idle.clone();
+            let work = strip.classify(ctx, groups[g], &named).unwrap_or(Work::Exit);
+            if let Work::Exit = work { strip.idle = idle; }
+            works.insert(g, work);
+        }
+        // Only borrowed elements save enough to repay a pass that leaves the
+        // strip in the middle.
+        if works.values().any(|work| matches!(work, Work::Exit)) && !works.values().any(|work| matches!(work, Work::Loan)) {
+            return None;
         }
         if strip.idle.len() > MAX_IDLE { return None; }
-        let member = |pc| works.keys().any(|&g| (groups[g].0..groups[g].1).contains(&pc));
-        for (&g, work) in &works {
+        let member = |pc| works.iter().any(|(&g, work)| !matches!(work, Work::Exit) && (groups[g].0..groups[g].1).contains(&pc));
+        for (&g, work) in works.iter().filter(|(_, work)| !matches!(work, Work::Exit)) {
             // A copy skipped by its flag must keep that flag in every iteration.
             if ctx.staged.cleared(groups[g].0, groups[g].1).any(member) {
                 return None;
@@ -533,9 +563,18 @@ impl Strip {
         if let Some(step) = rows.and_then(|rows| rows.step(start)) {
             return Some(Work::Row(step));
         }
-        let releases = (start..end).any(|pc| ctx.function.releases_at(pc).next().is_some());
-        if releases || ctx.windows.closes(start) {
+        let releases = |mut pcs: std::ops::Range<usize>| pcs.any(|pc| ctx.function.releases_at(pc).next().is_some());
+        let quiet = ctx.borrows.quiet(ctx.function, start);
+        if releases(start + 1..end) || quiet.is_none() && releases(start..start + 1)
+            || ctx.windows.closes(start) || ctx.borrows.acts(start)
+        {
             return None;
+        }
+        self.flags.extend(quiet.into_iter().flatten());
+        if let Some((limit, _, bare)) = ctx.borrows.bound(start) {
+            self.nonzero.insert(limit);
+            self.flags.insert(bare);
+            return Some(Work::Loan);
         }
         if ctx.analysis.pure[start] {
             // A depth guard needs the exact pending charge at its call.
@@ -602,9 +641,15 @@ impl Strip {
             self.flags.insert(format!("staged_{start}"));
             return Some(Work::Skip);
         }
-        if !self.clean(ctx, start, named, None) {
+        if !self.clean(ctx, start, named, ctx.views.input(start)) {
             return None;
         }
+        if ctx.views.text(start) { return None; }
+        if ctx.views.receiver(start).is_some() { return Some(Work::View); }
+        if ctx.checked_loans.contains_key(&start) { return Some(Work::Unbox); }
+        if matches!(ctx.operation(start), V { opcode: 55, b: 218, .. }) && ctx.borrows.tests(start) { return Some(Work::Class); }
+        if self.empty(ctx, start).is_some() { return Some(Work::Empty); }
+        if self.test(ctx, start).is_some() { return Some(Work::Test); }
         if let Some(flag) = ctx.windows.cached(start) {
             self.flags.insert(flag);
             return Some(Work::Skip);
@@ -617,6 +662,21 @@ impl Strip {
             return Some(Work::Skip);
         }
         None
+    }
+
+    /// The register and the tag of a constant null or undefined.
+    fn empty(&self, ctx: &Context, start: usize) -> Option<(usize, u8)> {
+        let Operation::Value { opcode: 0, a, .. } = ctx.operation(start) else { return None };
+        let tag = ctx.function.verified_tags.get(a).copied().flatten()?;
+        (ctx.analysis.native_strings && ctx.layout.is_some() && matches!(tag, 4 | 5)).then_some((a, tag))
+    }
+
+    /// The test of a borrowed element at `start`, with its Boolean.
+    fn test(&self, ctx: &Context, start: usize) -> Option<(strings::Read, usize)> {
+        let operation = ctx.operation(start);
+        let Operation::Value { a, .. } = operation else { return None };
+        let read = strings::read(ctx.function, operation).filter(|read| read.repeats())?;
+        (ctx.borrows.tests(start) && ctx.analysis.kinds[a] == Kind::Bool).then_some((read, a))
     }
 
     /// Follow one iteration from `start`. Given the facts at the `latch` of the
@@ -635,6 +695,11 @@ impl Strip {
             // Joins only keep equal facts, so a sum always names register
             // values from the start of this very iteration.
             let before = facts.clone();
+            if let Work::Exit = work {
+                let edges = Edges { first: End::Leave(groups[g].0), other: None };
+                members.push((g, work.clone(), edges, before, facts));
+                continue;
+            }
             let read = matches!(ctx.operation(groups[g].0), Operation::Value { opcode: 55, b: 161, .. });
             if let (&Work::Lookup { key }, Some(latch), true) = (work, proven, read) {
                 let Fact::Word(value) = &facts[key] else { return None };
@@ -737,7 +802,12 @@ impl Strip {
             if let Some((base, width, true)) = unaligned.clone() {
                 self.aligned.insert(pc, (base, Sum::default(), width));
             }
-            if let (Work::Window, Some(seq::Bound::Index { slot, index })) = (&member.work, ctx.windows.bound(pc)) {
+            let bound = match (&member.work, ctx.windows.bound(pc)) {
+                (Work::Window, Some(seq::Bound::Index { slot, index })) => Some((slot, index)),
+                (Work::Loan, _) => ctx.borrows.bound(pc).and_then(|(slot, index, _)| Some((slot, index?))),
+                _ => None,
+            };
+            if let Some((slot, index)) = bound {
                 if let Fact::Word(value) = &facts[index] {
                     if let Some(step) = Step::of(value, latch) {
                         let whole = |width: u32| match &step {
@@ -774,7 +844,8 @@ impl Strip {
         if self.limits.is_empty() && !rows {
             return None;
         }
-        let most_of = |g: usize| group_cost(ctx.function, ctx.analysis, ctx.kernels, groups[g]);
+        let exits: BTreeSet<_> = self.members.iter().filter(|m| matches!(m.work, Work::Exit)).map(|m| m.group).collect();
+        let most_of = |g: usize| if exits.contains(&g) { 0 } else { group_cost(ctx.function, ctx.analysis, ctx.kernels, groups[g]) };
         let mut left: BTreeMap<usize, (usize, usize)> = BTreeMap::new();
         for member in self.members.iter_mut().rev() {
             let after = [Some(member.edges.first), member.edges.other.map(|(_, end)| end)].into_iter().flatten()
@@ -783,7 +854,7 @@ impl Strip {
                     _ => None,
                 })
                 .fold((0, 0), |(a, b), (c, d)| (a.max(c), b.max(d)));
-            let own = cost(ctx, member.group);
+            let own = if exits.contains(&member.group) { 0 } else { cost(ctx, member.group) };
             member.left = own + after.0;
             left.insert(member.group, (member.left, most_of(member.group) + after.1));
         }
@@ -988,8 +1059,15 @@ impl Strip {
         // (block name, exact trip offset, partial charge, continuation)
         let mut exits: Vec<(String, Option<&Sum>, usize, usize)> = Vec::new();
         let left: BTreeMap<_, _> = self.members.iter().map(|m| (m.group, m.left)).collect();
+        let loans = self.members.iter().any(|m| matches!(m.work, Work::Loan));
+        let xtensa = ctx.layout.is_some_and(|layout| layout.pointer_bytes == 4);
         for member in &self.members {
             let (start, end) = groups[member.group];
+            if let Work::Exit = member.work {
+                writeln!(body, "pc_{start}:\n  br label %leave_{start}").unwrap();
+                exits.push((format!("leave_{start}"), member.trip[0].as_ref(), self.cost - member.left, start));
+                continue;
+            }
             let own = cost(ctx, member.group);
             let text = texts.get(&start);
             if !matches!(member.work, Work::Row(_)) {
@@ -997,6 +1075,12 @@ impl Strip {
             }
             writeln!(body, "pc_{start}:\n  ; silicts-internal").unwrap();
             ctx.staged.invalidate(&mut body, start, end);
+            if loans {
+                ctx.views.reset(&mut body, start);
+                ctx.borrows.start(&mut body, start);
+            }
+            // An access that needs its checked form leaves before any effect.
+            let (miss, next) = (format!("missed_{start}"), format!("read_{start}"));
             match member.work {
                 Work::Native => {
                     let &(from, to) = text?;
@@ -1007,6 +1091,40 @@ impl Strip {
                     body.push_str(text);
                 }
                 Work::Skip => {}
+                Work::Exit => unreachable!("handled above"),
+                Work::Loan => {
+                    ctx.borrows.lend(&mut body, start, ctx.views.opens(start), Some(self.proven.contains(&start)));
+                    exits.push((format!("borrow_checked_{start}"), member.trip[0].as_ref(), self.cost - member.left, start));
+                }
+                Work::View => {
+                    ctx.views.emit(&mut body, ctx.function, ctx.analysis, start, ctx.layout, ctx.borrows, &next);
+                    writeln!(body, "  br label %{miss}\n{next}:").unwrap();
+                    exits.push((miss, member.trip[0].as_ref(), self.cost - member.left, start));
+                }
+                Work::Unbox => {
+                    let Operation::Value { a, b, .. } = ctx.operation(start) else { return None };
+                    unboxed::emit(&mut body, ctx.function, ctx.analysis, start, b, a, *ctx.checked_loans.get(&start)?,
+                        ctx.layout?, &next, ctx.borrows);
+                    writeln!(body, "  br label %{miss}\n{next}:").unwrap();
+                    exits.push((miss, member.trip[0].as_ref(), self.cost - member.left, start));
+                }
+                Work::Class => {
+                    let Operation::Value { a, c, .. } = ctx.operation(start) else { return None };
+                    ctx.borrows.class_or(&mut body, start, (a, c & 0xffff), &miss, &next);
+                    writeln!(body, "{next}:").unwrap();
+                    exits.push((miss, member.trip[0].as_ref(), self.cost - member.left, start));
+                }
+                Work::Empty => {
+                    let (register, tag) = self.empty(ctx, start)?;
+                    let slot = strings::slot(&mut body, &format!("empty_{start}"), register, xtensa);
+                    writeln!(body, "  store i8 {tag}, ptr {slot}, align 1").unwrap();
+                }
+                Work::Test => {
+                    let (read, flag) = self.test(ctx, start)?;
+                    read.strip(&mut body, start, flag, xtensa, ctx.borrows, &miss, &next);
+                    writeln!(body, "{next}:").unwrap();
+                    exits.push((miss, member.trip[0].as_ref(), self.cost - member.left, start));
+                }
                 Work::Row(step) => ctx.rows[&h].emit(&mut body, start, step, ctx.analysis),
                 Work::Lookup { key } => lookup::strip_read(&mut body, start, ctx.operation(start), key, ctx.analysis),
                 Work::Window => {

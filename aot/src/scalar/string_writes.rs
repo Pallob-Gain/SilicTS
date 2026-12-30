@@ -124,6 +124,30 @@ impl Source {
     }
 }
 
+/// Copy the text in the slot `from`, which something other than the register
+/// keeps alive. The caller has made the charge and stored the position. A
+/// `mixed` register can own another value, which goes first.
+pub(super) fn copy(out: &mut String, p: &str, from: &str, (register, mixed): (usize, bool), target: Layout10, next: &str) {
+    let xtensa = target.pointer_bytes == 4;
+    let dst = strings::slot(out, &format!("{p}_dst"), register, xtensa);
+    if mixed {
+        // Only the scalar tags through Primitive and a previous string
+        // can be overwritten by str_store. A register can also hold an
+        // owner beyond the public layout tags (Map, Promise, callable).
+        writeln!(out, "  %{p}_old = load i8, ptr {dst}, align 4
+  %{p}_owns = icmp ugt i8 %{p}_old, {last_scalar}
+  br i1 %{p}_owns, label %{p}_drop, label %{p}_copy
+{p}_drop:
+  call void @uvm_aot_release(ptr %ctx, i32 {register}, i32 1)
+  br label %{p}_copy
+{p}_copy:", last_scalar = target.tag_primitive).unwrap();
+    }
+    let src = strings::sref(out, &format!("{p}_src"), from, xtensa);
+    writeln!(out, "  %{p}_charge = getelementptr %uvm_invocation, ptr %position, i32 0, i32 5
+  %{p}_status = call i32 @uvm_str_store(ptr %ctx, ptr %{p}_charge, ptr {dst}, ptr {src}, i32 -1, i32 0)").unwrap();
+    fast_status(out, &format!("{p}_status"), p, next);
+}
+
 impl Store {
     fn emit(&self, out: &mut String, p: &str, target: Layout10, next: &str) {
         let src = self.source.reference(out, &format!("{p}_src"), target);

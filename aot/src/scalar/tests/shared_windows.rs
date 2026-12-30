@@ -231,6 +231,41 @@ fn an_element_read_opens_the_window_of_the_row_it_stores() {
     assert!(!replaced.contains("byte_inside_10") && replaced.contains("byte_inside_13"), "{replaced}");
 }
 
+#[test]
+fn a_borrowed_row_opens_its_numbers() {
+    let body = |p: &Program| {
+        let ir = crate::emit_linked_llvm(p, "xtensa-esp-elf", true, true, false, uvm_runtime::kernel::layout::abi10(4, 0)).unwrap().0;
+        ir.split("; native lowering").nth(1).unwrap().split("\n}").next().unwrap().to_owned()
+    };
+    let text = body(&rows());
+    let lanes = uvm_runtime::aot::OPEN_LANES | 6;
+    // The list has more than one row, so its slots repay a window.
+    let read = text.split("\nborrow_take_12:").nth(1).unwrap().split("\nborrow_checked_12:").next().unwrap();
+    assert!(read.contains(&format!("call void @uvm_aot_slot_open(ptr %ctx, ptr %borrow_place_12, i32 {lanes}, ptr %element)")), "{read}");
+    assert!(read.contains("store i32 %lent_length_12, ptr %byte_len_10") && !read.contains("call i32"), "{read}");
+    // The hit reads the row in place. The checked read gets the row first.
+    let access = text.split("\npc_13:").nth(1).unwrap().split("\npc_14:").next().unwrap();
+    let (hit, hold, call) = (access.find("byte_load_13:"), access.find("@uvm_aot_hold(ptr %ctx, i32 16,"), access.find("call i32 @uvm_aot_seq_get"));
+    assert!(hit.is_some() && hit < hold && hold < call, "{access}");
+    // The access reads r16 through its copy in r10. The list goes in between,
+    // although no later instruction reads r16.
+    let mut p = typed(vec![
+        op(0, 5, 0, 0), op(0, 6, 0, 0),
+        Operation::Poll, op(3, 7, 6, 0), op(3, 8, 2, 0), i32_op(13, 9, 7, 8), Operation::Branch { register: 9, when_false: 17 },
+        op(81, 16, 0, 6), Operation::Branch { register: 9, when_false: 13 },
+        op(3, 10, 16, 0), op(3, 11, 6, 0), op(54, 12, 63, 2 << 16 | 10), i32_op(1, 5, 5, 12),
+        op(0, 14, 0, 0), op(0, 15, 1, 0), i32_op(1, 6, 6, 15), Operation::Jump { target: 2 },
+        Operation::Return { register: 5 },
+    ], 18, &[0, 1, 10, 16, 17]);
+    let copied = body(&p);
+    assert!(copied.contains("@uvm_aot_slot_open("), "{copied}");
+    p.functions[0].releases.push(SuspendMask { pc: 10, first: 0, dead: 1 });
+    let text = body(&p);
+    let release = text.split("\npc_10:").nth(1).unwrap().split("\npc_11:").next().unwrap();
+    let (hold, free) = (release.find("@uvm_aot_hold(ptr %ctx, i32 16,"), release.find("@uvm_aot_release("));
+    assert!(hold.is_some() && hold < free, "{release}");
+}
+
 /// for (let i = 0; i < n; i++) { total += row.view[i]; row.view[i] = total; }
 /// with the view kind of the store. PCs 12 and 18 are spare.
 fn fields(view: usize) -> Program {

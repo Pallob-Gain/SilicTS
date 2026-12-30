@@ -491,13 +491,24 @@ enum Payload {
     // Its Value discriminant provides the niche for the allocated variant.
     #[cfg(any(test, all(target_os = "espidf", feature = "rooted-fields",
         feature = "fixed-no-private-slots", not(any(feature = "threading", feature = "bigint")))))]
-    Inline { roots: [Value; 1], words: [Bits; 1] },
+    Inline(Single),
     // The lengths fit beside the discriminant, including on 32-bit targets.
     Allocated {
         base: std::ptr::NonNull<std::mem::MaybeUninit<u64>>,
         words: u8,
         roots: u8,
     },
+}
+
+// The reference follows the word, as in an allocation. Native code finds it
+// at the same distance from a view of either form.
+#[cfg(any(test, all(target_os = "espidf", feature = "rooted-fields",
+    feature = "fixed-no-private-slots", not(any(feature = "threading", feature = "bigint")))))]
+#[derive(Debug)]
+#[repr(C)]
+struct Single {
+    words: [Bits; 1],
+    roots: [Value; 1],
 }
 
 impl Payload {
@@ -533,7 +544,7 @@ impl Drop for Payload {
         let (base, words, roots) = match self {
             #[cfg(any(test, all(target_os = "espidf", feature = "rooted-fields",
                 feature = "fixed-no-private-slots", not(any(feature = "threading", feature = "bigint")))))]
-            Self::Inline { .. } => return,
+            Self::Inline(_) => return,
             Self::Allocated { base, words, roots } => (base, words, roots),
         };
         // SAFETY: This is the sole owner of the allocation leaked by
@@ -554,7 +565,7 @@ impl Payload {
         match self {
             #[cfg(any(test, all(target_os = "espidf", feature = "rooted-fields",
                 feature = "fixed-no-private-slots", not(any(feature = "threading", feature = "bigint")))))]
-            Self::Inline { roots, words } => (words, roots),
+            Self::Inline(Single { words, roots }) => (words, roots),
             Self::Allocated { base, words, roots } => {
                 // SAFETY: allocate() initialized both disjoint regions. Their
                 // slices borrow only the lifetime of this shared owner.
@@ -572,7 +583,7 @@ impl Payload {
         match self {
             #[cfg(any(test, all(target_os = "espidf", feature = "rooted-fields",
                 feature = "fixed-no-private-slots", not(any(feature = "threading", feature = "bigint")))))]
-            Self::Inline { roots, words } => (words, roots),
+            Self::Inline(Single { words, roots }) => (words, roots),
             Self::Allocated { base, words, roots } => {
                 // SAFETY: Same disjoint regions as parts(), with exclusive
                 // access to the owner for both returned lifetimes.
@@ -582,6 +593,24 @@ impl Payload {
                     (std::slice::from_raw_parts_mut(start, n),
                      std::slice::from_raw_parts_mut(start.add(n).cast(), usize::from(*roots)))
                 }
+            }
+        }
+    }
+}
+
+impl Payload {
+    /// The place `bytes` before the first reference, where the scalar words
+    /// of a layout with that many bytes start.
+    #[inline]
+    fn address(&mut self, bytes: usize) -> *mut u8 {
+        match self {
+            #[cfg(any(test, all(target_os = "espidf", feature = "rooted-fields",
+                feature = "fixed-no-private-slots", not(any(feature = "threading", feature = "bigint")))))]
+            Self::Inline(single) => std::ptr::from_mut(single).cast::<u8>()
+                .wrapping_add(std::mem::offset_of!(Single, roots) - bytes),
+            Self::Allocated { base, words, .. } => {
+                debug_assert_eq!(usize::from(*words) * 8, bytes);
+                base.as_ptr().cast()
             }
         }
     }
@@ -604,7 +633,7 @@ impl Mixed {
         #[cfg(any(test, all(target_os = "espidf", feature = "rooted-fields",
             feature = "fixed-no-private-slots", not(any(feature = "threading", feature = "bigint")))))]
         if layout.roots == 1 && layout.byte_len() <= 8 {
-            return Self { layout, data: Payload::Inline { words: [Bits(0)], roots: [Value::Undefined] } };
+            return Self { layout, data: Payload::Inline(Single { words: [Bits(0)], roots: [Value::Undefined] }) };
         }
         Self { data: Payload::allocate(&layout), layout }
     }
@@ -710,7 +739,11 @@ impl Mixed {
     /// The scalar words, if the leading fields are in place. A constructed
     /// body has every field.
     pub(crate) fn view(&mut self, expected: &Layout, fields: usize) -> Option<*mut u8> {
-        self.layout.starts_like(expected, fields).then(|| self.data.parts_mut().0.as_mut_ptr().cast())
+        self.layout.starts_like(expected, fields).then(|| self.data.address(self.layout.byte_len()))
+    }
+    /// Every field of `expected` has its place at a fixed distance from the view.
+    pub(crate) fn has_places(&self, expected: &Layout) -> bool {
+        self.layout.byte_len() == expected.byte_len() && self.layout.starts_like(expected, expected.len())
     }
     pub(crate) fn scalar_slot(&mut self, index: usize, kind: u8) -> Option<*mut u8> {
         if !self.scalar_kind_at(index, kind) { return None; }
@@ -743,6 +776,31 @@ mod tests {
             assert_eq!(body.view(&own, fields.len()), body.scalar_slot(0, 6));
             assert_eq!(body.view(&layout(&[("a", 6), ("r", 11)]), 2), None);
             assert_eq!(body.view(&layout(&[("a", 6), ("r", 13)]), 2), body.scalar_slot(0, 6));
+        }
+    }
+
+    #[test]
+    fn references_have_a_fixed_distance_from_a_view() {
+        assert_eq!(std::mem::size_of::<Payload>(), std::mem::size_of::<Single>());
+        let stride = std::mem::size_of::<Value>() as u16;
+        let forms: [&[u8]; 6] = [&[13], &[6, 13], &[13, 11], &[13, 13], &[1, 13, 11, 13, 12], &[13, 11, 11]];
+        for kinds in forms {
+            let fields: Vec<_> = kinds.iter().enumerate().map(|(i, &kind)| (i.to_string(), kind)).collect();
+            let own = LayoutRef::new(Layout::new(fields.clone()).unwrap());
+            let mut body = Mixed::new(own.clone());
+            let view = body.view(&own, fields.len()).unwrap();
+            for (at, &offset) in own.fields().iter().zip(&crate::aot::FixedLayout::places(&fields, stride).unwrap()) {
+                let address = view.wrapping_add(usize::from(offset));
+                match at.kind {
+                    13 => assert_eq!(address, std::ptr::from_ref(&body.traced_roots()[usize::from(at.offset)]).cast::<u8>().cast_mut()),
+                    kind => assert_eq!(Some(address), body.scalar_slot(at.key.parse().unwrap(), kind)),
+                }
+            }
+            // More scalar words move the references, and a shorter record has less.
+            assert!(body.has_places(&own));
+            let longer: Vec<_> = fields.iter().cloned().chain([("x".into(), 11), ("y".into(), 11)]).collect();
+            assert!(!body.has_places(&Layout::new(longer.clone()).unwrap()));
+            assert!(!Mixed::new(LayoutRef::new(Layout::new(longer).unwrap())).has_places(&own));
         }
     }
 
@@ -949,7 +1007,7 @@ mod tests {
             assert_eq!(layout.wide(), scalars > 4 || roots > 2);
             let mut mixed = Mixed::new(layout);
             match &mixed.data {
-                Payload::Inline { .. } => assert_eq!((scalars, roots), (1, 1)),
+                Payload::Inline(_) => assert_eq!((scalars, roots), (1, 1)),
                 Payload::Allocated { words, roots: count, .. } => {
                     assert_eq!(usize::from(*words), scalars);
                     assert_eq!(usize::from(*count), roots);

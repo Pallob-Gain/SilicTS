@@ -476,11 +476,15 @@ hash starts at byte 8.
 | 4, 5 | — | null, undefined |
 | 6 | 1 and 4 | kind byte and 64 bits with four-byte alignment |
 | 7, 8, 9 | P | buffer, backing or view pointer |
+| 10 | P and 3P | body and block of a sealed record |
+| 11, 12, 13, 14 | — | object, list of values, list of numbers, list of one kind |
 
 Strides are 16 bytes on 32-bit targets without BigInt and 24 with BigInt
 and 32 bytes on the 64-bit host. A closed heap object holds pointers to its
 body, its owner count and its block, a total of three machine words before
-the tag. Generated code never reads them.
+the tag. Generated code reads the body and the block only for a
+[borrowed element](#borrowed-elements), and the first word of the block names
+the layout of the record.
 Read primitive bits by value. Never form an unaligned
 Rust reference to the inner word. Check the tag before reading a kind unless
 the verifier proved definite assignment and representation. The target compiler checks that an empty slot has a readable first byte
@@ -744,6 +748,81 @@ An access to a view often reads it from an argument slot that only this access
 uses. The copy into this slot then belongs to the checked operation, and a hit
 leaves it out.
 
+### Borrowed elements
+
+```c
+const uint8_t *uvm_aot_value_window(Context *ctx, uint32_t receiver, uint32_t *length);
+uint8_t *uvm_aot_slot_view(Context *ctx, const uint8_t *element, uint32_t want);
+void uvm_aot_slot_open(Context *ctx, const uint8_t *element, uint32_t want, OpenElement *out);
+uint32_t uvm_aot_slot_class(const uint8_t *element);
+void uvm_aot_hold(Context *ctx, uint32_t destination, const uint8_t *element);
+```
+
+A loop such as `for (const p of list) if (p.on) sum += p.id` needs each element
+only for a moment, and the list already owns it. `aot/src/scalar/borrows.rs`
+therefore reads the slot of the list in place. The frame slot of the register
+stays empty, and a native local has the address of the element. No reference is
+counted.
+
+`uvm_aot_value_window` returns the slots of a list that stores values. Any other
+list, also a compact or frozen one, returns null and zero and keeps the ordinary
+read. An element can be borrowed if its tag is a scalar, null, undefined or one
+of the objects 8 to 14. A hole and a Buffer keep the checked read, because the
+frame has a charge for a Buffer.
+
+The frame also has a charge for a text. Native code therefore copies a text into
+the register as `LOAD_STATE` does, with `uvm_str_store` of the
+prelude (see [writes](#writes-and-concatenation)). A list does not name the type of its elements, so
+the tag selects the way while the program runs. If the register can also hold an
+object, the copy releases the old one first. The length of a copied text (opcode
+84 with selector 0) comes from the frame slot and is written there as well.
+
+These operations read a borrowed element in place: a field access through a
+[record view](#record-views), a test of its kind, its truth or null, the check
+of a number (`UNBOX`) and a plain copy. For a record, `uvm_aot_slot_view` answers
+like `uvm_aot_record_view`. The block of a sealed record names its layout. If it
+is the layout of the last answer, native code takes the body without a call.
+The class test in front of a method (`VALUE_OP` 218) asks `uvm_aot_slot_class`,
+if only native comparisons use its result. This function runs no collection
+check. Zero selects the checked operation, which reports the trap.
+
+A row of numbers, as in `m[y][x]`, can be borrowed as well. `uvm_aot_slot_open`
+then fills `out` like [`uvm_aot_seq_get_open`](#element-reads), and the accesses
+to the row use that window. Such an access can read the row through a copy that
+only its checked form makes. The row therefore always gets a reference of its
+own at the end of a loan, also if no later instruction names its register. This
+does not apply to a release of that register, which closes the window as well.
+
+A loan ends before each of these operations:
+
+- an operation that is not known to keep all lists as they are, and an indexed
+  store that leaves its fast path. This is the rule for list windows. A
+  `STRUCT_NEW` in front of a `SEQ_SET` counts as the store, because the new
+  record can take the place of the element at once;
+- an assignment, a move or a release of the register that owns the list, also by
+  a repeated load that runs again;
+- an operation that reads the register from the frame: a call, a store, a
+  closure, a `RETURN` or an `AWAIT`;
+- in the checked form of an operation that could read the element in place.
+
+If something still needs the element there, `uvm_aot_hold` first gives the frame
+slot a reference of its own. Otherwise the loan is dropped. The register that
+owns a list never holds a borrowed element itself, so in `m[y][x]` only the
+inner element can be borrowed.
+
+Exactly one of the two places has the value. If a rule were missing, the
+operation would find an empty slot and stop the program. It would not read an
+old value. Another local tells whether the frame slot can own something. The
+next element or a release then calls `uvm_aot_release` only if it does. The old
+value goes at the same instruction as in the interpreter. The charges, the
+position of each error and the order of releases do not change.
+
+A field read that opens a window on the view that it finds is no such access. It
+reads its receiver from the frame.
+
+Generators, functions with more than 256 registers and the D7 trial build keep
+the ordinary read. One share of a function has 8 such reads and 4 lists.
+
 ### Repeated loads
 
 A body that is no generator can skip a load of a reference in a loop while the
@@ -862,7 +941,13 @@ the ordinary group that comes next. This transfer is only allowed at a group
 boundary, where locals, frame and counters are equal to those of the ordinary
 loop. No operation is repeated.
 
-A loop has no strip if any operation in it can call the runtime, allocate,
+A [borrowed element](#borrowed-elements) and the accesses to its fields can run
+in a strip as well. The gate checks that the frame slot of its register owns
+nothing. `uvm_aot_slot_view` and `uvm_aot_slot_class` are the only runtime
+functions that a strip can call, and they have no effect. In such a loop, another group that a strip cannot run
+becomes an exit to the ordinary group.
+
+A loop has no strip if any other operation in it can call the runtime, allocate,
 suspend, release a register, throw, trap or change a cached window. Two traps
 are the exception, because their test leaves the strip first: a window access
 and a checked integer conversion. A window access whose bound is not proven
@@ -885,6 +970,15 @@ its own leading fields agree in name, kind and offset. Generated code then
 loads and stores the scalar fields among them directly at their compile-time
 offsets, with at most four-byte alignment. A reference is never part of the
 scalar words.
+
+The references of a record follow its scalar words, one value slot for each. Bit
+25 (`RECORD_VIEW_ROOTS`) asks for them. If the record has all fields of the
+layout and no other scalar words, its first reference lies directly behind the
+words of the layout. For any other record the answer has bit 0 set, and only
+the scalar fields can be read in place. A `FIELD_GET` of a text then copies the text from
+its slot. Every other tag there runs the checked operation. A view with
+references follows the same rules as one without them, and a store of a text
+into a field uses the checked operation.
 
 The frame slot of the receiver owns the record. A sealed body never moves and
 its layout never changes. The address is valid until the slot is assigned,

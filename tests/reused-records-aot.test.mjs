@@ -33,6 +33,22 @@ run(50);
 console.log(last.x, last.y);
 `, ['49 24.5'], ir => assert.ok(variables(ir) > 0)));
 
+test('a loop around a replaced record can make a real call', { timeout: 300000 }, t => compareTyped(t, `
+interface Point { x: i32; y: i32; }
+const fill = (n: i32): (Point | null)[] => {
+	const list: (Point | null)[] = [];
+	for (let i = 0; i < n; i++) list.push(i % 3 ? { x: i, y: i * 10 } : null);
+	return list;
+};
+function count(list: (Point | null)[]): i32 {
+	let sum = 0;
+	for (const p of list) { if (p) sum += p.x; else sum -= 1; }
+	return sum;
+}
+function deep(n: i32): i32 { return n < 1 ? 1 : deep(n - 1) + 1; }
+for (let i = 0; i < 3; i++) console.log(count(fill(11)), deep(i), count(fill(7)));
+`, ['33 1 9', '33 2 9', '33 3 9'], ir => assert.match(ir, /call i32 @uvm_aot_fn_\d+_body\(/)));
+
 test('every other name keeps the old record', { timeout: 300000 }, t => compareTyped(t, POINT + `
 const all: Point[] = [];
 const names = new Map<string, Point>();

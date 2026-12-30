@@ -16,6 +16,7 @@
 //!
 //! A checked integer conversion has no window, but the same form: one range
 //! test, a native result, and the unchanged operation for any other value.
+use super::super::borrows::Borrows;
 use super::{eligible, target, Mode, Read, Transform, VIEW_ELEMENTS};
 use crate::ir::{Function, Operation, Program};
 use crate::scalar::{checked::Checked, machine_read_kind, field_kind, keeps::call, refs::Staged, rep_kind, Analysis, Kind};
@@ -124,7 +125,7 @@ impl Access {
 
 /// Load an index as an i32. A negative one is above every length, so the
 /// checked operation reports it.
-fn load_index(out: &mut String, name: &str, pc: usize, register: usize, kind: Kind) {
+pub(in crate::scalar) fn load_index(out: &mut String, name: &str, pc: usize, register: usize, kind: Kind) {
     let (ty, extend) = match kind {
         Kind::Primitive(1) => ("i8", "zext"),
         Kind::Primitive(2) => ("i8", "sext"),
@@ -201,7 +202,7 @@ struct Element {
     destination: usize,
     receiver: usize,
     place: Place,
-    /// SEQ_AT. The result can be undefined, so it opens neither a record nor a window.
+    /// SEQ_AT. The result can be undefined, so it opens no window.
     optional: bool,
     opened: Option<Opened>,
 }
@@ -717,9 +718,13 @@ impl<'a> Plan<'a> {
         found
     }
 
-    /// A push or length write that cannot change the list of this owner.
-    fn resizes_another(&self, operation: Operation, owner: usize) -> bool {
-        matches!(operation, Operation::Value { opcode: 84, b, c, .. } if c != 0 && self.made.distinct(b, owner))
+    /// A push, length write or store that cannot change the list of this owner.
+    fn changes_another(&self, operation: Operation, owner: usize) -> bool {
+        match operation {
+            Operation::Value { opcode: 84, b, c, .. } => c != 0 && self.made.distinct(b, owner),
+            Operation::Value { opcode: 82, a, .. } => self.made.distinct(a, owner),
+            _ => false,
+        }
     }
 
     /// Before which instructions a window is open on every path, given those
@@ -756,7 +761,7 @@ impl<'a> Plan<'a> {
             if matches!(block.operation, Operation::Value { opcode: 42, .. })
                 || block.changes(owner) && self.staged.load(pc).is_none() || self.moved(pc, owner) || self.released(pc, owner)
                 || class.list() && !self.analysis.pure[pc] && !stores.contains(&pc)
-                    && !keeps_lists(self.program, block.operation) && !self.resizes_another(block.operation, owner)
+                    && !keeps_lists(self.program, block.operation) && !self.changes_another(block.operation, owner)
             {
                 result.insert(pc);
             }
@@ -783,15 +788,73 @@ impl<'a> Plan<'a> {
     }
 }
 
+/// A read of a managed element with a native index.
+#[derive(Clone, Copy)]
+pub(in crate::scalar) struct Loan {
+    pub destination: usize,
+    pub receiver: usize,
+    pub index: usize,
+    pub kind: Kind,
+    /// It also opens a window on the element, a list or a view of numbers.
+    pub opens: bool,
+}
+
+/// The lists behind the elements that native code borrows (`scalar/borrows.rs`).
+pub(in crate::scalar) struct Owners<'a>(Plan<'a>);
+
+impl<'a> Owners<'a> {
+    pub fn new(program: &'a Program, function: &'a Function, analysis: &'a Analysis, staged: &'a Staged) -> Self {
+        Self(Plan::new(program, function, analysis, staged, vec![false; function.blocks.len()]))
+    }
+
+    /// The register whose list the receiver slot holds at `pc`.
+    pub fn of(&self, pc: usize, receiver: usize) -> usize {
+        self.0.owner(pc, receiver)
+    }
+
+    /// PCs before which every element of the list in `owner` must have an
+    /// owner of its own. `stores` are the indexed stores that write in place.
+    /// Such a store never writes to a list of references. A new record can
+    /// take the place of an element at once, and not just with its store.
+    pub fn closing(&self, owner: usize, stores: &BTreeSet<usize>) -> BTreeSet<usize> {
+        let mut result = self.0.closing(owner, Class::Length(84), stores);
+        let placed: Vec<_> = result.iter().copied().filter(|&pc| pc > 0
+            && matches!(self.0.operation(pc), Operation::Value { opcode: 82, .. })
+            && matches!(self.0.operation(pc - 1), Operation::Value { opcode: 72, .. })).collect();
+        result.extend(placed.into_iter().map(|pc| pc - 1));
+        result
+    }
+
+    /// Some path from the read at `pc` leads back to it without a closing one.
+    pub fn repeats(&self, pc: usize, closing: &BTreeSet<usize>) -> bool {
+        let mut seen = vec![false; self.0.function.blocks.len()];
+        let mut work = Vec::new();
+        successors(self.0.function, pc, |next| work.push(next));
+        while let Some(at) = work.pop() {
+            if closing.contains(&at) { continue; }
+            if at == pc { return true; }
+            if std::mem::replace(&mut seen[at], true) { continue; }
+            successors(self.0.function, at, |next| work.push(next));
+        }
+        false
+    }
+
+    pub fn needed(&self, closing: &BTreeSet<usize>, sites: impl Iterator<Item = usize>) -> BTreeSet<usize> {
+        self.0.needed(closing.clone(), sites)
+    }
+}
+
 /// Neither resizes nor replaces any list, directly or through a call. A Map,
 /// a Set, a cell and a record store references to lists, never their elements,
 /// and releasing a value runs no application code. Neither does an operator,
-/// a conversion to text or a property read, whatever the types of its operands.
+/// a conversion to text, a search or a property read, whatever the types of
+/// its operands. A text operation reads texts, and a copy is a new list.
 pub(in crate::scalar) fn keeps_lists(p: &Program, operation: Operation) -> bool {
     use Operation::Value as V;
     call(p, operation).lists || matches!(operation,
         V { opcode: 0..=13 | 17 | 37..=39 | 48 | 49 | 60 | 67..=70 | 72..=74 | 81 | 83 | 85 | 86, .. } | V { opcode: 84, c: 0, .. }
-        | V { opcode: 55, b: 1 | 3 | 5 | 32..=44 | 160..=173 | 175..=177 | 214..=217, .. }
+        | V { opcode: 55, b: 1 | 3..=5 | 10 | 12..=14 | 16 | 32..=44 | 64..=79 | 160..=173 | 175..=177 | 214..=218
+            | 225 | 236 | 237, .. }
         | V { opcode: 54, b: 3 | 4 | 27 | 37 | 47..=55 | 57..=77, .. }
         | Operation::Branch { .. } | Operation::Jump { .. } | Operation::Poll
         | Operation::ProvenUnwrap | Operation::KnownTagTest { .. } | Operation::Return { .. })
@@ -912,8 +975,7 @@ impl Windows {
             result.spills.extend(site.spills);
         }
         // Close every window at the exact set of accesses that remain.
-        let stores: BTreeSet<_> = result.sites.iter()
-            .filter(|(_, site)| site.access.list_store()).map(|(&pc, _)| pc).collect();
+        let stores = result.list_stores();
         for (index, window) in result.windows.iter().enumerate() {
             let sites = result.sites.iter().filter(|(_, site)| site.window == index).map(|(&pc, _)| pc);
             for pc in plan.needed(plan.closing(window.owner, window.class, &stores), sites) {
@@ -950,6 +1012,11 @@ impl Windows {
 
     pub(super) fn copies(&self, pc: usize) -> bool {
         self.copies.contains(&pc)
+    }
+
+    /// The register that a miss at `pc` copies before its checked operation.
+    pub(super) fn source(&self, pc: usize) -> Option<usize> {
+        self.sites.get(&pc)?.copy.map(|copy| copy.source)
     }
 
     pub(super) fn casts(&self, pc: usize) -> bool {
@@ -1002,16 +1069,56 @@ impl Windows {
 
     /// Element and field reads that can also open a record, with its register.
     pub(super) fn records(&self) -> BTreeMap<usize, usize> {
-        self.elements.iter().filter(|(_, element)| element.opened.is_none() && !element.optional)
+        self.elements.iter().filter(|(_, element)| element.opened.is_none())
             .map(|(&pc, element)| (pc, element.destination)).collect()
     }
 
-    /// The checked element or field read at `pc`. A success continues at the
-    /// next PC. A field without anything to open keeps its ordinary form.
-    pub(super) fn read_element(&self, out: &mut String, pc: usize, layout: Option<usize>) -> bool {
+    /// The field read at `pc` opens a window on the view that it stores.
+    pub(super) fn opens_field(&self, pc: usize) -> bool {
+        self.elements.get(&pc).is_some_and(|element| element.opened.is_some() && matches!(element.place, Place::Field(_)))
+    }
+
+    /// The element reads whose value native code can borrow from the list.
+    pub(super) fn loans(&self) -> BTreeMap<usize, Loan> {
+        self.elements.iter().filter_map(|(&pc, element)| {
+            let Place::Index { register: index, kind } = element.place else { return None };
+            Some((pc, Loan {
+                destination: element.destination, receiver: element.receiver, index, kind, opens: element.opened.is_some(),
+            }))
+        }).collect()
+    }
+
+    /// Open the window on the borrowed element at `pc`, which the list has at `place`.
+    pub(super) fn lend(&self, out: &mut String, pc: usize, place: &str) {
+        let Some(Element { opened: Some(opened), .. }) = self.elements.get(&pc) else { return };
+        writeln!(out, "  call void @uvm_aot_slot_open(ptr %ctx, ptr {place}, i32 {}, ptr %element)", opened.want).unwrap();
+        self.keep(out, ("lent", pc), opened);
+    }
+
+    /// Fill the window that a helper has opened in `%element`.
+    fn keep(&self, out: &mut String, (name, pc): (&str, usize), opened: &Opened) {
+        let window = &self.windows[opened.window];
+        writeln!(out, "  %{name}_base_{pc} = load ptr, ptr %element
+  %{name}_end_{pc} = getelementptr {{ ptr, i32 }}, ptr %element, i32 0, i32 1
+  %{name}_length_{pc} = load i32, ptr %{name}_end_{pc}
+  store ptr %{name}_base_{pc}, ptr %byte_base_{window}
+  store i1 true, ptr %byte_seen_{window}", window = window.name).unwrap();
+        for (_, slot) in window.limits.iter().chain(opened.length.iter().flat_map(|&at| &self.windows[at].limits)) {
+            writeln!(out, "  store i32 %{name}_length_{pc}, ptr %byte_len_{slot}").unwrap();
+        }
+    }
+
+    /// Indexed stores that write to a compact list in place unless they miss.
+    pub(super) fn list_stores(&self) -> BTreeSet<usize> {
+        self.sites.iter().filter(|(_, site)| site.access.list_store()).map(|(&pc, _)| pc).collect()
+    }
+
+    /// The checked element or field read at `pc`. A success continues at
+    /// `after`. A field without anything to open keeps its ordinary form.
+    pub(super) fn read_element(&self, out: &mut String, pc: usize, layout: Option<usize>, after: &str) -> bool {
         let Some(&Element { destination, receiver, place, optional, opened }) = self.elements.get(&pc) else { return false };
         let want = opened.map_or(layout.unwrap_or(0) as u32, |opened| opened.want);
-        let next = if want == 0 { format!("pc_{}", pc + 1) } else { format!("element_open_{pc}") };
+        let next = if want == 0 { after.to_owned() } else { format!("element_open_{pc}") };
         match place {
             Place::Field(_) if want == 0 => return false,
             Place::Field(operand) => writeln!(out,
@@ -1025,20 +1132,14 @@ impl Windows {
         }
         crate::scalar::fast_status(out, &format!("element_{pc}"), &format!("element_{pc}"), &next);
         if want == 0 { return true; }
-        writeln!(out, "element_open_{pc}:\n  %element_base_{pc} = load ptr, ptr %element").unwrap();
-        if let Some(Opened { window, length, .. }) = opened {
-            let window = &self.windows[window];
-            writeln!(out, "  %element_end_{pc} = getelementptr {{ ptr, i32 }}, ptr %element, i32 0, i32 1
-  %element_length_{pc} = load i32, ptr %element_end_{pc}
-  store ptr %element_base_{pc}, ptr %byte_base_{name}
-  store i1 true, ptr %byte_seen_{name}", name = window.name).unwrap();
-            for (_, slot) in window.limits.iter().chain(length.iter().flat_map(|&at| &self.windows[at].limits)) {
-                writeln!(out, "  store i32 %element_length_{pc}, ptr %byte_len_{slot}").unwrap();
-            }
+        writeln!(out, "element_open_{pc}:").unwrap();
+        if let Some(opened) = opened {
+            self.keep(out, ("element", pc), &opened);
         } else {
-            writeln!(out, "  store ptr %element_base_{pc}, ptr %view_{destination}").unwrap();
+            writeln!(out, "  %element_base_{pc} = load ptr, ptr %element").unwrap();
+            crate::scalar::keep_view(out, &format!("element_{pc}"), destination, want, &format!("%element_base_{pc}"));
         }
-        writeln!(out, "  br label %pc_{}", pc + 1).unwrap();
+        writeln!(out, "  br label %{after}").unwrap();
         true
     }
 
@@ -1146,7 +1247,7 @@ byte_load_{pc}:", super::LIKELY).unwrap();
     }
 
     /// The whole access before the checked operation at `pc`.
-    pub(super) fn emit(&self, out: &mut String, pc: usize) -> bool {
+    pub(super) fn emit(&self, out: &mut String, pc: usize, borrows: &Borrows) -> bool {
         if !self.contains(pc) { return false; }
         writeln!(out, "  ; silicts-pc {pc}").unwrap();
         self.hit(out, pc, true);
@@ -1156,6 +1257,7 @@ byte_load_{pc}:", super::LIKELY).unwrap();
   br label %pc_{}
 byte_checked_{pc}:", pc + 1).unwrap();
         if let Some(StagedView { slot, source, .. }) = self.sites.get(&pc).and_then(|site| site.copy) {
+            borrows.before(out, pc);
             let status = format!("byte_owner_{pc}");
             writeln!(out, "  store i32 {pc}, ptr %position_pc, !alias.scope !2
   %{status} = call i32 @uvm_aot_move(ptr %ctx, i32 {slot}, i32 {source}, i32 0)").unwrap();

@@ -244,6 +244,7 @@ pub(crate) struct Heap(
 /// One owner of a record. The count belongs to this record alone. A single
 /// record counts its owners in the block header itself.
 #[derive(Debug)]
+#[repr(C)]
 pub(crate) struct ObjRef {
     body: NonNull<Bits>,
     count: NonNull<Cell<usize>>,
@@ -487,7 +488,15 @@ impl Drop for ObjRef {
     }
 }
 
+/// Where a block names the layout of its records. Two blocks with the same
+/// address there hold records of the same layout.
+pub(crate) const FORM: usize = std::mem::offset_of!(Header, descriptor);
+
 impl ObjRef {
+    // Generated code reads these two words of a list element.
+    pub(crate) const BODY: usize = std::mem::offset_of!(ObjRef, body);
+    pub(crate) const BLOCK: usize = std::mem::offset_of!(ObjRef, block);
+
     /// Settle a record whose last owner just left.
     #[inline(never)]
     fn release(&mut self) {

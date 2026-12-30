@@ -176,6 +176,16 @@ enum Value {
     Buffer(Rc<[u8]>) = 7,
     ArrayBuffer(Rc<buffers::Backing>) = 8,
     ByteView(Rc<buffers::View>) = 9,
+    // Fixed code also tells these elements of a list apart. Every tag from
+    // Buffer to PrimitiveList is an object.
+    #[cfg(any(not(target_os = "espidf"), feature = "packed-records"))]
+    Heap(typed::heap::ObjRef) = 10,
+    Object(Rc<std::cell::RefCell<values::Object>>) = 11,
+    Array(Rc<std::cell::RefCell<values::Array>>) = 12,
+    #[cfg(any(not(target_os = "espidf"), feature = "number-lists"))]
+    List(Rc<typed::list::List>) = 13,
+    #[cfg(any(not(target_os = "espidf"), feature = "number-lists"))]
+    PrimitiveList(typed::list::PrimitiveList) = 14,
     Uninitialized = 16,
     #[cfg(any(not(target_os = "espidf"), feature = "bigint"))]
     BigInt(bigint::BigInt),
@@ -189,12 +199,6 @@ enum Value {
     RegExp(Rc<std::cell::RefCell<regexp::Instance>>),
     #[cfg(any(not(target_os = "espidf"), feature = "packed-records"))]
     RecordLayout(record_layout::LayoutRef),
-    #[cfg(any(not(target_os = "espidf"), feature = "packed-records"))]
-    Heap(typed::heap::ObjRef),
-    #[cfg(any(not(target_os = "espidf"), feature = "number-lists"))]
-    List(Rc<typed::list::List>),
-    #[cfg(any(not(target_os = "espidf"), feature = "number-lists"))]
-    PrimitiveList(typed::list::PrimitiveList),
     #[cfg(any(not(target_os = "espidf"), feature = "iterator-protocols"))]
     Symbol(u8),
     #[cfg(any(not(target_os = "espidf"), feature = "regexp-strings"))]
@@ -209,8 +213,6 @@ enum Value {
     Callable(Rc<async_state::Callable>),
     Promise(Rc<std::cell::RefCell<async_state::Promise>>),
     Date(Rc<f64>),
-    Object(Rc<std::cell::RefCell<values::Object>>),
-    Array(Rc<std::cell::RefCell<values::Array>>),
     Map(Rc<std::cell::RefCell<collections::Table>>),
     Set(Rc<std::cell::RefCell<collections::Table>>),
     Iterator(Rc<std::cell::RefCell<collections::Iterator>>),

@@ -3,7 +3,7 @@ use super::{Context, Held, Views};
 use crate::ir::{CatchTarget, Function, Operation, Program};
 use crate::scalar::tests::guard_program;
 use crate::scalar::{Analysis, Kind};
-use uvm_runtime::aot::{Constant, SuspendMask, RECORD_VIEW_OPEN, TYPED_ABI_VERSION};
+use uvm_runtime::aot::{Constant, SuspendMask, RECORD_VIEW_OPEN, RECORD_VIEW_ROOTS, TYPED_ABI_VERSION};
 use uvm_runtime::kernel::layout::{abi10, Layout10};
 
 const X: usize = 1 << 24 | 11 << 16 | 3;
@@ -39,7 +39,7 @@ fn plan_for(p: &Program, fused: bool, taken: &dyn Fn(usize) -> bool, layout: Opt
         Operation::Value { opcode: 81, a, c: 3, .. } => Some((block.pc, a)),
         _ => None,
     }).collect();
-    Views::plan(p, f, &a, Context { taken, restored: &|_| false, fused, layout, opens, staged: &Default::default() })
+    Views::plan(p, f, &a, Context { taken, restored: &|_| false, fused, layout, texts: layout.is_some(), opens, staged: &Default::default() })
 }
 
 fn held(p: &Program, pc: usize) -> Option<Held> {
@@ -81,6 +81,53 @@ fn an_element_read_supplies_the_view_of_every_access_it_reaches() {
 
     // No access follows this one.
     assert_eq!(plan_with(&program(vec![op(73, 2, 0, X), op(81, 1, 5, 3), DONE]), false, &|_| false).opens(1), None);
+}
+
+/// The name of a record in r0, which has a prototype.
+const NAME: usize = 3 << 24 | 13 << 16 | 8;
+const NAMED: usize = 9 | (RECORD_VIEW_OPEN as usize);
+
+fn named(operations: Vec<Operation>) -> Program {
+    let mut p = program(operations);
+    p.constants.push(Constant::String("name".into()));
+    p.constants.push(Constant::RecordLayout(vec![("x".into(), 11), ("y".into(), 11), ("name".into(), 13), ("more".into(), 13)], 0));
+    p.functions[0].bindings.open_layouts = std::sync::Arc::new([9].into());
+    p
+}
+
+#[test]
+fn a_text_field_follows_the_scalar_words() {
+    let native = Some(abi10(4, 0));
+    let plan = |operations| plan_for(&named(operations), false, &|_| false, native);
+    let views = plan(vec![op(73, 5, 0, NAME), op(73, 2, 0, X), DONE]);
+    assert!(views.text(0) && !views.text(1));
+    // Both accesses ask for the same view. It checks the field x alone.
+    let want = NAMED | 1 << 16 | RECORD_VIEW_ROOTS as usize;
+    assert_eq!((views.sites[&0].layout, views.sites[&1].layout, views.sites[&1].held), (want, want, Held::Yes));
+    assert_eq!((views.sites[&0].offset, views.sites[&1].offset), (16, 0));
+    // The second reference stands one value slot behind the first one.
+    let second = 4 << 24 | 13 << 16 | 10;
+    let mut p = named(vec![op(73, 5, 0, second), DONE]);
+    p.constants.push(Constant::String("more".into()));
+    assert_eq!(plan_for(&p, false, &|_| false, native).sites[&0].offset, 32);
+
+    // A record, a missing layout and an operation that can change the form of an object.
+    let views = plan(vec![op(73, 5, 0, NAME), op(73, 2, 5, X), op(73, 3, 0, Y), DONE]);
+    assert!(!views.text(0) && !views.sites.contains_key(&0));
+    assert_eq!(views.sites[&2].layout & RECORD_VIEW_ROOTS as usize, 0);
+    assert!(plan_with(&named(vec![op(73, 5, 0, NAME), DONE]), false, &|_| false).sites.is_empty());
+    let views = plan(vec![op(73, 2, 0, X), op(18, 4, 1, 5), op(73, 5, 0, NAME), DONE]);
+    assert_eq!(views.sites[&2].held, Held::No);
+}
+
+#[test]
+fn a_view_says_that_its_texts_have_another_place() {
+    let mut text = String::new();
+    super::keep(&mut text, "at", 7, RECORD_VIEW_ROOTS | 9, "%record");
+    assert!(text.contains("store ptr %at_texts, ptr %texts_7") && text.contains("store ptr %at_words, ptr %view_7"), "{text}");
+    text.clear();
+    super::keep(&mut text, "at", 7, 9, "%record");
+    assert_eq!(text, "  store ptr %record, ptr %view_7\n");
 }
 
 #[test]
