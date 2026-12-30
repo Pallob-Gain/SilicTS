@@ -183,7 +183,18 @@ test('native scalar calls preserve direct, dynamic and Array.map semantics', {
 		assert.equal(snapshot.faulted, true);
 		assert.equal(snapshot.failure.function, 'choose');
 		assert.match(snapshot.failure.message, /32 frames/);
-		assert.match(readFileSync(app.ir, 'utf8'), /depth_return_\d+:/);
+		// The fixed caller now uses a direct native body. Only the branch
+		// entering inc checks depth. Its cold edge must report the same PC
+		// as the interpreter, without setting up a managed frame.
+		const ir = readFileSync(app.ir, 'utf8'), pc = snapshot.failure.pc;
+		const caller = [...ir.matchAll(/^define internal [^@\n]+@uvm_aot_fn_(\d+)_bare\([^\n]*\{\n([^]*?)^\}/gm)]
+			.find(([, , body]) => body.includes(`%kernel_result_${pc} = call i32 @uvm_aot_scalar_kernel_`));
+		assert.ok(caller, 'expected direct native conditional call');
+		const [, id, body] = caller;
+		assert.ok(body.includes(`%fits_${pc} = icmp ult i32 %depth, 32\n  br i1 %fits_${pc}, label %call_${pc}, label %deep_${pc}`));
+		const failure = body.split(`\ndeep_${pc}:\n`)[1].split(`\ncall_${pc}:\n`)[0];
+		assert.ok(failure.includes(`@uvm_aot_attend(ptr %ctx, i32 ${id}, i32 ${pc}, i32 1)`));
+		assert.doesNotMatch(body, /@uvm_aot_prepare_call\(/);
 	});
 });
 

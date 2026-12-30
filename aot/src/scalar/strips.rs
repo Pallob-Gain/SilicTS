@@ -15,13 +15,15 @@
 //! the same `%rN`/`%dirty_N` locals, without those tests, position stores or
 //! charges. It returns to the ordinary loop head, or leaves early to the exact
 //! ordinary group that must run next, after it has settled the exact charge.
-//! Neither edge needs a state transfer. The ordinary loop keeps the first
-//! acquisition, every miss, trap, checkpoint and exit.
+//! Neither edge needs a state transfer. When a guard fails, the ordinary
+//! loop resumes at the operation that needs the full checks.
 //!
 //! A for-of loop over a borrowed table has no ordinary first iteration. Its
 //! gate counts the remaining rows instead and is the loop's only other exit.
 //!
-//! A strip contains no runtime call, position store, trap or checkpoint.
+//! A strip contains no position store, trap or checkpoint. A cached record
+//! view or borrowed slot can require a read-only layout probe on a miss.
+//! A matching borrowed layout reads the field storage directly.
 //! Any operation this module does not recognize keeps the ordinary loop.
 use super::borrows::Borrows;
 use super::rows::{Rows, Step as RowStep};

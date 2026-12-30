@@ -39,9 +39,21 @@ test('a method of a module constant runs on native values', { timeout: 600000 },
 	return compareTyped(t, source, model(source), ir => {
 		const loops = functions(ir).filter(body => calls(body, 'record_view') && calls(body, 'checkpoint'));
 		assert(loops.length);
-		// One view serves every field, and no call is left.
+		// The ordinary loop and its strip are alternative paths. Both must
+		// guard the same view at the same PC, not acquire a view per field.
 		for (const body of loops) {
-			assert.equal(calls(body, 'record_view'), 1);
+			const sites = [...body.matchAll(/%view_new_(\d+)(\.s)? = call ptr @uvm_aot_record_view\(([^)\n]+)\)\n\s+store ptr %view_new_\1\2, ptr (%view_\d+)\b/g)];
+			assert.equal(sites.length, calls(body, 'record_view'));
+			const [, pc, , args, slot] = sites[0];
+			const stripped = /^strip_start_\d+:$/m.test(body);
+			assert.deepEqual(sites.map(([, , suffix]) => suffix ?? ''), stripped ? ['', '.s'] : ['']);
+			for (const [, position, suffix = '', inputs, cache] of sites) {
+				assert.deepEqual([position, inputs, cache], [pc, args, slot]);
+				const at = pc + suffix;
+				assert.ok(body.includes(`%view_old_${at} = load ptr, ptr ${slot}\n`));
+				assert.ok(body.includes(`%view_missing_${at} = icmp eq ptr %view_old_${at}, null`));
+				assert.ok(body.includes(`br i1 %view_missing_${at}, label %view_open_${at}, label %view_ready_${at}`));
+			}
 			assert.equal(calls(body, 'prepare_call'), 0);
 		}
 	}, undefined, result => compareCountdown(result, model(source)));

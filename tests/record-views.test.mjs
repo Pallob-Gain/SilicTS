@@ -271,7 +271,14 @@ const checkedReads = ir => (ir.match(/call i32 @uvm_aot_field_get_scalar\(/g) ??
 // The field reads which generated code does itself, except where a view is null.
 const uncheckedReads = ir => direct(ir) - checkedStores(ir) - checkedReads(ir);
 const OPEN = 1 << 24;
-const masks = ir => [...ir.matchAll(/call ptr @uvm_aot_record_view\(ptr %ctx, i32 \d+, i32 (\d+)\)/g)].map(([, mask]) => Number(mask));
+// The standalone method opens its receiver from a register. An expanded
+// method can borrow the list slot directly. Both use the same layout mask.
+const viewsByLayout = ir => {
+	const registers = new Set(), slots = new Set();
+	for (const [, kind, mask] of ir.matchAll(/call ptr @uvm_aot_(record|slot)_view\(ptr %ctx, [^,\n]+, i32 (\d+)\)/g))
+		(kind === 'slot' ? slots : registers).add(Number(mask));
+	return { registers, slots };
+};
 
 test('each class behind an interface has a view of its own', { timeout: 300000 }, async t => {
 	await compareTyped(t, `
@@ -291,9 +298,11 @@ function total(count: i32): i32 {
 }
 console.log(total(16), total(40));
 `, ['790 1685'], ir => {
-		assert.ok(masks(ir).length >= 6);
+		const { registers, slots } = viewsByLayout(ir);
+		assert.equal(registers.size, 3);
+		assert.deepEqual(slots, registers, 'each inlined area method uses its class layout');
 		// An instance is an ordinary object, so its view has to admit one.
-		assert.ok(masks(ir).every(mask => mask & OPEN), String(masks(ir)));
+		for (const mask of registers) assert.ok(mask & OPEN, String(mask));
 		assert.equal(uncheckedReads(ir), 0);
 	});
 });
@@ -319,7 +328,11 @@ function run(count: i32): f64 {
 	return total;
 }
 console.log(run(4), run(41), items.map(item => item.x + ':' + item.y).join(' '));
-`, ['187.25 3779.5 13:2 16:6 18:13 21:11'], ir => assert.ok(masks(ir).length >= 4 && direct(ir) >= 10, String(direct(ir))));
+`, ['187.25 3779.5 13:2 16:6 18:13 21:11'], ir => {
+		const { slots } = viewsByLayout(ir);
+		assert.ok(slots.size >= 4, 'separate layouts for shared fields, Box, Dot and Tag');
+		assert.ok(direct(ir) >= 10, String(direct(ir)));
+	});
 });
 
 test('a class test does not keep a view of a changed object', { timeout: 300000 }, async t => {
@@ -339,5 +352,8 @@ for (let i = 0; i < 9; i++) {
 }
 console.log(log.join());
 `, ['1002:-1,24:4,1003:2,18:-1,6:-1,12:2,1005:6,6:-1,12:-1'],
-		ir => assert.equal(masks(ir).length, 0, 'an object whose fields come and go has no view'));
+		ir => {
+			const { registers, slots } = viewsByLayout(ir);
+			assert.equal(registers.size + slots.size, 0, 'an object whose fields come and go has no view');
+		});
 });

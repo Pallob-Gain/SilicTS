@@ -728,10 +728,18 @@ test('a call that leaves every list alone keeps the windows of its caller', { ti
 	console.log(quiet(50), calls, aliased(40), called(40));
 	const g = new Gauge();
 	console.log(gauge(g, 60), g.total, g.seen.join(), g.other.join());`, ir => {
-	// Only the function whose calls change no list reads and writes it in place.
-	const bodies = ir.split(/^define /m).filter(body => /@uvm_aot_open_call\(/.test(body) && /@uvm_aot_seq_set\(/.test(body));
-	const kept = bodies.filter(body => /^byte_load_\d+:/m.test(body));
-	assert.ok(kept.length >= 2 && kept.length < bodies.length, `${kept.length} of ${bodies.length}`);
+	// Identify callers by their list stores. The recursive numeric helpers
+	// in quiet use direct calls, so looking for open_call loses that loop.
+	const bodies = ir.split(/^define /m).slice(1).filter(body => body.includes('@uvm_aot_seq_set('));
+	const keeps = body => /^byte_load_\d+:/m.test(body);
+	const bare = body => /@uvm_aot_fn_\d+_bare\(/.test(body);
+	const framed = body => body.includes('@uvm_aot_open_call(');
+	assert.equal(bodies.length, 4);
+	assert.equal(bodies.filter(keeps).length, 2);
+	assert.ok(bodies.some(body => bare(body) && keeps(body)), 'quiet keeps its window across direct recursion');
+	assert.ok(bodies.some(body => framed(body) && keeps(body)), 'gauge keeps its window across bump');
+	assert.ok(bodies.some(body => framed(body) && !keeps(body)), 'grow can resize the aliased list');
+	assert.ok(bodies.some(body => !framed(body) && !bare(body) && !keeps(body)), 'the expanded callback can replace its list');
 }));
 
 test('checked conversions in range stay native and any other value traps in place', { timeout: 600000 }, async t => {

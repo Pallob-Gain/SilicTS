@@ -13,6 +13,26 @@ This file records every change made in the native-performance work so far and ev
 - Raw evidence that lived in the Claude scratch folder (`C:/Users/pallo/AppData/Local/Temp/claude/s/836346528116/scratchpad`) is temporary. Text copies are in [design/phase1-baseline-evidence/](design/phase1-baseline-evidence/) and [design/board-config-evidence/](design/board-config-evidence/). Anything else from the scratch folder is marked "evidence not preserved" below.
 - Historical references to `out/overnight-report.md` point to a local journal. The current checkout does not include it.
 
+## Integrated test results on codex_dev
+
+- The full `npm test` run used `UVM_REQUIRE_LLVM=1` and
+  `CARGO_PROFILE_RELEASE_LTO=off`. Strict type checking passed. Rust passed
+  1,940 tests and ignored five by default (three system audio checks, the
+  exhaustive sine comparison and a loop dump).
+- Node reported 4,711 passed, seven failed and one skipped out of 4,719.
+  The command exited with status 1. The seven entries cover six cases
+  because Node also counted the parent of a failed native call test.
+- All six cases asserted older LLVM output. The updated tests check that
+  alternative loops use the same record cache, borrowed slots use the
+  correct class layouts, matching layouts avoid calls, and direct calls
+  preserve the stack limit and fault location. Array access tests now
+  cover direct recursion and verify that a possible resize invalidates
+  cached access. The execution comparisons remain in place.
+- All 19 focused checks passed after the assertion updates. The skipped
+  64-bit display preview also passed separately with `SILICTS_MACHINE_RUNTIME`
+  set to the release desktop runtime. These were focused reruns. The full
+  suite ran once and began before the driver selection changes were complete.
+
 ## Driver and operation selection on codex_dev
 
 - Select application bridges using the verified package and declarations

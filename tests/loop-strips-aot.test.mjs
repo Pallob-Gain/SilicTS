@@ -6,13 +6,14 @@ import ts from 'typescript';
 import { nativeFunctions } from './native-ir.mjs';
 import { compareCountdown, compareTyped } from './typed-executors.mjs';
 
-// A strip is the text from its gate to its final charge. Nothing in it may
-// need an exact position, call the runtime or poll.
-function strips(ir) {
+// A strip runs from the gate to the final charge. It may never poll or
+// require an exact position. Check any borrowed-layout probes separately.
+function strips(ir, checkBorrow) {
 	const found = [];
 	for (const [, name, body] of ir.matchAll(/^define [^@]*@(\w+)\([^\n]*\{\n([^]*?)^\}/gm)) {
 		for (const [text, head] of body.matchAll(/^strip_start_(\d+):\n[^]*?^strip_done_\1:/gm)) {
-			assert.doesNotMatch(text, /%position|%exit|\bret\b|@uvm_aot_(?!scalar_kernel_)/, name + ' at ' + head);
+			const calls = checkBorrow && text.includes('@uvm_aot_slot_view(') ? checkBorrow(text) : text;
+			assert.doesNotMatch(calls, /%position|%exit|\bret\b|@uvm_aot_(?!scalar_kernel_)/, name + ' at ' + head);
 			found.push(name + ':' + head);
 		}
 	}
@@ -418,7 +419,26 @@ test('expanded helpers leave the strips of their caller alone', { timeout: 60000
 		}
 		console.log(run(1), run(6));
 	`;
-	return compareTyped(t, source, model(source), ir => assert.equal(strips(ir).length, 15));
+	return compareTyped(t, source, model(source), ir => {
+		let records = 0;
+		const found = strips(ir, text => {
+			// The expanded helpers now get their own strips. Only the layout
+			// miss and ordinary-object branches may ask for a borrowed view.
+			const [, pc] = text.match(/br i1 %borrow_same_(\d+)\.s, label %borrow_body_\1\.s, label %borrow_match_\1\.s/) ?? [];
+			assert.ok(pc);
+			const hit = text.split(`borrow_body_${pc}.s:\n`)[1].split(`borrow_match_${pc}.s:`)[0];
+			assert.match(hit, /%borrow_words_\d+\.s = load ptr/);
+			assert.doesNotMatch(hit, /\bcall\b/);
+			assert.ok(text.includes(`br i1 %borrow_object_${pc}.s, label %borrow_ask_${pc}.s, label %borrow_plain_${pc}.s`));
+			const matches = [...text.matchAll(/^borrow_(match|ask)_(\d+)\.s:\n  %borrow_\w+\.s = call ptr @uvm_aot_slot_view\(ptr %ctx, ptr %borrow_place_\2\.s, i32 (\d+)\)/gm)];
+			assert.deepEqual(matches.map(([, block, at]) => [block, at]), [['match', pc], ['ask', pc]]);
+			assert.equal(matches[0][3], matches[1][3]);
+			records++;
+			return text.replace(matches[0][0], '').replace(matches[1][0], '');
+		});
+		assert.equal(records, 14);
+		assert.equal(found.length - records, 15); // initialization and the 14 original Int16 loops
+	});
 });
 
 // The owner of the windows changes in the loops around, between and after.
