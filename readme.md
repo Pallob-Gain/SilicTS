@@ -342,6 +342,8 @@ To upload the configured project build, run `npm run upload:firmware` (currently
 
 `add arduino TFT_eSPI` installs the pinned library and generates its declared TypeScript/C++ bindings. `bind HEADER --name NAME --source SOURCE` uses Clang to discover supported public APIs in other C/C++ libraries. Local bindings default to `host`; add `--target esp32s3` for ESP32-S3 firmware, or repeat `--target host --target esp32s3` for portable source supporting both. Signatures with unsupported pointers, ownership or callbacks are reported rather than guessed. LVGL is the standard display renderer; a direct TFT_eSPI application owns its display exclusively. See the [native library guide](docs/native-libraries-guide.md) and [ESP32-S3 native example](examples/native-library/README.md).
 
+To see C++ call TypeScript, run `npm run sim:native-callback`. The [native callback example](examples/native-callback/README.md) shows how to return a value to C++ and how to update a local variable from a callback.
+
 ## Smart Hub showcase
 
 After installing dependencies, run:

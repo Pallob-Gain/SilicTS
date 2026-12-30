@@ -46,6 +46,10 @@ Overloads, pointers with unspecified ownership, output pointers, references, una
 
 ### Synchronous callbacks
 
+Run `npm run sim:native-callback` from the repository root to try the
+[complete example](../examples/native-callback/README.md). The same source
+builds for the ES3C28P with `npm run build:native-callback`.
+
 Use `--sync-callback NAME` for a trusted ABI2 free function that calls back
 before it returns. For example, put the following declaration in `demo.h`.
 
@@ -214,7 +218,7 @@ The SilicTS rename preserves `uvm.lock.json`, `.uvm/libraries/`, and native bind
 
 Repeat the original `add` or `bind` command to restore generated files after checkout, after moving or renaming the project directory, or after `npm install` removes extraneous generated package entries. Preserve the intended `--target` values when rebinding; omission resets local availability to `host`. Regeneration repairs absolute native header paths and recreates both editor aliases. For example, if `@silicts-libs/tft-espi` cannot be found after the SilicTS rename, rerun `node tools/silicts.mjs add arduino TFT_eSPI`; verified cached downloads are reused. A recipe pins its verified library version; `--version` on a recipe-backed install must match that recipe. Local library sources remain ordinary project source files and must be retained with the application.
 
-The current root `tsconfig.json` includes the native-library and TFT_eSPI examples and supplies their SDK mappings and global declarations. They have no separate example config. `npm run typecheck` therefore needs all imported native bindings generated first. Each `silicts build` checks its reachable source graph; `npm run build:nlib:package` regenerates the local example's binding and checks that application without requiring unrelated examples to be built.
+The current root `tsconfig.json` includes the native-library, native-numbers, native-callback and TFT_eSPI examples and supplies their SDK mappings and global declarations. They have no separate example config. `npm run typecheck` therefore needs all imported native bindings generated first. Each `silicts build` checks its reachable source graph; `npm run build:nlib:package` regenerates the local example's binding and checks that application without requiring unrelated examples to be built.
 
 Only imported libraries are linked. Merely installing an Arduino-only library does not prevent unrelated desktop applications from building. Native imports include a generated signature/revision identity, so an executable cannot silently substitute a different installed revision for a compiled package. After changing a header, source, or adapter, rerun `bind`, rebuild the `.uvm`, and relink the firmware or host executable. The example's `build:nlib:package` and `build:nlib` scripts do this regeneration automatically. If a new function such as `loopTest` is missing from editor types, rebuild that way and restart the TypeScript server if needed; editing generated `.d.ts` files alone leaves the wrapper and registry stale.
 

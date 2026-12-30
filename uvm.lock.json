@@ -2,6 +2,20 @@
 	"format": "uvm-libraries-v1",
 	"libraries": [
 		{
+			"id": "native-callback",
+			"manifest": ".uvm/libraries/native-callback/binding.json",
+			"provider": "local",
+			"header": "examples/native-callback/library.h",
+			"sources": [
+				"examples/native-callback/library.cpp"
+			],
+			"targets": [
+				"esp32s3",
+				"host"
+			],
+			"revision": "e83dd3e23602020629a9686e62329841271168a43741bbcc648c05b24e64577f"
+		},
+		{
 			"id": "native-example",
 			"manifest": ".uvm/libraries/native-example/binding.json",
 			"provider": "local",

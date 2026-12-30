@@ -13,6 +13,18 @@ This file records every change made in the native-performance work so far and ev
 - Raw evidence that lived in the Claude scratch folder (`C:/Users/pallo/AppData/Local/Temp/claude/s/836346528116/scratchpad`) is temporary. Text copies are in [design/phase1-baseline-evidence/](design/phase1-baseline-evidence/) and [design/board-config-evidence/](design/board-config-evidence/). Anything else from the scratch folder is marked "evidence not preserved" below.
 - Historical references to `out/overnight-report.md` point to a local journal. The current checkout does not include it.
 
+## Synchronous FFI callback example on codex_dev
+
+The [native callback example](../../examples/native-callback/README.md) binds
+two C++ functions for the host and ESP32-S3. The headless simulator ran the
+real C++ library. The transform received 10 and 13 and returned 16 to the
+caller. The visitor added signed samples to a captured local for a total of 5.
+
+Strict type checking and five focused callback tests passed. With release
+LTO off, the ES3C28P firmware verifier found both native functions and
+validated the image checksum and hash. The application used 510,688 bytes
+of flash and 76,279 bytes of static internal RAM. No board was flashed.
+
 ## Integrated test results on codex_dev
 
 - The full `npm test` run used `UVM_REQUIRE_LLVM=1` and

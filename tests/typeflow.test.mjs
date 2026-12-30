@@ -464,7 +464,7 @@ test('every example compiles with pruning and never grows', () => {
 		builds.set(match[1], options);
 	}
 	// Generated project bindings exist only after `silicts bind`/`add`.
-	const libraries = { 'native-library': 'native-example', 'native-numbers': 'native-numbers', 'tft-espi': 'tft-espi' };
+	const libraries = { 'native-library': 'native-example', 'native-callback': 'native-callback', 'native-numbers': 'native-numbers', 'tft-espi': 'tft-espi' };
 	let compiled = 0;
 	for (const name of fs.readdirSync(join(root, 'examples'))) {
 		const entry = ['main.ts', 'main.tsx'].find(item => fs.existsSync(join(root, 'examples', name, item)));

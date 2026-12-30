@@ -124,6 +124,12 @@
 		"sim:packed-memory": "npm run build:packed-memory:package && npm run silicts:run -- out/packed-memory.uvm --headless",
 		"upload:packed-memory": "npm run upload:binary -- --directory out/packed-memory-device --port COM46",
 
+		"bind:native-callback": "npm run silicts:bind -- examples/native-callback/library.h --name native-callback --source examples/native-callback/library.cpp --target esp32s3 --target host --sync-callback twice --sync-callback visitSamples --platform-needs none",
+		"build:native-callback:package": "npm run bind:native-callback && npm run silicts:build -- examples/native-callback/main.ts --target ES3C28P -o out/native-callback.uvm",
+		"build:native-callback": "npm run build:native-callback:package && npm run silicts:firmware -- out/native-callback.uvm -o out/native-callback-device --console usb",
+		"sim:native-callback": "npm run build:native-callback:package && npm run silicts:run -- out/native-callback.uvm --headless",
+		"upload:native-callback": "npm run upload:binary -- --directory out/native-callback-device --port COM46",
+
 		"bind:native-numbers": "npm run silicts:bind -- examples/native-numbers/library.h --name native-numbers --source examples/native-numbers/library.cpp --target esp32s3 --target host",
 		"build:native-numbers:package": "npm run bind:native-numbers && npm run silicts:build -- examples/native-numbers/main.ts --target ES3C28P -o out/native-numbers.uvm",
 		"build:native-numbers": "npm run build:native-numbers:package && npm run silicts:firmware -- out/native-numbers.uvm -o out/native-numbers-device --console usb",
