@@ -25,6 +25,27 @@ async function run(t, source, inspect, expandCalls = false) {
 	});
 }
 const borrows = text => [...text.matchAll(/^borrow_take_\d+:/gm)].length;
+
+test('record and callback lists in one function keep separate owners', { timeout: 300000 }, t => run(t, `
+interface Point { x: i32; y: i32; }
+let gain = 3;
+const steps: ((v: i32) => i32)[] = [v => v * gain, v => v + 2, v => v ^ 5];
+function apply(points: Point[], rounds: i32): i32 {
+	let total = 0;
+	for (const p of points) total += p.x * p.y;
+	for (let i = 0; i < rounds; i++) total = steps[i % 3](total) & 0xffff;
+	return total;
+}
+const points: Point[] = [{x: 2, y: 3}, {x: -1, y: 5}];
+console.log(apply(points, 12));
+gain++;
+console.log(apply(points, 11));
+`, body => {
+	const code = body('apply');
+	assert.ok(borrows(code) > 0);
+	assert.match(code, /call i32 @uvm_aot_list_function\(/);
+}, true));
+
 /** The code that runs several passes of a loop without a runtime call. */
 const strip = text => /^strip_start_\d+:$([^]*?)^strip_done_\d+:$/m.exec(text)?.[1] ?? '';
 

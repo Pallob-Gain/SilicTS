@@ -46,8 +46,15 @@ function count(list: (Point | null)[]): i32 {
 	return sum;
 }
 function deep(n: i32): i32 { return n < 1 ? 1 : deep(n - 1) + 1; }
-for (let i = 0; i < 3; i++) console.log(count(fill(11)), deep(i), count(fill(7)));
-`, ['33 1 9', '33 2 9', '33 3 9'], ir => assert.match(ir, /call i32 @uvm_aot_fn_\d+_body\(/)));
+function framed(n: i32): i32 {
+	if (n < 0) throw new Error('negative');
+	return n < 1 ? 1 : framed(n - 1) + 1;
+}
+for (let i = 0; i < 3; i++) console.log(count(fill(11)), deep(i), framed(i), count(fill(7)));
+`, ['33 1 1 9', '33 2 2 9', '33 3 3 9'], ir => {
+	assert.match(ir, /call i32 @uvm_aot_fn_\d+_body\(/);
+	assert.match(ir, /call \{ i32, i32 \} @uvm_aot_fn_\d+_bare\(/);
+}));
 
 test('a loop with a throw can still reuse its last record', { timeout: 300000 }, t => compareTyped(t, VECTOR + `
 let last = new Vector(0, 0);

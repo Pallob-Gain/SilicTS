@@ -371,7 +371,7 @@ async function runSession(config, base, session, referenceOnly = false) {
 	const primary = batches[0];
 	// A lost historical capture can only be replaced by measuring the
 	// pinned control in a separate session. It produces no release evidence.
-	const stored = referenceOnly ? null : parseCapture(raw(output(config.driftCapture)), primary.suite);
+	const stored = referenceOnly ? null : analyzePairCapture(raw(output(config.driftCapture)), primary.suite);
 	const folder = join(base, key(session));
 	mkdirSync(folder);
 	await withHostLock({ python, path: commonLock(port), label: 'SilicTS wave ' + config.wave + ' ' + port,

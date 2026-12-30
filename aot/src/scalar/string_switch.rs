@@ -343,19 +343,22 @@ mod tests {
 
     #[test]
     fn a_character_finds_the_case_that_the_table_finds() {
-        assert_eq!(Plan::decode(0, 3, TABLE).unwrap().characters(TABLE), [(b'd', 0), (b'a', 1), (b'b', 2), (b'c', 3)]);
+        // Slot order is d,a,b,c. Runtime results are the one-based IDs
+        // in the table minus one, independent of their hash slots.
+        assert_eq!(Plan::decode(0, 3, TABLE).unwrap().characters(TABLE), [(b'd', 3), (b'a', 0), (b'b', 1), (b'c', 2)]);
         // The probe looks behind each character, so all of them share a slot.
         let mut far = TABLE.to_vec();
         far[2] = 1;
-        assert!(Plan::decode(0, 3, &far).unwrap().characters(&far).is_empty());
+        assert_eq!(Plan::decode(0, 3, &far).unwrap().characters(&far), [(b'd', 3)]);
         far[3] = 2;
-        assert_eq!(Plan::decode(0, 3, &far).unwrap().characters(&far), [(b'b', 2)]);
+        assert_eq!(Plan::decode(0, 3, &far).unwrap().characters(&far), [(b'b', 1)]);
         let mut hashed = TABLE.to_vec();
         hashed[..4].copy_from_slice(&[2, 4, 23, 3]);
-        for (byte, _) in Plan::decode(0, 3, &hashed).unwrap().characters(&hashed) {
+        for (byte, ordinal) in Plan::decode(0, 3, &hashed).unwrap().characters(&hashed) {
             let hash = (2_166_136_261 ^ u32::from(byte)).wrapping_mul(16_777_619);
             let at = 5 + 4 * ((hash ^ hash >> 23) >> 3 & 3) as usize;
             assert_eq!(hashed[21 + usize::from(hashed[at + 1])], byte);
+            assert_eq!(ordinal, hashed[at] - 1);
         }
     }
 
