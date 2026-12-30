@@ -6,12 +6,13 @@ import {basename, extname, join, resolve} from 'node:path';
 import {parseArgs} from 'node:util';
 
 const usage = `Usage
-  node tools/prepare-card-video.mjs --input <folder-or-clip.mp4> --output <folder> [--format mjpeg|h264]
+  node tools/prepare-card-video.mjs --input <folder-or-clip.mp4> --output <folder> [--format mjpeg|h264] [--no-audio]
   node tools/prepare-card-video.mjs --out <folder> <clip.mp4 ... | input-folder>
 
   -i, --input, --in    One MP4 file or a folder of MP4 files (no subfolders)
   -o, --output, --out  Destination folder, created if missing
-      --format         mjpeg (default) or h264
+      --format         mjpeg (default, silent) or h264 (MP4 with AAC when available)
+      --no-audio       Discard the audio track when preparing H.264 MP4
   -h, --help           Show this help`;
 const maxFrame = 60 * 1024;
 const maxPart = 16 * 1024 * 1024;
@@ -42,10 +43,10 @@ function partPath(input, destination, part, suffix) {
 
 async function transcode(input, fps, outputArgs, consume) {
 	// Fit the display aspect ratio, including sources with non-square pixels.
-	const filter = 'fps=' + fps + ",scale='max(2,trunc(min(320,240*dar)/2)*2)':'max(2,trunc(min(240,320/dar)/2)*2)',setsar=1,pad=320:240:(ow-iw)/2:(oh-ih)/2:black";
+	const filter = 'fps=' + fps + ":start_time=0,scale='max(2,trunc(min(320,240*dar)/2)*2)':'max(2,trunc(min(240,320/dar)/2)*2)',setsar=1,pad=320:240:(ow-iw)/2:(oh-ih)/2:black";
 	const ffmpeg = spawn(ffmpegPath, [
 		'-nostdin', '-loglevel', 'error', '-xerror', '-protocol_whitelist', 'file,pipe', '-i', input,
-		'-map', '0:V:0', '-an', '-vf', filter, ...outputArgs,
+		'-map', '0:V:0', '-vf', filter, ...outputArgs,
 	], {stdio: ['ignore', consume ? 'pipe' : 'ignore', 'pipe'], windowsHide: true});
 	let failed, diagnostic = '';
 	ffmpeg.on('error', error => { failed = error; });
@@ -72,16 +73,28 @@ async function transcode(input, fps, outputArgs, consume) {
 	}
 }
 
-async function convertH264(input, destination) {
+async function convertH264(input, destination, includeAudio) {
 	const temporary = await videoWorkspace();
 	try {
-		// A 256 kbit VBV bounds bursts below 60 KiB. At 384 kbit/s four
-		// minutes use about 11 MiB, leaving ample room for MP4 metadata.
-		// Each segment starts on a closed GOP and has its own sample tables.
+		// Optional audio starts at the video clock, filling gaps and padding a
+		// shorter soundtrack. Stop at the last picture even if audio continues.
+		const audio = includeAudio ? [
+			'-map', '0:a:0?', '-c:a', 'aac', '-profile:a', 'aac_low', '-b:a', '64k',
+			'-ac', '1', '-ar', '32000', '-af', 'aresample=32000:async=1:first_pts=0,apad', '-shortest',
+			// Also stop the segment muxer at video EOF. Otherwise buffered
+			// silence can run seconds past the last picture on short inputs.
+			'-fflags', '+shortest', '-max_interleave_delta', '0',
+			// Allow audio packets to queue while x264 prepares the first frame.
+			'-max_muxing_queue_size', '1024',
+		] : ['-an'];
+		// 240 s fits 2400 pictures and 7500 whole 1024-sample AAC frames.
+		// At 384 + 64 kbit/s this leaves over 3 MiB for bursts and metadata.
 		await transcode(input, 10, [
+			...audio,
 			'-c:v', 'libx264', '-profile:v', 'baseline', '-pix_fmt', 'yuv420p',
 			'-bf', '0', '-refs', '1', '-g', '20', '-sc_threshold', '0',
-			'-crf', '23', '-maxrate', '384k', '-bufsize', '256k',
+			'-crf', '23', '-maxrate:v', '384k', '-bufsize:v', '256k',
+			'-avoid_negative_ts', 'disabled',
 			'-f', 'segment', '-segment_format', 'mp4', '-segment_time', '240',
 			'-segment_start_number', '1', '-reset_timestamps', '1',
 			'-segment_format_options', 'movflags=+faststart',
@@ -140,7 +153,7 @@ async function convertMjpeg(input, destination) {
 	}
 	try {
 		await transcode(input, 7, [
-			'-c:v', 'mjpeg', '-q:v', '5', '-pix_fmt', 'yuvj420p', '-f', 'mpjpeg', 'pipe:1',
+			'-an', '-c:v', 'mjpeg', '-q:v', '5', '-pix_fmt', 'yuvj420p', '-f', 'mpjpeg', 'pipe:1',
 		], async stream => {
 			for await (const frame of frames(stream)) {
 				if (file && bytes + frame.length > maxPart) await finish();
@@ -165,6 +178,7 @@ async function main() {
 	const {values, positionals, tokens} = parseArgs({options: {
 		input: {type: 'string', short: 'i'}, in: {type: 'string'},
 		output: {type: 'string', short: 'o'}, out: {type: 'string'},
+		'no-audio': {type: 'boolean'},
 		format: {type: 'string', default: 'mjpeg'}, help: {type: 'boolean', short: 'h'},
 	}, allowPositionals: true, tokens: true});
 	if (values.help) return console.log(usage);
@@ -181,11 +195,11 @@ async function main() {
 	if (!output || !inputs.length || inputs.includes('') || !['mjpeg', 'h264'].includes(values.format))
 		throw new Error(usage);
 	const destination = resolve(output);
-	const convert = values.format === 'h264' ? convertH264 : convertMjpeg;
 	await mkdir(destination, {recursive: true});
 	let converted = 0;
 	for await (const input of sources(inputs, destination, values.format)) {
-		await convert(input, destination);
+		if (values.format === 'h264') await convertH264(input, destination, !values['no-audio']);
+		else await convertMjpeg(input, destination);
 		converted++;
 	}
 	if (!converted) throw new Error('No MP4 files in the input folder');

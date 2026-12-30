@@ -13,6 +13,14 @@ This file records every change made in the native-performance work so far and ev
 - Raw evidence that lived in the Claude scratch folder (`C:/Users/pallo/AppData/Local/Temp/claude/s/836346528116/scratchpad`) is temporary. Text copies are in [design/phase1-baseline-evidence/](design/phase1-baseline-evidence/) and [design/board-config-evidence/](design/board-config-evidence/). Anything else from the scratch folder is marked "evidence not preserved" below.
 - Historical references to `out/overnight-report.md` point to a local journal. The current checkout does not include it.
 
+## SD video soundtracks
+
+H.264 preparation now maps the first optional audio stream to 32 kHz mono
+AAC-LC. The opt-in video/av module reuses the streaming sample reader and
+native speaker decoder. Video-only builds still omit audio. Typecheck,
+33 focused checks and an ES3C28P build plus firmware verification passed.
+The headless sink checks ownership and drain, with physical sync untested.
+
 ## Local card-video tools and temporary files
 
 Video preparation and its tests share a project-local FFmpeg lookup and

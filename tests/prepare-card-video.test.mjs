@@ -19,12 +19,32 @@ function run(program, args, env = process.env) {
 	return spawnSync(program, args, {encoding: 'utf8', env, timeout: 60000, windowsHide: true});
 }
 
+function tracks(path) {
+	const probe = run(ffprobe, ['-v', 'error', '-show_entries',
+		'stream=codec_name,profile,sample_rate,channels,start_time,duration', '-of', 'json', path]);
+	assert.equal(probe.status, 0, probe.stderr);
+	return JSON.parse(probe.stdout).streams;
+}
+
+function checkAudio(path) {
+	const streams = tracks(path);
+	assert.deepEqual(streams.map(s => s.codec_name), ['h264', 'aac']);
+	const [video, audio] = streams;
+	assert.equal(audio.profile, 'LC');
+	assert.equal(audio.sample_rate, '32000');
+	assert.equal(audio.channels, 1);
+	assert.ok(Math.abs(audio.start_time - video.start_time) <= 0.032);
+	assert.ok(Math.abs(audio.duration - video.duration) <= 0.065);
+	return Number(video.duration);
+}
+
 test('video folder arguments require one unambiguous source and destination', async t => {
 	const dir = await workspace(t);
 	const output = join(dir, 'converted clips');
 	const help = run(process.execPath, [tool, '--help']);
 	assert.equal(help.status, 0);
 	assert.match(help.stdout, /--input .*--output /);
+	assert.match(help.stdout, /--no-audio/);
 	for (const args of [
 		['--input', dir],
 		['--output', output],
@@ -85,8 +105,9 @@ test('H.264 preparation produces independent, bounded Constrained Baseline MP4 p
 	for (const name of files) {
 		const path = join(output, name);
 		assert.ok((await stat(path)).size < 16 * 1024 * 1024);
+		checkAudio(path);
 		const probe = run(ffprobe, [
-			'-v', 'error', '-show_entries',
+			'-v', 'error', '-select_streams', 'v:0', '-show_entries',
 			'stream=codec_name,profile,width,height,pix_fmt,has_b_frames,r_frame_rate:packet=pts_time,size,flags',
 			'-of', 'json', path,
 		]);
@@ -124,4 +145,32 @@ test('H.264 preparation produces independent, bounded Constrained Baseline MP4 p
 	const legacy = run(process.execPath, [tool, '--out', output, short]);
 	assert.equal(legacy.status, 0, legacy.stderr);
 	assert.ok((await stat(join(output, 'test clip-0001.mjpeg'))).size > 0);
+});
+
+test('H.264 keeps picture duration with short or long audio and allows silent MP4', async t => {
+	const encoders = run(ffmpeg, ['-hide_banner', '-encoders']);
+	if (!encoders.stdout?.includes('libx264') || run(ffprobe, ['-version']).status !== 0)
+		return t.skip('Requires local FFmpeg with libx264 and FFprobe');
+	const dir = await workspace(t);
+	const output = join(dir, 'converted');
+	for (const seconds of [1, 8]) {
+		const clip = join(dir, seconds + '.mp4');
+		const generated = run(ffmpeg, [
+			'-v', 'error', '-f', 'lavfi', '-i', 'testsrc2=size=96x54:rate=10:duration=3',
+			'-f', 'lavfi', '-i', 'sine=frequency=440:sample_rate=44100:duration=' + seconds,
+			'-c:v', 'mpeg4', '-c:a', 'aac', '-ac', '2', clip,
+		]);
+		assert.equal(generated.status, 0, generated.stderr);
+		const converted = run(process.execPath, [tool, '-i', clip, '-o', output, '--format', 'h264']);
+		assert.equal(converted.status, 0, converted.stderr);
+		assert.equal(checkAudio(join(output, seconds + '-0001.mp4')), 3);
+	}
+	const silent = join(dir, 'silent');
+	const stripped = run(process.execPath, [tool, '-i', join(dir, '1.mp4'), '-o', silent, '--format', 'h264', '--no-audio']);
+	assert.equal(stripped.status, 0, stripped.stderr);
+	const file = join(silent, '1-0001.mp4');
+	assert.deepEqual(tracks(file).map(s => s.codec_name), ['h264']);
+	const converted = run(process.execPath, [tool, '-i', file, '-o', output, '--format', 'h264']);
+	assert.equal(converted.status, 0, converted.stderr);
+	assert.deepEqual(tracks(join(output, '1-0001-0001.mp4')).map(s => s.codec_name), ['h264']);
 });

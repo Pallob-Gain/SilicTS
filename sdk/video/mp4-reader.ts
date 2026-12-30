@@ -23,11 +23,11 @@ export interface Mp4Sink {
 }
 
 const maxFrame = 1024 * 1024;
-interface Box { kind: string; start: int; end: int }
+export interface Box { kind: string; start: int; end: int }
 interface Codec { format: Mp4Format; nalBytes: int; headers: Buffer }
 
 // A bounded read may end early. Keep the common single-read sample zero-copy.
-async function bytes(file: Mp4Reader, start: int, count: int, end: int): Promise<Buffer> {
+export async function bytes(file: Mp4Reader, start: int, count: int, end: int): Promise<Buffer> {
 	if (count < 1 || count > maxFrame || start < 0 || count > end - start) throw new Error('Invalid MP4 range');
 	let data = await file.read(count > 4096 ? 4096 : count, start);
 	if (data.length === count) return data;
@@ -43,13 +43,13 @@ async function bytes(file: Mp4Reader, start: int, count: int, end: int): Promise
 }
 
 // Files fit a signed 32-bit offset. Reject unrepresentable sizes before arithmetic.
-function word(data: Buffer, at: int): int {
+export function word(data: Buffer, at: int): int {
 	const n = data.readInt32BE(at);
 	if (n < 0) throw new Error('MP4 field exceeds range');
 	return n;
 }
 
-async function boxAt(file: Mp4Reader, at: int, end: int): Promise<Box> {
+export async function boxAt(file: Mp4Reader, at: int, end: int): Promise<Box> {
 	const header = await bytes(file, at, 8, end);
 	let size = word(header, 0);
 	let start = at + 8;
@@ -63,7 +63,7 @@ async function boxAt(file: Mp4Reader, at: int, end: int): Promise<Box> {
 	return { kind: header.toString('latin1', 4, 8), start, end: at + size };
 }
 
-async function find(file: Mp4Reader, parent: Box, kind: string, skip: int = 0): Promise<Box> {
+export async function find(file: Mp4Reader, parent: Box, kind: string, skip: int = 0): Promise<Box> {
 	if (skip < 0 || skip > parent.end - parent.start) throw new Error('Invalid MP4 child offset');
 	let pos = parent.start + skip;
 	while (pos < parent.end) {
@@ -74,7 +74,7 @@ async function find(file: Mp4Reader, parent: Box, kind: string, skip: int = 0): 
 	throw new Error('Missing MP4 box ' + kind);
 }
 
-async function videoTrack(file: Mp4Reader, movie: Box): Promise<Box> {
+export async function findMedia(file: Mp4Reader, movie: Box, handlerKind: string): Promise<Box | null> {
 	let pos = movie.start;
 	while (pos < movie.end) {
 		const track = await boxAt(file, pos, movie.end);
@@ -84,14 +84,14 @@ async function videoTrack(file: Mp4Reader, movie: Box): Promise<Box> {
 		const handler = await find(file, media, 'hdlr');
 		if (handler.end - handler.start < 12) throw new Error('Truncated MP4 handler');
 		const kind = await bytes(file, handler.start + 8, 4, handler.end);
-		if (kind.toString('latin1') === 'vide') return media;
+		if (kind.toString('latin1') === handlerKind) return media;
 	}
-	throw new Error('No MP4 video track');
+	return null;
 }
 
 // Read the length-prefixed payload of one MPEG-4 descriptor (up to four size bytes).
-function descriptor(data: Buffer, at: int, tag: int): Buffer {
-	if (data[at] !== tag) throw new Error('Missing MP4 descriptor');
+export function descriptor(data: Buffer, at: int, tag: int): Buffer {
+	if (at < 0 || at >= data.length || data[at] !== tag) throw new Error('Missing MP4 descriptor');
 	let size = 0;
 	for (let i = 0; i < 4; i++) {
 		at++;
@@ -105,20 +105,23 @@ function descriptor(data: Buffer, at: int, tag: int): Buffer {
 	throw new Error('Invalid MP4 descriptor');
 }
 
-// FFmpeg writes MJPEG in mp4v with object type 0x6c. MPEG-4 Part 2 uses
-// the same sample-entry name but has a different object type.
-function isMjpeg(data: Buffer): boolean {
+export function decoderConfig(data: Buffer): Buffer {
 	const es = descriptor(data, 4, 3);
-	if (es.length < 3) return false;
+	if (es.length < 3) throw new Error('Truncated MP4 descriptor');
 	let at = 3;
 	if (es[2] & 128) at += 2;
 	if (es[2] & 64) {
-		if (at >= es.length) return false;
+		if (at >= es.length) throw new Error('Truncated MP4 descriptor');
 		at += 1 + es[at];
 	}
 	if (es[2] & 32) at += 2;
-	const config = descriptor(es, at, 4);
-	return config[0] === 108;
+	return descriptor(es, at, 4);
+}
+
+// FFmpeg writes MJPEG in mp4v with object type 0x6c. MPEG-4 Part 2 uses
+// the same sample-entry name but has a different object type.
+function isMjpeg(data: Buffer): boolean {
+	return decoderConfig(data)[0] === 108;
 }
 
 function avcConfig(data: Buffer, w: int, h: int): Codec {
@@ -259,17 +262,23 @@ async function readTable(file: Mp4Reader, parent: Box, kind: string, stride: int
 	return { count, fixed, wide, values: new Words(file, start, box.end) };
 }
 
-interface Track { table: Box; scale: int; config: Codec }
-async function trackInfo(file: Mp4Reader, size: int): Promise<Track> {
-	if (size < 8) throw new Error('Invalid MP4 file size');
-	const root = { kind: '', start: 0, end: size };
-	const movie = await find(file, root, 'moov');
-	const media = await videoTrack(file, movie);
+export async function mediaScale(file: Mp4Reader, media: Box): Promise<int> {
 	const mdhd = await find(file, media, 'mdhd');
 	const head = await bytes(file, mdhd.start, 16, mdhd.end);
 	if (head[0] > 1 || (head[0] === 1 && mdhd.end - mdhd.start < 24)) throw new Error('Invalid MP4 clock version');
 	const scale = head[0] === 0 ? word(head, 12) : word(await bytes(file, mdhd.start + 20, 4, mdhd.end), 0);
 	if (!scale) throw new Error('Invalid MP4 clock');
+	return scale;
+}
+
+interface Track { table: Box; scale: int; config: Codec }
+async function trackInfo(file: Mp4Reader, size: int): Promise<Track> {
+	if (size < 8) throw new Error('Invalid MP4 file size');
+	const root = { kind: '', start: 0, end: size };
+	const movie = await find(file, root, 'moov');
+	const media = await findMedia(file, movie, 'vide');
+	if (!media) throw new Error('No MP4 video track');
+	const scale = await mediaScale(file, media);
 	const info = await find(file, media, 'minf');
 	const table = await find(file, info, 'stbl');
 	return { table, scale, config: await codec(file, table) };
@@ -288,13 +297,40 @@ export async function playMp4(file: Mp4Reader, size: int, sink: Mp4Sink): Promis
 	const table = info.table;
 	const config = info.config;
 	const scale = info.scale;
-	const root = { kind: '', start: 0, end: size };
 	const av1 = config.format.codec === 'av1';
 	const jpeg = config.format.codec === 'jpeg';
 	const limit = sink.maxSampleBytes ?? (jpeg ? 61440 : 262144);
 	if (limit < 1 || limit > maxFrame) throw new Error('Invalid MP4 sample budget');
 	if (sink.configure) sink.configure(config.format);
 	if (av1 && !sink.av1) throw new Error('AV1 video requires an AV1 decoder on this target');
+	return await walkMp4Samples(file, size, table, scale, limit, async (data: Buffer, atMs: int, first: boolean) => {
+		const length = data.length;
+		const prefix = first ? config.headers.length : 0;
+		if (av1) {
+			let unit = data;
+			if (prefix) {
+				unit = Buffer.alloc(prefix + length);
+				config.headers.copy(unit);
+				data.copy(unit, prefix);
+			}
+			if (!sink.av1) throw new Error('Missing AV1 sink');
+			await sink.av1(unit, atMs);
+		} else if (jpeg) {
+			if (length < 4 || data.readUInt16BE(0) !== 65496 || data.readUInt16BE(length - 2) !== 65497)
+				throw new Error('Invalid MP4 JPEG sample');
+			if (!sink.jpeg) throw new Error('Missing MP4 JPEG decoder');
+			await sink.jpeg(data, atMs);
+		} else {
+			if (!sink.h264) throw new Error('Missing MP4 H.264 decoder');
+			await sink.h264(annexB(data, config, first, limit), atMs);
+		}
+	}, config.headers.length);
+}
+
+// Keep track-specific framing out of the bounded MP4 sample table reader.
+export async function walkMp4Samples(file: Mp4Reader, size: int, table: Box, scale: int, limit: int,
+	consume: (data: Buffer, atMs: int, first: boolean) => Promise<void>, initialBytes: int = 0): Promise<int> {
+	const root = { kind: '', start: 0, end: size };
 	const sizes = await readTable(file, table, 'stsz', 4);
 	const times = await readTable(file, table, 'stts', 8);
 	const chunks = await readTable(file, table, 'stco', 4);
@@ -332,27 +368,9 @@ export async function playMp4(file: Mp4Reader, size: int, sink: Mp4Sink): Promis
 			if (ticks > i64(scale) * 2147483) throw new Error('MP4 duration too long');
 			const atMs = int(ticks * 1000 / scale);
 			const length = sizes.fixed ? sizes.fixed : await sizes.values.next();
-			const prefix = frame === 0 ? config.headers.length : 0;
-			if (length > limit - prefix) throw new Error('MP4 sample exceeds decoder budget');
+			if (length > limit - (frame === 0 ? initialBytes : 0)) throw new Error('MP4 sample exceeds decoder budget');
 			const data = await bytes(file, offset, length, payload.end);
-			if (av1) {
-				let unit = data;
-				if (prefix) {
-					unit = Buffer.alloc(prefix + length);
-					config.headers.copy(unit);
-					data.copy(unit, prefix);
-				}
-				if (!sink.av1) throw new Error('Missing AV1 sink');
-				await sink.av1(unit, atMs);
-			} else if (jpeg) {
-				if (length < 4 || data.readUInt16BE(0) !== 65496 || data.readUInt16BE(length - 2) !== 65497)
-					throw new Error('Invalid MP4 JPEG sample');
-				if (!sink.jpeg) throw new Error('Missing MP4 JPEG decoder');
-				await sink.jpeg(data, atMs);
-			} else {
-				if (!sink.h264) throw new Error('Missing MP4 H.264 decoder');
-				await sink.h264(annexB(data, config, frame === 0, limit), atMs);
-			}
+			await consume(data, atMs, frame === 0);
 			offset += length;
 			frame++;
 			ticks += delta;

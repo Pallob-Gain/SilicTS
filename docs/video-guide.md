@@ -33,7 +33,7 @@ import { View, render } from '@silicts/ui';
 import { Video } from '@silicts/widgets';
 import { createDisplay } from '@silicts/display';
 import { createVideoRef } from '@silicts/video';
-import { playVideoFile } from '@silicts/video/file';
+import { playVideoFile } from '@silicts/video/av';
 import * as fs from '@silicts/fs/promises';
 
 const video = createVideoRef();
@@ -54,16 +54,32 @@ try {
 
 | Entry point | Use |
 | --- | --- |
+| `@silicts/video/av` | `playVideoFile(surface, path, { volume: 25, mjpegFps: 7 })` plays MP4 with AAC-LC or silent MJPEG. Options are optional. |
 | `@silicts/video/file` | `playVideoFile(surface, path, mjpegFps = 7)` selects by extension. `playMp4File(surface, path)` and `playMjpegFile(surface, path, fps = 7)` are available for known formats. |
 | `@silicts/video/mp4` | `playMp4(surface, reader, size)` plays one video track from a seekable source. `probeMp4(reader, size)` inspects track metadata. `readMp4(reader, size, sink)` delivers compressed samples to `jpeg`, `h264` or `av1`. |
 | `@silicts/video/mjpeg` | `playMjpeg(surface, reader, maximumFrames)` reads a sequential MJPEG source at the available display rate. |
 | `@silicts/video` | `createVideoRef()` provides a mounted surface with `presentJpeg`, `presentH264` and `closeH264`. |
 
+### MP4 sound
+
+`@silicts/video/av` reads the first sound track with an independent file handle,
+wraps AAC-LC packets in ADTS headers and feeds the native speaker decoder
+in batches of at most 4 KiB. Missing audio is silent. Unsupported tracks
+log `Audio skipped` and leave video playable. Volume ranges from 0 to 100.
+
+The first validated picture waits for audio startup. Short files signal EOF
+to start the decoder even below its prebuffer threshold. Video uses sample
+timestamps and a monotonic clock. This is best-effort sync for prepared
+files. Complex edit lists and alternate tracks are unsupported, and a slow
+decoder may fall behind the speaker. The player waits for the last audio
+buffer before finishing and cancels outstanding audio on a video error.
+
 ### Supported MP4 tracks
 
 The reader selects the first video track of a non-fragmented MP4. It reads
-the sample tables in small windows and seeks within one `mdat` box. Audio
-tracks are ignored. A read-only file can occupy up to 2,147,483,647 bytes.
+the sample tables in small windows and seeks within one `mdat` box. A read-only
+file can occupy up to 2,147,483,647 bytes. Use `@silicts/video/file` for
+video-only builds that omit the speaker and decoder dependencies.
 The caller owns the source. Its `read(maximum: int, position: int)` method
 returns a `Promise<Buffer>` from an absolute byte position. Each request
 is at most 4 KiB. Short reads work.

@@ -25,12 +25,33 @@ function box(name, ...parts) {
 	return Buffer.concat([words(content.length + 8), Buffer.from(name, 'latin1'), content]);
 }
 
-// Two video chunks with unrelated bytes between them. The movie index follows
-// the payload. The sound handler is first so choosing track zero would fail.
-function movie(codec, config, frames, w = 320, h = 240) {
+// Two silent AAC-LC frames in one chunk. AudioSpecificConfig 0x1288 is
+// mono, 32 kHz. The track is short enough to require EOF to start on hardware.
+const silence = Buffer.from('01182007', 'hex');
+function soundtrack(offset) {
+	const entry = Buffer.alloc(28);
+	entry.writeUInt16BE(1, 6);
+	entry.writeUInt16BE(1, 16);
+	entry.writeUInt16BE(16, 18);
+	entry.writeUInt16BE(32000, 24);
+	const esds = box('esds', words(0), Buffer.from('0319000200041140150000000000fa000000fa0005021288060102', 'hex'));
+	const table = box('stbl',
+		box('stsd', words(0, 1), box('mp4a', entry, esds)),
+		box('stts', words(0, 1, 2, 1024)),
+		box('stsz', words(0, silence.length, 2)),
+		box('stsc', words(0, 1, 1, 2, 1)),
+		box('stco', words(0, 1, offset)));
+	return box('trak', box('mdia', box('hdlr', words(0, 0), Buffer.from('soun')),
+		box('mdhd', words(0, 0, 0, 32000, 2048)), box('minf', table)));
+}
+
+// Two video chunks with an optional audio chunk between them. The movie index
+// follows the payload. The sound handler comes first when present.
+function movie(codec, config, frames, w = 320, h = 240, withAudio = false) {
 	const first = frames[0];
-	const payload = box('mdat', first, Buffer.alloc(11), ...frames.slice(1));
-	const audio = box('trak', box('mdia', box('hdlr', words(0, 0), Buffer.from('soun'))));
+	const gap = withAudio ? Buffer.concat([silence, silence]) : Buffer.alloc(11);
+	const payload = box('mdat', first, gap, ...frames.slice(1));
+	const audio = withAudio ? soundtrack(8 + first.length) : Buffer.alloc(0);
 	const entry = Buffer.alloc(78);
 	entry.writeUInt16BE(w, 24);
 	entry.writeUInt16BE(h, 26);
@@ -39,7 +60,7 @@ function movie(codec, config, frames, w = 320, h = 240) {
 		box('stts', words(0, 2, 1, 2, frames.length - 1, 3)),
 		box('stsz', words(0, 0, frames.length, ...frames.map(f => f.length))),
 		box('stsc', words(0, 2, 1, 1, 1, 2, frames.length - 1, 1)),
-		box('co64', words(0, 2, 0, 8, 0, 8 + first.length + 11)));
+		box('co64', words(0, 2, 0, 8, 0, 8 + first.length + gap.length)));
 	const video = box('trak', box('mdia', box('hdlr', words(0, 0), Buffer.from('vide')),
 		box('mdhd', words(0, 0, 0, 20)), box('minf', table)));
 	return Buffer.concat([payload, box('moov', audio, video)]);
@@ -60,7 +81,7 @@ const esds = box('esds', Buffer.from('00000000038080800600010004016c', 'hex'));
 
 test('MP4 skips audio, honors sample timing and supports short reads across table windows', async () => {
 	const large = Buffer.concat([jpeg.subarray(0, 2), Buffer.alloc(4200), jpeg.subarray(2)]);
-	const clip = movie('mp4v', esds, [large, ...Array(259).fill(jpeg)], 128, 96);
+	const clip = movie('mp4v', esds, [large, ...Array(259).fill(jpeg)], 128, 96, true);
 	let seen = 0;
 	const count = await api.playMp4(reader(clip, 7), clip.length, {
 		async jpeg(data, at) {
@@ -156,13 +177,23 @@ const root = resolve(import.meta.dirname, '..');
 const runtime = resolve(root, process.env.CARGO_TARGET_DIR ?? 'target', 'debug',
 	process.platform === 'win32' ? 'uvm-runtime.exe' : 'uvm-runtime');
 
-test('compiled card-video walks the SD card and retires one decoder and file per clip', {timeout: 60000}, async t => {
+test('video-only file playback omits all audio operations', () => {
+	const fileName = join(root, 'examples/card-video/main.tsx');
+	const source = readFileSync(fileName, 'utf8').replace('@silicts/video/av', '@silicts/video/file');
+	const binary = compileSource(source, { fileName, target: 'ES3C28P' });
+	for (const op of ['fs.open', 'video.h264.present', 'video.jpeg.present'])
+		assert.ok(binary.includes(Buffer.from('silicts.' + op)), op);
+	assert.ok(!binary.includes(Buffer.from('silicts.audio.')));
+});
+
+test('compiled card-video drains AAC and releases SD and decoder handles across clips', {timeout: 60000}, async t => {
 	const fileName = join(root, 'examples/card-video/main.tsx');
 	const source = readFileSync(fileName, 'utf8');
 	const binary = compileSource(source, { fileName, target: 'ES3C28P' });
-	for (const op of ['fs.mount', 'fs.opendir', 'fs.dirread', 'fs.closedir', 'video.jpeg.present', 'video.h264.present'])
+	for (const op of ['fs.mount', 'fs.opendir', 'fs.dirread', 'fs.closedir', 'video.jpeg.present', 'video.h264.present',
+		'audio.aac.open', 'audio.encoded.write', 'audio.encoded.finish', 'audio.close'])
 		assert.ok(binary.includes(Buffer.from('silicts.' + op)), op);
-	for (const op of ['fs.readdir', 'fs.format', 'wifi.', 'audio.'])
+	for (const op of ['fs.readdir', 'fs.format', 'wifi.', 'audio.mp3.open', 'audio.open', 'audio.read', 'audio.stream.open'])
 		assert.ok(!binary.includes(Buffer.from('silicts.' + op)), op);
 	// Substitute only the pixel output. Keep the actual app and compiled
 	// SDK for async SD reads, pacing, failure recovery and end-of-stream.
@@ -176,7 +207,7 @@ test('compiled card-video walks the SD card and retires one decoder and file per
 		await run(sink);
 		const alternate: VideoSurface = {
 			width: 320, height: 240,
-			async presentJpeg(data: Buffer): Promise<void> {},
+			async presentJpeg(data: Buffer): Promise<void> { throw new Error('Injected frame failure'); },
 			async presentH264(data: Buffer): Promise<void> {},
 			async closeH264(): Promise<void> {},
 			async presentAv1(data: Buffer): Promise<void> { console.log('AV1 UNIT', data.length); },
@@ -185,6 +216,15 @@ test('compiled card-video walks the SD card and retires one decoder and file per
 		await fs.mount('sd');
 		try {
 			await playVideoFile(alternate, '/sd/video/av1.mp4');
+			try {
+				await playVideoFile(alternate, '/sd/video/motion.mp4');
+			} catch (error) {
+				if (error instanceof Error) console.log(error.message);
+				else throw error;
+			}
+			// The exclusive AAC handle must be available after a failed frame.
+			console.log('REPLAY');
+			await playVideoFile(alternate, '/sd/video/video.MP4');
 		} finally { await fs.unmount('sd'); }
 		console.log('UNMOUNTED');
 	`);
@@ -196,13 +236,13 @@ test('compiled card-video walks the SD card and retires one decoder and file per
 	await mkdir(join(dir, 'nested.mp4'), { recursive: true });
 	const avc = box('avcC', Buffer.from('0142c00affe100046742c00a01000268ee', 'hex'));
 	const packet = Buffer.from('000000026507', 'hex');
-	await writeFile(join(dir, 'video.MP4'), movie('avc1', avc, [packet, packet]));
+	await writeFile(join(dir, 'video.MP4'), movie('avc1', avc, [packet, packet], 320, 240, true));
 	await writeFile(join(dir, 'broken.mp4'), movie('avc1', avc, [packet, Buffer.alloc(3)]));
 	const high = box('avcC', Buffer.from('0164002affe100046764002a01000268ee', 'hex'));
 	const large = Buffer.concat([words(70000), Buffer.alloc(70000, 101)]);
 	await writeFile(join(dir, 'high.mp4'), movie('avc1', high, [large, packet], 640, 360));
 	await writeFile(join(dir, 'av1.mp4'), movie('av01', box('av1C', Buffer.from('81010c00', 'hex')), [Buffer.alloc(138718, 1), packet], 640, 273));
-	await writeFile(join(dir, 'motion.mp4'), movie('jpeg', Buffer.alloc(0), [jpeg, jpeg]));
+	await writeFile(join(dir, 'motion.mp4'), movie('jpeg', Buffer.alloc(0), [jpeg, jpeg], 320, 240, true));
 	await writeFile(join(dir, 'prepared.mjpeg'), jpeg);
 	await writeFile(join(dir, 'skip.txt'), '');
 	const host = startHost(runtime, [app], root);
@@ -214,7 +254,14 @@ test('compiled card-video walks the SD card and retires one decoder and file per
 		assert.ok(host.logs.some(line => line.includes('AV1 decoder')), host.logs.join(' / '));
 		assert.equal(host.logs.filter(line => line === 'JPEG 4').length, 3);
 		assert.equal(host.logs.filter(line => line === 'RELEASE').length, 3);
-		assert.ok(host.logs.includes('Videos played: 4 of 6'), host.logs.join(' / '));
+		const end = host.logs.indexOf('Videos played: 4 of 6');
+		const replay = host.logs.indexOf('REPLAY');
+		assert.ok(end >= 0 && replay > end, host.logs.join(' / '));
+		const drained = line => line === 'MP4 AAC 32000 Hz 1 channels';
+		assert.equal(host.logs.slice(0, end).filter(drained).length, 2, host.logs.join(' / '));
+		assert.ok(host.logs.slice(end, replay).includes('Injected frame failure'), host.logs.join(' / '));
+		assert.equal(host.logs.slice(replay).filter(drained).length, 1, host.logs.join(' / '));
+		assert.ok(!host.logs.some(line => line.startsWith('Audio skipped:')), host.logs.join(' / '));
 		assert.ok(host.logs.includes('AV1 UNIT 138718'), host.logs.join(' / '));
 		assert.ok(host.logs.includes('AV1 UNIT 6'));
 		assert.equal(host.logs.filter(line => line === 'AV1 DRAINED').length, 1);

@@ -2,7 +2,7 @@
 import { View, Text, render, state } from '@silicts/ui';
 import { Video } from '@silicts/widgets';
 import { createVideoRef, type VideoSurface } from '@silicts/video';
-import { playVideoFile } from '@silicts/video/file';
+import { playVideoFile } from '@silicts/video/av';
 import { createDisplay } from '@silicts/display';
 import * as fs from '@silicts/fs/promises';
 

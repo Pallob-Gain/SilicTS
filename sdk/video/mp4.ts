@@ -9,12 +9,17 @@ export { playMp4 as readMp4, probeMp4 } from './mp4-reader';
 
 /** Play one MP4 video track, with at most one presentation pending.
  * The caller retains the source. The decoder is released on exit. */
-export async function playMp4(surface: VideoSurface, source: Mp4Reader, size: int): Promise<int> {
+export async function playMp4(surface: VideoSurface, source: Mp4Reader, size: int,
+	beforeStart?: (size: int) => Promise<void>): Promise<int> {
 	let origin: i64 = -1;
 	let decoding = false;
 	let av1 = false;
 	const wait = async (atMs: int): Promise<void> => {
-		if (origin < 0) origin = timer.getMicroseconds();
+		if (origin < 0) {
+			// Only start a soundtrack once the first video packet has passed validation.
+			if (beforeStart) await beforeStart(size);
+			origin = timer.getMicroseconds();
+		}
 		const ms = remainingMilliseconds(origin + i64(atMs) * 1000);
 		if (ms > 0) await new Promise<void>(resolve => setTimeout(resolve, ms));
 	};

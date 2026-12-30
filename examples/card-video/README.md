@@ -1,10 +1,10 @@
 # SD card video player
 
-This example plays the video track of each supported file in `/video` on
+This example plays supported videos and their AAC-LC soundtracks in `/video` on
 the ES3C28P microSD card. It uses the same native 320×240 `Video` surface
 as the [flash example](../video/README.md). It reads files from the card
 in directory order and leaves the last successful frame visible. Reset
-the board to replay. There is no audio or Wi-Fi.
+the board to replay. Connect a speaker to hear the soundtrack. Playback works offline.
 
 ## Try it
 
@@ -51,14 +51,19 @@ The sample clock controls pacing. High frame rates may play more slowly.
 ## Prepare a clip on the computer
 
 Use an FFmpeg build that decodes the source. For AV1, check for an AV1
-decoder such as `libdav1d`. This command uses `libx264` to produce silent
+decoder such as `libdav1d`. This command uses `libx264` to produce
 320×240, 10 fps Constrained Baseline MP4 parts with one reference frame.
 
 ```powershell
 node tools/prepare-card-video.mjs --input "C:\Clips" --output "C:\SD Video" --format h264
 ```
 
-For independent JPEG frames at 7 fps, use the default format.
+The H.264 command converts the first audio track to mono AAC-LC at
+32 kHz and 64 kb/s. If the source has no audio, the MP4 stays silent.
+Add `--no-audio` to deliberately omit sound. Earlier conversions discarded
+the soundtrack, so convert the original files again into an empty folder.
+
+For silent, independent JPEG frames at 7 fps, use the default format.
 
 ```powershell
 node tools/prepare-card-video.mjs -i "C:\Clips" -o "C:\SD Video"
@@ -81,7 +86,8 @@ under 16 MiB for portability and refuses to overwrite files.
 
 ## Reuse the SDK
 
-After rendering a `Video` surface and mounting the drive, the SDK call is
+Import `playVideoFile` from `@silicts/video/av`. After rendering a `Video`
+surface and mounting the drive, call
 `await playVideoFile(video.current!, '/sd/video/demo.mp4')`. See the
 [video guide](../../docs/video-guide.md) for file, reader and decoder APIs.
 
