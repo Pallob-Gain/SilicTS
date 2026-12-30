@@ -29,7 +29,9 @@ export interface MusicProps {
 	volume: State<u8>;
 	status: State<string>;
 	slots: State<string>[];
-	extraSlots: State<string>[];
+	page: State<int>;
+	pageRequest: State<int>;
+	more: State<boolean>;
 }
 
 export function MusicApp(props: MusicProps) {
@@ -45,7 +47,7 @@ export function MusicApp(props: MusicProps) {
 			<View visible={props.library.value} style={{ width: width, height: pageHeight }}>
 				<Playlist playing={props.playing} trackRequest={props.trackRequest}
 					volume={props.volume} status={props.status} duration={props.duration}
-					slots={props.slots} extraSlots={props.extraSlots} />
+					slots={props.slots} page={props.page} pageRequest={props.pageRequest} more={props.more} />
 			</View>
 			<View style={{ width: width, height: footerHeight, alignItems: 'center', justifyContent: 'center' }}>
 				<Button onClick={() => {

@@ -4,7 +4,7 @@ SilicTS provides an asynchronous, Node-inspired filesystem API from `@silicts/fs
 
 `stat()` and `readdir()` now use typed native metadata replies instead of internal JSON strings. Their public `Stats` and `string[]` results, path checks, entry limits and cancellation behavior are unchanged. Workers return bounded owned fields; only the runtime owner constructs managed values. The version 1 JSON imports were removed with [UVM37](spec/package-v37.md#native-bindings-shipped-with-v37); rebuild older packages. The [native reply contract](native-async-guide.md#typed-metadata-replies) describes validation and quota accounting.
 
-ESP32 starts one filesystem worker lazily, with a 6 KiB stack. It sleeps between jobs and is reused across application resets; each reset still closes the application's files and volumes. There is no new worker for each asynchronous call.
+ESP32 starts one filesystem worker lazily, with a 6 KiB stack. It sleeps between jobs and is reused across application resets; each reset still closes the application's file and directory handles and unmounts its volumes. There is no new worker for each asynchronous call.
 
 ```ts
 import * as fs from '@silicts/fs/promises';
@@ -73,7 +73,7 @@ All operations return Promises. Paths begin with their drive name, such as `/fla
 
 | Operation | Behavior |
 | --- | --- |
-| `mount(name)` / `unmount(name)` | Open/close a declared volume; close files before unmounting. |
+| `mount(name)` / `unmount(name)` | Open or close a declared volume. Close file and directory handles before unmounting. |
 | `format(name)` | Explicitly erase and prepare an unmounted supported volume. |
 | `open(path, flags = 'r')` | Return an owned `FileHandle`. |
 | `readFile(path)` | Return a `Buffer`, up to 64 KiB. |
@@ -81,7 +81,8 @@ All operations return Promises. Paths begin with their drive name, such as `/fla
 | `writeFile(path, stringOrBuffer)` | Create or truncate, write, sync and close; input up to 64 KiB. |
 | `appendFile(path, stringOrBuffer)` | Create or append, sync and close; input up to 64 KiB. |
 | `stat(path)` | Return `size`, `mtimeMs`, `isFile()` and `isDirectory()`. |
-| `readdir(path)` | Return child names; oversized directories reject instead of truncating. |
+| `opendir(path)` | Open a live `Dir` cursor for a directory of any size the drive supports. |
+| `readdir(path)` | Return up to 64 child names at once. Oversized listings reject. |
 | `mkdir(path, { recursive: true })` | Create parent directories; existing directories are accepted. |
 | `mkdir(path)` | Create one directory; an existing entry rejects. |
 | `unlink(path)` | Remove a file. |
@@ -89,6 +90,47 @@ All operations return Promises. Paths begin with their drive name, such as `/fla
 | `rename(from, to)` | Rename within one volume; an existing destination rejects with `EEXIST`. |
 
 Open flags are `r`, `r+`, `w`, `w+`, `a`, `a+`, `wx`, `wx+`, `ax`, and `ax+`. `w` truncates an existing file, `a` appends, `+` allows reading and writing, and `x` requires a new file. This is a bounded subset of Node's API: it does not provide numeric file descriptors, callbacks, synchronous I/O, Node streams, file watchers, symbolic links, permissions management, or arbitrary encoding/options objects. Rename deliberately does not replace an existing destination, so its behavior is consistent across host filesystems and FAT.
+
+## Reading large directories
+
+After mounting the drive, use `opendir` to walk a directory in filesystem
+order. Each `Dirent` has a `name`, `isFile()` and `isDirectory()`. The
+worker reads entries as requested. It skips `.` and `..` and keeps no list
+of names. The loop closes the cursor at the end, on `break`, or on an error.
+
+```ts
+import * as fs from '@silicts/fs/promises';
+
+const dir = await fs.opendir('/sd/music');
+for await (const entry of dir) {
+	if (entry.isFile() && entry.name.toLowerCase().endsWith('.mp3')) {
+		console.log(entry.name);
+		break;
+	}
+}
+```
+
+For a list or grid, request up to 16 entries per worker call. Each read
+continues at the previous position. Use `finally` to release a manually
+operated cursor even if rendering or reading fails.
+
+```ts
+const folder = await fs.opendir('/sd/music');
+try {
+	const page = await folder.readBatch(8);
+	for (const item of page) console.log(item.name);
+} finally {
+	await folder.close();
+}
+```
+
+`read()` returns one entry or `null`. `readBatch(n)` accepts 1 through 16
+and returns an empty array at the end. Await each operation before issuing
+another on the same handle. Overlapping operations reject with `EBUSY`.
+Repeated `close()` calls are safe. A directory is live, so changes on disk
+may affect order or positions. Reopen it to restart from the beginning.
+The [Music example](../examples/music/directory.ts) shows how to browse
+forward and revisit earlier pages with bounded memory.
 
 ## Bounded reads and writes
 
@@ -118,9 +160,10 @@ Current bounds are:
 | Native read/write chunk | 4 KiB |
 | Whole-file helper input/output | 64 KiB |
 | File length / explicit position | 16 MiB maximum; writes cannot extend beyond it |
-| Open files | 8 per application filesystem provider |
+| Open files and directories combined | 8 per application filesystem provider |
 | Private simulator volume contents | 64 MiB |
-| Directory listing / listing JSON | 64 names / 16 KiB |
+| `readdir` listing | 64 names, with a 16 KiB reply budget on ESP32 |
+| `Dir.readBatch` | 1–16 entries requested per call, no cumulative listing cap |
 | UTF-8 path / component | 256 bytes / 128 bytes |
 
 Whole-file reads use a bounded 64 KiB scratch buffer and compact the result for small files; they are conveniences, not streaming APIs. FAT timestamp precision and clock availability depend on the device; `mtimeMs` is metadata, not a monotonic timer. Directory ordering is unspecified, and file-name case behavior follows the underlying filesystem.
@@ -145,4 +188,4 @@ try {
 
 `FsError` is an ordinary SilicTS source class, not a built-in `Error` subclass. Common codes include `ENOENT`, `EEXIST`, `ENODEV`, `EBUSY`, `EBADF`, `EINVAL`, `EFBIG`, `ENAMETOOLONG`, `ENOSPC`, `ENOTEMPTY`, `EXDEV`, and `EOVERFLOW`. Fatal VM traps still follow the runtime's separate panic policy.
 
-Reset/disposal cancels outstanding work, invalidates old capabilities, and closes files and volumes. Saved data remains unless explicitly overwritten, deleted, or formatted. Cancellation cannot roll back a write that the storage driver already completed. `writeFile()` is not an atomic transaction; applications needing recoverable settings should write separate versioned files, sync them, and define recovery for their chosen filesystem. Desktop tests verify logic and confinement; SD/eMMC electrical compatibility and power-loss behavior need physical testing.
+Reset/disposal cancels outstanding work, invalidates old capabilities, closes file and directory handles, and unmounts volumes. Saved data remains unless explicitly overwritten, deleted, or formatted. Cancellation cannot roll back a write that the storage driver already completed. `writeFile()` is not an atomic transaction; applications needing recoverable settings should write separate versioned files, sync them, and define recovery for their chosen filesystem. Desktop tests verify logic and confinement; SD/eMMC electrical compatibility and power-loss behavior need physical testing.

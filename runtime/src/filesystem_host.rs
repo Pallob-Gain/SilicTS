@@ -6,7 +6,7 @@ use crate::native_async::{
     StartError,
 };
 use cap_fs_ext::{DirExt, FollowSymlinks, OpenOptionsFollowExt};
-use cap_std::fs::{Dir, File, Metadata, OpenOptions};
+use cap_std::fs::{Dir, DirEntry, File, Metadata, OpenOptions, ReadDir};
 use std::collections::BTreeMap;
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::PathBuf;
@@ -135,13 +135,16 @@ fn regular(metadata: &Metadata) -> Result<(), String> {
     Ok(())
 }
 fn file_links(file: &File) -> Result<(), String> {
+    if checked_file_metadata(file)?.len() > MAX_FILE_BYTES {
+        return Err(error("EFBIG", "File exceeds 16 MiB"));
+    }
+    Ok(())
+}
+fn checked_file_metadata(file: &File) -> Result<Metadata, String> {
     let metadata = file.metadata().map_err(io_error)?;
     regular(&metadata)?;
     if !metadata.is_file() {
         return Err(error("EISDIR", "Expected a regular file"));
-    }
-    if metadata.len() > MAX_FILE_BYTES {
-        return Err(error("EFBIG", "File exceeds 16 MiB"));
     }
     #[cfg(unix)]
     {
@@ -184,7 +187,7 @@ fn file_links(file: &File) -> Result<(), String> {
             return Err(error("EACCES", "Hard-linked files are not supported"));
         }
     }
-    Ok(())
+    Ok(metadata)
 }
 
 fn path_key(path: &str) -> String {
@@ -199,23 +202,11 @@ fn path_key(path: &str) -> String {
         path.to_owned()
     }
 }
-fn check_entry_space(dir: &Dir, path: &str, moving_from: Option<&str>) -> Result<(), String> {
-    let parent = path.rsplit_once('/').map_or(".", |(parent, _)| parent);
-    let same_parent = moving_from
-        .is_some_and(|source| source.rsplit_once('/').map_or(".", |(parent, _)| parent) == parent);
-    let mut count = 0;
-    for entry in dir.read_dir(parent).map_err(io_error)? {
-        entry.map_err(io_error)?;
-        count += 1;
-        if count >= MAX_ENTRIES && !same_parent {
-            return Err(error("ENOSPC", "Directory is limited to 64 entries"));
-        }
-    }
+fn check_entry_space(dir: &Dir) -> Result<(), String> {
+    // The simulated volume quota is independent of a single readdir reply.
     let mut total = 0;
     scan(dir, 0, &mut total)?;
-    // Moving a file or subtree preserves the total number of entries. A rename
-    // within one directory also consumes no additional directory slot.
-    if total >= MAX_TREE_ENTRIES && moving_from.is_none() {
+    if total >= MAX_TREE_ENTRIES {
         return Err(error("ENOSPC", "Drive entry limit reached"));
     }
     Ok(())
@@ -397,8 +388,7 @@ fn run_worker(
 ) {
     let mut disk = Disk::new(source, drives);
     while !stopped.load(Ordering::Acquire) {
-        disk.files
-            .retain(|_, value| !value.cancelled.load(Ordering::Acquire));
+        disk.retire_cancelled();
         let job = match receive.recv_timeout(Duration::from_millis(10)) {
             Ok(job) => job,
             Err(RecvTimeoutError::Timeout) => continue,
@@ -452,12 +442,43 @@ struct OpenFile {
     append: bool,
     cancelled: Arc<AtomicBool>,
 }
+struct OpenDirectory {
+    listing: Dir,
+    entries: std::iter::Fuse<ReadDir>,
+    drive: String,
+    path: String,
+    cancelled: Arc<AtomicBool>,
+}
+
+// Inspect only the current child. Keep the capability open for no-follow
+// metadata and hard-link checks even if the ambient path changes.
+fn directory_entry(listing: &Dir, entry: DirEntry) -> Result<(String, Metadata), String> {
+    let name = entry
+        .file_name()
+        .into_string()
+        .map_err(|_| error("EINVAL", "Filename is not UTF-8"))?;
+    if !valid_name(&name) {
+        return Err(error("EINVAL", "Unsupported directory entry name"));
+    }
+    let metadata = listing.symlink_metadata(&name).map_err(io_error)?;
+    regular(&metadata)?;
+    // A large file must not block enumeration of its siblings. Validate
+    // the same link rules here and enforce size on the actual file open.
+    let metadata = if metadata.is_file() {
+        checked_file_metadata(&open_read(listing, &name)?)?
+    } else {
+        metadata
+    };
+    Ok((name, metadata))
+}
+
 struct Disk {
     source: PathBuf,
     drives: Vec<DriveConfig>,
     root: Option<Dir>,
     mounted: BTreeMap<String, Dir>,
     files: BTreeMap<u64, OpenFile>,
+    directories: BTreeMap<u64, OpenDirectory>,
     generation: u64,
     next: u64,
 }
@@ -469,6 +490,7 @@ impl Disk {
             root: None,
             mounted: BTreeMap::new(),
             files: BTreeMap::new(),
+            directories: BTreeMap::new(),
             generation: GENERATION.fetch_add(1, Ordering::Relaxed) as u64,
             next: 0,
         }
@@ -508,15 +530,20 @@ impl Disk {
     }
     fn busy(&self, drive: &str, path: &str) -> bool {
         let path = path_key(path);
-        self.files.values().any(|file| {
-            let file_path = path_key(&file.path);
-            file.drive == drive
+        let affected = |volume: &str, opened: &str| {
+            let opened = path_key(opened);
+            volume == drive
                 && (path.is_empty()
-                    || file_path == path
-                    || file_path
+                    || opened == path
+                    || opened
                         .strip_prefix(&path)
                         .is_some_and(|rest| rest.starts_with('/')))
-        })
+        };
+        self.files.values().any(|f| affected(&f.drive, &f.path))
+            || self
+                .directories
+                .values()
+                .any(|d| affected(&d.drive, &d.path))
     }
     fn validate(&self, drive: &str, path: &str, missing: bool) -> Result<(), String> {
         let dir = self.mounted(drive)?;
@@ -549,10 +576,17 @@ impl Disk {
         }
         Ok(())
     }
+    fn retire_cancelled(&mut self) {
+        self.files
+            .retain(|_, file| !file.cancelled.load(Ordering::Acquire));
+        self.directories
+            .retain(|_, dir| !dir.cancelled.load(Ordering::Acquire));
+    }
     fn discard(&mut self, outcome: &Outcome) {
         if let Outcome::Resolved(OwnedValue::Handle(value)) = outcome {
-            if value.kind == FILE_HANDLE {
+            if value.kind == FILE_HANDLE && value.generation == self.generation {
                 self.files.remove(&value.id);
+                self.directories.remove(&value.id);
             }
         }
     }
@@ -568,7 +602,10 @@ impl Disk {
                 self.known(name)?;
                 if operation == "silicts.fs.unmount" {
                     if self.busy(name, "") {
-                        return Err(error("EBUSY", "Close files before unmounting"));
+                        return Err(error(
+                            "EBUSY",
+                            "Close files and directories before unmounting",
+                        ));
                     }
                     self.mounted
                         .remove(name)
@@ -607,9 +644,19 @@ impl Disk {
                     })?;
                     regular(&metadata)?;
                     let dir = root.open_dir_nofollow(name).map_err(io_error)?;
-                    scan(&dir, 0, &mut 0)?;
+                    // Do not walk the tree on mount. Check descendants as they
+                    // are accessed, and enforce volume quotas before writes.
                     self.mounted.insert(name.to_owned(), dir);
                 }
+                Ok(OwnedValue::Null)
+            }
+            "silicts.fs.opendir" => self.open_directory(text(args, 0)?, cancelled.clone()),
+            "silicts.fs.dirread" => self.read_directory(args, cancelled),
+            "silicts.fs.closedir" => {
+                let id = token(args, self.generation)?;
+                self.directories
+                    .remove(&id)
+                    .ok_or_else(|| error("EBADF", "Directory is closed"))?;
                 Ok(OwnedValue::Null)
             }
             "silicts.fs.open" => self.open(text(args, 0)?, text(args, 1)?, cancelled.clone()),
@@ -640,9 +687,8 @@ impl Disk {
                 }
                 match dir.symlink_metadata(to) {
                     Ok(_) => return Err(error("EEXIST", "Rename destination already exists")),
-                    Err(value) if value.kind() == io::ErrorKind::NotFound => {
-                        check_entry_space(dir, to, Some(from))?
-                    }
+                    // Same-volume rename consumes no additional entry.
+                    Err(value) if value.kind() == io::ErrorKind::NotFound => {}
                     Err(value) => return Err(io_error(value)),
                 }
                 dir.rename(from, dir, to).map_err(io_error)?;
@@ -656,15 +702,86 @@ impl Disk {
             _ => Err(error("ENOSYS", "Unknown filesystem operation")),
         }
     }
+    fn next_handle(&mut self) -> Result<NativeHandle, String> {
+        if self.files.len() + self.directories.len() >= MAX_FILES {
+            return Err(error(
+                "EMFILE",
+                "At most eight filesystem handles may be open",
+            ));
+        }
+        self.next = self
+            .next
+            .checked_add(1)
+            .ok_or_else(|| error("EMFILE", "Filesystem identity exhausted"))?;
+        Ok(NativeHandle {
+            kind: FILE_HANDLE,
+            id: self.next,
+            generation: self.generation,
+        })
+    }
+    fn open_directory(
+        &mut self,
+        value: &str,
+        cancelled: Arc<AtomicBool>,
+    ) -> Result<OwnedValue, String> {
+        let (drive, path) = path(value)?;
+        self.validate(drive, path, false)?;
+        let relative = if path.is_empty() { "." } else { path };
+        let listing = self
+            .mounted(drive)?
+            .open_dir_nofollow(relative)
+            .map_err(io_error)?;
+        let entries = listing.entries().map_err(io_error)?.fuse();
+        let handle = self.next_handle()?;
+        self.directories.insert(
+            handle.id,
+            OpenDirectory {
+                listing,
+                entries,
+                drive: drive.to_owned(),
+                path: path.to_owned(),
+                cancelled,
+            },
+        );
+        Ok(OwnedValue::Handle(handle))
+    }
+    fn read_directory(
+        &mut self,
+        args: &[OwnedValue],
+        cancelled: &AtomicBool,
+    ) -> Result<OwnedValue, String> {
+        use crate::native_async::OwnedData;
+        let id = token(args, self.generation)?;
+        let dir = self
+            .directories
+            .get_mut(&id)
+            .ok_or_else(|| error("EBADF", "Directory is closed"))?;
+        let maximum = number(args, 1, 1, 16)? as usize;
+        let mut batch = Vec::with_capacity(maximum);
+        for _ in 0..maximum {
+            if cancelled.load(Ordering::Acquire) {
+                return Err(error("ECANCELED", "Directory read cancelled"));
+            }
+            let Some(entry) = dir.entries.next() else {
+                break;
+            };
+            let (name, metadata) = directory_entry(&dir.listing, entry.map_err(io_error)?)?;
+            batch.push(OwnedData::Object(vec![
+                ("name".into(), OwnedData::String(name)),
+                ("isFile".into(), OwnedData::Boolean(metadata.is_file())),
+                ("isDirectory".into(), OwnedData::Boolean(metadata.is_dir())),
+            ]));
+        }
+        Ok(OwnedValue::Data(OwnedData::Array(batch)))
+    }
     fn open(
         &mut self,
         value: &str,
         flags: &str,
         cancelled: Arc<AtomicBool>,
     ) -> Result<OwnedValue, String> {
-        if self.files.len() >= MAX_FILES {
-            return Err(error("EMFILE", "At most eight files may be open"));
-        }
+        // Check capacity before any creating or truncating open.
+        let handle = self.next_handle()?;
         let (drive, path) = path(value)?;
         if path.is_empty() {
             return Err(error("EISDIR", "Cannot open a drive root as a file"));
@@ -691,7 +808,7 @@ impl Disk {
             return Err(error("EISDIR", "Cannot open a directory as a file"));
         }
         if create && !self.mounted(drive)?.try_exists(path).map_err(io_error)? {
-            check_entry_space(self.mounted(drive)?, path, None)?;
+            check_entry_space(self.mounted(drive)?)?;
         }
         let mut options = OpenOptions::new();
         options
@@ -712,12 +829,8 @@ impl Disk {
         if truncate {
             file.set_len(0).map_err(io_error)?;
         }
-        self.next = self
-            .next
-            .checked_add(1)
-            .ok_or_else(|| error("EMFILE", "File identity exhausted"))?;
         self.files.insert(
-            self.next,
+            handle.id,
             OpenFile {
                 file,
                 drive: drive.to_owned(),
@@ -728,11 +841,7 @@ impl Disk {
                 cancelled,
             },
         );
-        Ok(OwnedValue::Handle(NativeHandle {
-            kind: FILE_HANDLE,
-            id: self.next,
-            generation: self.generation,
-        }))
+        Ok(OwnedValue::Handle(handle))
     }
     fn file_operation(
         &mut self,
@@ -855,18 +964,9 @@ impl Disk {
                     if names.len() >= MAX_ENTRIES {
                         return Err(error("EOVERFLOW", "Directory exceeds 64 entries"));
                     }
-                    let entry = entry.map_err(io_error)?;
-                    let name = entry
-                        .file_name()
-                        .into_string()
-                        .map_err(|_| error("EINVAL", "Filename is not UTF-8"))?;
-                    if !valid_name(&name) {
-                        return Err(error("EINVAL", "Unsupported directory entry name"));
-                    }
-                    let metadata = entry.metadata().map_err(io_error)?;
-                    regular(&metadata)?;
-                    if metadata.is_file() {
-                        file_links(&open_read(&listing, entry.file_name())?)?;
+                    let (name, metadata) = directory_entry(&listing, entry.map_err(io_error)?)?;
+                    if metadata.is_file() && metadata.len() > MAX_FILE_BYTES {
+                        return Err(error("EFBIG", "File exceeds 16 MiB"));
                     }
                     names.push(name);
                 }
@@ -882,7 +982,7 @@ impl Disk {
                 if dir.try_exists(path).map_err(io_error)? {
                     return Err(error("EEXIST", "Filesystem entry already exists"));
                 }
-                check_entry_space(dir, path, None)?;
+                check_entry_space(dir)?;
                 dir.create_dir(path).map_err(io_error)?;
                 Ok(OwnedValue::Null)
             }
@@ -914,11 +1014,9 @@ fn scan(dir: &Dir, depth: usize, total: &mut usize) -> Result<u64, String> {
         return Err(error("EOVERFLOW", "Directory nesting exceeds its limit"));
     }
     let mut size = 0u64;
-    let mut count = 0;
     for entry in dir.entries().map_err(io_error)? {
-        count += 1;
         *total += 1;
-        if count > MAX_ENTRIES || *total > MAX_TREE_ENTRIES {
+        if *total > MAX_TREE_ENTRIES {
             return Err(error("EOVERFLOW", "Filesystem entry limit exceeded"));
         }
         let entry = entry.map_err(io_error)?;
@@ -954,11 +1052,9 @@ fn erase(dir: &Dir, depth: usize, total: &mut usize) -> Result<(), String> {
     if depth > MAX_DEPTH {
         return Err(error("EOVERFLOW", "Directory nesting exceeds its limit"));
     }
-    let mut count = 0;
     for entry in dir.entries().map_err(io_error)? {
-        count += 1;
         *total += 1;
-        if count > MAX_ENTRIES || *total > MAX_TREE_ENTRIES {
+        if *total > MAX_TREE_ENTRIES {
             return Err(error("EOVERFLOW", "Filesystem entry limit exceeded"));
         }
         let entry = entry.map_err(io_error)?;
@@ -1026,6 +1122,25 @@ mod tests {
             {
                 OwnedValue::Handle(handle) => handle,
                 _ => panic!("Expected file handle"),
+            }
+        }
+        fn directory(&mut self, path: &str) -> NativeHandle {
+            match self.call("silicts.fs.opendir", vec![s(path)]).unwrap() {
+                OwnedValue::Handle(handle) => handle,
+                _ => panic!("Expected directory handle"),
+            }
+        }
+        fn batch(
+            &mut self,
+            dir: NativeHandle,
+            maximum: i64,
+        ) -> Vec<crate::native_async::OwnedData> {
+            match self
+                .call("silicts.fs.dirread", vec![h(dir), n(maximum)])
+                .unwrap()
+            {
+                OwnedValue::Data(crate::native_async::OwnedData::Array(entries)) => entries,
+                _ => panic!("Expected directory entries"),
             }
         }
         fn volume(&self) -> PathBuf {
@@ -1309,6 +1424,170 @@ mod tests {
     }
 
     #[test]
+    fn filesystem_directory_pages_are_lazy_typed_and_independent() {
+        use crate::native_async::OwnedData;
+        let mut fixture = Fixture::new();
+        std::fs::create_dir_all(fixture.volume().join("folder")).unwrap();
+        for index in 0..130 {
+            std::fs::write(fixture.volume().join(format!("{index}.mp3")), []).unwrap();
+        }
+        fixture.call("silicts.fs.mount", vec![s("flash")]).unwrap();
+        code(
+            fixture.call("silicts.fs.readdir", vec![s("/flash")]),
+            "EOVERFLOW",
+        );
+        let first = fixture.directory("/flash");
+        let second = fixture.directory("/flash");
+        let mut names = std::collections::BTreeSet::new();
+        for expected in [16, 16, 16, 16, 16, 16, 16, 16, 3, 0, 0] {
+            let entries = fixture.batch(first, 16);
+            assert_eq!(entries.len(), expected);
+            for entry in entries {
+                let OwnedData::Object(fields) = entry else {
+                    panic!("Expected dirent")
+                };
+                let OwnedData::String(name) = &fields[0].1 else {
+                    panic!("Expected name")
+                };
+                assert_eq!(fields[0].0, "name");
+                assert_eq!(
+                    fields[1],
+                    ("isFile".into(), OwnedData::Boolean(name != "folder"))
+                );
+                assert_eq!(
+                    fields[2],
+                    ("isDirectory".into(), OwnedData::Boolean(name == "folder"))
+                );
+                assert!(names.insert(name.clone()));
+            }
+        }
+        assert!(names.contains("folder") && names.contains("129.mp3"));
+        assert_eq!(fixture.batch(second, 1).len(), 1);
+        for handle in [first, second] {
+            fixture
+                .call("silicts.fs.closedir", vec![h(handle)])
+                .unwrap();
+        }
+        fixture
+            .call("silicts.fs.unmount", vec![s("flash")])
+            .unwrap();
+        fixture.call("silicts.fs.format", vec![s("flash")]).unwrap();
+        assert_eq!(std::fs::read_dir(fixture.volume()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn filesystem_directory_handles_are_scoped_and_retire_on_cancel() {
+        let mut fixture = Fixture::new();
+        fixture.mount();
+        fixture
+            .call("silicts.fs.mkdir", vec![s("/flash/dir")])
+            .unwrap();
+        let dir = fixture.directory("/flash/dir");
+        let file = fixture.open("/flash/file", "w");
+        for size in [0, -1, 17] {
+            code(
+                fixture.call("silicts.fs.dirread", vec![h(dir), n(size)]),
+                "EINVAL",
+            );
+        }
+        for (operation, args) in [
+            ("silicts.fs.closedir", vec![h(file)]),
+            ("silicts.fs.close", vec![h(dir)]),
+            ("silicts.fs.dirread", vec![h(file), n(1)]),
+            ("silicts.fs.read", vec![h(dir), n(1), n(-1)]),
+        ] {
+            code(fixture.call(operation, args), "EBADF");
+        }
+        let mut stale = dir;
+        stale.generation += 1;
+        code(fixture.call("silicts.fs.closedir", vec![h(stale)]), "EBADF");
+        assert!(fixture.batch(dir, 1).is_empty());
+        for (operation, args) in [
+            ("silicts.fs.rmdir", vec![s("/flash/dir")]),
+            ("silicts.fs.rename", vec![s("/flash/dir"), s("/flash/new")]),
+            ("silicts.fs.unmount", vec![s("flash")]),
+        ] {
+            code(fixture.call(operation, args), "EBUSY");
+        }
+        fixture.call("silicts.fs.close", vec![h(file)]).unwrap();
+        let opened: Vec<_> = (1..MAX_FILES)
+            .map(|_| fixture.directory("/flash"))
+            .collect();
+        code(
+            fixture.call("silicts.fs.opendir", vec![s("/flash")]),
+            "EMFILE",
+        );
+        code(
+            fixture.call("silicts.fs.open", vec![s("/flash/new"), s("w")]),
+            "EMFILE",
+        );
+        assert!(!fixture.volume().join("new").exists());
+        for handle in opened {
+            fixture
+                .call("silicts.fs.closedir", vec![h(handle)])
+                .unwrap();
+        }
+        fixture.call("silicts.fs.closedir", vec![h(dir)]).unwrap();
+        code(
+            fixture.call("silicts.fs.dirread", vec![h(dir), n(1)]),
+            "EBADF",
+        );
+        code(fixture.call("silicts.fs.closedir", vec![h(dir)]), "EBADF");
+
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let disk = fixture.disk.as_mut().unwrap();
+        disk.execute("silicts.fs.opendir", &[s("/flash")], &cancelled)
+            .unwrap();
+        cancelled.store(true, Ordering::Release);
+        disk.retire_cancelled();
+        assert!(disk.directories.is_empty());
+        let discarded = fixture.directory("/flash");
+        fixture
+            .disk
+            .as_mut()
+            .unwrap()
+            .discard(&Outcome::Resolved(h(discarded)));
+        fixture
+            .call("silicts.fs.unmount", vec![s("flash")])
+            .unwrap();
+    }
+
+    #[test]
+    fn filesystem_directory_can_list_files_beyond_the_file_size_limit() {
+        let mut fixture = Fixture::new();
+        fixture.mount();
+        std::fs::File::create(fixture.volume().join("long.mp3"))
+            .unwrap()
+            .set_len(MAX_FILE_BYTES + 1)
+            .unwrap();
+        let dir = fixture.directory("/flash");
+        assert_eq!(fixture.batch(dir, 1).len(), 1);
+        fixture.call("silicts.fs.closedir", vec![h(dir)]).unwrap();
+        code(
+            fixture.call("silicts.fs.open", vec![s("/flash/long.mp3"), s("r")]),
+            "EFBIG",
+        );
+    }
+
+    #[test]
+    fn filesystem_directory_does_not_prescan_or_allow_hardlinks() {
+        let mut fixture = Fixture::new();
+        let outside = fixture.base.join("outside.txt");
+        std::fs::write(&outside, b"keep").unwrap();
+        std::fs::create_dir_all(fixture.volume()).unwrap();
+        std::fs::hard_link(&outside, fixture.volume().join("link")).unwrap();
+        // Neither mount nor opening the cursor opens or follows this child.
+        fixture.call("silicts.fs.mount", vec![s("flash")]).unwrap();
+        let dir = fixture.directory("/flash");
+        code(
+            fixture.call("silicts.fs.dirread", vec![h(dir), n(1)]),
+            "EACCES",
+        );
+        fixture.call("silicts.fs.closedir", vec![h(dir)]).unwrap();
+        assert_eq!(std::fs::read(outside).unwrap(), b"keep");
+    }
+
+    #[test]
     fn filesystem_files_entries_and_growth_are_bounded() {
         let mut fixture = Fixture::new();
         fixture.mount();
@@ -1323,13 +1602,15 @@ mod tests {
         for index in MAX_FILES..MAX_ENTRIES {
             std::fs::write(fixture.volume().join(index.to_string()), []).unwrap();
         }
+        // The one-shot listing limit is not a directory capacity limit.
+        let extra = fixture.open("/flash/extra", "w");
+        fixture.call("silicts.fs.close", vec![h(extra)]).unwrap();
+        fixture
+            .call("silicts.fs.mkdir", vec![s("/flash/folder")])
+            .unwrap();
         code(
-            fixture.call("silicts.fs.open", vec![s("/flash/extra"), s("w")]),
-            "ENOSPC",
-        );
-        code(
-            fixture.call("silicts.fs.mkdir", vec![s("/flash/extra")]),
-            "ENOSPC",
+            fixture.call("silicts.fs.readdir", vec![s("/flash")]),
+            "EOVERFLOW",
         );
         fixture
             .call("silicts.fs.unmount", vec![s("flash")])
@@ -1393,27 +1674,17 @@ mod tests {
         for index in 0..MAX_ENTRIES {
             std::fs::write(fixture.volume().join("moved").join(index.to_string()), []).unwrap();
         }
-        code(
-            fixture.call(
-                "silicts.fs.rename",
-                vec![s("/flash/renamed"), s("/flash/moved/extra")],
-            ),
-            "ENOSPC",
-        );
-        fixture
-            .call("silicts.fs.unlink", vec![s("/flash/moved/0")])
-            .unwrap();
         fixture
             .call(
                 "silicts.fs.rename",
-                vec![s("/flash/renamed"), s("/flash/moved/accepted")],
+                vec![s("/flash/renamed"), s("/flash/moved/extra")],
             )
             .unwrap();
         assert_eq!(
             std::fs::read_dir(fixture.volume().join("moved"))
                 .unwrap()
                 .count(),
-            MAX_ENTRIES
+            MAX_ENTRIES + 1
         );
     }
 

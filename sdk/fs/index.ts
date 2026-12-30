@@ -1,6 +1,6 @@
 // SilicTS Promise filesystem API. Project license not selected.
 import * as native from './native';
-import type { NativeFileHandle, OpenFlags, MkdirOptions, StatData, FileHandle } from './types';
+import type { NativeFileHandle, OpenFlags, MkdirOptions, StatData, DirentData, FileHandle } from './types';
 import { FsError, failure, driveName, pathName, filePosition, ownedBytes } from './validation';
 export { FsError } from './validation';
 export type { OpenFlags, MkdirOptions, FileHandle } from './types';
@@ -87,6 +87,91 @@ export async function stat(path: string): Promise<Stats> {
 	try { return new Stats(await native.fsStat(path)); }
 	catch (error) { throw failure(error); }
 }
+export class Dirent {
+	readonly name: string;
+	private file: boolean;
+	private directory: boolean;
+	constructor(data: DirentData) {
+		this.name = data.name;
+		this.file = data.isFile;
+		this.directory = data.isDirectory;
+	}
+	isFile(): boolean { return this.file; }
+	isDirectory(): boolean { return this.directory; }
+}
+
+export interface Dir extends AsyncIterable<Dirent> {
+	/** Advance one entry in filesystem order. Returns null at end. */
+	read(): Promise<Dirent | null>;
+	/** Request 1..16 entries without reading ahead. An empty array marks the end. */
+	readBatch(maximum: int): Promise<Dirent[]>;
+	/** Manual reads require close in finally. A for-await loop closes automatically. */
+	close(): Promise<void>;
+}
+
+class OpenDir implements Dir {
+	private closed = false;
+	private busy = false;
+	constructor(private handle: NativeFileHandle) {}
+	private begin(): void {
+		if (this.closed) throw new FsError('EBADF', 'Directory handle is closed');
+		if (this.busy) throw new FsError('EBUSY', 'Await the previous directory operation');
+		this.busy = true;
+	}
+	async read(): Promise<Dirent | null> {
+		this.begin();
+		try {
+			const entries = await native.fsDirRead(this.handle, 1);
+			return entries.length === 0 ? null : new Dirent(entries[0]);
+		} catch (error) { throw failure(error); }
+		finally { this.busy = false; }
+	}
+	async readBatch(maximum: int): Promise<Dirent[]> {
+		if (maximum < 1 || maximum > 16) throw new FsError('EINVAL', 'Directory reads must request 1..16 entries');
+		this.begin();
+		try {
+			const entries = await native.fsDirRead(this.handle, maximum);
+			const result: Dirent[] = [];
+			for (const entry of entries) result.push(new Dirent(entry));
+			return result;
+		} catch (error) { throw failure(error); }
+		finally { this.busy = false; }
+	}
+	async close(): Promise<void> {
+		if (this.closed) return;
+		this.begin();
+		try { await native.fsClosedir(this.handle); this.closed = true; }
+		catch (error) { throw failure(error); }
+		finally { this.busy = false; }
+	}
+	[Symbol.asyncIterator](): AsyncIterator<Dirent> { return this; }
+	async next(): Promise<IteratorResult<Dirent>> {
+		if (!this.closed) {
+			try {
+				const entry = await this.read();
+				if (entry !== null) return { done: false, value: entry };
+			} catch (error) {
+				// A rejected next() has no implicit IteratorClose.
+				try { await this.close(); } catch (_) {}
+				throw error;
+			}
+			await this.close();
+		}
+		return { done: true, value: undefined };
+	}
+	async return(): Promise<IteratorResult<Dirent>> {
+		await this.close();
+		return { done: true, value: undefined };
+	}
+}
+
+/** Open a live directory cursor. No listing is collected or sorted. */
+export async function opendir(path: string): Promise<Dir> {
+	pathName(path);
+	try { return new OpenDir(await native.fsOpendir(path)); }
+	catch (error) { throw failure(error); }
+}
+
 /** Return at most 64 names; oversized directories reject rather than truncate. */
 export async function readdir(path: string): Promise<string[]> {
 	pathName(path);

@@ -11,3 +11,4 @@ export interface FileHandle {
 	close(): Promise<void>;
 }
 export interface StatData { size: i64; mtimeMs: i64; isFile: boolean; isDirectory: boolean }
+export interface DirentData { name: string; isFile: boolean; isDirectory: boolean }

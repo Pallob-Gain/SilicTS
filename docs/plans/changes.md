@@ -13,6 +13,31 @@ This file records every change made in the native-performance work so far and ev
 - Raw evidence that lived in the Claude scratch folder (`C:/Users/pallo/AppData/Local/Temp/claude/s/836346528116/scratchpad`) is temporary. Text copies are in [design/phase1-baseline-evidence/](design/phase1-baseline-evidence/) and [design/board-config-evidence/](design/board-config-evidence/). Anything else from the scratch folder is marked "evidence not preserved" below.
 - Historical references to `out/overnight-report.md` point to a local journal. The current checkout does not include it.
 
+## Streaming directories and paged Music library on codex_dev
+
+The SDK now exposes `opendir`, `Dirent`, `read`, `readBatch` and async
+iteration. The ESP32 worker and simulator keep live directory handles.
+The simulator validates entries on access and checks volume quotas on
+mutations. Opening a drive for reading no longer walks its contents.
+The existing one-shot `readdir` limit remains in place.
+
+Music reuses eight drive rows and one lookahead, plus a bundled track
+and radio. Forward pages resume the cursor. Backward navigation reopens
+the directory and reads the prefix. Playback selection is independent of
+the page on screen. See the [filesystem guide](../filesystem-guide.md#reading-large-directories).
+
+The strict type check, 14 Rust filesystem tests, native worker fixtures,
+operation selection, simulator integration and focused Music checks passed.
+A generated 100,000-entry directory required nine entries for the first page
+and eight more for the second. The native worker fixture used 1,001 entries.
+A compiled Music fixture reached all 73 placeholder tracks, went back a page
+and advanced playback outside the visible window without starting a decoder.
+
+The verified ES3C28P image used 2,661,488 B of application flash, 64,752 B
+less than the prior 64-row build below. External assets (1,810,920 B) and
+static internal RAM (156,547 B) were unchanged. Runtime heap, physical SD
+latency and audio playback were not measured. The board was not flashed.
+
 ## Scrollable Music drive library on codex_dev
 
 The Music example discovers files on the first visit to All tracks or first

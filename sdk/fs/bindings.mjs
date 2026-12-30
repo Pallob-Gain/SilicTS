@@ -21,6 +21,9 @@ const definitions = [
 	['fsUnlink', 'unlink', ['string'], 'void'],
 	['fsRmdir', 'rmdir', ['string'], 'void'],
 	['fsRename', 'rename', ['string', 'string'], 'void'],
+	['fsOpendir', 'opendir', ['string'], 'filesystemHandle'],
+	['fsDirRead', 'dirread', ['filesystemHandle', 'number'], 'value'],
+	['fsClosedir', 'closedir', ['filesystemHandle'], 'void'],
 ];
 export const NATIVE_BINDINGS = Object.freeze(definitions.map(([name, id, parameters, result]) => ({
 	source: native, export: name, id: 'silicts.fs.' + id, version: result === 'value' ? 2 : 1,

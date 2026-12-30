@@ -40,6 +40,9 @@ pub(crate) const FILESYSTEM_OPERATIONS: &[&str] = &[
     "silicts.fs.unlink",
     "silicts.fs.rmdir",
     "silicts.fs.rename",
+    "silicts.fs.opendir",
+    "silicts.fs.dirread",
+    "silicts.fs.closedir",
 ];
 #[derive(Default)]
 pub struct Filesystem {

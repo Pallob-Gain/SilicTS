@@ -87,10 +87,12 @@ extern const char *esp_err_to_name(int);
 #define S_ISREG(mode) (!S_ISDIR(mode))
 enum { O_RDONLY=1,O_RDWR=2,O_WRONLY=4,O_CREAT=8,O_TRUNC=16,O_EXCL=32,O_APPEND=64 };
 struct stat { int st_mode; int64_t st_size, st_mtime; };
-struct dirent { char d_name[260]; };
+enum { DT_REG=1, DT_DIR=2 };
+struct dirent { unsigned char d_type; char d_name[260]; };
 typedef int DIR;
 extern DIR* opendir(const char*);
 extern struct dirent *readdir(DIR*);
+extern int readdir_r(DIR*,struct dirent*,struct dirent**);
 extern int closedir(DIR*);
 extern int stat(const char*,struct stat*), fstat(int,struct stat*);
 extern int open(const char*,int,int), close(int), fsync(int), mkdir(const char*,int), rmdir(const char*), unlink(const char*);
@@ -114,7 +116,8 @@ test('compiled worker retains required cleanup but drops calls and file paths un
 	{ skip: missing && process.env.UVM_REQUIRE_LLVM !== '1' ? missing : false, timeout: 60000 }, () => {
 	assert.ok(clang, missing);
 	for (const active of [[], ['open','read'], ['open','write','sync'], ['stat'], ['readdir'],
-		['mkdir','rmdir','rename','format'], ['open','unlink'], undefined]) {
+		['mkdir','rmdir','rename','format'], ['open','unlink'], ['opendir'], ['opendir','dirread','closedir'],
+		['opendir','rename','closedir'], ['open','read','opendir','dirread','closedir','close'], undefined]) {
 		const ir = emitWorker(active && selection(['mount', ...active]));
 		const used = op => !active || active.includes(op);
 		const called = name => ir.includes('@' + name + '(');
@@ -126,7 +129,13 @@ test('compiled worker retains required cleanup but drops calls and file paths un
 		assert.ok(called('esp_vfs_fat_spiflash_mount_rw_wl'));
 		assert.ok(called('esp_vfs_fat_spiflash_unmount_rw_wl'));
 		assert.equal(called('close'), used('open'));
-		assert.equal(/^@files\b.*=/m.test(ir), used('open'));
-		assert.equal(/@tracks_paths\([^)]*\)[^{]*\{[^}]*ret i32 1/.test(ir), used('open') && (used('rename') || used('rmdir') || used('unlink')));
+		assert.equal(called('opendir'), used('opendir') || used('readdir'));
+		assert.equal(called('readdir_r'), used('dirread'));
+		// Reset and cancellation must release an opened directory, even if
+		// the application has no explicit close operation.
+		assert.equal(called('closedir'), used('opendir') || used('readdir'));
+		const handles = used('open') || used('opendir');
+		assert.equal(/^@files\b.*=/m.test(ir), handles);
+		assert.equal(/@tracks_paths\([^)]*\)[^{]*\{[^}]*ret i32 1/.test(ir), handles && (used('rename') || used('rmdir') || used('unlink')));
 	}
 });

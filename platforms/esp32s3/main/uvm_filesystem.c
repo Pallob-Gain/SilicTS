@@ -34,7 +34,8 @@
 #define FS_RESULT_LIMIT 16384
 /* Codes follow FILESYSTEM_OPERATIONS in platforms/esp32s3/src/filesystem.rs. */
 enum { FS_MOUNT=1, FS_UNMOUNT, FS_FORMAT, FS_OPEN, FS_READ, FS_WRITE, FS_SYNC, FS_CLOSE,
-       FS_STAT, FS_READDIR, FS_MKDIR, FS_UNLINK, FS_RMDIR, FS_RENAME, FS_OPERATION_END };
+       FS_STAT, FS_READDIR, FS_MKDIR, FS_UNLINK, FS_RMDIR, FS_RENAME,
+       FS_OPENDIR, FS_DIRREAD, FS_CLOSEDIR, FS_OPERATION_END };
 typedef struct { const char *name,*partition; unsigned kind,port,width,frequency; int pins[10]; } fs_config_t;
 #include "uvm_fs_config.h"
 /* Fixed images get constants from the verified import table. VM and
@@ -42,12 +43,17 @@ typedef struct { const char *name,*partition; unsigned kind,port,width,frequency
 #ifndef UVM_FS_LINKED
 #define UVM_FS_LINKED(op) 1
 #endif
-#define FS_HAS_HANDLES (UVM_FS_LINKED(OPEN) || UVM_FS_LINKED(READ) || UVM_FS_LINKED(WRITE) || UVM_FS_LINKED(SYNC) || UVM_FS_LINKED(CLOSE))
+#define FS_HAS_FILES (UVM_FS_LINKED(OPEN) || UVM_FS_LINKED(READ) || UVM_FS_LINKED(WRITE) || UVM_FS_LINKED(SYNC) || UVM_FS_LINKED(CLOSE))
+#define FS_HAS_DIRS (UVM_FS_LINKED(OPENDIR) || UVM_FS_LINKED(DIRREAD) || UVM_FS_LINKED(CLOSEDIR))
+#define FS_HAS_HANDLES (FS_HAS_FILES || FS_HAS_DIRS)
 #define FS_TRACK_PATHS (FS_HAS_HANDLES && (UVM_FS_LINKED(UNLINK) || UVM_FS_LINKED(RMDIR) || UVM_FS_LINKED(RENAME)))
 #define FS_ACTIVE_FILES (FS_HAS_HANDLES ? FS_FILES : 0)
 typedef struct { bool mounted,spi_owned,poisoned; wl_handle_t wl; sdmmc_card_t *card; } fs_drive_t;
 typedef struct {
     int fd,drive; uint64_t id; bool used,readable,writable,append;
+#if FS_HAS_DIRS
+    DIR *dir; /* A live directory slot owns its cursor until release. */
+#endif
 #if FS_TRACK_PATHS
     char path[258];
 #endif
@@ -89,16 +95,23 @@ static bool reserved_name(const char *s,size_t count){
 }
 /* Only the logical /drive namespace is accepted. FAT reserved syntax cannot
  * create aliases that bypass these same rules on the desktop provider. */
+static bool invalid_character(const char *s) {
+    unsigned char c=(unsigned char)s[0];
+    return c<32 || c==127 || (c==0xc2 && (unsigned char)s[1]>=0x80 && (unsigned char)s[1]<=0x9f)
+        || strchr("/\\:*?\"<>|",c);
+}
+static bool invalid_component(const char *s,size_t length) {
+    return !length || length>128 || s[length-1]=='.' || s[length-1]==' ' || reserved_name(s,length);
+}
 static bool path(fs_job_t *j,const char *source,char output[258],int *drive) {
     if(!source||source[0]!='/'||strlen(source)>256||!source[1]){fail(j,"EINVAL","expected an absolute filesystem path");return false;}
     size_t length=strlen(source),start=1;int first=-1;unsigned depth=0;
     for(size_t i=1;i<=length;i++) {
-        unsigned char c=(unsigned char)source[i];
-        if(c=='/'||c==0){size_t count=i-start;
-            if(!count||count>128||source[i-1]=='.'||source[i-1]==' '||reserved_name(source+start,count)||++depth>17){fail(j,"EINVAL","invalid filesystem path component or depth");return false;}
+        if(source[i]=='/'||source[i]==0){size_t count=i-start;
+            if(invalid_component(source+start,count)||++depth>17){fail(j,"EINVAL","invalid filesystem path component or depth");return false;}
             if(first<0){char name[129];memcpy(name,source+start,count);name[count]=0;first=drive_index(name);if(first<0){fail(j,"ENODEV","unknown filesystem drive");return false;}}
             start=i+1;
-        } else if(c<32||c==127||(c==0xc2&&(unsigned char)source[i+1]>=0x80&&(unsigned char)source[i+1]<=0x9f)||strchr("\\:*?\"<>|",c)){fail(j,"EINVAL","unsupported filesystem path character");return false;}
+        } else if(invalid_character(source+i)){fail(j,"EINVAL","unsupported filesystem path character");return false;}
     }
     if(!drives[first].mounted){fail(j,"ENODEV","filesystem drive is not mounted");return false;}
     if(drives[first].poisoned){fail(j,"EIO","filesystem shutdown failed; reboot before reusing storage");return false;}
@@ -169,11 +182,45 @@ static void mount_drive(fs_job_t *j,int n) {
     if(status!=ESP_OK){char message[128];snprintf(message,sizeof(message),"mount failed (%s); storage was not formatted",esp_err_to_name(status));fail(j,"EIO",message);return;}
     drives[n].mounted=true;j->created_mount=n;
 }
-static fs_file_t *file_handle(fs_job_t *j) {
+static fs_file_t *file_handle(fs_job_t *j,bool directory) {
     const uvm_native_handle *value=uvm_native_handle_arg(argument(j,0));
     if(!value || value->kind!=17 || !value->id || value->id>9007199254740991ULL || value->generation!=generation){fail(j,"EBADF","stale or invalid filesystem handle");return NULL;}
-    for(int n=0;n<FS_ACTIVE_FILES;n++)if(files[n].used&&files[n].id==value->id)return &files[n];
+    for(int n=0;n<FS_ACTIVE_FILES;n++)if(files[n].used&&files[n].id==value->id){
+#if FS_HAS_DIRS
+        if((files[n].dir!=NULL)!=directory){fail(j,"EBADF","incompatible filesystem handle");return NULL;}
+#else
+        (void)directory;
+#endif
+        return &files[n];
+    }
     fail(j,"EBADF","filesystem handle is closed");return NULL;
+}
+static fs_file_t *free_slot(fs_job_t *j) {
+    if(next_file>=9007199254740991ULL){fail(j,"EMFILE","filesystem identity exhausted");return NULL;}
+    for(int n=0;n<FS_ACTIVE_FILES;n++)if(!files[n].used)return &files[n];
+    fail(j,"EMFILE","filesystem permits at most eight open handles");return NULL;
+}
+static void publish_handle(fs_job_t *j,fs_file_t *f,const char *name) {
+    j->created_file=f->id;
+#if FS_TRACK_PATHS
+    strcpy(f->path,name);
+#else
+    (void)name;
+#endif
+    uint8_t descriptor[UVM_NATIVE_HANDLE_BYTES];
+    uvm_native_encode_handle(descriptor,17,f->id,generation);
+    result(j,4,descriptor,sizeof(descriptor));
+}
+static int release_handle(fs_file_t *f) {
+    f->used=false;
+#if FS_HAS_DIRS
+    if(f->dir)return closedir(f->dir);
+#endif
+#if FS_HAS_FILES
+    return close(f->fd);
+#else
+    return -1;
+#endif
 }
 static bool file_flags(const char *s,int *flags,bool *readable,bool *writable,bool *append) {
     if(!s)return false;
@@ -190,22 +237,17 @@ static bool file_flags(const char *s,int *flags,bool *readable,bool *writable,bo
 static void open_file(fs_job_t *j) {
     char name[258];int drive;if(!path(j,text(j,0),name,&drive))return;
     if(root_path(name)){fail(j,"EISDIR","cannot open drive root as a file");return;}
-    fs_file_t *file=NULL;for(int n=0;n<FS_ACTIVE_FILES;n++)if(!files[n].used){file=&files[n];break;}
-    if(!file){fail(j,"EMFILE","filesystem permits at most eight open files");return;}
+    fs_file_t *file=free_slot(j);if(!file)return;
     int flags;bool readable,writable,append;if(!file_flags(text(j,1),&flags,&readable,&writable,&append)){fail(j,"EINVAL","unsupported file open flags");return;}
     struct stat metadata;if(stat(name,&metadata)==0&&(S_ISDIR(metadata.st_mode)||metadata.st_size>FS_FILE_LIMIT)){fail(j,S_ISDIR(metadata.st_mode)?"EISDIR":"EFBIG","cannot open this filesystem entry");return;}
     int fd=open(name,flags,0666);if(fd<0){fail_errno(j,"open failed");return;}
-    if(next_file>=9007199254740991ULL){close(fd);fail(j,"EMFILE","filesystem identity exhausted");return;}
-    *file=(fs_file_t){.fd=fd,.drive=drive,.id=next_file++,.used=true,.readable=readable,.writable=writable,.append=append};j->created_file=file->id;
-#if FS_TRACK_PATHS
-    strcpy(file->path,name);
-#endif
-    uint8_t descriptor[UVM_NATIVE_HANDLE_BYTES];uvm_native_encode_handle(descriptor,17,file->id,generation);result(j,4,descriptor,sizeof(descriptor));
+    *file=(fs_file_t){.fd=fd,.drive=drive,.id=next_file++,.used=true,.readable=readable,.writable=writable,.append=append};
+    publish_handle(j,file,name);
 }
 static void file_io(fs_job_t *j,bool writing) {
     /* Constant-fold the unused direction even when this helper is not inlined. */
     writing=UVM_FS_LINKED(WRITE) && (!UVM_FS_LINKED(READ) || writing);
-    fs_file_t *f=file_handle(j);if(!f)return;
+    fs_file_t *f=file_handle(j,false);if(!f)return;
     double pos=number(j,2),amount=writing?(double)j->input_length:number(j,1);
     if(!integer(pos,-1,FS_FILE_LIMIT)||!integer(amount,writing?0:1,FS_CHUNK)){fail(j,"EINVAL","invalid bounded file range");return;}
     if(writing?!f->writable:!f->readable){fail(j,"EBADF","file was opened with incompatible access");return;}
@@ -225,6 +267,52 @@ static void file_io(fs_job_t *j,bool writing) {
         errno=saved;if(count<0)fail_errno(j,"file read failed");else result(j,3,bytes,count);free(bytes);
     }
 }
+#if FS_HAS_DIRS
+static void open_directory(fs_job_t *j) {
+    char name[258];int drive;if(!path(j,text(j,0),name,&drive))return;
+    fs_file_t *f=free_slot(j);if(!f)return;
+    DIR *dir=opendir(name);
+    if(!dir){fail_errno(j,"opendir failed");return;}
+    *f=(fs_file_t){.dir=dir,.drive=drive,.id=next_file++,.used=true};
+    publish_handle(j,f,name);
+}
+static void read_directory(fs_job_t *j) {
+    fs_file_t *f=file_handle(j,true);if(!f)return;
+    double maximum=number(j,1);
+    if(!integer(maximum,1,16)){fail(j,"EINVAL","expected 1..16 directory entries");return;}
+    uvm_data_writer w=uvm_data_begin();
+    uvm_data_array(&w,0);
+    uint16_t count=0;
+    /* ESP-IDF's FAT readdir_r supplies d_type directly and skips the
+     * per-volume stat cache used by readdir. Independent cursors keep
+     * their own positions, even when interleaved on the same volume. */
+    while(!w.failed&&count<(uint16_t)maximum){
+        struct dirent storage,*entry=NULL;
+        int error=readdir_r(f->dir,&storage,&entry);
+        if(error){free(w.bytes);fail(j,error_code(error>0?error:errno),"directory read failed");return;}
+        if(!entry)break;
+        const char *name=entry->d_name;
+        if(!strcmp(name,".")||!strcmp(name,".."))continue;
+        size_t length=0;
+        while(name[length] && !invalid_character(name+length))length++;
+        if(name[length] || invalid_component(name,length)){
+            free(w.bytes);fail(j,"EINVAL","unsupported directory entry name");return;
+        }
+        if(entry->d_type!=DT_DIR&&entry->d_type!=DT_REG){
+            free(w.bytes);fail(j,"EINVAL","unsupported directory entry type");return;
+        }
+        uvm_data_object(&w,3);
+        uvm_data_field_string(&w,"name",name);
+        uvm_data_field_bool(&w,"isFile",entry->d_type==DT_REG);
+        uvm_data_field_bool(&w,"isDirectory",entry->d_type==DT_DIR);
+        count++;
+    }
+    if(w.failed){free(w.bytes);fail(j,"ENOMEM","directory result allocation failed");return;}
+    /* The job owns the writer allocation until acknowledgement or cancellation. */
+    memcpy(w.bytes+5,&count,sizeof(count));
+    j->kind=6;j->output=w.bytes;j->output_length=w.length;
+}
+#endif
 /* Typed metadata only; no JSON text is built on the device. */
 static void inspect(fs_job_t *j,bool listing) {
     listing=UVM_FS_LINKED(READDIR) && (!UVM_FS_LINKED(STAT) || listing);
@@ -253,7 +341,7 @@ static void execute(fs_job_t *j) {
     if(FS_REQUEST(MOUNT)||FS_REQUEST(UNMOUNT)||FS_REQUEST(FORMAT)){
         int n=drive_index(text(j,0));if(n<0){fail(j,"ENODEV","unknown filesystem drive");return;}
         if(FS_REQUEST(MOUNT)){mount_drive(j,n);return;}
-        for(int f=0;f<FS_ACTIVE_FILES;f++)if(files[f].used&&files[f].drive==n){fail(j,"EBUSY","close files before unmounting or formatting");return;}
+        for(int f=0;f<FS_ACTIVE_FILES;f++)if(files[f].used&&files[f].drive==n){fail(j,"EBUSY","close handles before unmounting or formatting");return;}
         if(FS_REQUEST(UNMOUNT)){if(!drives[n].mounted)fail(j,"ENODEV","filesystem drive is not mounted");else if(unmount_drive(n)!=ESP_OK)fail(j,"EIO","unmount failed");return;}
 #if UVM_FS_LINKED(FORMAT)
         if(uvm_fs_config[n].kind!=1){fail(j,"ENOTSUP","only internal flash formatting is supported");return;}
@@ -268,11 +356,19 @@ static void execute(fs_job_t *j) {
     else if(FS_REQUEST(READ))file_io(j,false);
     else if(FS_REQUEST(WRITE))file_io(j,true);
     else if(FS_REQUEST(CLOSE)||FS_REQUEST(SYNC)){
-        fs_file_t *f=file_handle(j);if(!f)return;
+        fs_file_t *f=file_handle(j,false);if(!f)return;
         if(FS_REQUEST(SYNC)){if(fsync(f->fd)!=0)fail_errno(j,"sync failed");}
-        else if(FS_REQUEST(CLOSE)){int fd=f->fd;f->used=false;if(close(fd)!=0)fail_errno(j,"close failed");}
+        else if(FS_REQUEST(CLOSE)&&release_handle(f)!=0)fail_errno(j,"close failed");
     }else if(FS_REQUEST(STAT))inspect(j,false);
     else if(FS_REQUEST(READDIR))inspect(j,true);
+#if FS_HAS_DIRS
+    else if(FS_REQUEST(OPENDIR))open_directory(j);
+    else if(FS_REQUEST(DIRREAD))read_directory(j);
+    else if(FS_REQUEST(CLOSEDIR)){
+        fs_file_t *f=file_handle(j,true);if(!f)return;
+        if(release_handle(f)!=0)fail_errno(j,"closedir failed");
+    }
+#endif
     else if(FS_REQUEST(MKDIR)||FS_REQUEST(UNLINK)||FS_REQUEST(RMDIR)||FS_REQUEST(RENAME)){
         char name[258],destination[258];int drive,other;if(!path(j,text(j,0),name,&drive))return;
         if(root_path(name)){fail(j,"EBUSY","cannot modify a drive root");return;}
@@ -305,7 +401,7 @@ static void execute(fs_job_t *j) {
 #undef FS_REQUEST
 static void free_job(fs_job_t *j){free(j->arguments);free(j->output);free(j);}
 static void rollback(fs_job_t *j){
-    if(j->created_file)for(int n=0;n<FS_ACTIVE_FILES;n++)if(files[n].used&&files[n].id==j->created_file){close(files[n].fd);files[n].used=false;}
+    if(j->created_file)for(int n=0;n<FS_ACTIVE_FILES;n++)if(files[n].used&&files[n].id==j->created_file){release_handle(&files[n]);}
     if(j->created_mount>=0){
         /* A concurrently accepted open may already own this mount. Cancellation
          * must not invalidate that file; normal unmount/reset releases it. */
@@ -313,7 +409,7 @@ static void rollback(fs_job_t *j){
         unmount_drive(j->created_mount);
     }
 }
-static bool cleanup(void){bool complete=true;for(int n=0;n<FS_ACTIVE_FILES;n++)if(files[n].used){if(close(files[n].fd)!=0)complete=false;files[n].used=false;}for(int n=UVM_FS_DRIVE_COUNT-1;n>=0;n--)if(unmount_drive(n)!=ESP_OK)complete=false;generation++;return complete;}
+static bool cleanup(void){bool complete=true;for(int n=0;n<FS_ACTIVE_FILES;n++)if(files[n].used){if(release_handle(&files[n])!=0)complete=false;}for(int n=UVM_FS_DRIVE_COUNT-1;n>=0;n--)if(unmount_drive(n)!=ESP_OK)complete=false;generation++;return complete;}
 static void worker_loop(void *unused) {
     (void)unused;
     while(true){bool active=false;

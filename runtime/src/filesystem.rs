@@ -42,6 +42,16 @@ pub static BINDINGS: &[Binding] = &[
     binding!("silicts.fs.unlink", [Text], Void),
     binding!("silicts.fs.rmdir", [Text], Void),
     binding!("silicts.fs.rename", [Text, Text], Void),
+    // Directory and file cursors share the filesystem handle namespace.
+    // Backends check the resource type before moving or closing a cursor.
+    binding!("silicts.fs.opendir", [Text], Handle),
+    Binding {
+        name: "silicts.fs.dirread",
+        version: 2,
+        parameters: &[Handle, Number],
+        result: Data,
+    },
+    binding!("silicts.fs.closedir", [Handle], Void),
 ];
 
 #[cfg(not(target_os = "espidf"))]

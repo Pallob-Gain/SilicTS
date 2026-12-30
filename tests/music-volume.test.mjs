@@ -211,14 +211,27 @@ test('compiled Music playlist uses the full mixer height and preserves the slide
 	assert.ok(last.some(w => w.text === '76%'));
 });
 
-test('All tracks scans before play and selects the last of 64 SD tracks without losing the radio row', {timeout: 90000}, async t => {
+test('Music scans a bounded directory window and reuses it across page and playback requests', {timeout: 90000}, async t => {
 	const root = resolve(music, '../..');
 	const fileName = resolve(music, 'main.tsx');
-	// Use the real directory scan and UI. Replace just the audio loop with a
-	// selection probe so empty placeholder files never reach a decoder.
+	// Open the real simulated SD volume. Keep empty placeholders away from
+	// the decoder and use a log to synchronize with each async page turn.
 	const entry = source('main.tsx').replace("from './config'", "from './offline-test'")
-		.replace('await playbackLoop();', "applyIdleCommands(); console.log('Selected path', playlist[trackIndex].path);");
-	assert.ok(entry.includes("from './offline-test'") && entry.includes('Selected path'));
+		.replace('reading = null; pageRequest.value = 0;', "reading = null; pageRequest.value = 0; console.log('Page', page.value);")
+		.replace('await playbackLoop();', `
+			await selectTrack();
+			console.log('Selected', activePath());
+			while (page.value === 8) await new Promise<void>(resolve => setTimeout(resolve, 5));
+			stepRequest.value = 1;
+			await selectTrack();
+			console.log('Advanced', activePath());
+		`) + `
+			function activePath(): string {
+				const track = active;
+				return track === null ? '' : track.path;
+			}
+		`;
+	assert.ok(entry.includes("from './offline-test'") && entry.includes("'Selected'") && entry.includes("'Page'"));
 	const settings = "export const settings = {drive: 'sd', wifi: {ssid: '', password: ''}, station: {host: 'localhost', path: '/', port: 8000, title: 'Test radio', artist: 'Test'}};";
 	const binary = compileSource(entry, {fileName, target: 'ES3C28P', publicDir: resolve(music,'public'), files: {'offline-test.ts': settings}});
 	await mkdir(resolve(root,'out'), {recursive:true});
@@ -228,7 +241,7 @@ test('All tracks scans before play and selects the last of 64 SD tracks without 
 	await writeFile(input, binary);
 	const folder = resolve(input + '.storage', 'sd', 'music');
 	await mkdir(folder, {recursive:true});
-	for (let i = 1; i <= 64; i++) await writeFile(resolve(folder,'song-' + String(i).padStart(2,'0') + '.MP3'), '');
+	for (let i = 1; i <= 73; i++) await writeFile(resolve(folder,'song-' + String(i).padStart(2,'0') + '.MP3'), '');
 	const runtime = resolve(root, process.env.CARGO_TARGET_DIR || 'target', 'debug',
 		process.platform === 'win32' ? 'uvm-runtime.exe' : 'uvm-runtime');
 	const host = startHost(runtime, [input], root);
@@ -236,18 +249,40 @@ test('All tracks scans before play and selects the last of 64 SD tracks without 
 		await host.waitLog(line => line.startsWith('Music player mounted'));
 		const widgets = () => host.snapshots.at(-1).widgets;
 		const button = label => widgets().find(w => w.kind === 'Button' && w.text.endsWith(label));
+		const rows = () => widgets().filter(w => w.kind === 'Button' && w.text.endsWith('.MP3'));
+		const names = () => rows().map(row => row.text.split('. ')[1]);
+		const turnPage = async (action, target) => {
+			const offset = host.logs.length;
+			host.child.stdin.write('click ' + button(action).id + '\n');
+			await host.waitLog(line => line === 'Page ' + target, offset);
+		};
 		host.child.stdin.write('click ' + button('ALL TRACKS').id + '\n');
-		await host.waitLog(line => line.startsWith('Music player ready:'));
-		assert.ok(host.logs.includes('Drive tracks found: 64'),host.logs.join('\n'));
-		assert.ok(host.logs.includes('Music player ready: 66 tracks'));
-		assert.ok(!host.logs.some(line => line.startsWith('Selected path')));
+		await host.waitLog(line => line === 'Music player ready');
 		const list = widgets().find(w => w.kind === 'ScrollView');
-		for (const label of ['1. Spinning Wheels','2. song-01.MP3','65. song-64.MP3','66. Test radio'])
-			assert.equal(widgets()[button(label).parent].parent, list.id, label);
-		host.child.stdin.write('click ' + button('song-64.MP3').id + '\n');
-		await host.waitLog(line => line.startsWith('Selected path'));
-		assert.ok(host.logs.includes('Selected path /sd/music/song-64.MP3'));
-		assert.match(button('song-64.MP3').text, /^▶ /);
-		assert.doesNotMatch(button('Spinning Wheels').text, /^▶ /);
+		assert.ok(list && button('Spinning Wheels') && button('Test radio'), host.logs.join('\n'));
+		assert.equal(rows().length,8,host.logs.join('\n'));
+		const ids = rows().map(row => row.id);
+		const all = names();
+		let pageEight;
+		for (let page = 1; page <= 9; page++) {
+			await turnPage('Next',page);
+			assert.deepEqual(rows().map(row => row.id), page === 9 ? ids.slice(0,1) : ids);
+			assert.ok(rows().every(row => widgets()[row.parent].parent === list.id));
+			all.push(...names());
+			if (page === 8) pageEight = names();
+		}
+		assert.equal(new Set(all).size,73);
+		assert.equal(button('Next').enabled,false);
+		assert.ok(!host.logs.some(line => line.startsWith('Selected')));
+		await turnPage('Prev',8);
+		assert.deepEqual(names(),pageEight);
+		host.child.stdin.write('click ' + rows()[7].id + '\n');
+		await host.waitLog(line => line.startsWith('Selected '));
+		assert.ok(host.logs.includes('Selected /sd/music/' + all[71]),host.logs.join('\n'));
+		assert.match(rows()[7].text,/^▶ /);
+		await turnPage('Prev',7);
+		await host.waitLog(line => line.startsWith('Advanced '));
+		assert.ok(host.logs.includes('Advanced /sd/music/' + all[72]),host.logs.join('\n'));
+		assert.deepEqual(names(),all.slice(56,64));
 	} finally { await host.stop(); }
 });

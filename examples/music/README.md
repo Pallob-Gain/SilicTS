@@ -5,16 +5,16 @@ The ES3C28P plays audio through its ES8311 speaker output. MP3 and AAC decoding
 runs as native code on the ESP32-S3 CPU; ES8311 performs PCM ADC/DAC conversion,
 not compressed-format decoding.
 
-Open **ALL TRACKS** to scan the drive and browse before playback. Swipe
-vertically below the volume slider to scroll, then tap a track to play it.
-The volume slider stays in place. **NOW PLAYING** returns to the player.
-Pressing **▶** first also scans the drive and starts the bundled track.
-The initial “Waiting for true love” sleeve is a visual preview.
+Open **ALL TRACKS** to browse the drive before playback. Swipe vertically
+below the volume slider to scroll. Use **Prev** and **Next** above the
+slider to change pages, then tap a song to play it. Changing pages keeps
+the current song playing. **NOW PLAYING** returns to the player.
 
-The playlist contains the bundled **Spinning Wheels** track, supported
-`.wav`, `.mp3` and `.aac` files directly inside `/music`, then the configured
-HTTP radio station. The drive is scanned once per run. Restart the player
-after changing the files.
+Pressing **▶** first starts the bundled **Spinning Wheels** track.
+The initial “Waiting for true love” sleeve is a visual preview.
+Each page includes the bundled track, supported files from `/music`
+and the configured HTTP radio station. Playback can advance across page
+boundaries independently of the page you are viewing.
 
 The player can seek within the bundled PCM track and PCM WAV files.
 The heart, chart, download, chat, shuffle and loop icons are decorative.
@@ -208,12 +208,19 @@ utility’s raw-PCM TCP output.
 Put supported files in `/music` on the selected FAT drive. Use a FAT MicroSD
 card with `settings.drive = 'sd'`, or an already prepared `flash` filesystem.
 
-The [filesystem listing](../../docs/filesystem-guide.md) allows up to 64
-directory entries and has a 16 KiB reply budget. Subfolders and unrelated
-files count toward the entry limit. Long names can exhaust the budget
-earlier. If the scan fails, the player reports the drive error and keeps
-the bundled track and radio available. The two extra sources do not use
-any of the drive's 64 entries.
+The player opens a [directory cursor](../../docs/filesystem-guide.md#reading-large-directories)
+on the first visit to **ALL TRACKS** or the first play request. It reads
+eight directory entries plus one lookahead to decide whether to enable
+**Next**. Files appear in drive order. Subfolders and unsupported files
+use positions but stay hidden, so track numbers may skip and some pages
+may contain only the bundled track and radio. WAV headers are read when
+you select a song.
+
+Forward browsing resumes from the cursor. Going back reopens the folder
+and walks the required prefix, so returning to a late page can take longer.
+The player reuses the same rows and keeps no full directory index. Restart
+after changing the files. If the drive or `/music` is unavailable, the
+bundled track and radio remain available.
 
 The player never formats a volume automatically. `format.ts` is an explicit
 first-time formatter that erases **every file** on the `flash` drive; do not run

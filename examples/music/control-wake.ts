@@ -34,3 +34,6 @@ function createControlWake(): ControlWake {
 export const controlWake = createControlWake();
 // The hidden player has no animation timer. It resumes when the playlist closes.
 export const playerWake = createControlWake();
+
+// Paging has its own waiter. Directory I/O never borrows the audio wake.
+export const browseWake = createControlWake();

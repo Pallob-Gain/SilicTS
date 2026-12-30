@@ -9,7 +9,7 @@ const root = resolve('.'), json = join(root, '.cache/esp/esp-idf/components/json
 let clang, missing;
 try { clang = findClang(); } catch (error) { missing = error.message; }
 if (!existsSync(join(json, 'cJSON.c'))) missing = 'Pinned ESP-IDF cJSON is not cached';
-test('ESP filesystem rejects namespace aliases and preserves explicit-position file cursors', { skip: missing && process.env.UVM_REQUIRE_LLVM !== '1' ? missing : false, timeout: 30000 }, () => {
+test('ESP filesystem rejects namespace aliases, preserves file positions and streams bounded directory batches', { skip: missing && process.env.UVM_REQUIRE_LLVM !== '1' ? missing : false, timeout: 30000 }, () => {
 	assert.ok(!missing, missing);
 	const output = join(root, 'out'); mkdirSync(output, { recursive: true }); const directory = mkdtempSync(join(output, 'filesystem-native-test-'));
 	try {
@@ -33,6 +33,10 @@ test('ESP filesystem rejects namespace aliases and preserves explicit-position f
 #include <errno.h>
 #include "cJSON.h"
 #include "uvm_native_transport.h"
+#include "uvm_native_data.h"
+typedef struct {unsigned position;} DIR;
+enum { DT_REG=1, DT_DIR=2 };
+struct dirent {unsigned char d_type;char d_name[256];};
 typedef int wl_handle_t;
 typedef struct {} sdmmc_card_t;
 typedef long long fs_test_offset;
@@ -41,12 +45,28 @@ typedef long long fs_test_size;
 #define ssize_t fs_test_size
 struct stat { off_t st_size; };
 ` + types + String.raw`
-static uint64_t generation=4;
+static uint64_t generation=4,next_file=1;
 static unsigned writes, reads;
 static off_t cursor=7;
 static bool mock_append;
 static bool allocation_fail,unmount_fail;
 static unsigned mounts,unmounts,closes;
+static unsigned dir_opens,dir_reads,dir_closes;
+static bool fail_dirread;
+static DIR *opendir(const char *name){
+    assert(!strcmp(name,"/storage/music"));dir_opens++;return calloc(1,sizeof(DIR));
+}
+static int closedir(DIR *dir){assert(dir);free(dir);dir_closes++;return 0;}
+static int readdir_r(DIR *dir,struct dirent *entry,struct dirent **out){
+    if(fail_dirread)return EIO;
+    *out=NULL;
+    if(dir->position>=1003)return 0;
+    unsigned index=dir->position++;
+    dir_reads++;*out=entry;entry->d_type=index<3?DT_DIR:DT_REG;
+    if(index<3)strcpy(entry->d_name,index==0?".":index==1?"..":"folder");
+    else snprintf(entry->d_name,sizeof(entry->d_name),"song-%u.mp3",index-3);
+    return 0;
+}
 static const unsigned char data[]="abcdefghijklmnop";
 static off_t lseek(int fd,off_t position,int origin){assert(fd==42);if(origin==SEEK_SET)cursor=position;else if(origin==SEEK_CUR)cursor+=position;else assert(false);return cursor;}
 static int fstat(int fd,struct stat *s){assert(fd==42);s->st_size=16;return 0;}
@@ -72,8 +92,57 @@ static fs_job_t operation(int count,int position){
         {.tag=UVM_NATIVE_NUMBER,.value.number=count},{.tag=UVM_NATIVE_NUMBER,.value.number=position}};
     fs_job_t j={0};j.arguments=uvm_native_copy_arguments(values,3,256,8192,malloc,&j.input,&j.input_length);assert(j.arguments);return j;
 }
+static fs_job_t open_cursor(void){
+    const char *name="/storage/music";
+    uvm_native_argument arg={.tag=UVM_NATIVE_STRING,.length=(uint32_t)strlen(name),.value.bytes=(const uint8_t*)name};
+    fs_job_t j={.created_mount=-1};
+    j.arguments=uvm_native_copy_arguments(&arg,1,256,8192,malloc,&j.input,&j.input_length);
+    assert(j.arguments);open_directory(&j);return j;
+}
+static void check_directory(void){
+    fs_job_t j=open_cursor();
+    assert(j.kind==4&&j.created_file==1&&dir_opens==1&&dir_reads==0);
+    assert(affected_file("/storage/music"));
+    release(&j);
+    j=operation(8,0);file_io(&j,false);assert(j.kind==5&&!reads);release(&j);
+    for(int amount=0;amount<=17;amount+=17){
+        j=operation(amount,0);read_directory(&j);assert(j.kind==5&&!dir_reads);release(&j);
+    }
+    // The first read requests only two entries and skips dot names.
+    j=operation(2,0);read_directory(&j);
+    assert(j.kind==6&&j.output[5]==2&&dir_reads==4);
+    uvm_data_writer expected=uvm_data_begin();uvm_data_array(&expected,2);
+    for(int n=0;n<2;n++){
+        uvm_data_object(&expected,3);
+        uvm_data_field_string(&expected,"name",n?"song-0.mp3":"folder");
+        uvm_data_field_bool(&expected,"isFile",n==1);
+        uvm_data_field_bool(&expected,"isDirectory",n==0);
+    }
+    assert(!expected.failed&&j.output_length==expected.length&&!memcmp(j.output,expected.bytes,expected.length));
+    free(expected.bytes);release(&j);
+    fail_dirread=true;j=operation(1,0);read_directory(&j);assert(j.kind==5&&j.output_length>=4&&!memcmp(j.output,"EIO:",4));release(&j);
+    fail_dirread=false;
+    for(unsigned left=999;left;){
+        unsigned n=left<16?left:16;
+        j=operation(16,0);read_directory(&j);
+        assert(j.kind==6&&j.output[5]==n&&j.output[6]==0);
+        release(&j);left-=n;
+    }
+    assert(dir_reads==1003&&dir_opens==1);
+    j=operation(1,0);read_directory(&j);assert(j.kind==6&&j.output_length==7&&j.output[5]==0);release(&j);
+    j=operation(1,0);fs_file_t *f=file_handle(&j,true);assert(f&&release_handle(f)==0);release(&j);
+    assert(dir_closes==1&&!affected_file("/storage/music"));
+    j=operation(1,0);read_directory(&j);assert(j.kind==5);release(&j);
+    // Cancellation before delivery rolls back exactly the new directory.
+    j=open_cursor();rollback(&j);release(&j);assert(dir_closes==2);
+    for(int i=0;i<FS_FILES;i++){j=open_cursor();assert(j.kind==4);release(&j);}
+    j=open_cursor();assert(j.kind==5&&dir_opens==FS_FILES+2);release(&j);
+    assert(cleanup()&&dir_closes==dir_opens&&!closes);
+}
 int main(void){
-    drives[0].mounted=true;
+    drives[0].mounted=true;drives[0].wl=1;
+    check_directory();
+    generation=4;unmounts=0;drives[0].mounted=true;
     expect_path("/storage",true,"");expect_path("/storage/folder/file.txt",true,"");
     const char *invalid[]={"storage/file","/storage/..","/storage/.","/storage//file","/storage/file/","/storage/file.","/storage/file ","/storage/CON.txt","/storage/com1","/storage/x:y","/storage/x\\y","/storage/x?y","/storage/x\ny"};
     for(unsigned i=0;i<sizeof(invalid)/sizeof(invalid[0]);i++)expect_path(invalid[i],false,"EINVAL:");
@@ -82,7 +151,8 @@ int main(void){
     char long_name[150];memset(long_name,'a',sizeof(long_name));memcpy(long_name,"/storage/",9);long_name[149]=0;expect_path(long_name,false,"EINVAL:");
     files[0]=(fs_file_t){.fd=42,.id=1,.used=true,.readable=true,.writable=true};
     strcpy(files[0].path,"/storage/folder/test.txt");assert(affected_file("/storage/folder"));assert(affected_file("/storage/FOLDER/TEST.TXT"));assert(!affected_file("/storage/other"));
-    fs_job_t j=operation(3,2);file_io(&j,false);assert(j.kind==3&&j.output_length==3&&!memcmp(j.output,"cde",3)&&cursor==7);release(&j);
+    fs_job_t j=operation(3,2);read_directory(&j);assert(j.kind==5);release(&j);
+    j=operation(3,2);file_io(&j,false);assert(j.kind==3&&j.output_length==3&&!memcmp(j.output,"cde",3)&&cursor==7);release(&j);
     allocation_fail=true;j=operation(3,2);file_io(&j,false);assert(j.kind==5&&cursor==7);release(&j);
     j=operation(2,-1);file_io(&j,false);assert(j.kind==3&&j.output_length==2&&!memcmp(j.output,"hi",2)&&cursor==9);release(&j);
     files[0].append=true;mock_append=true;j=operation(2,1);file_io(&j,false);assert(j.kind==3&&!memcmp(j.output,"bc",2)&&cursor==9);release(&j);

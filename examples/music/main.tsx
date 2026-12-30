@@ -14,14 +14,15 @@ import { timer } from '@silicts/system';
 import { display } from './display';
 import { settings } from './config';
 import { MusicApp } from './app';
-import { directoryLimit } from './layout';
+import { playlistRows, entriesPerPage, MusicDirectory } from './directory';
+import type { Song } from './directory';
 import { parseWav, spectrumBands } from './sources';
 import { writeAll, finishPrefetch } from './playback';
 import { openDecoder, radioReader, fileReader, feed } from './compressed';
 import type { EncodedAudio, FeedControl } from './compressed';
 import { formatTime } from './time';
 import { drawSpectrum, clearSpectrum } from './canvas';
-import { controlWake, playerWake } from './control-wake';
+import { browseWake, controlWake, playerWake } from './control-wake';
 
 // Callbacks publish the current request and wake the playback owner.
 const library = state(false);
@@ -40,17 +41,19 @@ const duration = state('0:00');
 const seekable = state(true);
 const volume = state<u8>(60);
 const status = state('Ready — press ▶');
-// A state tuple holds at most 64 rows. Keep the two overflow rows in the
-// same scroll view so a full directory leaves room for both other sources.
-const slots = stateTuple(directoryLimit, '');
-const extraSlots = stateTuple(2, '');
+// Row zero is the bundled track and the last row is radio. The same
+// scrollable drive rows are reused on every page.
+const slots = stateTuple(playlistRows, '');
+const page = state<int>(0);
+const pageRequest = state<int>(0);
+const more = state(false);
 
 function App() {
 	return <MusicApp library={library} playing={playing} trackRequest={trackRequest} stepRequest={stepRequest} seekRequest={seekRequest}
 		title={title} artist={artist} detail={detail} cover={cover}
 		position={position} elapsed={elapsed} duration={duration} seekable={seekable}
 		volume={volume} status={status}
-		slots={slots} extraSlots={extraSlots} />;
+		slots={slots} page={page} pageRequest={pageRequest} more={more} />;
 }
 
 interface Track {
@@ -76,8 +79,15 @@ function supportedRate(value: u32): 8000 | 16000 | 32000 | 44100 | 48000 {
 	return 48000;
 }
 
-let playlist: Track[] = [];
-let trackIndex: usize = 0;
+// Only the playing track owns playback metadata. Browsing another page
+// never replaces or renumbers it. Drive positions are one-based, radio is -1.
+let active: Track | null = null;
+let bundledTrack: Track | null = null;
+let trackIndex: int = 0;
+let beforeRadio: int = 0;
+let names: string[] = [];
+let directory: MusicDirectory | null = null;
+let reading: Promise<void> | null = null;
 let resumeBytes: usize = 0;
 
 /** Build one playlist record; keeps large literals out of big functions. */
@@ -105,34 +115,33 @@ function seekOffset(track: Track, percent: i32): usize {
 	return usize(bytes - (bytes % 2));
 }
 
-function updateRow(index: usize): void {
-	const marker = index === trackIndex ? '▶ ' : '   ';
-	const label = marker + String(index + 1) + '. ' + playlist[index].title;
-	if (index < usize(directoryLimit)) slots[index].value = label;
-	else extraSlots[index - usize(directoryLimit)].value = label;
+function rowNumber(row: int): int {
+	if (row === 0) return 0;
+	if (row === entriesPerPage + 1) return -1;
+	return page.value * entriesPerPage + row;
 }
 
-// The track list is built once. A track change only moves the playing marker.
-let markedIndex: usize = 0;
-function updateMarker(): void {
-	if (markedIndex === trackIndex) return;
-	updateRow(markedIndex);
-	updateRow(trackIndex);
-	markedIndex = trackIndex;
+function updateRows(): void {
+	const bundled = bundledTrack;
+	slots[0].value = bundled === null ? '' : (trackIndex === 0 ? '▶ ' : '   ') + bundled.title;
+	for (let row = 1; row <= entriesPerPage; row++) {
+		const number = rowNumber(row);
+		const name = row <= names.length ? names[row - 1] : '';
+		slots[row].value = name === '' ? '' : (number === trackIndex ? '▶ ' : '   ') + String(number) + '. ' + name;
+	}
+	slots[entriesPerPage + 1].value = (trackIndex === -1 ? '▶ ' : '   ') + settings.station.title;
 }
 
-function showTrack(): void {
-	const track = playlist[trackIndex];
+function showTrack(track: Track): void {
 	title.value = track.title;
 	artist.value = track.artist;
 	detail.value = track.kind === 'resource' ? 'Chiptune · Bundled PCM'
 		: track.kind === 'file' ? 'WAV · Mono PCM'
 		: track.kind === 'mp3' ? 'MP3 · Native decoding' : track.kind === 'aac' ? 'AAC · Native decoding' : 'Radio · MP3';
-	cover.value = u8(trackIndex % 3);
+	cover.value = u8(trackIndex < 0 ? 2 : trackIndex % 3);
 	seekable.value = track.kind === 'resource' || track.kind === 'file';
 	if (!seekable.value) position.value = 0;
 	duration.value = track.kind === 'station' ? 'LIVE' : track.kind === 'mp3' || track.kind === 'aac' ? 'STREAM' : formatTime(track.seconds);
-	updateMarker();
 }
 
 function showProgress(bytesPlayed: usize, track: Track): void {
@@ -144,51 +153,17 @@ function showProgress(bytesPlayed: usize, track: Track): void {
 	}
 }
 
-/** Apply queued track selection; returns true when the track changed. */
-function applyQueuedSelection(): boolean {
-	let switched = false;
-	const request = trackRequest.value;
-	if (request >= 0) {
-		trackRequest.value = -1;
-		const requested = usize(request);
-		if (requested < usize(playlist.length) && requested !== trackIndex) {
-			trackIndex = requested;
-			resumeBytes = 0;
-			switched = true;
-		}
-	}
-	const step = stepRequest.value;
-	if (step !== 0) {
-		stepRequest.value = 0;
-		if (playlist.length > 0) {
-			const count = i32(playlist.length);
-			trackIndex = usize((i32(trackIndex) + step + count) % count);
-			resumeBytes = 0;
-			switched = true;
-		}
-	}
-	return switched;
+// Audio control checks never perform directory I/O. Finish the active
+// decoder or PCM stream before resolving a new selection.
+function selectionPending(): boolean {
+	if (active !== null && trackRequest.value >= 0 && rowNumber(trackRequest.value) === trackIndex) trackRequest.value = -1;
+	return trackRequest.value >= 0 || stepRequest.value !== 0;
 }
 
 function takeSeek(): i32 {
 	const seek = seekRequest.value;
 	if (seek >= 0) seekRequest.value = -1;
 	return seek;
-}
-
-/** Commands that are safe to apply while nothing is playing. */
-function applyIdleCommands(): void {
-	if (playlist.length === 0) return;
-	if (applyQueuedSelection()) {
-		showTrack();
-		showProgress(resumeBytes, playlist[trackIndex]);
-	}
-	const track = playlist[trackIndex];
-	const seek = takeSeek();
-	if (seek >= 0 && track.kind !== 'station') {
-		resumeBytes = seekOffset(track, seek);
-		showProgress(resumeBytes, track);
-	}
 }
 
 // One volume command may overlap a PCM write. While it runs the slider itself
@@ -302,7 +277,7 @@ async function streamPcm(device: AudioDevice, initialVolume: u8, track: Track, f
 		while (true) {
 			if (control.failure !== null) break;
 			if (!playing.value) { resumeBytes = played; return 'paused'; }
-			if (applyQueuedSelection()) return 'switched';
+			if (selectionPending()) return 'switched';
 			const seek = takeSeek();
 			if (seek >= 0) { resumeBytes = seekOffset(track, seek); return 'seeked'; }
 			if (chunk.length === 0) break;
@@ -344,7 +319,7 @@ async function encodedControls(decoder: EncodedAudio, volumeLevel: u8, source: {
 	let nextInfo: i64 = 0;
 	while (true) {
 		if (source.error !== '') throw new Error(source.error);
-		if (applyQueuedSelection()) return 'switched';
+		if (selectionPending()) return 'switched';
 		const pause = !playing.value;
 		source.paused = pause;
 		if (pause !== paused) {
@@ -395,84 +370,149 @@ async function playCompressed(track: Track): Promise<string> {
 	}
 }
 
+async function loadPage(target: int): Promise<void> {
+	const reader = directory;
+	if (reader === null) return;
+	try {
+		names = await reader.readPage(target);
+		page.value = target;
+		more.value = reader.hasMore();
+		let found = false;
+		for (const name of names) if (name !== '') found = true;
+		if (!playing.value) status.value = found ? 'Drive ' + settings.drive : 'No audio on this page';
+	} catch (error) {
+		const message = error instanceof Error ? error.message : 'directory read failed';
+		console.log('No readable music drive:', message);
+		status.value = settings.drive + ': ' + message;
+		directory = null;
+		names = [];
+		page.value = 0;
+		more.value = false;
+	}
+	updateRows();
+}
+
+// The browser has a separate wake, so a slow SD read does not stall
+// volume changes, PCM writes or compressed playback control.
+async function browse(): Promise<void> {
+	while (true) {
+		await browseWake.wait();
+		const step = pageRequest.value;
+		if (step !== -1 && step !== 1) continue;
+		const pending = loadPage(page.value + step);
+		reading = pending;
+		try { await pending; }
+		finally { reading = null; pageRequest.value = 0; }
+	}
+}
+
+// The browser may have moved elsewhere while a track was playing.
+// Advancing playback must neither move its page nor select an unrelated row.
+async function adjacent(step: int): Promise<Song> {
+	const radio = { index: -1, name: '' };
+	const first = { index: 0, name: '' };
+	if (trackIndex === 0 && step < 0) return radio;
+	if (trackIndex === -1 && step > 0 && bundledTrack !== null) return first;
+	let target = trackIndex === -1 ? (step < 0 ? beforeRadio : 1) : trackIndex + step;
+	const base = page.value * entriesPerPage;
+	while (target > base && target <= base + names.length) {
+		const name = names[target - base - 1];
+		if (name !== '') return { index: target, name };
+		target += step;
+	}
+	const reader = directory;
+	if (target > 0 && reader !== null && !(step > 0 && !more.value && target > base + names.length)) {
+		const song = await reader.adjacent(target, step > 0);
+		if (song !== null) return song;
+	}
+	if (step < 0 && bundledTrack !== null) return first;
+	return radio;
+}
+
+async function driveTrack(name: string): Promise<Track> {
+	const path = '/' + settings.drive + '/music/' + name;
+	const lower = name.toLowerCase();
+	if (!lower.endsWith('.wav'))
+		return makeTrack(lower.endsWith('.aac') ? 'aac' : 'mp3', name, 'Drive ' + settings.drive, 16000, 0, path, 0, 0, '', 0, -1);
+	// Opening the folder never opens audio files, even on an all-WAV card.
+	const file = await fs.open(path, 'r');
+	try {
+		const info = parseWav(await file.read(512, 0));
+		if (!info.ok) throw new Error(info.reason);
+		const seconds = u32(info.dataBytes / (info.sampleRate * 2));
+		return makeTrack('file', name.slice(0, name.length - 4), 'Drive ' + settings.drive,
+			supportedRate(info.sampleRate), seconds, path, info.dataOffset, info.dataBytes, '', 0, -1);
+	} finally { await file.close(); }
+}
+
+async function selectTrack(): Promise<void> {
+	const pending = reading;
+	if (pending !== null) await pending;
+	const request = trackRequest.value;
+	const step = stepRequest.value;
+	trackRequest.value = -1;
+	stepRequest.value = 0;
+	// Serialize seeks on the live directory with manual page turns.
+	pageRequest.value = 2;
+	try {
+		const choice: Song = request >= 0
+			? { index: rowNumber(request), name: request >= 1 && request <= names.length ? names[request - 1] : '' }
+			: await adjacent(step < 0 ? -1 : 1);
+		const next = choice.index;
+		if (next === -1 && trackIndex >= 0) beforeRadio = trackIndex;
+		active = null;
+		trackIndex = next;
+		resumeBytes = 0;
+		seekRequest.value = -1;
+		if (next === 0) active = bundledTrack;
+		else if (next < 0) active = makeTrack('station', settings.station.title, settings.station.artist,
+			16000, 0, settings.station.path, 0, 0, settings.station.host, u16(settings.station.port), -1);
+		else active = await driveTrack(choice.name);
+		updateRows();
+	} finally { pageRequest.value = 0; }
+}
+
 async function playbackLoop(): Promise<void> {
 	while (true) {
-		applyIdleCommands();
-		if (!playing.value || playlist.length === 0) {
-			await controlWake.wait(120);
+		if (!playing.value) {
+			const paused = active;
+			const seek = takeSeek();
+			if (paused !== null && seek >= 0 && seekable.value) {
+				resumeBytes = seekOffset(paused, seek);
+				showProgress(resumeBytes, paused);
+			}
+			await controlWake.wait();
 			continue;
 		}
-		const track = playlist[trackIndex];
-		showTrack();
-		if (track.kind !== 'station') status.value = 'Playing';
 		let reason = 'error';
 		try {
+			if (selectionPending() || active === null) await selectTrack();
+			if (!playing.value || selectionPending()) continue;
+			const track = active;
+			if (track === null) throw new Error('No playable track');
+			showTrack(track);
+			if (track.kind !== 'station') {
+				const seek = takeSeek();
+				if (seek >= 0) resumeBytes = seekOffset(track, seek);
+				showProgress(resumeBytes, track);
+				status.value = 'Playing';
+			}
 			if (track.kind === 'resource' || track.kind === 'file') reason = await playPcm(track);
 			else reason = await playCompressed(track);
 		} catch (error) {
 			const message = error instanceof Error ? error.message : 'playback failed';
-			status.value = track.title + ': ' + message;
+			status.value = 'Playback failed: ' + message;
 			console.error('Playback failed:', message);
 		}
-		if (reason === 'error') {
-			// Skip an unplayable track (for example an unreachable station) and
-			// continue with the rest of the playlist after a short backoff.
+		if (reason === 'error' || reason === 'ended') {
 			resumeBytes = 0;
-			trackIndex = (trackIndex + 1) % usize(playlist.length);
-			updateMarker();
-			await sleep(1000);
-		} else if (reason === 'ended') {
-			resumeBytes = 0;
-			trackIndex = (trackIndex + 1) % usize(playlist.length);
-			updateMarker();
-			status.value = 'Track finished';
+			if (reason === 'error') await sleep(1000);
+			else status.value = 'Track finished';
+			if (trackRequest.value < 0 && stepRequest.value === 0) stepRequest.value = 1;
 		} else if (reason === 'paused') {
 			status.value = 'Paused';
 		}
 	}
-}
-
-async function addWavTrack(base: string, name: string): Promise<boolean> {
-	const path = base + '/' + name;
-	const file = await fs.open(path, 'r');
-	try {
-		const info = parseWav(await file.read(512, 0));
-		if (!info.ok) {
-			console.log('Skipping', name + ':', info.reason);
-			return false;
-		}
-		const seconds = u32(info.dataBytes / (info.sampleRate * 2));
-		playlist.push(makeTrack('file', name.slice(0, name.length - 4), 'Drive ' + settings.drive,
-			supportedRate(info.sampleRate), seconds, path, info.dataOffset, info.dataBytes, '', 0, -1));
-		return true;
-	} finally {
-		await file.close();
-	}
-}
-
-async function scanDriveTracks(): Promise<void> {
-	status.value = 'Scanning ' + settings.drive + ':/music…';
-	await fs.mount(settings.drive);
-	const base = '/' + settings.drive + '/music';
-	await fs.mkdir(base, { recursive: true });
-	const names = await fs.readdir(base);
-	let added = 0;
-	for (let index = 0; index < names.length; index++) {
-		const name = names[index];
-		const lower = name.toLowerCase();
-		if (lower.endsWith('.mp3') || lower.endsWith('.aac')) {
-			playlist.push(makeTrack(lower.endsWith('.aac') ? 'aac' : 'mp3', name, 'Drive ' + settings.drive, 16000, 0, base + '/' + name, 0, 0, '', 0, -1));
-			added++; continue;
-		}
-		if (!lower.endsWith('.wav')) continue;
-		try {
-			if (await addWavTrack(base, name)) added++;
-		} catch (error) {
-			console.log('Skipping unreadable file:', name);
-		}
-	}
-	console.log('Drive tracks found:', added);
-	status.value = String(added) + ' tracks on ' + settings.drive;
 }
 
 /** Associate in the background; playback must never wait for Wi-Fi. */
@@ -501,28 +541,33 @@ function addBundledTrack(): void {
 		console.log('Bundled track rejected:', wav.reason);
 		return;
 	}
-	playlist.push(makeTrack('resource', 'Spinning Wheels', 'SilicTS chiptune',
+	bundledTrack = makeTrack('resource', 'Spinning Wheels', 'SilicTS chiptune',
 		supportedRate(wav.sampleRate), u32(wav.dataBytes / (wav.sampleRate * 2)),
-		'', wav.dataOffset, wav.dataBytes, '', 0, i32(bundled.id)));
+		'', wav.dataOffset, wav.dataBytes, '', 0, i32(bundled.id));
 }
 
 async function startup(): Promise<void> {
 	addBundledTrack();
 	const connectOnPlay = !playing.value;
 	if (!connectOnPlay && settings.wifi.ssid !== '') associateWifi();
+	active = bundledTrack;
+	pageRequest.value = 2;
 	try {
-		await scanDriveTracks();
+		await fs.mount(settings.drive);
+		directory = new MusicDirectory('/' + settings.drive + '/music');
+		await loadPage(0);
 	} catch (error) {
 		const message = error instanceof Error ? error.message : 'mount failed';
 		console.log('No readable music drive:', message);
 		status.value = settings.drive + ': ' + message;
+		updateRows();
 	}
-	playlist.push(makeTrack('station', settings.station.title, settings.station.artist,
-		16000, 0, settings.station.path, 0, 0, settings.station.host, u16(settings.station.port), -1));
-	for (let index: usize = 0; index < usize(playlist.length); index++) updateRow(index);
-	showTrack();
-	showProgress(resumeBytes, playlist[trackIndex]);
-	console.log('Music player ready:', playlist.length, 'tracks');
+	pageRequest.value = 0;
+	const initial = active;
+	if (initial !== null) { showTrack(initial); showProgress(0, initial); }
+	else if (stepRequest.value === 0) stepRequest.value = 1;
+	browse();
+	console.log('Music player ready');
 	// Browsing alone should never start audio or connect to a network.
 	while (!playing.value) await controlWake.wait();
 	if (connectOnPlay && settings.wifi.ssid !== '') associateWifi();
