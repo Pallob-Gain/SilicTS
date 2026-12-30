@@ -13,6 +13,24 @@ This file records every change made in the native-performance work so far and ev
 - Raw evidence that lived in the Claude scratch folder (`C:/Users/pallo/AppData/Local/Temp/claude/s/836346528116/scratchpad`) is temporary. Text copies are in [design/phase1-baseline-evidence/](design/phase1-baseline-evidence/) and [design/board-config-evidence/](design/board-config-evidence/). Anything else from the scratch folder is marked "evidence not preserved" below.
 - Historical references to `out/overnight-report.md` point to a local journal. The current checkout does not include it.
 
+## Scrollable Music drive library on codex_dev
+
+The Music example discovers files on the first visit to All tracks or first
+play request. Browsing alone starts neither playback nor Wi-Fi. The scan
+accepts all supported files returned by `readdir`. Its 64-entry limit and
+the ESP32-S3 16 KiB directory reply budget still apply. The scroll view
+has room for those files plus the bundled track and radio. After initial
+population, track changes update only the old and new markers.
+
+The strict type check, seven Music volume and playlist checks and both
+silent fixture checks passed. The simulated SD test uses 64 empty files
+and checks the selected path before decoding. It does not play audio.
+The verified ES3C28P build used 2,726,240 B of application flash, 1,810,920 B
+of external assets and 156,547 B of static internal RAM. The previous local
+application image was 2,584,320 B. The larger retained list compiles a button
+for each possible row. This comparison uses existing local artifacts, not
+a controlled benchmark. No board was flashed.
+
 ## Plain C/C++ callback pointers on codex_dev
 
 - The [example](../../examples/native-callback/README.md) now uses ordinary

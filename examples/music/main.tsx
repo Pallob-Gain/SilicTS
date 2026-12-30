@@ -14,6 +14,7 @@ import { timer } from '@silicts/system';
 import { display } from './display';
 import { settings } from './config';
 import { MusicApp } from './app';
+import { directoryLimit } from './layout';
 import { parseWav, spectrumBands } from './sources';
 import { writeAll, finishPrefetch } from './playback';
 import { openDecoder, radioReader, fileReader, feed } from './compressed';
@@ -22,7 +23,6 @@ import { formatTime } from './time';
 import { drawSpectrum, clearSpectrum } from './canvas';
 import { controlWake, playerWake } from './control-wake';
 
-const TOTAL_SLOTS = 6;
 // Callbacks publish the current request and wake the playback owner.
 const library = state(false);
 const playing = state(false);
@@ -40,14 +40,17 @@ const duration = state('0:00');
 const seekable = state(true);
 const volume = state<u8>(60);
 const status = state('Ready — press ▶');
-const slots = stateTuple(TOTAL_SLOTS, '');
+// A state tuple holds at most 64 rows. Keep the two overflow rows in the
+// same scroll view so a full directory leaves room for both other sources.
+const slots = stateTuple(directoryLimit, '');
+const extraSlots = stateTuple(2, '');
 
 function App() {
 	return <MusicApp library={library} playing={playing} trackRequest={trackRequest} stepRequest={stepRequest} seekRequest={seekRequest}
 		title={title} artist={artist} detail={detail} cover={cover}
 		position={position} elapsed={elapsed} duration={duration} seekable={seekable}
 		volume={volume} status={status}
-		slots={slots} />;
+		slots={slots} extraSlots={extraSlots} />;
 }
 
 interface Track {
@@ -102,16 +105,20 @@ function seekOffset(track: Track, percent: i32): usize {
 	return usize(bytes - (bytes % 2));
 }
 
-function slotLabel(index: usize): string {
-	if (index >= usize(playlist.length)) return '';
+function updateRow(index: usize): void {
 	const marker = index === trackIndex ? '▶ ' : '   ';
-	return marker + String(index + 1) + '. ' + playlist[index].title;
+	const label = marker + String(index + 1) + '. ' + playlist[index].title;
+	if (index < usize(directoryLimit)) slots[index].value = label;
+	else extraSlots[index - usize(directoryLimit)].value = label;
 }
 
-function updateSlots(): void {
-	for (let i: usize = 0; i < usize(TOTAL_SLOTS); i++) {
-		slots[i].value = slotLabel(i);
-	}
+// The track list is built once. A track change only moves the playing marker.
+let markedIndex: usize = 0;
+function updateMarker(): void {
+	if (markedIndex === trackIndex) return;
+	updateRow(markedIndex);
+	updateRow(trackIndex);
+	markedIndex = trackIndex;
 }
 
 function showTrack(): void {
@@ -125,7 +132,7 @@ function showTrack(): void {
 	seekable.value = track.kind === 'resource' || track.kind === 'file';
 	if (!seekable.value) position.value = 0;
 	duration.value = track.kind === 'station' ? 'LIVE' : track.kind === 'mp3' || track.kind === 'aac' ? 'STREAM' : formatTime(track.seconds);
-	updateSlots();
+	updateMarker();
 }
 
 function showProgress(bytesPlayed: usize, track: Track): void {
@@ -412,12 +419,12 @@ async function playbackLoop(): Promise<void> {
 			// continue with the rest of the playlist after a short backoff.
 			resumeBytes = 0;
 			trackIndex = (trackIndex + 1) % usize(playlist.length);
-			updateSlots();
+			updateMarker();
 			await sleep(1000);
 		} else if (reason === 'ended') {
 			resumeBytes = 0;
 			trackIndex = (trackIndex + 1) % usize(playlist.length);
-			updateSlots();
+			updateMarker();
 			status.value = 'Track finished';
 		} else if (reason === 'paused') {
 			status.value = 'Paused';
@@ -450,7 +457,7 @@ async function scanDriveTracks(): Promise<void> {
 	await fs.mkdir(base, { recursive: true });
 	const names = await fs.readdir(base);
 	let added = 0;
-	for (let index = 0; index < names.length && added < 4; index++) {
+	for (let index = 0; index < names.length; index++) {
 		const name = names[index];
 		const lower = name.toLowerCase();
 		if (lower.endsWith('.mp3') || lower.endsWith('.aac')) {
@@ -465,6 +472,7 @@ async function scanDriveTracks(): Promise<void> {
 		}
 	}
 	console.log('Drive tracks found:', added);
+	status.value = String(added) + ' tracks on ' + settings.drive;
 }
 
 /** Associate in the background; playback must never wait for Wi-Fi. */
@@ -500,32 +508,35 @@ function addBundledTrack(): void {
 
 async function startup(): Promise<void> {
 	addBundledTrack();
-	if (settings.wifi.ssid !== '') associateWifi();
+	const connectOnPlay = !playing.value;
+	if (!connectOnPlay && settings.wifi.ssid !== '') associateWifi();
 	try {
 		await scanDriveTracks();
 	} catch (error) {
 		const message = error instanceof Error ? error.message : 'mount failed';
 		console.log('No readable music drive:', message);
+		status.value = settings.drive + ': ' + message;
 	}
 	playlist.push(makeTrack('station', settings.station.title, settings.station.artist,
 		16000, 0, settings.station.path, 0, 0, settings.station.host, u16(settings.station.port), -1));
+	for (let index: usize = 0; index < usize(playlist.length); index++) updateRow(index);
 	showTrack();
 	showProgress(resumeBytes, playlist[trackIndex]);
 	console.log('Music player ready:', playlist.length, 'tracks');
+	// Browsing alone should never start audio or connect to a network.
+	while (!playing.value) await controlWake.wait();
+	if (connectOnPlay && settings.wifi.ssid !== '') associateWifi();
 	await playbackLoop();
 }
 
-/**
- * Stay fully dormant until the first play press: before that, no code mutates
- * reactive state, so simulator snapshots and reset remain deterministic.
- */
+// Discover tracks on the first visit to the library or first play request.
 async function bootstrap(): Promise<void> {
 	clearSpectrum();
 	// One bounded owner timer yields drawing time to the audio producer.
 	setTimeout(animate, 50);
-	console.log('Music player mounted; press play to scan tracks and start');
+	console.log('Music player mounted; open All tracks or press play to scan');
 
-	while (!playing.value) await controlWake.wait(150);
+	while (!playing.value && !library.value) await controlWake.wait();
 	await startup();
 }
 

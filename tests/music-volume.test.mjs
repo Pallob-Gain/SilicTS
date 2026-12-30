@@ -3,11 +3,12 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
 import {resolve} from 'node:path';
-import {mkdir, mkdtemp, writeFile} from 'node:fs/promises';
+import {mkdir, mkdtemp, rm, writeFile} from 'node:fs/promises';
 import {spawnSync} from 'node:child_process';
 import {compileSource} from '../compiler/index.mjs';
 import {decodeOutput} from '../tools/protocol.mjs';
 import ts from 'typescript';
+import {startHost} from './network-fixtures.mjs';
 
 const music = resolve(import.meta.dirname, '../examples/music');
 const turn = () => new Promise(resolve => setImmediate(resolve));
@@ -173,8 +174,8 @@ test('Music cancels drawing on navigation and sleeps until the player is shown a
 });
 
 test('compiled Music playlist uses the full mixer height and preserves the slider across navigation', {timeout: 60000}, async () => {
-	// Resolve a synthetic config without loading local credentials. Stay on the
-	// initial screen until the mixer is shown, never start discovery or radio.
+	// Resolve a synthetic config without loading local credentials.
+	// Browsing the mixer must not start audio or contact a radio station.
 	const fileName = resolve(music, 'main.tsx');
 	const entry = source('main.tsx').replace("from './config'", "from './offline-test'");
 	assert.ok(entry.includes("from './offline-test'"));
@@ -208,4 +209,45 @@ test('compiled Music playlist uses the full mixer height and preserves the slide
 	assert.equal(last[toggle.id].text, 'NOW PLAYING');
 	assert.equal(last[volume.id].value, 76);
 	assert.ok(last.some(w => w.text === '76%'));
+});
+
+test('All tracks scans before play and selects the last of 64 SD tracks without losing the radio row', {timeout: 90000}, async t => {
+	const root = resolve(music, '../..');
+	const fileName = resolve(music, 'main.tsx');
+	// Use the real directory scan and UI. Replace just the audio loop with a
+	// selection probe so empty placeholder files never reach a decoder.
+	const entry = source('main.tsx').replace("from './config'", "from './offline-test'")
+		.replace('await playbackLoop();', "applyIdleCommands(); console.log('Selected path', playlist[trackIndex].path);");
+	assert.ok(entry.includes("from './offline-test'") && entry.includes('Selected path'));
+	const settings = "export const settings = {drive: 'sd', wifi: {ssid: '', password: ''}, station: {host: 'localhost', path: '/', port: 8000, title: 'Test radio', artist: 'Test'}};";
+	const binary = compileSource(entry, {fileName, target: 'ES3C28P', publicDir: resolve(music,'public'), files: {'offline-test.ts': settings}});
+	await mkdir(resolve(root,'out'), {recursive:true});
+	const directory = await mkdtemp(resolve(root,'out/music-list-'));
+	t.after(() => rm(directory, {recursive:true, force:true}));
+	const input = resolve(directory,'app.uvm');
+	await writeFile(input, binary);
+	const folder = resolve(input + '.storage', 'sd', 'music');
+	await mkdir(folder, {recursive:true});
+	for (let i = 1; i <= 64; i++) await writeFile(resolve(folder,'song-' + String(i).padStart(2,'0') + '.MP3'), '');
+	const runtime = resolve(root, process.env.CARGO_TARGET_DIR || 'target', 'debug',
+		process.platform === 'win32' ? 'uvm-runtime.exe' : 'uvm-runtime');
+	const host = startHost(runtime, [input], root);
+	try {
+		await host.waitLog(line => line.startsWith('Music player mounted'));
+		const widgets = () => host.snapshots.at(-1).widgets;
+		const button = label => widgets().find(w => w.kind === 'Button' && w.text.endsWith(label));
+		host.child.stdin.write('click ' + button('ALL TRACKS').id + '\n');
+		await host.waitLog(line => line.startsWith('Music player ready:'));
+		assert.ok(host.logs.includes('Drive tracks found: 64'),host.logs.join('\n'));
+		assert.ok(host.logs.includes('Music player ready: 66 tracks'));
+		assert.ok(!host.logs.some(line => line.startsWith('Selected path')));
+		const list = widgets().find(w => w.kind === 'ScrollView');
+		for (const label of ['1. Spinning Wheels','2. song-01.MP3','65. song-64.MP3','66. Test radio'])
+			assert.equal(widgets()[button(label).parent].parent, list.id, label);
+		host.child.stdin.write('click ' + button('song-64.MP3').id + '\n');
+		await host.waitLog(line => line.startsWith('Selected path'));
+		assert.ok(host.logs.includes('Selected path /sd/music/song-64.MP3'));
+		assert.match(button('song-64.MP3').text, /^▶ /);
+		assert.doesNotMatch(button('Spinning Wheels').text, /^▶ /);
+	} finally { await host.stop(); }
 });

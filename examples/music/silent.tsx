@@ -29,14 +29,15 @@ const duration = state('0:00');
 const seekable = state(false);
 const volume = state<u8>(0);
 const status = state('Silent fixture');
-const slots = stateTuple(6, '');
+const slots = stateTuple(1, '');
+const extraSlots = stateTuple(2, '');
 
 function App() {
 	return <MusicApp library={library} playing={playing} trackRequest={trackRequest} stepRequest={stepRequest} seekRequest={seekRequest}
 		title={title} artist={artist} detail={detail} cover={cover}
 		position={position} elapsed={elapsed} duration={duration} seekable={seekable}
 		volume={volume} status={status}
-		slots={slots} />;
+		slots={slots} extraSlots={extraSlots} />;
 }
 
 /** Accepts PCM at the rate of the codec, two chunks ahead, and discards it. */

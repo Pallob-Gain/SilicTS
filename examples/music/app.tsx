@@ -3,7 +3,7 @@
 import { View, Button, Image } from '@silicts/ui';
 import type { State } from '@silicts/ui';
 import { cancelSpectrum } from './canvas';
-import { playerWake } from './control-wake';
+import { controlWake, playerWake } from './control-wake';
 import { Player } from './screens/player';
 import { Playlist } from './screens/playlist';
 import { width, height, waveHeight, footerHeight, pageHeight, paper, ink, muted } from './layout';
@@ -28,7 +28,8 @@ export interface MusicProps {
 	seekable: State<boolean>;
 	volume: State<u8>;
 	status: State<string>;
-	slots: State<string>[]
+	slots: State<string>[];
+	extraSlots: State<string>[];
 }
 
 export function MusicApp(props: MusicProps) {
@@ -44,12 +45,12 @@ export function MusicApp(props: MusicProps) {
 			<View visible={props.library.value} style={{ width: width, height: pageHeight }}>
 				<Playlist playing={props.playing} trackRequest={props.trackRequest}
 					volume={props.volume} status={props.status} duration={props.duration}
-					slots={props.slots} />
+					slots={props.slots} extraSlots={props.extraSlots} />
 			</View>
 			<View style={{ width: width, height: footerHeight, alignItems: 'center', justifyContent: 'center' }}>
 				<Button onClick={() => {
 					props.library.value = !props.library.value;
-					if (props.library.value) cancelSpectrum();
+					if (props.library.value) { cancelSpectrum(); controlWake.notify(); }
 					else playerWake.notify();
 				}}
 					style={{ width: 120, height: 24, padding: 0, backgroundColor: paper, color: muted, fontSize: 12 }}>

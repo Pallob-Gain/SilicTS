@@ -3,7 +3,7 @@ import { View, Text, Button, Slider } from '@silicts/ui';
 import type { State } from '@silicts/ui';
 import { ScrollView } from '@silicts/widgets';
 import { controlWake } from '../control-wake';
-import { width, pageHeight, inset, listWidth, paper, ink, muted, accent, pearl, trackColor } from '../layout';
+import { width, pageHeight, directoryLimit, inset, listWidth, paper, ink, muted, accent, pearl, trackColor } from '../layout';
 
 interface Selection {
 	playing: State<boolean>;
@@ -15,14 +15,14 @@ export interface PlaylistProps extends Selection {
 	status: State<string>;
 	duration: State<string>;
 	slots: State<string>[];
+	extraSlots: State<string>[];
 }
 
 function TrackRow(props: Selection & { key:int, index: int; label: State<string> }) {
 	return (
-		<View visible={props.label.value !== ''} style={{ width: listWidth, height: 33 }}>
+		<View visible={props.label.value !== ''} style={{ width: listWidth, height: 33, backgroundColor: pearl }}>
 			<Button onClick={() => { props.trackRequest.value = i32(props.index); props.playing.value = true; controlWake.notify(); }}
 				style={{ width: listWidth, height: 32, padding: 6, backgroundColor: paper, color: ink, textAlign: 'left', fontSize: 14 }}>{props.label.value}</Button>
-			<View style={{ width: listWidth, height: 1, backgroundColor: pearl }} />
 		</View>
 	);
 }
@@ -44,6 +44,9 @@ export function Playlist(props: PlaylistProps) {
 			<ScrollView style={{ width: width, height: pageHeight - 80, padding: inset, backgroundColor: paper }}>
 				{props.slots.map((slot, index) => (
 					<TrackRow key={index} index={index} label={slot} trackRequest={props.trackRequest} playing={props.playing} />
+				))}
+				{props.extraSlots.map((slot, index) => (
+					<TrackRow key={directoryLimit + index} index={directoryLimit + index} label={slot} trackRequest={props.trackRequest} playing={props.playing} />
 				))}
 			</ScrollView>
 		</View>

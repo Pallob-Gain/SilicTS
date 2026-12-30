@@ -5,18 +5,19 @@ The ES3C28P plays audio through its ES8311 speaker output. MP3 and AAC decoding
 runs as native code on the ESP32-S3 CPU; ES8311 performs PCM ADC/DAC conversion,
 not compressed-format decoding.
 
-The initial “Waiting for true love” sleeve is a visual preview, not a bundled
-recording. Press **▶** to discover sources and play the original SilicTS
-**Spinning Wheels** chiptune. **ALL TRACKS** opens the playlist, volume slider
-and status. Previous, play/pause, next and volume are functional; seeking is
-available for the bundled PCM track and PCM WAV files. The heart, chart,
-download, chat, shuffle and loop icons are decorative.
+Open **ALL TRACKS** to scan the drive and browse before playback. Swipe
+vertically below the volume slider to scroll, then tap a track to play it.
+The volume slider stays in place. **NOW PLAYING** returns to the player.
+Pressing **▶** first also scans the drive and starts the bundled track.
+The initial “Waiting for true love” sleeve is a visual preview.
 
-The playlist contains:
+The playlist contains the bundled **Spinning Wheels** track, supported
+`.wav`, `.mp3` and `.aac` files directly inside `/music`, then the configured
+HTTP radio station. The drive is scanned once per run. Restart the player
+after changing the files.
 
-1. A bundled, pre-rendered mono PCM WAV track, playable without network setup.
-2. Up to four `.wav`, `.mp3` or `.aac` files in the selected drive’s `/music` folder.
-3. A direct HTTP MP3 radio station, configured in `config.ts`.
+The player can seek within the bundled PCM track and PCM WAV files.
+The heart, chart, download, chat, shuffle and loop icons are decorative.
 
 ## Native compressed playback
 
@@ -206,6 +207,14 @@ utility’s raw-PCM TCP output.
 
 Put supported files in `/music` on the selected FAT drive. Use a FAT MicroSD
 card with `settings.drive = 'sd'`, or an already prepared `flash` filesystem.
+
+The [filesystem listing](../../docs/filesystem-guide.md) allows up to 64
+directory entries and has a 16 KiB reply budget. Subfolders and unrelated
+files count toward the entry limit. Long names can exhaust the budget
+earlier. If the scan fails, the player reports the drive error and keeps
+the bundled track and radio available. The two extra sources do not use
+any of the drive's 64 entries.
+
 The player never formats a volume automatically. `format.ts` is an explicit
 first-time formatter that erases **every file** on the `flash` drive; do not run
 it on a volume whose contents you want to retain.
