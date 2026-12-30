@@ -13,6 +13,13 @@ This file records every change made in the native-performance work so far and ev
 - Raw evidence that lived in the Claude scratch folder (`C:/Users/pallo/AppData/Local/Temp/claude/s/836346528116/scratchpad`) is temporary. Text copies are in [design/phase1-baseline-evidence/](design/phase1-baseline-evidence/) and [design/board-config-evidence/](design/board-config-evidence/). Anything else from the scratch folder is marked "evidence not preserved" below.
 - Historical references to `out/overnight-report.md` point to a local journal. The current checkout does not include it.
 
+## Explicit input and output paths for SD video conversion
+
+The [card-video helper](../../examples/card-video/README.md#prepare-a-clip-on-the-computer)
+accepts `--input` and `--output` (`-i` and `-o`) for a folder or a single MP4.
+Positional inputs and `--out` still work. Ambiguous paths fail before
+the tool creates a destination or launches FFmpeg.
+
 ## Portable MP4 input and selectable H.264 decoding on `codex_dev`
 
 [Video playback](../video-guide.md#supported-mp4-tracks) now exposes

@@ -55,16 +55,21 @@ decoder such as `libdav1d`. This command uses `libx264` to produce silent
 320×240, 10 fps Constrained Baseline MP4 parts with one reference frame.
 
 ```powershell
-npm run prepare:card-video -- --format h264 --out out/prepared-video "C:\Clips\demo.mp4"
+node tools/prepare-card-video.mjs --input "C:\Clips" --output "C:\SD Video" --format h264
 ```
 
 For independent JPEG frames at 7 fps, use the default format.
 
 ```powershell
-npm run prepare:card-video -- --out out/prepared-video "C:\Clips\demo.mp4"
+node tools/prepare-card-video.mjs -i "C:\Clips" -o "C:\SD Video"
 ```
 
-You can pass a folder of MP4s as input. Choose a separate output folder.
+`--input` accepts one MP4 file or a folder. The tool converts every MP4 in
+that folder and skips subfolders. `--output` creates the destination if it
+doesn't exist. Use a separate destination for H.264. The aliases `--in`
+and `--out` also work. For several individual files, keep the positional form
+`npm run prepare:card-video -- --out out/video first.mp4 second.mp4`.
+
 If FFmpeg is outside your PATH, set `$env:FFMPEG` to its full executable
 path. Copy the numbered files to `/video` on the SD card. The helper
 keeps parts under 16 MiB for portability and refuses to overwrite files.

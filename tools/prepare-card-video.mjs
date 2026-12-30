@@ -5,7 +5,14 @@ import {tmpdir} from 'node:os';
 import {basename, extname, join, resolve} from 'node:path';
 import {parseArgs} from 'node:util';
 
-const usage = 'node tools/prepare-card-video.mjs [--format mjpeg|h264] --out <video-folder> <clip.mp4 ... | input-folder>';
+const usage = `Usage
+  node tools/prepare-card-video.mjs --input <folder-or-clip.mp4> --output <folder> [--format mjpeg|h264]
+  node tools/prepare-card-video.mjs --out <folder> <clip.mp4 ... | input-folder>
+
+  -i, --input, --in    One MP4 file or a folder of MP4 files (no subfolders)
+  -o, --output, --out  Destination folder, created if missing
+      --format         mjpeg (default) or h264
+  -h, --help           Show this help`;
 const maxFrame = 60 * 1024;
 const maxPart = 16 * 1024 * 1024;
 
@@ -155,16 +162,29 @@ async function convertMjpeg(input, destination) {
 }
 
 async function main() {
-	const {values, positionals} = parseArgs({options: {
-		out: {type: 'string'}, format: {type: 'string', default: 'mjpeg'}, help: {type: 'boolean'},
-	}, allowPositionals: true});
+	const {values, positionals, tokens} = parseArgs({options: {
+		input: {type: 'string', short: 'i'}, in: {type: 'string'},
+		output: {type: 'string', short: 'o'}, out: {type: 'string'},
+		format: {type: 'string', default: 'mjpeg'}, help: {type: 'boolean', short: 'h'},
+	}, allowPositionals: true, tokens: true});
 	if (values.help) return console.log(usage);
-	if (!values.out || !positionals.length || !['mjpeg', 'h264'].includes(values.format)) throw new Error(usage);
-	const destination = resolve(values.out);
+	// Check the aliases together so a second path cannot silently replace the first.
+	const paths = (name, alias) => tokens.filter(token =>
+		token.kind === 'option' && (token.name === name || token.name === alias));
+	const input = values.input ?? values.in;
+	const output = values.output ?? values.out;
+	if (paths('input', 'in').length > 1 || (input !== undefined && positionals.length))
+		throw new Error('Use --input once or supply positional paths.\n' + usage);
+	if (paths('output', 'out').length > 1)
+		throw new Error('Specify only one output folder.\n' + usage);
+	const inputs = input === undefined ? positionals : [input];
+	if (!output || !inputs.length || inputs.includes('') || !['mjpeg', 'h264'].includes(values.format))
+		throw new Error(usage);
+	const destination = resolve(output);
 	const convert = values.format === 'h264' ? convertH264 : convertMjpeg;
 	await mkdir(destination, {recursive: true});
 	let converted = 0;
-	for await (const input of sources(positionals, destination, values.format)) {
+	for await (const input of sources(inputs, destination, values.format)) {
 		await convert(input, destination);
 		converted++;
 	}

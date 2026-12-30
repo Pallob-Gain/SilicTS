@@ -20,6 +20,29 @@ function run(program, args, env = process.env) {
 	return spawnSync(program, args, {encoding: 'utf8', env, timeout: 60000, windowsHide: true});
 }
 
+test('video folder arguments require one unambiguous source and destination', async t => {
+	const dir = await workspace(t);
+	const output = join(dir, 'converted clips');
+	const help = run(process.execPath, [tool, '--help']);
+	assert.equal(help.status, 0);
+	assert.match(help.stdout, /--input .*--output /);
+	for (const args of [
+		['--input', dir],
+		['--output', output],
+		['--input', dir, '--output', output, dir],
+		['-i', dir, '--in', dir, '-o', output],
+		['--input', dir, '--output', output, '--out', dir],
+	]) {
+		const result = run(process.execPath, [tool, ...args]);
+		assert.equal(result.status, 1);
+		assert.match(result.stderr, /Usage/);
+	}
+	assert.deepEqual(await readdir(dir), []);
+	const empty = run(process.execPath, [tool, '--in', dir, '--out', output]);
+	assert.equal(empty.status, 1);
+	assert.match(empty.stderr, /No MP4 files/);
+});
+
 test('video preparation rejects invalid formats and keeps existing files on failure', async t => {
 	const dir = await workspace(t);
 	const file = join(dir, 'input.mp4');
@@ -46,7 +69,7 @@ test('H.264 preparation produces independent, bounded Constrained Baseline MP4 p
 		return t.skip('Requires local FFmpeg with libx264 and FFprobe');
 	const dir = await workspace(t);
 	const input = join(dir, 'source clips');
-	const output = join(dir, 'converted');
+	const output = join(dir, 'converted clips');
 	await mkdir(input);
 	const clip = join(input, 'test clip.MP4');
 	const generated = run(ffmpeg, [
@@ -55,7 +78,7 @@ test('H.264 preparation produces independent, bounded Constrained Baseline MP4 p
 		'-c:v', 'mpeg4', '-c:a', 'aac', clip,
 	]);
 	assert.equal(generated.status, 0, generated.stderr);
-	const converted = run(process.execPath, [tool, '--format', 'h264', '--out', output, input]);
+	const converted = run(process.execPath, [tool, '--input', input, '--output', output, '--format', 'h264']);
 	assert.equal(converted.status, 0, converted.stderr);
 	const files = (await readdir(output)).sort();
 	assert.deepEqual(files, ['test clip-0001.mp4', 'test clip-0002.mp4']);
@@ -89,6 +112,16 @@ test('H.264 preparation produces independent, bounded Constrained Baseline MP4 p
 	assert.equal(collision.status, 1);
 	assert.match(collision.stderr, /EEXIST/);
 	assert.deepEqual(await readFile(join(output, files[0])), before);
+	const small = join(dir, 'small clips');
+	await mkdir(small);
+	const bytes = await readFile(short);
+	await writeFile(join(small, 'first.mp4'), bytes);
+	await writeFile(join(small, 'second.MP4'), bytes);
+	await writeFile(join(small, 'ignore.txt'), 'ignored');
+	const batch = join(dir, 'batch');
+	const result = run(process.execPath, [tool, '-i', small, '-o', batch]);
+	assert.equal(result.status, 0, result.stderr);
+	assert.deepEqual((await readdir(batch)).sort(), ['first-0001.mjpeg', 'second-0001.mjpeg']);
 	const legacy = run(process.execPath, [tool, '--out', output, short]);
 	assert.equal(legacy.status, 0, legacy.stderr);
 	assert.ok((await stat(join(output, 'test clip-0001.mjpeg'))).size > 0);
