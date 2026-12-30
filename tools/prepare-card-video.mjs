@@ -1,7 +1,7 @@
 // SilicTS SD video preparation. Project license not selected.
 import {spawn} from 'node:child_process';
-import {constants, copyFile, mkdir, mkdtemp, open, opendir, realpath, rm, stat, unlink} from 'node:fs/promises';
-import {tmpdir} from 'node:os';
+import {constants, copyFile, mkdir, open, opendir, realpath, rm, stat, unlink} from 'node:fs/promises';
+import {ffmpegPath, videoWorkspace} from './card-video-paths.mjs';
 import {basename, extname, join, resolve} from 'node:path';
 import {parseArgs} from 'node:util';
 
@@ -43,7 +43,7 @@ function partPath(input, destination, part, suffix) {
 async function transcode(input, fps, outputArgs, consume) {
 	// Fit the display aspect ratio, including sources with non-square pixels.
 	const filter = 'fps=' + fps + ",scale='max(2,trunc(min(320,240*dar)/2)*2)':'max(2,trunc(min(240,320/dar)/2)*2)',setsar=1,pad=320:240:(ow-iw)/2:(oh-ih)/2:black";
-	const ffmpeg = spawn(process.env.FFMPEG || 'ffmpeg', [
+	const ffmpeg = spawn(ffmpegPath, [
 		'-nostdin', '-loglevel', 'error', '-xerror', '-protocol_whitelist', 'file,pipe', '-i', input,
 		'-map', '0:V:0', '-an', '-vf', filter, ...outputArgs,
 	], {stdio: ['ignore', consume ? 'pipe' : 'ignore', 'pipe'], windowsHide: true});
@@ -55,7 +55,7 @@ async function transcode(input, fps, outputArgs, consume) {
 	try {
 		if (consume) await consume(ffmpeg.stdout);
 		const code = await exit;
-		if (failed) throw new Error('Could not launch FFmpeg. Check PATH or set FFMPEG to its executable. ' + failed.message);
+		if (failed) throw new Error('Could not launch FFmpeg. Check .cache/ffmpeg, PATH or the FFMPEG override. ' + failed.message);
 		if (code !== 0) {
 			let hint = '';
 			if (/unknown encoder.*libx264|encoder.*libx264.*not found/i.test(diagnostic))
@@ -73,7 +73,7 @@ async function transcode(input, fps, outputArgs, consume) {
 }
 
 async function convertH264(input, destination) {
-	const temporary = await mkdtemp(join(tmpdir(), 'silicts-card-video-'));
+	const temporary = await videoWorkspace();
 	try {
 		// A 256 kbit VBV bounds bursts below 60 KiB. At 384 kbit/s four
 		// minutes use about 11 MiB, leaving ample room for MP4 metadata.

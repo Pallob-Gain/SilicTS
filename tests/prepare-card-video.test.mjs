@@ -2,16 +2,15 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {spawnSync} from 'node:child_process';
-import {mkdtemp, mkdir, readFile, readdir, rm, stat, writeFile} from 'node:fs/promises';
-import {tmpdir} from 'node:os';
+import {mkdir, readFile, readdir, rm, stat, writeFile} from 'node:fs/promises';
+import {ffmpegPath as ffmpeg, videoWorkspace} from '../tools/card-video-paths.mjs';
 import {join, resolve} from 'node:path';
 
 const tool = resolve(import.meta.dirname, '../tools/prepare-card-video.mjs');
-const ffmpeg = process.env.FFMPEG || 'ffmpeg';
 const ffprobe = process.env.FFPROBE || ffmpeg.replace(/ffmpeg(\.exe)?$/i, 'ffprobe$1');
 
 async function workspace(t) {
-	const dir = await mkdtemp(join(tmpdir(), 'silicts-video-prep-'));
+	const dir = await videoWorkspace();
 	t.after(() => rm(dir, {recursive: true, force: true}));
 	return dir;
 }

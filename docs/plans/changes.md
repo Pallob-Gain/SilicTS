@@ -13,6 +13,14 @@ This file records every change made in the native-performance work so far and ev
 - Raw evidence that lived in the Claude scratch folder (`C:/Users/pallo/AppData/Local/Temp/claude/s/836346528116/scratchpad`) is temporary. Text copies are in [design/phase1-baseline-evidence/](design/phase1-baseline-evidence/) and [design/board-config-evidence/](design/board-config-evidence/). Anything else from the scratch folder is marked "evidence not preserved" below.
 - Historical references to `out/overnight-report.md` point to a local journal. The current checkout does not include it.
 
+## Local card-video tools and temporary files
+
+Video preparation and its tests share a project-local FFmpeg lookup and
+use `.cache/card-video/` for temporary files. An explicit `FFMPEG` path
+takes priority. The helper falls back to the system PATH when the local
+executable is absent. The selected output directory still controls where
+the finished clips go.
+
 ## Explicit input and output paths for SD video conversion
 
 The [card-video helper](../../examples/card-video/README.md#prepare-a-clip-on-the-computer)

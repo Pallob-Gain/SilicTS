@@ -70,9 +70,14 @@ doesn't exist. Use a separate destination for H.264. The aliases `--in`
 and `--out` also work. For several individual files, keep the positional form
 `npm run prepare:card-video -- --out out/video first.mp4 second.mp4`.
 
-If FFmpeg is outside your PATH, set `$env:FFMPEG` to its full executable
-path. Copy the numbered files to `/video` on the SD card. The helper
-keeps parts under 16 MiB for portability and refuses to overwrite files.
+The tool first checks the `FFMPEG` environment variable, then
+`.cache/ffmpeg/ffmpeg.exe` on Windows (`.cache/ffmpeg/ffmpeg` elsewhere),
+then your PATH. You can keep a local copy there without changing PATH.
+Temporary H.264 parts use `.cache/card-video/` and are removed after conversion.
+
+Use `--output out/card-video-ready` to keep converted clips in the project.
+Copy the numbered files to `/video` on the SD card. The helper keeps parts
+under 16 MiB for portability and refuses to overwrite files.
 
 ## Reuse the SDK
 
