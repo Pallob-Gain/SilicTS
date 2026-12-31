@@ -2,63 +2,54 @@
 
 # Run a SilicTS project on Windows x64
 
-The portable ZIP includes the SilicTS compiler, SDK, a private Node.js runtime and the GTK simulator. You can try a TSX app without installing development tools or connecting a board. Keep the unpacked folder together. For a physical board, [install the optional ESP32-S3 core](#build-and-flash-a-device).
+The installed Windows tools include the SilicTS compiler, SDK, a private Node.js runtime and the GTK simulator. You can try a TSX app without installing development tools or connecting a board. Keep the unpacked folder together. For a physical board, [install the optional ESP32-S3 core](#build-and-flash-a-device).
 
 The [SilicTS MIT license](../LICENSE) is included in `engine/LICENSE`. See `notices/` for bundled dependencies. Run `silicts-init.exe --license` to read the installer license without installing. New projects include `LICENSE-SilicTS.txt` for the starter code. Choose your own application license separately. A firmware build copies the SilicTS notice into `licenses/SilicTS-LICENSE` beside the build outputs.
 
 ## Download the portable ZIP from GitHub Releases
 
-**First release pending.** These commands will work once the Windows x64 bundle is on [GitHub Releases](https://github.com/Pallob-Gain/SilicTS/releases). To get started today, [build from Git](#build-the-local-preview-from-source), [install a local ZIP](#start-from-a-local-zip) or [try Touch Counter](#try-touch-counter) from an unpacked folder.
+For a regular installation, follow the [PowerShell quick start](../readme.md#install-silicts-from-github-releases). It installs to `%LOCALAPPDATA%\Programs\SilicTS\releases\0.1.0` and adds the version’s `bin` folder to your user PATH. Open a new terminal after setup.
 
-Open PowerShell in an empty folder. Choose **one** of the following commands to download the latest Windows x64 ZIP and its checksum manifest. The **Source code (zip)** link on GitHub contains the repository source and cannot run the simulator directly.
-
-**With [GitHub CLI](https://cli.github.com/manual/gh_release_download)**
+For a portable copy, run the following in PowerShell. Choose a **new** folder for `$install`. The installer downloads the exact [0.1.0 ZIP](https://github.com/Pallob-Gain/SilicTS/releases/tag/v0.1.0) and the [GTK 4 kit](https://github.com/wingtk/gvsbuild/releases/tag/2024.12.0), then verifies both downloads and installs only the required files. Extracting the release ZIP alone leaves out the GTK runtime. Both installation modes need the [Visual C++ x64 runtime](https://aka.ms/vc14/vc_redist.x64.exe).
 
 ```powershell
-gh release download --repo Pallob-Gain/SilicTS --pattern 'SilicTS-*-win32-x64.zip' --pattern 'release.json'
-```
-
-**With PowerShell alone**
-
-```powershell
+$install = Join-Path $HOME 'SilicTS-0.1.0'
 & {
     $ErrorActionPreference = 'Stop'
-    $base = 'https://github.com/Pallob-Gain/SilicTS/releases'
-    if (Test-Path .\release.json) { throw 'Start in an empty folder.' }
-    Invoke-WebRequest -UseBasicParsing "$base/latest/download/release.json" -OutFile .\release.json
-    $version = (Get-Content .\release.json -Raw | ConvertFrom-Json).version
-    if ($version -notmatch '^[0-9]+\.[0-9]+\.[0-9]+$') { throw 'Invalid release version.' }
-    $zip = "SilicTS-$version-win32-x64.zip"
-    if (Test-Path -LiteralPath $zip) { throw "$zip already exists." }
-    Invoke-WebRequest -UseBasicParsing "$base/download/v$version/$zip" -OutFile $zip
-}
-```
-
-### Verify and unpack the release
-
-After either download, run this in the same folder. It checks the ZIP against the release manifest and extracts it for your account. For publisher verification, use the [signed installer](../readme.md#install-silicts-from-github-releases) when available.
-
-```powershell
-& {
-    $ErrorActionPreference = 'Stop'
-    $release = Get-Content .\release.json -Raw | ConvertFrom-Json
-    $zip = @(Get-ChildItem -File -Path '.\SilicTS-*-win32-x64.zip')
-    if ($zip.Count -ne 1 -or $zip[0].Name -cne $release.archive) { throw 'Expected the matching release ZIP.' }
-    if ((Get-FileHash -LiteralPath $zip[0].FullName -Algorithm SHA256).Hash -ne $release.sha256) {
-        throw 'ZIP checksum mismatch. Download the release again.'
+    $url = 'https://github.com/Pallob-Gain/SilicTS/releases/download/v0.1.0/silicts-init.exe'
+    $setup = Join-Path $env:TEMP "silicts-init-$(New-Guid).exe"
+    $expected = 'd5488b17d7d4a0fab165454cbfe6224c5267a8962ba2bd58dd283a500c98647f'
+    try {
+        Invoke-WebRequest -UseBasicParsing -Uri $url -OutFile $setup
+        if ((Get-FileHash -LiteralPath $setup -Algorithm SHA256).Hash -ne $expected) {
+            throw 'Unexpected SilicTS installer checksum.'
+        }
+        & $setup --portable $install
+        if ($LASTEXITCODE -ne 0) { throw 'SilicTS installation failed.' }
+    } finally {
+        if (Test-Path -LiteralPath $setup) { Remove-Item -LiteralPath $setup }
     }
-    $install = Join-Path $env:LOCALAPPDATA "Programs\SilicTS\portable\$($zip[0].BaseName)"
-    if (Test-Path -LiteralPath $install) { throw "$install already exists." }
-    Expand-Archive -LiteralPath $zip[0].FullName -DestinationPath $install
-    Set-Location -LiteralPath $install
 }
 ```
 
-Continue with [Try Touch Counter](#try-touch-counter) in this terminal. The portable setup leaves your permanent PATH unchanged.
+After setup, run `Set-Location -LiteralPath $install` and [try Touch Counter](#try-touch-counter). Portable setup leaves your user PATH unchanged. Keep the installed folder together when moving it. A second install never overwrites an existing destination.
+
+### Verify the installer with GitHub CLI
+
+The release has a detached Sigstore build attestation. Windows may show an unknown publisher because the executable has no Authenticode signature. To check the workflow, branch and exact commit yourself, use a recent [GitHub CLI](https://cli.github.com/manual/gh_attestation_verify) in an empty folder.
+
+```powershell
+gh release download v0.1.0 --repo Pallob-Gain/SilicTS --pattern silicts-init.exe
+if ($LASTEXITCODE -ne 0) { throw 'Download failed.' }
+gh attestation verify .\silicts-init.exe --repo Pallob-Gain/SilicTS --signer-workflow Pallob-Gain/SilicTS/.github/workflows/windows-release.yml --source-ref refs/heads/main --source-digest 482b8258cde40160e13346d1b182ecb54fa623b1 --deny-self-hosted-runners
+if ($LASTEXITCODE -ne 0) { throw 'Installer provenance verification failed.' }
+```
+
+Only after verification succeeds, use `.\silicts-init.exe --dry-run` to inspect the installer or `.\silicts-init.exe` to install. The installer contains the release manifest and checks each download before installation. Maintainers can [verify the complete set of assets](plans/managed/github-delivery.md#verify-a-windows-candidate-with-sigstore).
 
 ## Build the local preview from source
 
-You can build and install SilicTS directly from the Git repository on **Windows x64**. This works before a public release is available. Skip to [Install from a local ZIP](#start-from-a-local-zip) if you already have the archive.
+You can build and install SilicTS directly from the Git repository on **Windows x64**. Skip to [Install from a local ZIP](#start-from-a-local-zip) if you already have the archive.
 
 Install Git, Node.js 22+, Python 3.10+, Rust 1.95+ with Cargo for `x86_64-pc-windows-msvc`, and Visual Studio Build Tools with **Desktop development with C++** and the Windows SDK. Configure the [GTK 4 MSVC kit and pkg-config](../platforms/desktop-rust/README.md#build-and-run) and [LLVM/Clang 20](aot-guide.md#requirements) in the same PowerShell session.
 
@@ -79,7 +70,7 @@ The build creates `out/preview-win32-x64/`. The archive command verifies the fil
 
 ## Start from a local ZIP
 
-This option is for a trusted, [locally built preview](#build-the-local-preview-from-source). Keep development builds local while the third-party distribution review is open. Open PowerShell in the folder containing a single `SilicTS-local-win32-x64-*.zip` and use a fresh destination.
+This option is for a trusted, [locally built preview](#build-the-local-preview-from-source). This development archive includes local runtime files and differs from the public release ZIP. Open PowerShell in the folder containing a single `SilicTS-local-win32-x64-*.zip` and use a fresh destination.
 
 ```powershell
 $zip = @(Get-ChildItem -File -Path '.\SilicTS-local-win32-x64-*.zip')
@@ -94,7 +85,7 @@ The unpacked folder is your local installation. Keep it intact. Follow the next 
 
 ## Try Touch Counter
 
-Prefer a graphical workflow? The [VS Code extension](vscode-guide.md) can use an existing local CLI or install an unpacked, trusted preview. No Marketplace publication is needed.
+Prefer a graphical workflow? The [VS Code extension](vscode-guide.md) can use an existing local CLI or install an unpacked, trusted preview. After installation, restart VS Code so it picks up the new PATH.
 
 In PowerShell, start in the unpacked preview folder. These commands affect only this terminal. Choose an empty project directory outside the preview.
 

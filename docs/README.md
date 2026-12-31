@@ -4,8 +4,8 @@
 
 | I want to | Read |
 | --- | --- |
-| Run my first touchscreen | [Quick start](../readme.md#quick-start) · [Download the Windows ZIP](portable-preview.md#download-the-portable-zip-from-github-releases) · [Local preview](portable-preview.md#start-from-a-local-zip) |
-| Create an app in VS Code | [Local extension and F5 testing](vscode-guide.md) · [Choose the chip, board and port](vscode-guide.md#select-a-chip-board-or-port) |
+| Run my first touchscreen | [Quick start](../readme.md#quick-start) · [Portable Windows setup](portable-preview.md#download-the-portable-zip-from-github-releases) · [Local preview](portable-preview.md#start-from-a-local-zip) |
+| Create an app in VS Code | [Install SilicTS for VS Code](vscode-guide.md) · [Test with F5](vscode-guide.md#run-from-source-with-f5) · [Choose the chip, board and port](vscode-guide.md#select-a-chip-board-or-port) |
 | Build for a device | [Supported hardware](../readme.md#supported-hardware) · [Install the chip core](portable-preview.md#build-and-flash-a-device) · [Project build settings](checkout-guide.md#project-build-settings) · [Build and flash](firmware-guide.md) |
 | Find an example | [Example projects](../examples/README.md) · [Application structure](application-guide.md) · [TypeScript support](feature-status.md) |
 | Connect hardware | [Board definitions](board-and-driver-guide.md) · [GPIO](gpios-guide.md) · [Displays](display-touch-guide.md) · [Audio](audio-guide.md) |

@@ -85,22 +85,30 @@ The C++ programs use `std::string`, `std::unordered_map` and a handwritten JSON 
 
 ### Install SilicTS from GitHub Releases
 
-**Windows x64 · Public installer pending.** The command below will work once the [first release](https://github.com/Pallob-Gain/SilicTS/releases) is published. Prefer a portable copy? [Download the ZIP from the terminal](docs/portable-preview.md#download-the-portable-zip-from-github-releases) using GitHub CLI or PowerShell.
+**Windows x64 · [SilicTS 0.1.0](https://github.com/Pallob-Gain/SilicTS/releases/tag/v0.1.0)**
 
-The following PowerShell command requires a Windows Authenticode signature. For a release candidate from `main` or a development build from `dev`, [verify the Sigstore attestation](docs/plans/managed/github-delivery.md#verify-a-windows-candidate-with-sigstore) before use.
+In PowerShell, run the command below. It checks the installer against the SHA-256 of the [Sigstore-verified release](docs/portable-preview.md#verify-the-installer-with-github-cli). Review the download sizes and destination before confirming. If prompted for the [Microsoft Visual C++ x64 runtime](https://aka.ms/vc14/vc_redist.x64.exe), install it and rerun the command.
 
 ```powershell
-$url = 'https://github.com/Pallob-Gain/SilicTS/releases/latest/download/silicts-init.exe'
-$setup = Join-Path $env:TEMP "silicts-init-$(New-Guid).exe"
-Invoke-WebRequest -UseBasicParsing -Uri $url -OutFile $setup -ErrorAction Stop
-if ((Get-AuthenticodeSignature -LiteralPath $setup -ErrorAction Stop).Status -eq 'Valid') {
-    & $setup
-} else {
-    throw 'Invalid installer signature'
+& {
+    $ErrorActionPreference = 'Stop'
+    $url = 'https://github.com/Pallob-Gain/SilicTS/releases/download/v0.1.0/silicts-init.exe'
+    $setup = Join-Path $env:TEMP "silicts-init-$(New-Guid).exe"
+    $expected = 'd5488b17d7d4a0fab165454cbfe6224c5267a8962ba2bd58dd283a500c98647f'
+    try {
+        Invoke-WebRequest -UseBasicParsing -Uri $url -OutFile $setup
+        if ((Get-FileHash -LiteralPath $setup -Algorithm SHA256).Hash -ne $expected) {
+            throw 'Unexpected SilicTS installer checksum.'
+        }
+        & $setup
+        if ($LASTEXITCODE -ne 0) { throw 'SilicTS installation failed.' }
+    } finally {
+        if (Test-Path -LiteralPath $setup) { Remove-Item -LiteralPath $setup }
+    }
 }
 ```
 
-The installer downloads the matching CLI, SDK and desktop simulator. You can run your first touchscreen app without a board, Node.js or Rust.
+The installer downloads the CLI, SDK and simulator, including the GTK files from [Gvsbuild](https://github.com/wingtk/gvsbuild/releases/tag/2024.12.0). You can run your first touchscreen app without a board or a separate Node.js or Rust installation. Prefer to leave PATH unchanged? [Install a portable copy](docs/portable-preview.md#download-the-portable-zip-from-github-releases).
 
 > [!NOTE]
 > You can [build and install SilicTS from source](docs/portable-preview.md#build-the-local-preview-from-source) on Windows x64 today. The guide walks you through cloning the Git repository, building the tools and verifying your installation.
@@ -119,7 +127,7 @@ silicts sim
 
 Press **Tap here** twice, then **Reset**. The count should go from 0 to 2 and back to 0. Close the simulator, edit the title in `src/app.tsx` and run `silicts sim` again.
 
-[Install the SilicTS extension for VS Code](docs/vscode-guide.md#use-a-local-package) and open the `my-counter` folder. The project includes SDK completions and a [`silicts.json` file](docs/checkout-guide.md#project-build-settings) for the board, asset packaging and build flags.
+Install [SilicTS for VS Code](https://marketplace.visualstudio.com/items?itemName=silicts.silicts-typescript), [select the toolchain](docs/vscode-guide.md) and open the `my-counter` folder. The project includes SDK completions and a [`silicts.json` file](docs/checkout-guide.md#project-build-settings) for the board, asset packaging and build flags.
 
 ## Supported hardware
 

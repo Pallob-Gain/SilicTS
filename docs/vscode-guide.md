@@ -2,9 +2,9 @@
 
 # Use SilicTS in VS Code
 
-The extension ID is `silicts.silicts-typescript`. **First Marketplace publication pending.** Until then, use the [installable VSIX](#use-a-local-package) or run the extension from source. After publication, search for **SilicTS** or `@id:silicts.silicts-typescript` in the Extensions view, select **Install** and open the **Get started with SilicTS** walkthrough.
+Install [SilicTS from the Visual Studio Marketplace](https://marketplace.visualstudio.com/items?itemName=silicts.silicts-typescript). In VS Code, press **Ctrl+Shift+X**, search for `@id:silicts.silicts-typescript` and select **Install**. You can also run `code --install-extension silicts.silicts-typescript` in a terminal.
 
-The extension uses a separate Windows x64 toolchain. Press **Ctrl+Shift+P**, choose **SilicTS: Set Up SilicTS** and select a trusted installation. If you need the tools, **Get SilicTS** opens the [Windows guide](portable-preview.md). Run **SilicTS: New Project** to start with the desktop simulator.
+The extension uses a separate [Windows x64 toolchain](../readme.md#install-silicts-from-github-releases). After installation, restart VS Code or select `%LOCALAPPDATA%\Programs\SilicTS\releases\0.1.0\bin\silicts.exe` directly. Open **Get started with SilicTS**, press **Ctrl+Shift+P** and run **SilicTS: Set Up SilicTS**. Choose the installed CLI, then run **SilicTS: New Project** to create Touch Counter.
 
 You can test the extension locally in two ways. Use **F5** while editing the extension. Use a **VSIX** to try the installable package in a separate profile. Neither route needs a Marketplace account or a published release.
 
@@ -37,7 +37,7 @@ The VSIX contains the project commands. It uses a separate installation of the c
 | Locate SilicTS | Select the `bin/silicts.exe` inside your trusted portable folder. |
 | Install Local Preview | Choose an unpacked Windows x64 build. Review its size and destination. Confirm to copy the inventoried files into `%LOCALAPPDATA%\Programs\SilicTS\previews\<digest-prefix>`. |
 
-The local installer checks every copied file and refuses to replace an existing version. A checksum detects damage. Only install builds whose origin you trust. Review the [Windows verification instructions](plans/managed/github-delivery.md#verify-a-windows-candidate-with-sigstore) for a signed build. The extension remembers the selected executable, without changing your system PATH. To use the same copy from a terminal, add its `bin` directory to the terminal PATH. For public downloads see the [GitHub release plan](plans/managed/github-delivery.md).
+The local installer checks every copied file and refuses to replace an existing version. A checksum detects damage. Only install builds whose origin you trust. Review the [Windows verification instructions](plans/managed/github-delivery.md#verify-a-windows-candidate-with-sigstore) for a signed build. The extension remembers the selected executable, without changing your system PATH. To use the same copy from a terminal, add its `bin` directory to the terminal PATH. For public downloads see [GitHub Releases](https://github.com/Pallob-Gain/SilicTS/releases).
 
 ## Select a chip, board or port
 
