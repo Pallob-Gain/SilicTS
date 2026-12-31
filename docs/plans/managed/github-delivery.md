@@ -6,7 +6,38 @@
 
 Ship prebuilt SilicTS bundles by default. Keep compiling SilicTS from source as an explicit fallback for contributors, unsupported hosts and people auditing a build. Never install Rust in the background. A failed download, signature or checksum check stops installation. It cannot trigger a source build.
 
-The [Windows preview](../../portable-preview.md) currently runs from a local folder. Its developer build uses `npm run build:preview` on a configured source machine. The [library workflow](../../../.github/workflows/managed-libraries.yml) runs read-only checks on GitHub. Public releases, an installer, signing infrastructure and the community catalog remain planned. The commands below for downloading community libraries are design examples.
+The [Windows preview](../../portable-preview.md) currently runs from a local folder. Its developer build uses `npm run build:preview` on a configured source machine. The [library workflow](../../../.github/workflows/managed-libraries.yml) runs read-only checks on GitHub. Public releases, a signed installer and the community catalog remain planned. The commands below for downloading community libraries are design examples.
+
+## Verify a local release candidate
+
+Run these steps on the configured Windows x64 development host. Keep the generated files in `out/`.
+
+```powershell
+npm.cmd run build:preview
+npm.cmd run test:preview
+npm.cmd run test:editor
+npm.cmd run build:editor
+python -B tools/archive-preview.py --output out/candidate
+```
+
+The last step writes the local ZIP in `out/` and two files in a **new** report directory. To check the same archive on a second machine without a checkout build or extraction, pass `--check` and the original archive filename. This example expects a single local ZIP.
+
+```powershell
+$zip = @(Get-ChildItem -Path 'out/SilicTS-local-win32-x64-*.zip')
+if ($zip.Count -ne 1) { throw 'Select the exact ZIP printed by the build.' }
+python -B tools/archive-preview.py --check $zip[0].FullName --output out/recheck
+```
+
+- `SHA256SUMS` records the archive digest. Compare it with the original build report.
+- `release-candidate.json` records the host, engine, package and ABI versions, inventory digest, size, expanded bytes and entry count. These reports always set `signed` and `publishable` to `false`. They cover the ZIP alone. The separate VSIX needs its own release review.
+- The verifier checks names, file types, byte counts, required components and per-file hashes against the embedded inventory. These checks detect corruption. Authenticating the publisher requires a trusted signature.
+- The [CI workflow](../../../.github/workflows/managed-libraries.yml) exercises synthetic archives, installation and editor flows. Local builds still need clean-machine validation, license review and release signing. No push or pull request uploads the local files.
+
+## VS Code and the terminal
+
+The [development extension](../../vscode-guide.md) can reuse an existing CLI or copy a trusted unpacked Windows x64 preview into the per-user Programs folder. Keep each preview version independent. Selecting a board or port does not install a toolchain or start an upload.
+
+For release, publish a small extension and a separate signed installer. On the first SilicTS command, discover a compatible manager. If absent, offer **Install SilicTS**, showing publisher, version, size and destination. On approval, verify the bootstrap against the trusted release identity and run the same per-user installer as the terminal. Activate the selection only after `--version --json` and `doctor` succeed. Leave the previous working selection and project lock intact on failure. Do not download anything in an untrusted workspace. No unsigned local fallback may occur automatically.
 
 ## A first installation
 

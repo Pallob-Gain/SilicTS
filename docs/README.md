@@ -1,28 +1,25 @@
 # SilicTS documentation
 
-For a current checklist of implemented, partial, and missing features, see the [feature implementation tracker](feature-status.md). It separates TypeScript/JavaScript support from platform capabilities and records restrictions, evidence, and how to update each status.
+## Start here
 
-Recent native work is tracked in [implementation milestones](native-evolution-plan.md),
-[packed numeric storage](packed-memory-guide.md), [source compatibility](language-compatibility-guide.md),
-[debugging and profiling](debugging-and-profiling.md), and [memory stability](memory-stability.md).
-
-SilicTS compiles a restricted TypeScript/TSX application into a verified `.uvm` package for a Rust desktop interpreter or LLVM native execution. Display support is optional; LVGL images use embedded/external pixels and a bounded image cache. Target profiles and physical GPIO/UART/peripherals are separate from desktop simulation. Application networking supplies Wi-Fi, TCP, HTTP routing, request-time HTML JSX rendering, and raw resource streaming, plus bounded UDP, verified TLS streams, HTTPS and WebSocket servers; see the [networking guide](networking-guide.md) and [protocol guide](network-protocols-guide.md). Desktop uses real sockets and explicitly simulated Wi-Fi. UART COM/PTY transports remain independent. Explicit throws, supported rejections, catch/finally, and bounded panic/reset behavior retain their existing policies. ESP32-S3 firmware links against ESP-IDF; physical board validation and embedded performance measurements remain separate.
+| I want to | Read |
+| --- | --- |
+| Run my first touchscreen | [Quick start](../readme.md#quick-start) · [Windows portable preview](portable-preview.md) |
+| Create an app in VS Code | [Local extension and F5 testing](vscode-guide.md) · [Choose the chip, board and port](vscode-guide.md#select-a-chip-board-or-port) |
+| Build for a device | [Toolchain setup](../readme.md#set-up-the-firmware-toolchain) · [Project build settings](checkout-guide.md#project-build-settings) · [Build and flash](firmware-guide.md) |
+| Find an example | [Example projects](../examples/README.md) · [Application structure](application-guide.md) · [TypeScript support](feature-status.md) |
+| Connect hardware | [Board definitions](board-and-driver-guide.md) · [GPIO](gpios-guide.md) · [Displays](display-touch-guide.md) · [Audio](audio-guide.md) |
+| Bring a library | [TypeScript libraries](libraries-guide.md) · [C/C++ walkthrough](native-binding-walkthrough.md) · [Arduino and shared libraries](native-libraries-guide.md) |
+| Understand native performance | [Device measurements](../readme.md#performance-on-the-esp32-s3) · [Debugging and profiling](debugging-and-profiling.md) · [Packed storage](packed-memory-guide.md) |
+| Work on SilicTS | [Contributing](../CONTRIBUTING.md) · [Checkout guide](checkout-guide.md) · [GitHub delivery plan](plans/managed/github-delivery.md) |
 
 ## Build and use applications
 
-Use `node tools/silicts.mjs` and `@silicts/*` in new applications. The original `tools/uvm.mjs` CLI and `@uvm/*` SDK imports remain supported aliases. uVM still names the bytecode format/interpreter, with unchanged `.uvm` packages, format versions, native ABI identifiers, Rust crate names, and target/environment configuration.
-
-`tools/silicts.mjs` owns the CLI implementation; `tools/uvm.mjs` imports it as a compatibility wrapper.
-
-For firmware, start with [firmware toolchain setup in the main README](../readme.md#set-up-the-firmware-toolchain). The automatic Windows x64 setup downloads pinned ESP-IDF, Rust, LLVM, and Xtensa tools into the repository cache; the first firmware build uses `--setup` to fetch its dependencies.
-
-First-time renderer setup is `python platforms/lvgl/setup.py`, which fetches and verifies the pinned LVGL source in the repository cache. The simulator remains Rust; Python is only a dependency setup tool.
-
-The LLVM AOT path compiles verified packages into native desktop executables or reference ESP32-S3 firmware using the same runtime semantics and limits. The GTK simulator uses the interpreter and renders application widgets through LVGL. ESP-IDF firmware uses physical GPIO/UART drivers and the shared LVGL renderer. Installed C/C++ libraries use generated bindings and an explicit target-specific link step.
+A standalone app uses the `silicts` manager. In the checkout, `node tools/silicts.mjs` runs the compiler and firmware commands directly. Use `@silicts/*` imports in application code. The [compilation diagram](checkout-guide.md#compilation-and-execution) shows how the simulator interprets the verified package and how LLVM turns it into native firmware.
 
 | Document | Contents |
 | --- | --- |
-| [Project quick start](../readme.md) | Setup, example commands, checks, and repository layout |
+| [Checkout guide](checkout-guide.md) | Setup, example commands, checks, and repository layout |
 | [Canvas drawing through refs](canvas-guide.md) | Persistent native Canvas2D, lifecycle, bounds, and supported drawing methods |
 | [Native library milestone](native-library-milestone.md) | Packed records, native call specialization, packed callbacks, iterators/generators, RegExp strings and measured validation status |
 | [Feature implementation tracker](feature-status.md) | Implemented, partial, and not-yet-implemented language, runtime, UI, and platform features |

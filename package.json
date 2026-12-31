@@ -10,6 +10,8 @@
 		"prepare": "node tools/prepare-examples.mjs",
 		"build:preview": "node tools/development-cargo.mjs build --locked --release -p silicts-cli -p uvm-runtime -p uvm-simulator && node tools/package-preview.mjs",
 		"test:preview": "node tools/test-preview.mjs",
+		"build:editor": "node tools/package-editor.mjs",
+		"test:editor": "node --test --test-concurrency=2 tests/starter.test.mjs tests/managed-targets.test.mjs tests/project-build-options.test.mjs tests/vscode-projects.test.mjs tests/preview-install.test.mjs",
 		"test:managed-libraries": "node --test --test-concurrency=2 tests/managed-libraries.test.mjs tests/native-snapshot.test.mjs tests/arduino-sources.test.mjs tests/example-projects.test.mjs",
 		"toolchain": "node tools/manage-esp.mjs",
 		"setup:lvgl": "node tools/setup-lvgl.mjs",
@@ -183,7 +185,7 @@
 		"sim:benchmark": "npm run silicts:build -- examples/benchmark/src/main.ts --target desktop -o out/benchmark-desktop.uvm && npm run silicts:run -- out/benchmark-desktop.uvm --headless",
 
 		"build:display:package": "npm run silicts:build -- examples/display/src/main.ts --target ES3C28P -o out/display.uvm",
-		"build:display": "npm run build:display:package && npm run silicts:firmware -- out/display.uvm -o out/display-device --console usb",
+		"build:display": "npm run build:display:package && npm run silicts:firmware -- out/display.uvm -o out/display-device --project examples/display",
 		"sim:display": "npm run build:display:package && npm run silicts:run -- out/display.uvm --gui",
 		"upload:display": "npm run upload:binary -- --directory out/display-device --port COM46",
 

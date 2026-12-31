@@ -2,6 +2,14 @@
 
 # Change log: native-performance work
 
+## Local VS Code workflow, project firmware settings and distribution checks
+
+The [new front page](../../readme.md) shows three real Smart Hub LVGL frames, a tested counter, the earlier ES3C28P measurements, installation choices and [contribution paths](../../CONTRIBUTING.md). The [checkout guide](../checkout-guide.md) keeps advanced commands and the compilation diagram. No new performance claims come from the simulator.
+
+The [local extension](../vscode-guide.md) runs under F5 or from an unsigned development VSIX. It discovers existing CLIs and can install a trusted local preview side by side with another version. The CLI provides the board catalog, default starter and target updates. The extension keeps serial port choices local. Firmware defaults live in the app's [build object](../checkout-guide.md#project-build-settings). The Display recipe uses its project for USB console selection. The [release check](managed/github-delivery.md#verify-a-local-release-candidate) verifies the archived inventory and emits an unsigned report. CI exercises its synthetic inputs.
+
+Checks passed on the Windows development computer. The two VS Code host runs registered all eight commands. The command flows used simulated picker responses. Port enumeration included COM46 without opening it. The portable tests covered CLI target changes, simulation, relocation and lock failures. A separate temporary installation created an ES3C28P app, changed boards with build settings intact and ran a simulated tap. The ZIP contained 1,530 verified files. Focused checks passed for 23 editor and project tests, 31 firmware option and project tests, five archive tests and three Rust CLI tests. Display firmware built and passed host verification with USB logging. No board upload, clean-machine qualification, full suite, signed release or Marketplace publication was performed.
+
 ## Project and shared native libraries
 
 The [standalone manager](../native-libraries-guide.md#manage-libraries-in-a-standalone-app) installs FFI and Arduino libraries locally by default. Shared versions require `--global` or `-g` and an explicit project selection. The app lock records exact inputs, binding identities and Arduino dependencies. The compiler, native host and firmware build read the same selected bindings. Managed projects use generated editor paths without installing npm packages. Existing source workspace commands retain their native library format.

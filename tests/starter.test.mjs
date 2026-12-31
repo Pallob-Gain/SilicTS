@@ -15,9 +15,9 @@ function fixture(t) {
 	return root;
 }
 
-test('Touch Counter compiles from a standalone project with either set of display defaults', async t => {
+test('Touch Counter compiles from a standalone project with desktop, rectangular and round display defaults', async t => {
 	const root = fixture(t);
-	for (const target of ['desktop', 'ES3C28P']) {
+	for (const target of ['desktop', 'ES3C28P', 'waveshare-esp32-s3-touch-lcd-1.28']) {
 		const app = path.join(root, 'Touch Counter ' + target);
 		const file = await createStarter(app, target === 'desktop' ? {} : { target });
 		const project = readProject(path.join(app, 'src'));
@@ -138,4 +138,15 @@ test('editor setup refuses linked output directories', async t => {
 		await assert.rejects(prepareEditor(app), /directory/);
 		assert.deepEqual(fs.readdirSync(other), []);
 	}
+});
+
+test('the default project works without onboard touch or display and rejects unknown templates', async t => {
+	const app = fixture(t);
+	const target = 'uvm-esp32s3-reference';
+	await assert.rejects(createStarter(app, { template: '../hello' }), /Unknown template/);
+	await createStarter(app, { target });
+	assert.equal(fs.existsSync(path.join(app, 'src/app.tsx')), false);
+	const artifact = compileFileArtifact(path.join(app, 'src/main.ts'), { projectRoot: app, target });
+	assert.deepEqual(artifact.warnings, []);
+	assert.ok(artifact.binary.length > 0);
 });

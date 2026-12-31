@@ -11,8 +11,10 @@ const PROTOCOL: u64 = 1;
 const HELP: &str = "\
 SilicTS   TypeScript and TSX for embedded devices
 
-  silicts new <folder> [--template touch-counter] [--target desktop|ES3C28P]
+  silicts new <folder> [--template touch-counter|hello] [--target <board-id>]
   silicts init [folder]          Create the starter in an empty folder
+  silicts targets                List built-in boards and desktop
+  silicts target <board-id>      Set the app target and update its lock
   silicts doctor                 Check the installation and current project
   silicts check                  Compile and verify the selected entry
   silicts sim                    Run the interactive simulator

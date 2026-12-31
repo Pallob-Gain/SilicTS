@@ -1,11 +1,21 @@
-# SilicTS TypeScript diagnostics
+# SilicTS for VS Code
 
-In this checkout, `npm install` links `@silicts/typescript-plugin` next to the pinned TypeScript package. In VS Code, run **TypeScript: Select TypeScript Version** and choose **Use Workspace Version**. The language service must run on Node 22.12 or newer for synchronous ESM loading.
+Build a device UI in TSX, change boards and test your application on the desktop. This local preview works in a trusted, local VS Code window. It has no Marketplace release yet.
 
-Open a project file and try `function check(a: u8[]) { const values: i32[] = a; }`. Diagnostic 98019 confirms the plugin is active. Hover over an inferred numeric variable to see its machine type. The plugin also supplies numeric types in local completion details and type hints.
+## First project
 
-The open file is the entry unless the nearest `silicts.json` lists `entries`. Each entry and its imports use the target and warning settings found from that entry. Shared diagnostics appear once. Related information names an entry when a diagnostic applies to only part of the project.
+1. Open the Command Palette and run **SilicTS: Set Up SilicTS**. Choose a detected executable, locate `bin/silicts.exe` or select **Install Local Preview**. For a local install, select the unpacked Windows x64 folder containing `bin`, `engine` and `notices`. Only use a build you trust.
+2. Run **SilicTS: New Project**. Pick a chip or Desktop simulator, then choose a compatible board. If a touchscreen is available, choose **Touch Counter** or **Hello**. Boards without default touch and display wiring start with **Hello**.
+3. Choose the parent folder, enter a project name and open the new window. Run **SilicTS: Check Project** and **SilicTS: Run Simulator**. Save changes before checking. Stop the simulator from the task terminal or close its window.
 
-The extension manifest in this folder contributes the plugin through the VS Code TypeScript service. To use this source checkout as a development extension, link the local dependency with `npm install --offline --ignore-scripts --no-audit --no-fund` **in this folder**, then launch VS Code with `--extensionDevelopmentPath=<absolute path to tools/vscode-extension>`. Keep the plugin linked to this checkout so it can load the matching compiler. Enable it in another workspace with a `silicts.json` at the root or an `@silicts/typescript-plugin` entry in the project's `compilerOptions.plugins`.
+## Change hardware
 
-Run `node tools/typecheck.mjs --project tsconfig.json` for the command-line check. Ordinary `tsc` does not load language-service plugins.
+The status bar has chip, board and upload port selectors. Selecting a chip filters the boards. Only a confirmed board selection updates `silicts.json` and `silicts.lock.json`. The board definition identifies the chip. Keep explicit wiring and your application's hardware requirements in sync when switching.
+
+**SilicTS: Select Upload Port** lists serial devices without opening them. Rescan after connecting a board. The selected port stays in local workspace storage. A custom VS Code task can use `${command:silicts.uploadPort}` as the value after `--port`. It asks again if the port disappeared. The preview does not build or upload firmware from the editor.
+
+## Installation scope
+
+Using an existing compiler runs it in place. A local install copies a verified file inventory into a versioned folder under `%LOCALAPPDATA%\Programs\SilicTS\previews`. The selected executable is saved in VS Code on this computer. Setup leaves the system PATH alone. A checksum detects damaged files. These development builds are unsigned.
+
+This extension uses the CLI to discover boards, create projects and manage target settings. The generated project supplies SDK completion and hover information. The separate numeric diagnostics plugin is currently available in a development checkout only.

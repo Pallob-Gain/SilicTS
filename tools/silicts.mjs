@@ -20,7 +20,7 @@ function help() {
   node tools/silicts.mjs build SOURCE.ts [--target PROFILE] [--assets embedded|external] [--public-dir DIR] [--no-prune] [--package-version ${CURRENT_PACKAGE_VERSION}] [--warning CATEGORY=warn|error|off] [--warnings-as-errors] [-o OUTPUT.uvm]
   node tools/silicts.mjs aot PACKAGE.uvm [-o OUTPUT.exe] [--clang PATH] [--opt 0|1|2|3|s|z] [--emit-ir OUTPUT.ll] [--fixed-shape]
                          [--integer-loops on|off] [--loop-report OUTPUT.json]
-  node tools/silicts.mjs firmware PACKAGE.uvm [--target PROFILE] [-o DIRECTORY] [--mode aot|vm] [--console uart|usb|none] [--setup]
+  node tools/silicts.mjs firmware PACKAGE.uvm [--project FOLDER|silicts.json] [--target PROFILE] [-o DIRECTORY] [--mode aot|vm] [--console uart|usb|none] [--setup]
                          [--opt 0|1|2|3|s|z] [--profile] [--test-mode] [--integer-loops on|off]
                          [--performance-profile baseline|speed] [--icache 16k|32k] [--panic-sites device|host]
                          [--async-hot-path flash|iram] [--hardware-loops on|off] [--flash-lists on|off]
@@ -59,7 +59,9 @@ AOT and firmware builds version proven integer loop nests in fast bodies; --inte
 keeps their binary64 loops for A/B comparison, and --loop-report (with --fixed-shape) writes the per-function coverage report.
 Native executables accept --inspect, --typed-debug, --budget N, and --benchmark N [--command "click ID"].
 Execution has no instruction cap by default; --budget opts into a finite per-command limit.
-firmware links ESP-IDF firmware for the package's board; --target, if supplied, must match it.
+firmware links ESP-IDF firmware for the package's board; --target and --project must match it.
+Pass --project to apply an app's silicts.json build defaults. They apply automatically when
+running in that app's root on a package inside it. Explicit firmware options take precedence.
 Firmware --console defaults to uart (UART0, 115200 baud); usb selects native USB Serial/JTAG.
 --console none disables application console I/O. Builds never flash a connected device.
 Firmware defaults: core debug level info, highest supported CPU frequency (ESP32-S3: 240 MHz), USB DFU disabled.

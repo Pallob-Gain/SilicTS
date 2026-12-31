@@ -6,6 +6,8 @@ on:
     paths:
       - '.github/workflows/managed-libraries.yml'
       - 'cli/**'
+      - 'docs/spec/silicts.schema.json'
+      - 'templates/**'
       - 'compiler/**'
       - 'tools/**'
       - 'tests/**'
@@ -16,6 +18,8 @@ on:
     paths:
       - '.github/workflows/managed-libraries.yml'
       - 'cli/**'
+      - 'docs/spec/silicts.schema.json'
+      - 'templates/**'
       - 'compiler/**'
       - 'tools/**'
       - 'tests/**'
@@ -63,6 +67,10 @@ jobs:
           if ($LASTEXITCODE) { throw 'Clang is required for this job' }
           "UVM_CLANG=$clang" | Out-File -FilePath $env:GITHUB_ENV -Append
       - run: npm ci --ignore-scripts --no-audit
+      - name: Test project settings and VS Code commands
+        run: npm run test:editor
+      - name: Check local release metadata and reject damaged previews
+        run: python -B tests/test_archive_preview.py
       - run: npm run test:managed-libraries
         env:
           UVM_REQUIRE_LLVM: '1'

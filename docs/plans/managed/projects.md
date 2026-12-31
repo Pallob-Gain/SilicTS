@@ -6,7 +6,7 @@
 
 **Available now.** [The workspace](../../../silicts.json), [Display](../../../examples/display/silicts.json) and [Buffer](../../../examples/buffer/silicts.json) use the [v1 schema](../../spec/silicts.schema.json). The editor uses the nearest manifest for entries, numeric warnings and board-specific diagnostics. A workspace lists members with a literal relative path or a single-directory wildcard. Package roles can point to a local manifest. Discovery reads metadata only. Earlier settings-only files still work.
 
-**Local preview.** The [Windows x64 CLI](../../portable-preview.md) supports `new`, `init`, `doctor`, `version`, `check`, `sim` and `restore`. Applications can `bind`, `add arduino`, `library list`, `library use` and `remove`. The lock pins one exact preview, target and selected library identities. Registry dependencies, core installation, release switching and device commands are planned. The checkout CLI still uses explicit source and build flags.
+**Local preview.** The [Windows x64 CLI](../../portable-preview.md) supports `new`, `init`, `targets`, `target`, `doctor`, `version`, `check`, `sim` and `restore`. Applications can `bind`, `add arduino`, `library list`, `library use` and `remove`. The lock pins one exact preview, target and selected library identities. Registry dependencies, core installation, release switching and device commands are planned. The checkout firmware builder reads [project build settings](../../checkout-guide.md#project-build-settings) and accepts explicit CLI overrides.
 
 ### Standalone examples
 

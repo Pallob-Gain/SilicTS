@@ -1,12 +1,13 @@
 // uVM ESP-IDF firmware assembly. Project license not yet selected.
 import { selectEmitter } from './ownership-audit.mjs';
 import { spawnSync } from 'node:child_process';
-import { existsSync } from 'node:fs';
+import { existsSync, realpathSync } from 'node:fs';
 import { mkdir, readFile, writeFile, appendFile, copyFile, lstat, realpath, readdir, stat, open, unlink } from 'node:fs/promises';
 import { basename, dirname, extname, join, resolve, relative, sep, isAbsolute } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createHash } from 'node:crypto';
-import { resolveBoardMemory } from '../hardware/board-packages.mjs';
+import { loadBoard, resolveBoardMemory } from '../hardware/board-packages.mjs';
+import { readProject } from '../compiler/numeric-config.mjs';
 import { readEspIdfSize, firmwareSizeReport, formatFirmwareSizeReport, staticInternalUsage } from './firmware-size.mjs';
 import { crc32 } from '../compiler/bytecode.mjs';
 import { nativeRegistryForProject, prepareNativeBuild } from './libraries.mjs';
@@ -86,19 +87,64 @@ function firmwarePanicSites({panicSites='device',mode='aot'}) {
 	if(panicSites==='host'&&mode!=='aot')throw new Error('--panic-sites host requires --mode aot');
 	return panicSites;
 }
+// A package is often passed to the builder from a workspace or another app.
+// Only the current app may supply implicit defaults. Never walk up the tree or
+// discover a manifest next to a downloaded .uvm package.
+function firmwareProject(input, selected) {
+	const explicit = selected !== undefined;
+	const location = resolve(selected ?? '.');
+	const file = explicit && basename(location) === 'silicts.json' ? location : join(location, 'silicts.json');
+	const root = dirname(file);
+	if (!explicit) {
+		const outside = part => isAbsolute(part) || part === '..' || part.startsWith('..' + sep);
+		if (outside(relative(root, input)) || !existsSync(file)) return;
+		if (existsSync(input) && outside(relative(realpathSync(root), realpathSync(input)))) return;
+	}
+	const project = readProject(file, { root, explicit: true });
+	if (!explicit && project.kind !== 'app') return;
+	if (project.diagnostics.length)
+		throw new Error(file + ': ' + project.diagnostics.map(d => d.messageText).join('\n'));
+	if (project.kind !== 'app') throw new Error('--project requires a schema version 1 app in silicts.json');
+	if (!explicit && !project.build) return;
+	return project;
+}
+
+export function firmwareBoardForPackage(application, options) {
+	const board = firmwareBoard(application);
+	if (options.target !== undefined && options.target !== board.id)
+		throw new Error('Firmware --target must match the compiled package target; rebuild the .uvm package for that board');
+	if (options.projectTarget !== undefined && options.projectTarget !== board.id)
+		throw new Error('silicts.json target ' + options.projectTarget + ' does not match the compiled package target ' +
+			board.id + '. Rebuild the .uvm package for the project board.');
+	return board;
+}
+
 export function parseFirmware(args) {
 	const options={command:'firmware',mode:'aot',opt:'2',console:'uart',coreDebugLevel:'info',cpuFrequency:'highest',usbDfuOnBoot:false,setup:false,testMode:false,panicSites:'device'};
-	const names={'-o':'output','--output':'output','--target':'target','--mode':'mode','--opt':'opt','--console':'console','--core-debug-level':'coreDebugLevel','--cpu-frequency':'cpuFrequency','--performance-profile':'performanceProfile','--icache':'icache','--usb-dfu-on-boot':'usbDfuOnBoot','--panic-sites':'panicSites','--integer-loops':'integerLoops','--async-hot-path':'asyncHotPath','--hardware-loops':'hardwareLoops','--flash-lists':'flashLists','--h264-decoder':'h264Decoder'};
+	const names={'--project':'project','-o':'output','--output':'output','--target':'target','--mode':'mode','--opt':'opt','--console':'console','--core-debug-level':'coreDebugLevel','--cpu-frequency':'cpuFrequency','--performance-profile':'performanceProfile','--icache':'icache','--usb-dfu-on-boot':'usbDfuOnBoot','--panic-sites':'panicSites','--integer-loops':'integerLoops','--async-hot-path':'asyncHotPath','--hardware-loops':'hardwareLoops','--flash-lists':'flashLists','--h264-decoder':'h264Decoder'};
 	const switches={'--setup':'setup','--profile':'profile','--test-mode':'testMode'};
 	const seen=new Set();
 	for(let index=0;index<args.length;index++) {
 		const argument=args[index];
 		if(Object.hasOwn(switches,argument)){const key=switches[argument];if(seen.has(key))throw new Error(`Repeated ${argument}`);seen.add(key);options[key]=true;}
-		else if(names[argument]){const key=names[argument];if(seen.has(key))throw new Error(`Repeated ${argument}`);seen.add(key);const value=args[++index];if(!value||value.startsWith('-'))throw new Error(`Missing value for ${argument}`);options[key]=value;}
+		else if(Object.hasOwn(names,argument)){const key=names[argument];if(seen.has(key))throw new Error(`Repeated ${argument}`);seen.add(key);const value=args[++index];if(!value||value.startsWith('-'))throw new Error(`Missing value for ${argument}`);options[key]=value;}
 		else if(argument.startsWith('-'))throw new Error(`Unknown firmware option: ${argument}`);
 		else if(options.input)throw new Error(`Unexpected argument: ${argument}`);else options.input=resolve(argument);
 	}
 	if(!options.input)throw new Error('firmware requires a compiled .uvm package');
+	const project = firmwareProject(options.input, options.project);
+	if (project) {
+		options.projectRoot = project.root;
+		// Only a path needs resolving to an ID. Never substitute a board's
+		// current wiring or chip settings for the verified package's snapshot.
+		options.projectTarget = /[\\/]|[.](json|ts)$/.test(project.target)
+			? loadBoard(project.target, { project: project.root }).id : project.target;
+		if (options.target !== undefined && options.target !== options.projectTarget)
+			throw new Error('Firmware --target must match the silicts.json target ' + options.projectTarget);
+		for (const [key, value] of Object.entries(project.build ?? {})) {
+			if (!seen.has(key)) options[key] = typeof value === 'number' ? String(value) : value;
+		}
+	}
 	if(options.target!==undefined)firmwareBoard(options.target);
 	if(!['aot','vm'].includes(options.mode))throw new Error('--mode must be aot or vm');
 	firmwarePanicSites(options);
@@ -117,7 +163,8 @@ export function parseFirmware(args) {
 	if(!CORE_DEBUG_LEVELS.includes(options.coreDebugLevel))throw new Error('--core-debug-level must be none, error, warn, info, debug, or verbose');
 	if(!['highest','80','160','240'].includes(options.cpuFrequency))throw new Error('--cpu-frequency must be highest, 80, 160, or 240 (MHz)');
 	resolveFirmwarePerformance(options);
-	if(options.usbDfuOnBoot!==false) {
+	if(options.h264Decoder!==undefined)firmwareVideoDecoder({},options.h264Decoder);
+	if(typeof options.usbDfuOnBoot!=='boolean') {
 		if(!['enable','disable'].includes(options.usbDfuOnBoot))throw new Error('--usb-dfu-on-boot must be enable or disable');
 		options.usbDfuOnBoot=options.usbDfuOnBoot==='enable';
 	}
@@ -268,9 +315,8 @@ export async function buildFirmware(options) {
 	const projectRoot=resolve(options.projectRoot??process.cwd());
 	const registry=await nativeRegistryForProject(projectRoot,{directory:join(directory,'all-native')});
 	const {asyncInputs,...description}=JSON.parse(run(emitter,[packaged,'--describe',...asyncMemoryArgs,'--native-registry',registry.registryTsv],{capture:true}));
-	const board=firmwareBoard(description.application),consoleConfig=firmwareConsole(consoleMode,board);
+	const board=firmwareBoardForPackage(description.application,options),consoleConfig=firmwareConsole(consoleMode,board);
 	const buildOptions=resolveFirmwareOptions({...options,console:consoleMode},board);
-	if(options.target!==undefined&&options.target!==board.id)throw new Error('Firmware --target must match the compiled package target; rebuild the .uvm package for that board');
 	const features=firmwareFeatures(description),{gui,network}=features;
 	// Link exactly the font faces a style can select (a bold face only for bold styles).
 	const fontSelection=validateFirmwareFontSelection(description);

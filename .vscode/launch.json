@@ -1,0 +1,20 @@
+{
+	"version": "0.2.0",
+	"configurations": [
+		{
+			"name": "SilicTS: Run Extension",
+			"type": "extensionHost",
+			"request": "launch",
+			"args": [
+				"--extensionDevelopmentPath=${workspaceFolder}/tools/vscode-extension",
+				"--user-data-dir=${workspaceFolder}/out/vscode-dev/profile",
+				"--extensions-dir=${workspaceFolder}/out/vscode-dev/extensions",
+				"--skip-welcome",
+				"--skip-release-notes"
+			],
+			"windows": {
+				"env": { "PATH": "${workspaceFolder}\\out\\preview-win32-x64\\bin;${env:PATH}" }
+			}
+		}
+	]
+}

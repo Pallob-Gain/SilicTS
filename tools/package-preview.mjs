@@ -73,7 +73,7 @@ async function stage(stageDir, options) {
 	});
 
 	for (const file of ['package.json', 'docs/spec/silicts.schema.json', 'templates/touch-counter/src/main.ts',
-		'templates/touch-counter/src/app.tsx', 'tools/starter.mjs', 'tools/managed.mjs', 'tools/managed-sim.mjs',
+		'templates/touch-counter/src/app.tsx', 'templates/hello/src/main.ts', 'tools/starter.mjs', 'tools/managed.mjs', 'tools/managed-sim.mjs',
 		'tools/managed-artifacts.mjs', 'tools/managed-project.mjs', 'tools/toolchain-paths.mjs', 'tools/aot-debug.mjs', 'tools/aot-lowering.mjs',
 		'tools/protocol.mjs', 'tools/libraries.mjs', 'tools/native-host.mjs', 'tools/native-numerics.mjs',
 		'tools/native-snapshot.mjs', 'tools/arduino-sources.mjs', 'tools/bindgen.mjs', 'tools/clang.mjs',

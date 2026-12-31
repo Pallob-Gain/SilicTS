@@ -107,6 +107,72 @@ export function checkLock(project, engine, create, defer = false) {
 	return 'matched';
 }
 
+// Change just the two top-level target literals. Preserve dependency pins,
+// formatting, and nested library target settings exactly as supplied.
+export async function changeTarget(project, engine, target) {
+	const { default: ts } = await import('typescript');
+	const { root } = project;
+	function metadata(file) {
+		const info = fs.lstatSync(file);
+		if (!info.isFile() || info.nlink !== 1)
+			fail('SIL1111', 'Expected an unlinked regular file at ' + file);
+		return info;
+	}
+	function replacement(name) {
+		const file = path.join(root, name);
+		const { mode } = metadata(file);
+		const before = fs.readFileSync(file, 'utf8');
+		const doc = ts.parseJsonText(name, before);
+		const fields = doc.statements[0]?.expression?.properties?.filter(p => p.name.text === 'target');
+		const value = fields?.[0]?.initializer;
+		if (fields?.length !== 1 || !ts.isStringLiteral(value) || value.text !== project.target)
+			fail('SIL1111', 'Expected one matching target in ' + name + '.');
+		const after = before.slice(0, value.getStart(doc)) + JSON.stringify(target) + before.slice(value.end);
+		return { file, name, before, after, mode };
+	}
+	checkLock(project, engine, false);
+	const app = replacement('silicts.json');
+	const lock = replacement('silicts.lock.json');
+	if (target === project.target) return 'matched';
+
+	// Serialize retargeting. Publish the manifest last so a watcher sees the
+	// new lock when it notices the new board. Never truncate a project file.
+	const stage = path.join(root, '.silicts-target');
+	fs.mkdirSync(stage);
+	const backup = path.join(stage, 'original.lock.json');
+	let keepBackup = false;
+	try {
+		fs.writeFileSync(backup, lock.before, { mode: lock.mode, flag: 'wx' });
+		for (const item of [lock, app]) {
+			item.next = path.join(stage, item.name);
+			fs.writeFileSync(item.next, item.after, { mode: item.mode, flag: 'wx' });
+		}
+		for (const item of [lock, app]) {
+			metadata(item.file);
+			if (fs.readFileSync(item.file, 'utf8') !== item.before)
+				fail('SIL1111', 'The project changed during target selection. Retry with the updated settings.');
+		}
+		fs.renameSync(lock.next, lock.file);
+		try {
+			fs.renameSync(app.next, app.file);
+		} catch (error) {
+			try { fs.renameSync(backup, lock.file); }
+			catch {
+				keepBackup = true;
+				fail('SIL1111', 'Could not restore the previous lock.', 'Restore silicts.lock.json from ' + backup);
+			}
+			throw error;
+		}
+		return 'updated';
+	} finally {
+		for (const item of [lock, app]) if (item.next) fs.rmSync(item.next, { force: true });
+		if (!keepBackup) {
+			fs.rmSync(backup, { force: true });
+			fs.rmdirSync(stage);
+		}
+	}
+}
+
 export function outputFolder(project, engine, target, entry) {
 	const variant = engine.digest ? 'preview-' + engine.digest.slice(0, 16) : 'source-' + sha(engineRoot).slice(0, 16);
 	let output = project.root;

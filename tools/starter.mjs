@@ -107,15 +107,21 @@ export async function prepareEditor(directoryPath, {
 
 export async function createStarter(directoryPath, {
 	target = 'desktop', name = path.basename(path.resolve(directoryPath)),
-	engineRoot = moduleRoot, template = 'touch-counter',
+	engineRoot = moduleRoot, template,
 } = {}) {
-	if (template !== 'touch-counter') throw new Error('Unknown template. Use touch-counter.');
+	if (template === undefined) {
+		const { BOARD_PROFILES } = await import('../hardware/catalog.mjs');
+		const board = BOARD_PROFILES[target];
+		template = board && (!board.defaultDisplay || !board.defaultTouch) ? 'hello' : 'touch-counter';
+	}
+	if (template !== 'touch-counter' && template !== 'hello')
+		throw new Error('Unknown template. Use touch-counter or hello.');
 	if (typeof name !== 'string' || !name.trim()) throw new Error('A SilicTS project requires a name.');
 	if (typeof target !== 'string' || !target.trim()) throw new Error('Set a board target or use desktop.');
 	const root = path.resolve(directoryPath);
 	const source = path.join(engineRoot, 'templates', template, 'src');
 	const main = await fs.readFile(path.join(source, 'main.ts'));
-	const app = await fs.readFile(path.join(source, 'app.tsx'));
+	const app = template === 'touch-counter' && await fs.readFile(path.join(source, 'app.tsx'));
 	await directory(root);
 	if ((await fs.readdir(root)).length) throw new Error('Choose a new or empty directory. Found files in ' + root);
 	const manifest = path.join(root, 'silicts.json');
@@ -123,7 +129,7 @@ export async function createStarter(directoryPath, {
 	await fs.mkdir(path.join(root, 'assets'));
 	await fs.writeFile(path.join(root, 'assets/.gitkeep'), '', { flag: 'wx' });
 	await fs.writeFile(path.join(root, 'src/main.ts'), main, { flag: 'wx' });
-	await fs.writeFile(path.join(root, 'src/app.tsx'), app, { flag: 'wx' });
+	if (app) await fs.writeFile(path.join(root, 'src/app.tsx'), app, { flag: 'wx' });
 	await fs.writeFile(path.join(root, '.gitignore'), '/.silicts/\n/out/\n*.simulator.json\n', { flag: 'wx' });
 	await fs.writeFile(manifest, json({
 		$schema: './.silicts/silicts.schema.json', schemaVersion: 1, kind: 'app', name,

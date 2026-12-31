@@ -1,7 +1,7 @@
 // SilicTS local engine adapter. Project license not selected.
 import fs from 'node:fs';
 import path from 'node:path';
-import { checkLock, engineRoot, fail, hostPrograms, inspectBundle, outputFolder, projectFolder, selectEngine } from './managed-project.mjs';
+import { changeTarget, checkLock, engineRoot, fail, hostPrograms, inspectBundle, outputFolder, projectFolder, selectEngine } from './managed-project.mjs';
 
 const request = JSON.parse(fs.readFileSync(0, 'utf8'));
 const { mode, requestId, manager, args, cwd } = request;
@@ -19,7 +19,7 @@ function options() {
 		return { libraries: rest, shared: rest.includes('--global') || rest.includes('-g') };
 	}
 	const allowed = {
-		new: ['template', 'target'], init: ['template', 'target'], doctor: [], version: [],
+		new: ['template', 'target'], init: ['template', 'target'], targets: [], target: [], doctor: [], version: [],
 		restore: ['locked'], check: ['target', 'entry'], sim: ['target', 'entry', 'smoke', 'headless', 'click'],
 	};
 	if (!Object.hasOwn(allowed, command)) fail('SIL1005', 'Unknown command ' + command, 'Run silicts --help.');
@@ -28,6 +28,10 @@ function options() {
 		const token = rest[i];
 		if (!token.startsWith('-') && ['new', 'init'].includes(command) && !flags.folder) {
 			flags.folder = token;
+			continue;
+		}
+		if (!token.startsWith('-') && command === 'target' && !Object.hasOwn(flags, 'board')) {
+			flags.board = token;
 			continue;
 		}
 		const key = token.slice(2);
@@ -41,6 +45,7 @@ function options() {
 		}
 	}
 	if (command === 'new' && !flags.folder) fail('SIL1005', 'Choose a project folder.', 'Run silicts new my-project.');
+	if (command === 'target' && !flags.board) fail('SIL1005', 'Choose a board ID.', 'Run silicts targets.');
 	if (flags.headless && flags.smoke) fail('SIL1005', 'Choose --headless or --smoke.');
 	if (flags.click !== undefined) {
 		if (!flags.headless || !/^\d+$/.test(flags.click) || Number(flags.click) > 4095)
@@ -79,6 +84,13 @@ async function run() {
 	const { command } = result;
 	const engine = result.engine = selectEngine(request);
 	if (command === 'version') return;
+	if (command === 'targets') {
+		const { BOARD_PROFILES } = await import('../hardware/catalog.mjs');
+		result.targets = Object.values(BOARD_PROFILES).map(({ id, name, chip, defaultDisplay, defaultTouch }) => ({
+			id, name, chip, display: Boolean(defaultDisplay), touch: Boolean(defaultTouch),
+		}));
+		return;
+	}
 	async function libraries(root, args) {
 		const { manageLibraries, librarySummary } = await import('./managed-libraries.mjs');
 		const report = await manageLibraries(args, root, { offline: request.args.includes('--offline'), engine: command === 'restore' ? engine : undefined });
@@ -92,8 +104,8 @@ async function run() {
 		const directory = request.explicit && request.project ? path.dirname(request.project) : cwd;
 		return libraries(directory, flags.libraries);
 	}
-	if (mode === 'source' && ['new', 'init', 'restore'].includes(command))
-		fail('SIL1005', 'Source comparisons never change the project lock.', 'Use the portable preview to create or restore an app.');
+	if (mode === 'source' && ['new', 'init', 'restore', 'target'].includes(command))
+		fail('SIL1005', 'Source comparisons never change the project lock.', 'Use the portable preview to create, restore or retarget an app.');
 	if (command === 'doctor' && mode === 'preview') result.installation = await inspectBundle();
 	if (command === 'new' || command === 'init') {
 		if (request.explicit) fail('SIL1005', 'Pass the new folder directly instead of --project.');
@@ -109,6 +121,8 @@ async function run() {
 		fail('SIL1107', 'No silicts.json found in this folder or its parents.', 'Run silicts new my-project or pass --project <folder>.');
 	}
 	const root = result.projectRoot = projectFolder(path.dirname(request.project), mode);
+	if (command === 'target' && path.relative(path.dirname(request.project), root))
+		fail('SIL1111', 'Select the project directory directly instead of using a linked path.');
 	const { readProject, listWorkspaceMembers } = await import('../compiler/numeric-config.mjs');
 	const project = readProject(path.join(root, 'silicts.json'), { explicit: true, root });
 	if (project.diagnostics.length) throw Object.assign(new Error('Invalid silicts.json'), { diagnostics: project.diagnostics });
@@ -123,6 +137,13 @@ async function run() {
 	if (Object.values(project.dependencies).some(spec => typeof spec === 'string'))
 		fail('SIL1109', 'This preview supports native library specifications only.');
 	result.target = await validateTarget(project.target);
+	if (command === 'target') {
+		const target = await validateTarget(flags.board);
+		result.lock = await changeTarget(project, engine, target);
+		result.previousTarget = project.target;
+		result.target = target;
+		return;
+	}
 	if (mode === 'preview') result.lock = checkLock(project, engine, command === 'restore' && !flags.locked, command === 'restore');
 	else result.lock = 'source-override';
 	if (command === 'doctor') return;
@@ -199,6 +220,14 @@ function print() {
 		console.log('SilicTS', request.managerVersion, '· engine', engine.version, '· UVM' + engine.packageVersion, '· ABI', engine.aotAbiVersion);
 		if (result.installation) console.log('Verified', result.installation.files, 'files in', path.dirname(engineRoot));
 		if (result.members) console.log('Workspace members', ...result.members);
+	}
+	if (command === 'targets') {
+		for (const board of result.targets) console.log(board.id, '(' + board.chip + ')', board.name);
+		return;
+	}
+	if (command === 'target') {
+		console.log(projectRoot, result.previousTarget, '->', result.target, '· Project lock', result.lock);
+		return;
 	}
 	if (projectRoot) console.log(projectRoot, result.target || '', result.entry || '');
 	if (['new', 'init'].includes(command)) console.log('Try silicts sim --project "' + projectRoot + '"');

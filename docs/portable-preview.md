@@ -8,6 +8,8 @@ This is an unsigned development preview. Keep it local while the project license
 
 ## Try Touch Counter
 
+Prefer a graphical workflow? The [VS Code extension](vscode-guide.md) can use an existing local CLI or install an unpacked, trusted preview. No Marketplace publication is needed.
+
 In PowerShell, start in the unpacked preview folder. These commands affect only this terminal. Choose an empty project directory outside the preview.
 
 ```powershell
@@ -22,6 +24,8 @@ silicts sim
 ```
 
 Click **Tap here** twice, then **Reset**. The count should go from 0 to 2 and back to 0. Close the simulator, change the title in [src/app.tsx](../templates/touch-counter/src/app.tsx) and run `silicts sim` again. To try the built-in ES3C28P board defaults for one run, use `silicts sim --target ES3C28P`. This leaves the project target and lock alone.
+
+List installed boards with `silicts targets`. To change a project permanently, run `silicts target ES3C28P`. This updates the selected board in both project and lock without changing your source. For a console-only app use `silicts new my-console --template hello`. Boards without a default touchscreen use this template automatically.
 
 To start in an existing empty folder, use `silicts init --template touch-counter`. To create a project pinned to a different built-in board, use `silicts new my-board-app --target ES3C28P`.
 
@@ -95,7 +99,7 @@ node tools/test-example-projects.mjs --simulate-callback
 python tools/archive-preview.py
 ```
 
-The last three commands need the native development tools and local inputs listed in the [example checks](../examples/README.md#develop-in-the-checkout). The callback check runs trusted C++ code on this PC. The archive command checks the preview inventory and verifies the ZIP in `out/`. It does not sign or publish anything.
+The last three commands need the native development tools and local inputs listed in the [example checks](../examples/README.md#develop-in-the-checkout). The callback check runs trusted C++ code on this PC. The archive command checks the preview inventory and verifies the ZIP in `out/`. See [release candidate verification](plans/managed/github-delivery.md#verify-a-local-release-candidate) for offline rechecks. The build stays unsigned and local.
 
 The build writes `out/preview-win32-x64/`. It checks the launcher before replacing an earlier generated preview and refuses to overwrite modified or additional files. Keep applications elsewhere. For custom kit locations pass `-- --gtk <prefix> --crt <x64-CRT-directory>` to the build script.
 

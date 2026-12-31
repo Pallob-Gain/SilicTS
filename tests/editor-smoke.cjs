@@ -1,0 +1,16 @@
+// SilicTS extension host smoke test. Project license not selected.
+const assert = require('node:assert/strict');
+const vscode = require('vscode');
+
+async function run() {
+	const extension = vscode.extensions.getExtension('silicts.silicts-typescript');
+	assert.ok(extension, 'Missing SilicTS extension');
+	await extension.activate();
+	const installed = await vscode.commands.getCommands(true);
+	for (const key of ['setup', 'newProject', 'selectChip', 'selectBoard', 'selectPort', 'uploadPort', 'check', 'sim']) {
+		assert.ok(installed.includes('silicts.' + key), 'Missing command ' + key);
+	}
+	console.log('Activated SilicTS in VS Code with all eight commands. ' + extension.extensionPath);
+}
+
+module.exports = { run };

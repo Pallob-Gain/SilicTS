@@ -5,10 +5,44 @@ import path from 'node:path';
 const generated = new Set(['.git', '.cache', '.silicts', '.uvm', 'node_modules', 'target', 'out', 'dist', 'build']);
 const packages = ['library', 'board', 'driver', 'core'];
 const fields = {
-	app: ['target', 'entries', 'assets', 'dependencies', 'numericWarnings', 'warningsAsErrors'],
+	app: ['target', 'entries', 'assets', 'build', 'dependencies', 'numericWarnings', 'warningsAsErrors'],
 	workspace: ['members'],
 };
 const nonempty = value => typeof value === 'string' && value.trim().length > 0;
+
+// Only these scalar defaults can reach the firmware builder. In particular,
+// paths, setup, profiling, test switches and upload options belong to the CLI.
+const buildValues = {
+	console: ['uart', 'usb', 'none'],
+	coreDebugLevel: ['none', 'error', 'warn', 'info', 'debug', 'verbose'],
+	cpuFrequency: [80, 160, 240, 'highest'],
+	usbDfuOnBoot: [false, true],
+	performanceProfile: ['baseline', 'speed'],
+	icache: ['16k', '32k'],
+	opt: [0, 1, 2, 3, 's', 'z'],
+	mode: ['aot', 'vm'],
+	panicSites: ['device', 'host'],
+	h264Decoder: ['esp-h264', 'openh264'],
+};
+
+function buildOptions(value, node, report) {
+	if (!value || typeof value !== 'object' || Array.isArray(value)) {
+		report('build must be an object of firmware defaults', node);
+		return;
+	}
+	const result = {};
+	const seen = new Set();
+	for (const property of node.properties) {
+		const key = property.name.text;
+		if (seen.has(key)) report('Repeated configuration key build.' + key, property.name);
+		seen.add(key);
+		if (!Object.hasOwn(buildValues, key)) report('Unknown build setting ' + key, property.name);
+		else if (!buildValues[key].includes(value[key]))
+			report('build.' + key + ' must be one of ' + buildValues[key].map(v => JSON.stringify(v)).join(', '), property.initializer);
+		else result[key] = value[key];
+	}
+	return result;
+}
 
 // Project paths use portable forward slashes. A wildcard represents exactly
 // one directory. Never follow a link through a manifest to an external tree.
@@ -37,7 +71,10 @@ function validPath(root, value, member = false) {
 }
 
 export function projectIdentity(settings, directory, positions, report) {
-	if (!Object.hasOwn(settings, 'schemaVersion') && !Object.hasOwn(settings, 'kind')) return;
+	if (!Object.hasOwn(settings, 'schemaVersion') && !Object.hasOwn(settings, 'kind')) {
+		if (positions.has('build')) report('build requires a schema version 1 app', positions.get('build').name);
+		return;
+	}
 	const { schemaVersion, kind, name } = settings;
 	const error = (key, message) => report(message, positions.get(key)?.initializer);
 	if (schemaVersion !== 1) {
@@ -76,6 +113,7 @@ export function projectIdentity(settings, directory, positions, report) {
 			Array.isArray(settings.dependencies) || !Object.entries(settings.dependencies).every(([id, version]) => nonempty(id) &&
 				(nonempty(version) || version && ['local', 'global', 'arduino'].includes(version.provider) && nonempty(version.version)))))
 			error('dependencies', 'dependencies must map names to versions or native library specifications');
+		if (positions.has('build')) project.build = buildOptions(settings.build, positions.get('build').initializer, report);
 		project.assets = settings.assets ?? 'embedded';
 		project.dependencies = settings.dependencies ?? {};
 	} else if (!validPath(directory, settings.manifest)) error('manifest', 'manifest must be a relative path inside this project');

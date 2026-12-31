@@ -1,4 +1,5 @@
 /node_modules/
+/tools/vscode-extension/node_modules/
 /target/
 /out/
 /examples/*/out/
@@ -14,4 +15,6 @@
 **/desktop.ini
 /examples/wifi-server/config.local.ts
 /.claude/
-/.vscode/
+/.vscode/*
+!/.vscode/settings.json
+!/.vscode/launch.json

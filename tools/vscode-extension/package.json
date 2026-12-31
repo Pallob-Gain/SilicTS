@@ -2,15 +2,66 @@
 	"name": "silicts-typescript",
 	"publisher": "silicts",
 	"version": "0.1.0",
-	"displayName": "SilicTS TypeScript",
+	"displayName": "SilicTS",
+	"description": "Create TypeScript and TSX embedded projects, select hardware and run the SilicTS simulator.",
 	"private": true,
 	"engines": {
 		"vscode": "^1.90.0"
+	},
+	"main": "./extension.cjs",
+	"activationEvents": [
+		"workspaceContains:silicts.json",
+		"onCommand:silicts.uploadPort"
+	],
+	"capabilities": {
+		"untrustedWorkspaces": {
+			"supported": false
+		},
+		"virtualWorkspaces": {
+			"supported": false
+		}
 	},
 	"dependencies": {
 		"@silicts/typescript-plugin": "file:../typescript-plugin"
 	},
 	"contributes": {
+		"commands": [
+			{
+				"command": "silicts.setup",
+				"category": "SilicTS",
+				"title": "Set Up SilicTS"
+			},
+			{
+				"command": "silicts.newProject",
+				"category": "SilicTS",
+				"title": "New Project"
+			},
+			{
+				"command": "silicts.selectChip",
+				"category": "SilicTS",
+				"title": "Select Chip"
+			},
+			{
+				"command": "silicts.selectBoard",
+				"category": "SilicTS",
+				"title": "Select Board"
+			},
+			{
+				"command": "silicts.selectPort",
+				"category": "SilicTS",
+				"title": "Select Upload Port"
+			},
+			{
+				"command": "silicts.check",
+				"category": "SilicTS",
+				"title": "Check Project"
+			},
+			{
+				"command": "silicts.sim",
+				"category": "SilicTS",
+				"title": "Run Simulator"
+			}
+		],
 		"typescriptServerPlugins": [
 			{
 				"name": "@silicts/typescript-plugin",

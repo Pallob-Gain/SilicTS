@@ -8,6 +8,9 @@
 	],
 	"target": "ES3C28P",
 	"assets": "embedded",
+	"build": {
+		"console": "usb"
+	},
 	"warningsAsErrors": false,
 	"dependencies": {}
 }

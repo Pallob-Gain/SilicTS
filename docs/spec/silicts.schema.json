@@ -7,6 +7,62 @@
 			"description": "Project-relative path using forward slashes.",
 			"pattern": "^[^\\\\/:*?\"<>|\\u0000-\\u001f]*[^\\\\/:*?\"<>|\\u0000-\\u001f. ](?:/[^\\\\/:*?\"<>|\\u0000-\\u001f]*[^\\\\/:*?\"<>|\\u0000-\\u001f. ])*$"
 		},
+		"build": {
+			"type": "object",
+			"description": "Firmware defaults for this app. Explicit firmware command options take precedence.",
+			"additionalProperties": false,
+			"properties": {
+				"console": {
+					"description": "Firmware console transport. USB uses the native USB Serial/JTAG port.",
+					"enum": ["uart", "usb", "none"],
+					"default": "uart"
+				},
+				"coreDebugLevel": {
+					"description": "Maximum core log level.",
+					"enum": ["none", "error", "warn", "info", "debug", "verbose"],
+					"default": "info"
+				},
+				"cpuFrequency": {
+					"description": "CPU clock in MHz or the highest frequency supported by the board.",
+					"enum": [80, 160, 240, "highest"],
+					"default": "highest"
+				},
+				"usbDfuOnBoot": {
+					"description": "Enable USB DFU at startup. Requires the UART console or no console.",
+					"type": "boolean",
+					"default": false
+				},
+				"performanceProfile": {
+					"description": "Select firmware runtime optimization and cache defaults.",
+					"enum": ["baseline", "speed"],
+					"default": "baseline"
+				},
+				"icache": {
+					"description": "Instruction cache size. Overrides the performance profile.",
+					"enum": ["16k", "32k"]
+				},
+				"opt": {
+					"description": "LLVM optimization level for native application code.",
+					"enum": [0, 1, 2, 3, "s", "z"],
+					"default": 2
+				},
+				"mode": {
+					"description": "Compile to native machine code or embed the interpreter.",
+					"enum": ["aot", "vm"],
+					"default": "aot"
+				},
+				"panicSites": {
+					"description": "Keep panic site information on the device or resolve it on the host in AOT mode.",
+					"enum": ["device", "host"],
+					"default": "device"
+				},
+				"h264Decoder": {
+					"description": "Decoder for applications that use H.264 video.",
+					"enum": ["esp-h264", "openh264"],
+					"default": "esp-h264"
+				}
+			}
+		},
 		"numericWarnings": {
 			"type": "object",
 			"propertyNames": {
@@ -100,6 +156,9 @@
 						"external"
 					],
 					"default": "embedded"
+				},
+				"build": {
+					"$ref": "#/$defs/build"
 				},
 				"dependencies": {
 					"type": "object",
