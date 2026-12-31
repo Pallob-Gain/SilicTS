@@ -1,4 +1,5 @@
 // SilicTS selected native MP3/AAC build and cache verification. Project license not selected.
+import { toolchainPaths } from '../tools/toolchain-paths.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { existsSync, mkdtempSync, mkdirSync, rmSync } from 'node:fs';
@@ -56,7 +57,7 @@ test('firmware manifest and ELF verification detect unused or missing decoders',
 });
 
 const root = resolve('.');
-const archive = join(root, '.cache/audio-decoders/esp_audio_codec-2.6.2.zip');
+const archive = join(toolchainPaths().vendorRoot, 'audio-decoders/esp_audio_codec-2.6.2.zip');
 test('pinned decoder cache verifies headers and binary without a network dependency', { skip: !existsSync(archive) ? 'Pinned decoder archive is not cached' : false, timeout: 30000 }, async () => {
 	const out = join(root, 'out'); mkdirSync(out, { recursive: true });
 	const cache = mkdtempSync(join(out, 'audio-decoders-test-'));

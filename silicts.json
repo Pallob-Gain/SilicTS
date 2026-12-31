@@ -1,0 +1,7 @@
+{
+	"$schema": "./docs/spec/silicts.schema.json",
+	"schemaVersion": 1,
+	"kind": "workspace",
+	"name": "SilicTS",
+	"members": ["examples/*/silicts.json"]
+}

@@ -244,7 +244,7 @@ export async function verifyFirmware(directory,tools) {
 	// Panic locations and C __FILE__ strings name build paths only by virtual
 	// root: no repository, cargo, Rust source or toolchain prefix remains.
 	const pathPrefixes=validateFirmwarePathPrefixes(manifest.debug.pathPrefixes,image,[
-		root,tools.env?.CARGO_HOME,tools.rustc&&run(tools.rustc,['--print','sysroot'],tools.env).trim(),tools.env?.IDF_PATH,
+		root,tools.paths?.vendorRoot,tools.paths?.packages,tools.paths?.envRoot,tools.env?.CARGO_HOME,tools.rustc&&run(tools.rustc,['--print','sysroot'],tools.env).trim(),tools.env?.IDF_PATH,
 		...[tools.gcc,tools.clang].filter(Boolean).map(file=>resolve(dirname(file),'..','..')),
 	]);
 	const nativeRegistry=await assertFirmwareOutputPath(directory,join(directory,'native/native-registry.tsv'));

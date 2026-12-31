@@ -10,6 +10,7 @@ import { requireCurrentPackage, TYPED_AOT_ABI_VERSION } from "./aot-lowering.mjs
 import { parseAot, buildAot } from "./aot.mjs";
 import { validateSourceMap } from "./aot-debug.mjs";
 import { FrameReader } from "./protocol.mjs";
+import { rendererEnvironment } from "./development-cargo.mjs";
 import { CURRENT_PACKAGE_VERSION } from "../compiler/opcodes.mjs";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
@@ -305,7 +306,8 @@ function runtimeExecutable(options) {
 
 function simulatorExecutable(options) {
 	if (options.simulator || process.env.UVM_SIMULATOR) return options.simulator ?? resolve(process.env.UVM_SIMULATOR);
-	checkedProcess("cargo", ["build", "--quiet", "-p", "uvm-simulator"], { stdio: ["ignore", "inherit", "inherit"] });
+	const env = rendererEnvironment();
+	checkedProcess("cargo", ["build", "--quiet", "-p", "uvm-simulator"], { env, stdio: ["ignore", "inherit", "inherit"] });
 	const target = process.env.CARGO_TARGET_DIR ? resolve(root, process.env.CARGO_TARGET_DIR) : join(root, "target");
 	return join(target, "debug", process.platform === "win32" ? "uvm-simulator.exe" : "uvm-simulator");
 }

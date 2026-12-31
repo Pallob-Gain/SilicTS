@@ -4,6 +4,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createHash } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
+import { toolchainPaths } from './toolchain-paths.mjs';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
 export const H264_CODEC_VERSION = '1.1.3';
@@ -54,11 +55,12 @@ async function verify(directory) {
 	if (count !== names.length) throw new Error('Incomplete H.264 codec cache');
 }
 
-async function archiveBytes(filename, provided) {
+async function archiveBytes(filename, provided, setup) {
 	let bytes;
 	try { bytes = await fs.readFile(filename); }
 	catch (error) {
 		if (provided || error.code !== 'ENOENT') throw error;
+		if (!setup && toolchainPaths({ root }).managed) throw new Error('Missing pinned H.264 codec archive. Run firmware with --setup.');
 		const response = await fetch(H264_CODEC_URL, { signal: AbortSignal.timeout(60000) });
 		if (!response.ok) throw new Error('H.264 codec download failed: HTTP ' + response.status);
 		const chunks = [];
@@ -75,7 +77,7 @@ async function archiveBytes(filename, provided) {
 }
 
 export async function prepareH264Codec({
-	cacheDirectory = path.join(root, '.cache', 'video-codec'),
+	setup = false, cacheDirectory = path.join(toolchainPaths({ root }).vendorRoot, 'video-codec'),
 	python = process.env.UVM_PYTHON ?? 'python', archive,
 } = {}) {
 	cacheDirectory = path.resolve(cacheDirectory);
@@ -88,7 +90,7 @@ export async function prepareH264Codec({
 	});
 	if (!exists) {
 		const filename = path.join(cacheDirectory, base + '.zip');
-		const bytes = await archiveBytes(archive ?? filename, archive != null);
+		const bytes = await archiveBytes(archive ?? filename, archive != null, setup);
 		const temporary = await fs.mkdtemp(path.join(cacheDirectory, 'extract-h264-'));
 		try {
 			const input = path.join(temporary, 'component.zip');

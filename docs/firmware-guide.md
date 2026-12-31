@@ -450,9 +450,11 @@ hardware transition into ROM DFU; those remain to be tested on a board.
 
 ### Toolchain cache and generated files
 
-The first setup caches official toolchains and source trees below `.cache/esp/`
-and `.cache/llvm/esp/`. It does not install global toolchains or change the system
-PATH. `firmware --setup` permits setup during a build. Builds without `--setup`
+New Windows checkouts use the [shared development tools](shared-toolchain.md)
+under `%LOCALAPPDATA%\SilicTS`. An existing `.cache/esp/` and `.cache/llvm/esp/`
+installation stays available for offline import and rollback. Inspect it with
+`node tools/manage-esp.mjs inventory`. Setup leaves the system PATH alone.
+`firmware --setup` permits setup during a build. Builds without `--setup`
 use cached dependencies and offline Cargo resolution. Existing custom toolchains
 can be selected with the `UVM_ESP_*` overrides described in
 `tools/setup-esp.mjs`. To provision just the toolchains, use
@@ -548,7 +550,8 @@ toolchain, decode a reported address as follows (replace the example address and
 firmware directory with the matching ones):
 
 ```powershell
-& .cache/esp/tools/tools/xtensa-esp-elf/esp-14.2.0_20241119/xtensa-esp-elf/bin/xtensa-esp32s3-elf-addr2line.exe `
+$tools = node tools/setup-esp.mjs | ConvertFrom-Json
+& ($tools.gcc -replace 'gcc.exe$', 'addr2line.exe') `
   -pfiaC -e out/widgets-device/firmware.elf 0x42001234
 ```
 

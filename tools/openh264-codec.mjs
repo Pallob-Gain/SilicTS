@@ -4,6 +4,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createHash } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
+import { toolchainPaths } from './toolchain-paths.mjs';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
 export const OPENH264_VERSION = '2.6.0-esp2';
@@ -111,12 +112,13 @@ async function verify(directory) {
 	return names;
 }
 
-async function prepareArchive(filename, provided, input) {
+async function prepareArchive(filename, provided, input, setup) {
 	try {
 		if ((await fs.stat(filename)).size > maxArchive) throw new Error('OpenH264 archive exceeds size bound');
 		await fs.copyFile(filename, input, fs.constants.COPYFILE_EXCL);
 	} catch (error) {
 		if (provided || error.code !== 'ENOENT') throw error;
+		if (!setup && toolchainPaths({ root }).managed) throw new Error('Missing pinned OpenH264 archive. Run firmware with --setup.');
 		const response = await fetch(url, { signal: AbortSignal.timeout(120000) });
 		if (!response.ok) throw new Error('OpenH264 download failed: HTTP ' + response.status);
 		const output = await fs.open(input, 'wx');
@@ -138,7 +140,7 @@ async function prepareArchive(filename, provided, input) {
 }
 
 export async function prepareOpenH264Codec({
-	cacheDirectory = path.join(root, '.cache', 'video-codec'),
+	setup = false, cacheDirectory = path.join(toolchainPaths({ root }).vendorRoot, 'video-codec'),
 	python = process.env.UVM_PYTHON ?? 'python', archive,
 } = {}) {
 	cacheDirectory = path.resolve(cacheDirectory);
@@ -154,7 +156,7 @@ export async function prepareOpenH264Codec({
 		try {
 			const input = path.join(temporary, 'component.zip');
 			const selected = path.join(temporary, 'selected');
-			await prepareArchive(archive ?? filename, archive != null, input);
+			await prepareArchive(archive ?? filename, archive != null, input, setup);
 			const result = spawnSync(python, ['-c', extract, input, selected, OPENH264_REVISION],
 				{ encoding: 'utf8', windowsHide: true, timeout: 30000 });
 			if (result.error || result.status !== 0)

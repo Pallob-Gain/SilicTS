@@ -1,4 +1,5 @@
 // SilicTS Xtensa hardware loop checks. Project license not selected.
+import { toolchainPaths } from '../tools/toolchain-paths.mjs';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
@@ -256,7 +257,7 @@ test('the builder rejects a layout that changes the program', () => {
 	assert.throws(() => checkLoopLayout(early, early.replace('a5, .LQ', 'a5, .LZ'), 'f'), /changed the program/);
 });
 
-const espClang = process.env.UVM_ESP_CLANG || resolve('.cache/llvm/esp/esp-clang/bin/clang' + (process.platform === 'win32' ? '.exe' : ''));
+const espClang = process.env.UVM_ESP_CLANG || resolve(toolchainPaths().llvm, 'esp-clang/bin/clang' + (process.platform === 'win32' ? '.exe' : ''));
 test('the number formatters keep ordinary loops', {
 	skip: !existsSync(espClang) && process.env.UVM_REQUIRE_ESP_CLANG !== '1' && 'Xtensa clang is not installed',
 }, () => {
@@ -269,7 +270,7 @@ test('the number formatters keep ordinary loops', {
 	for (const name of ['decimal32', 'decimal64', 'fraction_digits']) assert.doesNotMatch(body(name), /\tloop/);
 });
 
-const elfTools = resolve('.cache/esp/tools/tools/xtensa-esp-elf');
+const elfTools = resolve(toolchainPaths().envRoot, 'tools/tools/xtensa-esp-elf');
 const objdump = (process.env.UVM_ESP_GCC || join(elfTools, existsSync(elfTools) ? readdirSync(elfTools)[0] : '',
 	'xtensa-esp-elf/bin/xtensa-esp32s3-elf-gcc' + (process.platform === 'win32' ? '.exe' : ''))).replace(/gcc(\.exe)?$/, 'objdump$1');
 const xtensa = { skip: !(existsSync(espClang) && existsSync(objdump)) && process.env.UVM_REQUIRE_ESP_CLANG !== '1' && 'The Xtensa tools are not installed' };

@@ -1,11 +1,12 @@
 // SilicTS ESP filesystem range, cursor and namespace fault injection. No license selected.
+import { toolchainPaths } from '../tools/toolchain-paths.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync, rmSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { findClang } from '../tools/aot.mjs';
-const root = resolve('.'), json = join(root, '.cache/esp/esp-idf/components/json/cJSON');
+const root = resolve('.'), json = join(process.env.UVM_ESP_IDF || resolve(toolchainPaths().packages, 'esp-idf'), 'components/json/cJSON');
 let clang, missing;
 try { clang = findClang(); } catch (error) { missing = error.message; }
 if (!existsSync(join(json, 'cJSON.c'))) missing = 'Pinned ESP-IDF cJSON is not cached';

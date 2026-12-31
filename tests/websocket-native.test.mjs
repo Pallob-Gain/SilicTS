@@ -1,4 +1,5 @@
 // SilicTS native WebSocket handshake and IDF transport observation. Project license not selected.
+import { toolchainPaths } from '../tools/toolchain-paths.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {existsSync,mkdirSync,mkdtempSync,readFileSync,writeFileSync,rmSync} from 'node:fs';
@@ -6,7 +7,7 @@ import {join,resolve,dirname} from 'node:path';
 import {spawnSync} from 'node:child_process';
 import {findClang} from '../tools/aot.mjs';
 const root=resolve(import.meta.dirname,'..'), output=join(root,'out');
-const mbed=join(root,'.cache/esp/esp-idf/components/mbedtls/mbedtls');
+const mbed=join(process.env.UVM_ESP_IDF || resolve(toolchainPaths().packages, 'esp-idf'), 'components/mbedtls/mbedtls');
 let clang,missing;try{clang=findClang();}catch(error){missing=error.message;}
 const options={timeout:30000,skip:missing&&process.env.UVM_REQUIRE_LLVM!=='1'?missing:false};
 // The observer header with includes removed, after the socket header's peer-reset check it uses.

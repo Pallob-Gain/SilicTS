@@ -1,0 +1,113 @@
+// SilicTS project identity and metadata-only member discovery. Project license not selected.
+import fs from 'node:fs';
+import path from 'node:path';
+
+const generated = new Set(['.git', '.cache', '.silicts', '.uvm', 'node_modules', 'target', 'out', 'dist', 'build']);
+const packages = ['library', 'board', 'driver', 'core'];
+const fields = {
+	app: ['target', 'entries', 'assets', 'dependencies', 'numericWarnings', 'warningsAsErrors'],
+	workspace: ['members'],
+};
+const nonempty = value => typeof value === 'string' && value.trim().length > 0;
+
+// Project paths use portable forward slashes. A wildcard represents exactly
+// one directory. Never follow a link through a manifest to an external tree.
+function validPath(root, value, member = false) {
+	if (!nonempty(value)) return false;
+	const parts = value.split('/');
+	if (member && (parts.length < 2 || parts.at(-1) !== 'silicts.json')) return false;
+	for (const part of parts) {
+		if (member && part === '*') continue;
+		if (!part || /[. ]$|[\\:*?"<>|\u0000-\u001f]/.test(part)) return false;
+		if (member && generated.has(part.toLowerCase())) return false;
+	}
+	if (member) return true;
+	// A missing file may be a new unsaved entry. Its existing parents must
+	// still be local. Existence and file type are checked by the consumer.
+	let current = root;
+	for (const part of parts) {
+		current = path.join(current, part);
+		try {
+			const info = fs.lstatSync(current, { throwIfNoEntry: false });
+			if (!info) break;
+			if (info.isSymbolicLink()) return false;
+		} catch { return false; }
+	}
+	return true;
+}
+
+export function projectIdentity(settings, directory, positions, report) {
+	if (!Object.hasOwn(settings, 'schemaVersion') && !Object.hasOwn(settings, 'kind')) return;
+	const { schemaVersion, kind, name } = settings;
+	const error = (key, message) => report(message, positions.get(key)?.initializer);
+	if (schemaVersion !== 1) {
+		error('schemaVersion', 'Unsupported silicts.json schemaVersion. Use version 1 or install compatible tools from https://github.com/Pallob-Gain/SilicTS/releases');
+		return;
+	}
+	const allowed = packages.includes(kind) ? ['manifest'] :
+		typeof kind === 'string' && Object.hasOwn(fields, kind) ? fields[kind] : undefined;
+	if (!allowed) {
+		error('kind', 'kind must be app, workspace, library, driver, board or core');
+		return;
+	}
+	for (const [key, property] of positions) {
+		if (!['$schema', 'schemaVersion', 'kind', 'name', ...allowed].includes(key))
+			report('Unknown ' + kind + ' setting ' + key, property.name);
+	}
+	if (!nonempty(name)) error('name', 'A SilicTS project requires a name');
+	if ('$schema' in settings && !nonempty(settings.$schema)) error('$schema', '$schema must be a non-empty string');
+	const project = { schemaVersion, kind, name, root: directory };
+	function paths(key) {
+		const items = settings[key];
+		if (!Array.isArray(items) || !items.length || items.some(item => !validPath(directory, item, key === 'members'))) {
+			error(key, key === 'members' ? 'members must list relative silicts.json paths, with * only as a directory' :
+				'entries must list relative paths inside this app');
+			return [];
+		}
+		return [...new Set(items)];
+	}
+	if (kind === 'workspace') project.members = paths('members');
+	else if (kind === 'app') {
+		project.entries = paths('entries').map(item => path.join(directory, item));
+		if (!Object.hasOwn(settings, 'target')) error('target', 'Set a board target or use desktop for a simulator project');
+		if ('assets' in settings && !['embedded', 'external'].includes(settings.assets))
+			error('assets', 'assets must be embedded or external');
+		if ('dependencies' in settings && (!settings.dependencies || typeof settings.dependencies !== 'object' ||
+			Array.isArray(settings.dependencies) || !Object.entries(settings.dependencies).every(([id, version]) => nonempty(id) && nonempty(version))))
+			error('dependencies', 'dependencies must map package names to version strings');
+		project.assets = settings.assets ?? 'embedded';
+		project.dependencies = settings.dependencies ?? {};
+	} else if (!validPath(directory, settings.manifest)) error('manifest', 'manifest must be a relative path inside this project');
+	else project.manifest = path.join(directory, settings.manifest);
+	return project;
+}
+
+// Return only manifest paths. Listing a workspace neither reads child source
+// nor installs packages, picks a default app, or executes workspace code.
+export function listWorkspaceMembers(project) {
+	if (project.kind !== 'workspace' || project.diagnostics.length) throw new Error('Expected a valid SilicTS workspace');
+	const found = new Set();
+	for (const pattern of project.members) {
+		let directories = [project.root];
+		for (const part of pattern.split('/').slice(0, -1)) {
+			const next = [];
+			for (const directory of directories) {
+				if (part === '*') {
+					for (const child of fs.readdirSync(directory, { withFileTypes: true })) {
+						if (child.isDirectory() && !generated.has(child.name.toLowerCase()))
+							next.push(path.join(directory, child.name));
+					}
+				} else {
+					const child = path.join(directory, part);
+					if (fs.lstatSync(child, { throwIfNoEntry: false })?.isDirectory()) next.push(child);
+				}
+			}
+			directories = next;
+		}
+		for (const directory of directories) {
+			const file = path.join(directory, 'silicts.json');
+			if (fs.lstatSync(file, { throwIfNoEntry: false })?.isFile()) found.add(file);
+		}
+	}
+	return [...found].sort();
+}

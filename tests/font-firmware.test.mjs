@@ -1,4 +1,5 @@
 // SilicTS fixed-AOT font provenance boundary; no ESP toolchain or device needed.
+import { toolchainPaths } from '../tools/toolchain-paths.mjs';
 import { CURRENT_PACKAGE_MAGIC } from '../compiler/opcodes.mjs';
 import test, { before, after } from 'node:test';
 import assert from 'node:assert/strict';
@@ -23,7 +24,7 @@ before(async () => {
 	assert.ok(existsSync(emitter), 'Build the host emitter first: cargo build -p uvm-aot');
 	await mkdir(output, { recursive: true });
 	temporary = await mkdtemp(join(output, 'font-firmware-'));
-	regular = await readFile(join(process.env.UVM_LVGL_SOURCE ? resolve(process.env.UVM_LVGL_SOURCE) : join(root, '.cache/vendor/lvgl'), 'fonts/DejaVuSans.ttf'));
+	regular = await readFile(join(process.env.UVM_LVGL_SOURCE ? resolve(process.env.UVM_LVGL_SOURCE) : join(toolchainPaths().vendorRoot, 'vendor/lvgl'), 'fonts/DejaVuSans.ttf'));
 });
 after(async () => {
 	if (temporary) {

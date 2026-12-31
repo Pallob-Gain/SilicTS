@@ -1,4 +1,5 @@
 // SilicTS typed TrueType asset producer regressions. Project license not selected.
+import { toolchainPaths } from '../tools/toolchain-paths.mjs';
 import { CURRENT_PACKAGE_MAGIC, CURRENT_PACKAGE_VERSION } from '../compiler/opcodes.mjs';
 import test, { before, after } from 'node:test';
 import assert from 'node:assert/strict';
@@ -12,7 +13,7 @@ import { packageSections } from './package-sections.mjs';
 import { assertSameArtifact } from './asset-fixtures.mjs';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..'), output = join(root, 'out');
-const directory = process.env.UVM_LVGL_SOURCE ? resolve(process.env.UVM_LVGL_SOURCE) : join(root, '.cache/vendor/lvgl');
+const directory = process.env.UVM_LVGL_SOURCE ? resolve(process.env.UVM_LVGL_SOURCE) : join(toolchainPaths().vendorRoot, 'vendor/lvgl');
 const regular = readFileSync(join(directory, 'fonts/DejaVuSans.ttf'));
 const bold = readFileSync(join(directory, 'fonts/Montserrat-Bold.ttf'));
 let temporary;

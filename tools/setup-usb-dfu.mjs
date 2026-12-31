@@ -2,7 +2,8 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { createReadStream } from 'node:fs';
 import { mkdir, open, rename, stat, unlink } from 'node:fs/promises';
-import { dirname, join, resolve } from 'node:path';
+import { dirname, join } from 'node:path';
+import { toolchainPaths } from './toolchain-paths.mjs';
 import { spawnSync } from 'node:child_process';
 
 export const USB_DFU_COMPONENT = Object.freeze({
@@ -10,7 +11,6 @@ export const USB_DFU_COMPONENT = Object.freeze({
 	url: 'https://components-file.espressif.com/components/espressif/tinyusb/0.17.0~2/download/3054b655-a407-45ca-a349-79819848c27c.zip',
 	sha256: '98ea448ffbd3b4782dbb747ac9ec7830cd3b9d13ea230112f8c52bd290983bbe',
 });
-const cache = resolve(import.meta.dirname, '../.cache/esp/usb-dfu');
 async function hash(file) {
 	try {
 		if ((await stat(file)).size > 16 * 1024 * 1024) return null;
@@ -65,8 +65,11 @@ with zipfile.ZipFile(archive) as z:
                     raise RuntimeError('Cached TinyUSB file changed: ' + e.filename)
 `;
 
-export async function ensureUsbDfu({ setup = false, python, environment = process.env, cacheDirectory = cache } = {}) {
+export async function ensureUsbDfu({ setup = false, python, environment = process.env, cacheDirectory } = {}) {
 	if (!python) throw new Error('USB DFU provisioning requires the configured ESP Python interpreter');
+	const paths = toolchainPaths({ environment });
+	const managed = paths.managed && cacheDirectory === undefined;
+	cacheDirectory ??= join(paths.vendorRoot, 'esp', 'usb-dfu');
 	const archive = join(cacheDirectory, 'downloads/tinyusb-0.17.0_2.zip');
 	if (await hash(archive) !== USB_DFU_COMPONENT.sha256) {
 		if (!setup) throw new Error('Pinned TinyUSB dependency missing or invalid; build once with --setup to enable USB DFU');
@@ -93,7 +96,7 @@ export async function ensureUsbDfu({ setup = false, python, environment = proces
 		}
 	}
 	const destination = join(cacheDirectory, 'core');
-	const result = spawnSync(python, ['-c', verifyAndExtract, archive, destination, setup ? '1' : '0'], {
+	const result = spawnSync(python, ['-c', verifyAndExtract, archive, destination, setup || managed ? '1' : '0'], {
 		env: environment, windowsHide: true, encoding: 'utf8', timeout: 120000, maxBuffer: 1024 * 1024,
 	});
 	if (result.error) throw result.error;

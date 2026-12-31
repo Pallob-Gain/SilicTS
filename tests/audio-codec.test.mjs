@@ -1,11 +1,12 @@
 // SilicTS pinned native codec cache trust tests. Project license not selected.
+import { toolchainPaths } from '../tools/toolchain-paths.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { existsSync, mkdtempSync, mkdirSync, rmSync } from 'node:fs';
 import { readFile, writeFile } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
 import { prepareAudioCodec, AUDIO_CODEC_SHA256 } from '../tools/audio-codec.mjs';
-const root=resolve('.'),archive=join(root,'.cache/audio-codec/esp_codec_dev-1.3.6.zip');
+const root=resolve('.'),archive=join(toolchainPaths().vendorRoot, 'audio-codec/esp_codec_dev-1.3.6.zip');
 const fallback=join(root,'out/es3c28p-audio-research/esp_codec_dev-1.3.6.zip');
 const input=existsSync(archive)?archive:fallback;
 test('selected ES8311 sources are checksum-verified and cached builds require no network',{skip:!existsSync(input)?'Pinned codec archive is not cached':false,timeout:30000},async()=>{

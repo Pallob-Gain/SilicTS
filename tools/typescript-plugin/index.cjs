@@ -1,6 +1,5 @@
 // SilicTS TypeScript language service integration. Project license not yet selected.
 'use strict';
-const fs = require('node:fs');
 const path = require('node:path');
 const { filterBigIntDiagnostics } = require('../../compiler/bigint-comparisons.mjs');
 const { checkProject } = require('../../compiler/source-check.mjs');
@@ -84,17 +83,20 @@ module.exports = ({ typescript: ts }) => ({
 			const root = path.dirname(config);
 			// The extension can supply a probe location for every workspace.
 			// Never enable SilicTS checking on an unrelated TypeScript project.
-			if (!program.getCompilerOptions().plugins?.some(p => p.name === '@silicts/typescript-plugin') &&
-				!fs.existsSync(path.join(root, 'silicts.json'))) return;
+			const settings = readNumericConfig(name, root);
+			const selected = program.getCompilerOptions().plugins?.some(p => p.name === '@silicts/typescript-plugin');
+			if (!selected && (!settings.configFile || (settings.kind && settings.kind !== 'app'))) return;
+			if (settings.diagnostics.length) return;
 			if (program !== current) {
 				cache.clear();
 				current = program;
 			}
-			const { entries } = readNumericConfig(name, root);
-			// A policy change can occur without a TypeScript file changing.
+			const { entries } = settings;
+			// Include effective settings even for same-timestamp edits and renames.
 			const policy = entries.map(entry => {
-				const { configFile } = readNumericConfig(entry, root);
-				return [entry, configFile, configFile && fs.statSync(configFile, { throwIfNoEntry: false })?.mtimeMs];
+				const cfg = entry === path.resolve(name) ? settings : readNumericConfig(entry, root);
+				return [entry, cfg.configFile, cfg.target, cfg.numericWarnings, cfg.warningsAsErrors,
+					cfg.diagnostics.map(d => d.messageText)];
 			});
 			const id = key(name), version = JSON.stringify(policy);
 			if (cache.get(id)?.version !== version) {

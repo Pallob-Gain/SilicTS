@@ -1,11 +1,15 @@
 // SilicTS ES8311 driver lifecycle and duplex selection fault tests. No license selected.
+import { toolchainPaths } from '../tools/toolchain-paths.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { existsSync,mkdirSync,mkdtempSync,writeFileSync,rmSync } from 'node:fs';
 import { join,resolve,dirname } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { findClang } from '../tools/aot.mjs';
-const root=resolve('.'),codec=join(root,'.cache/audio-codec/esp_codec_dev-1.3.6-9e050b97ac87');
+import { prepareAudioCodec } from '../tools/audio-codec.mjs';
+const root=resolve('.');
+const archive=join(toolchainPaths().vendorRoot, 'audio-codec/esp_codec_dev-1.3.6.zip');
+const codec=existsSync(archive)?(await prepareAudioCodec()).directory:join(toolchainPaths().vendorRoot, 'audio-codec/esp_codec_dev-1.3.6-9e050b97ac87');
 let clang,missing;try{clang=findClang();}catch(e){missing=e.message;}
 if(!existsSync(join(codec,'device/include/es8311_codec.h')))missing='Pinned ES8311 headers are not cached';
 test('ES8311 keeps TX DMA and reservations with optional capture and output gain',{skip:missing&&process.env.UVM_REQUIRE_LLVM!=='1'?missing:false},()=>{

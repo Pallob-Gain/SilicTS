@@ -170,6 +170,8 @@ the linker included.
 
 ## Quick start
 
+Open the checkout in your IDE. [silicts.json](silicts.json) identifies the workspace. The [Display](examples/display/silicts.json) and [Buffer](examples/buffer/silicts.json) examples declare their own target and entry point. The [JSON schema](docs/spec/silicts.schema.json) provides offline completions for those files. The current checkout CLI still takes an explicit entry and board.
+
 To run the desktop simulator, install Node.js 22+, Rust 1.95+ with Cargo,
 the host's native linker, GTK 4.8+ development and runtime libraries,
 pkg-config, a C compiler and Python for setup. On Windows, match the GTK
@@ -180,7 +182,7 @@ From the repository root:
 
 ```sh
 npm install
-python platforms/lvgl/setup.py
+npm run setup:lvgl
 npm run build:counter
 npm run sim:counter
 ```
@@ -286,7 +288,7 @@ node tools/setup-esp.mjs --install
 
 `npm.cmd run setup:firmware` runs the same toolchain download command.
 
-Setup fetches ESP-IDF 5.5.1, Espressif Rust 1.97.0.0, Espressif LLVM 20.1.1, Xtensa GCC 14.2.0, and supporting build tools. Downloads and source trees stay under `.cache/esp/` and `.cache/llvm/esp/`; setup does not install a global toolchain or change the system `PATH`. Internet access is required for the first setup. Add `--arduino` to the setup command when using Arduino native-library bindings.
+Setup fetches ESP-IDF 5.5.1, Espressif Rust 1.97.0.0, Espressif LLVM 20.1.1, Xtensa GCC 14.2.0, and supporting build tools. On Windows, a new checkout shares installed tools under `%LOCALAPPDATA%\SilicTS`. Existing local installations can [import their verified tools offline](docs/shared-toolchain.md). Setup leaves the system `PATH` unchanged. A fresh installation requires Internet access. Add `--arduino` to the setup command when using Arduino native-library bindings.
 
 For the **first firmware build**, also pass `--setup` so the build can fetch its Rust crate dependencies and prepare LVGL when GUI support is selected. This example builds the display-free GPIO workbench:
 

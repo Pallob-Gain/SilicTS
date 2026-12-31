@@ -4,6 +4,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createHash, randomUUID } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
+import { toolchainPaths } from './toolchain-paths.mjs';
 const root=path.resolve(path.dirname(fileURLToPath(import.meta.url)),'..');
 export const AUDIO_CODEC_VERSION='1.3.6';
 export const AUDIO_CODEC_SHA256='9e050b97ac875444488b915474bdf79a586e82b73607c6d2050a52a0620a0f0f';
@@ -42,7 +43,7 @@ async function verify(directory){
 	if(found.length!==Object.keys(files).length||found.some(name=>!Object.hasOwn(files,name)))throw new Error('Audio codec cache contains unexpected files');
 	for(const [name,hash]of Object.entries(files))if(digest(await fs.readFile(path.join(directory,name)))!==hash)throw new Error(`Audio codec cache content mismatch: ${name}`);
 }
-export async function prepareAudioCodec({cacheDirectory=path.join(root,'.cache','audio-codec'),python=process.env.UVM_PYTHON??'python',archive:providedArchive}={}){
+export async function prepareAudioCodec({setup=false,cacheDirectory=path.join(toolchainPaths({root}).vendorRoot,'audio-codec'),python=process.env.UVM_PYTHON??'python',archive:providedArchive}={}){
 	cacheDirectory=path.resolve(cacheDirectory);
 	await fs.mkdir(cacheDirectory,{recursive:true});
 	const directory=path.join(cacheDirectory,'esp_codec_dev-'+AUDIO_CODEC_VERSION+'-'+AUDIO_CODEC_SHA256.slice(0,12));
@@ -53,6 +54,7 @@ export async function prepareAudioCodec({cacheDirectory=path.join(root,'.cache',
 		try{bytes=await fs.readFile(providedArchive??archive);}catch(error){if(error.code!=='ENOENT'||providedArchive)throw error;}
 		if(bytes&&digest(bytes)!==AUDIO_CODEC_SHA256)throw new Error('Pinned audio codec archive checksum mismatch');
 		if(!bytes){
+			if(!setup&&toolchainPaths({root}).managed)throw new Error('Missing pinned audio codec archive. Run firmware with --setup.');
 			const response=await fetch(AUDIO_CODEC_URL,{signal:AbortSignal.timeout(60000)});
 			if(!response.ok)throw new Error(`Audio codec download failed: HTTP ${response.status}`);
 			const parts=[];let size=0;

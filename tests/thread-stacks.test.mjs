@@ -1,4 +1,5 @@
 // SilicTS target stack metadata and automatic allocation checks. No project license selected.
+import { toolchainPaths } from '../tools/toolchain-paths.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
@@ -421,7 +422,7 @@ define internal i32 @uvm_aot_fn_1_body(ptr %ctx, ptr %position) {
 	assert.deepEqual(result, measure(runtime.map(([name, bytes]) => [name, bytes])));
 });
 
-const espClang = process.env.UVM_ESP_CLANG || resolve('.cache/llvm/esp/esp-clang/bin/clang' + (process.platform === 'win32' ? '.exe' : ''));
+const espClang = process.env.UVM_ESP_CLANG || resolve(toolchainPaths().llvm, 'esp-clang/bin/clang' + (process.platform === 'win32' ? '.exe' : ''));
 test('the frames of an Xtensa object belong to its functions', {
 	skip: !existsSync(espClang) && process.env.UVM_REQUIRE_ESP_CLANG !== '1' && 'Xtensa clang is not installed',
 }, t => {

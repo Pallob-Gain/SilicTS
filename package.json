@@ -7,9 +7,11 @@
 		"node": ">=22"
 	},
 	"scripts": {
+		"toolchain": "node tools/manage-esp.mjs",
+		"setup:lvgl": "node tools/setup-lvgl.mjs",
 		"setup:firmware": "node tools/setup-esp.mjs --install",
 		"build:runtime": "cargo build -p uvm-runtime",
-		"build:simulator": "cargo build -p uvm-simulator",
+		"build:simulator": "node tools/development-cargo.mjs build -p uvm-simulator",
 
 		"silicts:build": "node tools/silicts.mjs build",
 		"silicts:run": "node tools/silicts.mjs run",
@@ -27,7 +29,7 @@
 		"upload:binary": "node tools/upload-firmware.mjs",
 
 		"typecheck": "node tools/typecheck.mjs --project tsconfig.json",
-		"test": "npm run typecheck && cargo build --workspace && cargo test --workspace && node --test --test-concurrency=2 tests/*.test.mjs",
+		"test": "npm run typecheck && node tools/development-cargo.mjs build --workspace && node tools/development-cargo.mjs test --workspace && node --test --test-concurrency=2 tests/*.test.mjs",
 		"test:gui": "npm run build:counter && npm run silicts:run -- out/counter.uvm --smoke-test && npm run silicts:run -- out/counter.uvm --display 240x240 --smoke-test && npm run build:headless && npm run silicts:run -- out/headless.uvm --gui --smoke-test && npm run build:peripherals && npm run silicts:run -- out/peripherals.uvm --smoke-test && npm run build:serial && npm run silicts:run -- out/serial.uvm --serial UART1=tcp:0 --smoke-test && npm run build:exceptions && npm run silicts:run -- out/exceptions.uvm --smoke-test && npm run build:assets && npm run silicts:run -- out/assets.uvm --smoke-test && npm run build:smart-hub:package && npm run silicts:run -- out/smart-hub.uvm --smoke-test && npm run build:modules && npm run silicts:run -- out/modules.uvm --smoke-test",
 
 		"build:aot": "npm run silicts:build -- examples/aot/main.ts -o out/aot.uvm && npm run silicts:aot -- out/aot.uvm --emit-ir out/aot.ll",

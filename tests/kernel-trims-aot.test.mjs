@@ -1,4 +1,5 @@
 // SilicTS native IEEE rounding and payload parity. Project license not selected.
+import { toolchainPaths } from '../tools/toolchain-paths.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { existsSync } from 'node:fs';
@@ -82,7 +83,7 @@ function run(file, args = []) {
 }
 
 async function checkXtensa(t, dir, input, runtime) {
-	const clang = process.env.UVM_ESP_CLANG || resolve('.cache/llvm/esp/esp-clang/bin/clang' + suffix);
+	const clang = process.env.UVM_ESP_CLANG || resolve(toolchainPaths().llvm, 'esp-clang/bin/clang' + suffix);
 	if (!existsSync(clang)) {
 		assert.notEqual(process.env.UVM_REQUIRE_ESP_CLANG, '1', 'Xtensa clang is required');
 		t.diagnostic('Xtensa assembly check unavailable');

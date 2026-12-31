@@ -12,8 +12,9 @@ import { crc32 } from '../compiler/bytecode.mjs';
 import { nativeRegistryForProject, prepareNativeBuild } from './libraries.mjs';
 import { directCallbackArgs, directCallbackEntries } from './firmware-native-callbacks.mjs';
 import { projectLibraryIds } from '../compiler/libraries.mjs';
+import { ensureLvgl } from './setup-lvgl.mjs';
 import { ensureEspTools } from './setup-esp.mjs';
-import { prepareFirmwareDirectory, readFirmwarePackage, validateFirmwareHardware } from './firmware-validation.mjs';
+import { prepareFirmwareDirectory, selectFirmwareBuild, readFirmwarePackage, validateFirmwareHardware } from './firmware-validation.mjs';
 import { firmwareFlashLayout, selectFirmwareFlashLayout } from './firmware-layout.mjs';
 import { firmwareHeapCmake, validateFirmwareHeapCommands, mergeFirmwareSdkconfig, firmwareBoardSdkconfig, validateFirmwareBuildConfig, validateFirmwareMemoryConfig, validateFirmwareProtocolConfig, validateFirmwareFilesystemConfig } from './firmware-config.mjs';
 import { firmwareBoard, firmwareConsole, firmwareBoardHeader } from './firmware-boards.mjs';
@@ -197,8 +198,8 @@ async function generateProject(directory,tools,native,rustLibrary,object,feature
 	const components=[...(native.needsArduino?[tools.arduino]:[]),...(usbDfu?[usbDfu.componentDirectory]:[])];
 	const extra=components.length?`set(EXTRA_COMPONENT_DIRS ${components.map(quote).join(' ')})\n`:'';
 	const pthreadCompatibility=await preparePthreadCompatibility(tools.env.IDF_PATH,project);
-	await writeFile(join(project,'CMakeLists.txt'),`# uVM generated ESP-IDF project.\ncmake_minimum_required(VERSION 3.16)\n${extra}set(COMPONENTS main)\ninclude($ENV{IDF_PATH}/tools/cmake/project.cmake)\n${firmwareMacroPrefixCmake(pathPrefixes)}project(uvm_firmware)\n${pthreadCompatibility}${firmwareHeapCmake(buildOptions.performance)}`);
-	const lvgl=join(root,'.cache/vendor/lvgl');
+	await writeFile(join(project,'CMakeLists.txt'),`# uVM generated ESP-IDF project.\ncmake_minimum_required(VERSION 3.16)\n${extra}set(COMPONENTS main)\ninclude($ENV{IDF_PATH}/tools/cmake/project.cmake)\n${firmwareMacroPrefixCmake(pathPrefixes,tools.paths)}project(uvm_firmware)\n${pthreadCompatibility}${firmwareHeapCmake(buildOptions.performance)}`);
+	const lvgl=tools.env.UVM_LVGL_SOURCE??join(tools.paths.vendorRoot,'vendor','lvgl');
 	const sources=[...component.sources.map(file=>isAbsolute(file)?file:join(root,'platforms/esp32s3/main',file)),...native.sources,...(audioCodec?.sources??[])];
 	if(gui) {
 		const cacheBytes=Number(process.env.UVM_TTF_CACHE_BYTES??8192);
@@ -287,14 +288,14 @@ export async function buildFirmware(options) {
 	if(selectedAudio?.driver.vendor){
 		const vendor=selectedAudio.driver.vendor;
 		if(vendor.name!=='espressif/esp_codec_dev'||vendor.version!==AUDIO_CODEC_VERSION||vendor.sha256!==AUDIO_CODEC_SHA256)throw new Error('Unsupported selected audio vendor dependency');
-		audioCodec=await prepareAudioCodec({python:tools.python});
+		audioCodec=await prepareAudioCodec({python:tools.python,setup:options.setup});
 		await mkdir(join(directory,'licenses'),{recursive:true});
 		await copyFile(audioCodec.license,join(directory,'licenses','esp_codec_dev-LICENSE'));
 
 	}
 	let decoderDependency;
 	if(audioDecoders.codecs.length){
-		decoderDependency=await prepareAudioDecoders({python:tools.python});
+		decoderDependency=await prepareAudioDecoders({python:tools.python,setup:options.setup});
 		await mkdir(join(directory,'licenses'),{recursive:true});
 		await copyFile(decoderDependency.license,join(directory,'licenses','esp_audio_codec-LICENSE'));
 		await copyFile(decoderDependency.readme,join(directory,'licenses','esp_audio_codec-README.md'));
@@ -302,7 +303,7 @@ export async function buildFirmware(options) {
 	let h264Dependency;
 	if(videoDecoder.h264){
 		if(!gui)throw new Error('Native H.264 presentation requires a display');
-		h264Dependency=await (videoDecoder.openh264?prepareOpenH264Codec:prepareH264Codec)({python:tools.python});
+		h264Dependency=await (videoDecoder.openh264?prepareOpenH264Codec:prepareH264Codec)({python:tools.python,setup:options.setup});
 		await mkdir(join(directory,'licenses'),{recursive:true});
 		if(videoDecoder.openh264){
 			for(const file of h264Dependency.licenses)await copyFile(file,join(directory,'licenses','openh264-'+basename(file)));
@@ -311,7 +312,7 @@ export async function buildFirmware(options) {
 	let videoDependency;
 	if(videoDecoder.jpeg){
 		if(!gui)throw new Error('Native JPEG presentation requires a display');
-		videoDependency=await prepareVideoCodec({python:tools.python});
+		videoDependency=await prepareVideoCodec({python:tools.python,setup:options.setup});
 		await mkdir(join(directory,'licenses'),{recursive:true});
 		await copyFile(videoDependency.license,join(directory,'licenses','esp_new_jpeg-LICENSE'));
 	}
@@ -320,10 +321,7 @@ export async function buildFirmware(options) {
 	// Cargo console-input feature and the UVM_CONSOLE_INPUT C define together).
 	const {features:diagnosticFeatures,consoleInput}=firmwareConsoleFeatures(options,touchProfileSources);
 	// Headless firmware does not depend on LVGL sources or its embedded fonts.
-	if(gui&&!existsSync(join(root,'.cache/vendor/lvgl/lvgl.h'))) {
-		if(!options.setup)throw new Error('LVGL source is not cached. Run python platforms/lvgl/setup.py or pass --setup.');
-		run(tools.python,[join(root,'platforms/lvgl/setup.py')],{env:tools.env});
-	}
+	if(gui&&!process.env.UVM_LVGL_SOURCE)await ensureLvgl({python:tools.python,setup:options.setup});
 	const layout=selectFirmwareFlashLayout(features,{audioDecoders,videoDecoder});
 	const native=await prepareNativeBuild(projectRoot,{target:'esp32s3',directory:join(directory,'native'),usedImports:(description.nativeImports??[]).map(binding=>binding.name)});
 	const bridgeOptions={mode,nativeLibraries:native.libraries,nativeLibraryNeeds:native.platformNeeds,arduino:native.needsArduino};
@@ -395,7 +393,7 @@ export async function buildFirmware(options) {
 	if(mode==='vm') {
 		await writeFile(app,`// uVM generated interpreter package.\n#[path=${quote(native.registryRust)}] mod native_bindings;\npub fn package()->Result<uvm_runtime::Package,String>{let bytes:&'static[u8]=include_bytes!(${quote(packaged)});uvm_runtime::Package::from_reader_with_registry(std::io::Cursor::new(bytes),native_bindings::BINDINGS)}\n`);
 	}
-	const cargoTarget=process.env.UVM_FIRMWARE_CARGO_TARGET_DIR?resolve(root,process.env.UVM_FIRMWARE_CARGO_TARGET_DIR):join(root,'.cache/esp/target');
+	const cargoTarget=process.env.UVM_FIRMWARE_CARGO_TARGET_DIR?resolve(root,process.env.UVM_FIRMWARE_CARGO_TARGET_DIR):tools.paths.cargoTarget;
 	// Panic locations and C __FILE__ strings name build prefixes only by
 	// virtual root. Stable flags keep the shared cargo cache valid.
 	const pathPrefixes=firmwarePathPrefixes({cargoHome:tools.env.CARGO_HOME,sysroot:run(tools.rustc,['--print','sysroot'],{env:tools.env,capture:true}).trim()});
@@ -409,7 +407,8 @@ export async function buildFirmware(options) {
 	// Cargo serializes compilation; freeze its output before another application's
 	// cross-build can replace the shared cache artifact during the IDF link.
 	const rustLibrary=join(directory,'libuvm_esp32s3.a');
-	await withHostLock({python:tools.python,path:join(root,'.cache/esp/firmware-cargo.lock'),label:'Firmware Cargo'},async()=> {
+	if(process.env.UVM_FIRMWARE_CARGO_TARGET_DIR)await mkdir(cargoTarget,{recursive:true});
+	await withHostLock({python:tools.python,path:process.env.UVM_FIRMWARE_CARGO_TARGET_DIR?join(cargoTarget,'firmware-cargo.lock'):join(tools.paths.build,'firmware-cargo.lock'),label:'Firmware Cargo'},async()=> {
 		// Preserve panic messages and raw stack addresses; resolve symbols on the
 		// host against firmware.elf instead of linking DWARF readers into the MCU.
 		run(tools.cargo,['build','--manifest-path',join(root,'platforms/esp32s3/Cargo.toml'),'--release','--target',rustTarget,'-Z','build-std=std,panic_abort','-Z','build-std-features=backtrace,panic-unwind,backtrace-trace-only',...(cargoFeatures.length?['--features',cargoFeatures.join(',')]:[]),...(options.setup?[]:['--offline'])],{env});
@@ -421,7 +420,7 @@ export async function buildFirmware(options) {
 		await writeFile(join(directory,'thread-stacks.json'),JSON.stringify(threadStacks,null,'\t')+'\n');
 	}
 	const project=await generateProject(directory,tools,native,rustLibrary,mode==='aot'?object:null,features,board,consoleConfig,buildOptions,usbDfu,storage,storageSelection,guiWidgets,threadStacks,projectRoot,driverPolicies,description.application?.audio,audioCodec,audioSelection,audioDecoders,decoderDependency,videoDecoder,videoDependency,h264Dependency,touchProfileSources,consoleInput,diagnosticFeatures,description.nativeImports??[],pathPrefixes,asyncHot);
-	const build=join(directory,'build');
+	const build=await selectFirmwareBuild(directory,tools);
 	// Native source dependencies are pinned by uvm.lock.json. Avoid Arduino's
 	// unrelated optional RainMaker/Zigbee/speech component downloads.
 	const buildEnv={...tools.env,IDF_COMPONENT_MANAGER:'0'};

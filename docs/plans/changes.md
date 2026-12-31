@@ -2,6 +2,12 @@
 
 # Change log: native-performance work
 
+## M1a shared tools and project identity
+
+The [product plan](managed/README.md) now has a working first step. The checkout, firmware builder and verification tools use a common resolver for installed or checkout-local ESP tools. Windows import validates source pins and archive checksums, recreates Python, seeds both Cargo locks and separates build state by checkout. Managed LVGL, USB and media dependencies are available offline. The simulator CLI, npm Cargo commands and development checks use those selected paths. The desktop simulator built offline. The IDE recognizes the workspace and two example apps via the v1 schema. See [setup and rollback](../shared-toolchain.md).
+
+Compared offline Windows x64 builds with identical flags, including USB console and release LTO off. The UVM packages, LLVM IR, application objects, fixed data, driver selections and size reports matched. Both layouts passed firmware verification for Buffer on uvm-esp32s3-reference (557,600 app bytes and 75,623 static internal RAM bytes) and Display on ES3C28P (1,580,896 and 92,431). The application images differed only in ESP-IDF descriptor metadata and integrity bytes. No physical device or release installer was tested.
+
 This file records every change made in the native-performance work so far and every change still in progress. With it, a successor can review, finish, merge or revert each piece. Read [README.md](README.md) first for the direction, the settled decisions and the rules. The plan for future stages is in [roadmap.md](roadmap.md).
 
 **Conventions**

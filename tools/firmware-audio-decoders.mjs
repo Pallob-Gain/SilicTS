@@ -5,6 +5,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createHash, randomUUID } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
+import { toolchainPaths } from './toolchain-paths.mjs';
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 export const AUDIO_DECODERS_VERSION = '2.6.2';
 export const AUDIO_DECODERS_SHA256 = '97ef6143d23a313cabb045c12834f22617f0b0f88928b246e7fae3d84c21ffcf';
@@ -80,7 +81,7 @@ async function verify(directory) {
 	for (const [name, hash] of Object.entries(files))
 		if (digest(await fs.readFile(path.join(directory, name))) !== hash) throw new Error(`Audio decoder cache content mismatch: ${name}`);
 }
-export async function prepareAudioDecoders({ cacheDirectory = path.join(root, '.cache', 'audio-decoders'), python = process.env.UVM_PYTHON ?? 'python', archive: providedArchive } = {}) {
+export async function prepareAudioDecoders({ setup = false, cacheDirectory = path.join(toolchainPaths({ root }).vendorRoot, 'audio-decoders'), python = process.env.UVM_PYTHON ?? 'python', archive: providedArchive } = {}) {
 	cacheDirectory = path.resolve(cacheDirectory);
 	await fs.mkdir(cacheDirectory, { recursive: true });
 	const directory = path.join(cacheDirectory, `esp_audio_codec-${AUDIO_DECODERS_VERSION}-${AUDIO_DECODERS_SHA256.slice(0, 12)}`);
@@ -92,6 +93,7 @@ export async function prepareAudioDecoders({ cacheDirectory = path.join(root, '.
 		try { bytes = await fs.readFile(archive); } catch (error) { if (error.code !== 'ENOENT' || providedArchive) throw error; }
 		if (bytes && digest(bytes) !== AUDIO_DECODERS_SHA256) throw new Error('Pinned audio decoder archive checksum mismatch');
 		if (!bytes) {
+			if (!setup && toolchainPaths({ root }).managed) throw new Error('Missing pinned audio decoder archive. Run firmware with --setup.');
 			const response = await fetch(AUDIO_DECODERS_URL, { signal: AbortSignal.timeout(60000) });
 			if (!response.ok) throw new Error(`Audio decoder download failed: HTTP ${response.status}`);
 			const parts = []; let size = 0;

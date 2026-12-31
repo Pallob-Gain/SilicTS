@@ -1,6 +1,7 @@
 // uVM firmware input, ownership, and hardware validation. No license selected.
-import { constants } from 'node:fs';
-import { lstat, mkdir, open, readFile, readdir, writeFile } from 'node:fs/promises';
+import { createHash } from 'node:crypto';
+import { existsSync, constants } from 'node:fs';
+import { lstat, rename, mkdir, open, readFile, readdir, writeFile } from 'node:fs/promises';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { resolveHardwareChip, validateHardwareConfig, usesOnboardDisplay } from '../hardware/catalog.mjs';
 import { resolveDriver } from '../hardware/drivers.mjs';
@@ -53,6 +54,36 @@ export async function prepareFirmwareDirectory(directory) {
 		await writeFile(marker,markerText,{flag:'wx'});
 	}
 	return directory;
+}
+
+
+// CMake keeps absolute paths (including the nested bootloader's compiler).
+// Under the firmware output lock, park an incompatible build and restore it
+// on rollback. All names are fixed or derived from digests, never raw settings.
+export async function selectFirmwareBuild(directory, tools) {
+	const active = join(directory, 'build');
+	const marker = '.silicts-toolchain';
+	const identity = createHash('sha256').update(JSON.stringify([
+		tools.idf, tools.python, tools.gcc, tools.clang, tools.cmake, tools.ninja, tools.rustc,
+		tools.arduino, tools.env.UVM_LVGL_SOURCE, tools.env.IDF_TOOLS_PATH,
+	])).digest('hex');
+	const parked = id => join(directory, '.build-' + id);
+	if (existsSync(active)) {
+		const file = join(active, marker);
+		const old = existsSync(file) ? await readFile(file, 'utf8') : 'legacy';
+		if (old === identity) return active;
+		if (!/^(legacy|[0-9a-f]{64})$/.test(old) || existsSync(parked(old))) throw new Error('Invalid or duplicate firmware build cache in ' + directory);
+		await rename(active, parked(old));
+	}
+	const saved = parked(identity);
+	if (existsSync(saved)) {
+		if (await readFile(join(saved, marker), 'utf8') !== identity) throw new Error('Invalid firmware build cache at ' + saved);
+		await rename(saved, active);
+	} else {
+		await mkdir(active);
+		await writeFile(join(active, marker), identity, { flag: 'wx' });
+	}
+	return active;
 }
 
 export async function readFirmwarePackage(input) {

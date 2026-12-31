@@ -1,4 +1,6 @@
 // SilicTS offline DFU dependency identity checks. Project license not selected.
+import { pythonEnvironment } from '../tools/setup-esp.mjs';
+import { toolchainPaths } from '../tools/toolchain-paths.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { existsSync } from 'node:fs';
@@ -7,9 +9,9 @@ import { resolve, join, dirname } from 'node:path';
 import { ensureUsbDfu, USB_DFU_COMPONENT } from '../tools/setup-usb-dfu.mjs';
 
 const root = resolve(import.meta.dirname, '..');
-const python = join(root, '.cache/esp/tools/python_env/idf5.5_py3.12_env/Scripts/python.exe');
-const archive = join(root, '.cache/esp/usb-dfu/downloads/tinyusb-0.17.0_2.zip');
-const missing = !existsSync(python) || !existsSync(archive);
+const python = process.env.UVM_ESP_PYTHON || pythonEnvironment(toolchainPaths().envRoot);
+const archive = join(toolchainPaths().vendorRoot, 'esp/usb-dfu/downloads/tinyusb-0.17.0_2.zip');
+const missing = !python || !existsSync(python) || !existsSync(archive);
 
 test('DFU without setup rejects a missing cache without using the network', async () => {
 	await mkdir(join(root, 'out'), { recursive: true });

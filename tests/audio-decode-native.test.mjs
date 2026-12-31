@@ -1,11 +1,15 @@
 // SilicTS native compressed audio framing, ownership and control tests. No license selected.
+import { toolchainPaths } from '../tools/toolchain-paths.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdirSync, mkdtempSync, writeFileSync, rmSync, existsSync } from 'node:fs';
 import { join, resolve, dirname } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { findClang } from '../tools/aot.mjs';
-const root=resolve('.'),codec=join(root,'.cache/audio-decoders/esp_audio_codec-2.6.2-97ef6143d23a');
+import { prepareAudioDecoders } from '../tools/firmware-audio-decoders.mjs';
+const root=resolve('.');
+const archive=join(toolchainPaths().vendorRoot, 'audio-decoders/esp_audio_codec-2.6.2.zip');
+const codec=existsSync(archive)?(await prepareAudioDecoders()).directory:join(toolchainPaths().vendorRoot, 'audio-decoders/esp_audio_codec-2.6.2-97ef6143d23a');
 let clang,missing;try{clang=findClang();}catch(error){missing=error.message;}
 test('compressed audio native framing, fragmented feed, downmix, pause, EOF and reset',{skip:process.platform!=='win32'?'Windows worker harness':missing??(!existsSync(codec)?'Pinned decoder headers not installed':false)},()=>{
 	const out=join(root,'out');mkdirSync(out,{recursive:true});const dir=mkdtempSync(join(out,'audio-decode-native-'));

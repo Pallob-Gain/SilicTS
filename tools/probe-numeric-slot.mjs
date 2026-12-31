@@ -6,10 +6,12 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import assert from 'node:assert/strict';
 
+import { toolchainPaths } from './toolchain-paths.mjs';
 const root = fileURLToPath(new URL('../', import.meta.url));
+const paths = toolchainPaths({ root });
 const target = 'xtensa-esp32s3-espidf';
-const deps = path.resolve(process.argv[2] ?? path.join(root, '.cache/esp/target/opt2', target, 'release/deps'));
-const rustc = process.argv[3] ?? path.join(root, '.cache/esp/rust/esp/bin', process.platform === 'win32' ? 'rustc.exe' : 'rustc');
+const deps = path.resolve(process.argv[2] ?? path.join(process.env.UVM_FIRMWARE_CARGO_TARGET_DIR ?? paths.cargoTarget, 'opt2', target, 'release/deps'));
+const rustc = process.argv[3] ?? process.env.UVM_ESP_RUSTC ?? path.join(paths.packages, 'rust/esp/bin', process.platform === 'win32' ? 'rustc.exe' : 'rustc');
 function library(name) {
 	const candidates = readdirSync(deps).filter(file => file.startsWith('lib' + name + '-') && file.endsWith('.rlib'))
 		.map(file => path.join(deps, file)).sort((a, b) => statSync(b).mtimeMs - statSync(a).mtimeMs);

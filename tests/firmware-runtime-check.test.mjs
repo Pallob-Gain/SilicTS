@@ -75,7 +75,7 @@ test('the runtime compiles for the chip with small feature lists', { timeout: 20
 	}
 	// A type check needs no ESP-IDF build. The separate directory leaves the
 	// firmware artifacts alone and keeps the checked standard library.
-	const target = join(resolve(root, process.env.UVM_FIRMWARE_CARGO_TARGET_DIR ?? '.cache/esp/target'), 'check');
+	const target = join(resolve(root, process.env.UVM_FIRMWARE_CARGO_TARGET_DIR ?? tools.paths.cargoTarget), 'check');
 	const env = firmwareRustEnvironment({ ...tools.env, RUSTC: tools.rustc, CARGO_TARGET_DIR: target });
 	const output = join(root, 'out');
 	mkdirSync(output, { recursive: true });

@@ -1,7 +1,7 @@
 // SilicTS static TrueType font assets. Project license not selected.
 import fs from 'node:fs';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { toolchainPaths } from '../tools/toolchain-paths.mjs';
 import { createHash } from 'node:crypto';
 import { assetMode } from './assets.mjs';
 import { crc32 } from './bytecode.mjs';
@@ -9,7 +9,6 @@ import { crc32 } from './bytecode.mjs';
 export const MAX_FONT_BYTES = 4 * 1024 * 1024;
 export const MAX_TOTAL_FONT_BYTES = 64 * 1024 * 1024;
 export const fontSourceBrand = Symbol('SilicTS compiler font source');
-const root = fileURLToPath(new URL('../', import.meta.url));
 
 function readFont(file) {
 	const descriptor = fs.openSync(file, 'r');
@@ -110,11 +109,16 @@ export class FontAssets {
 		if (!widgets.length) return undefined;
 		let family = this.refs.find(ref => ref.widget === 0)?.family;
 		if (family === undefined) {
-			const directory = path.join(process.env.UVM_LVGL_SOURCE ? path.resolve(process.env.UVM_LVGL_SOURCE) : path.join(root, '.cache/vendor/lvgl'), 'fonts');
+			const { managed, vendorRoot } = toolchainPaths();
+			const source = process.env.UVM_LVGL_SOURCE ? path.resolve(process.env.UVM_LVGL_SOURCE) : path.join(vendorRoot, 'vendor', 'lvgl');
+			const directory = path.join(source, 'fonts');
 			try {
 				const normal = this.add(path.join(directory, 'DejaVuSans.ttf'));
 				family = this.pair(normal, bold ? this.add(path.join(directory, 'Montserrat-Bold.ttf')) : normal);
-			} catch (error) { throw new Error(`Cannot compile default display fonts: ${error.message}. Run python platforms/lvgl/setup.py or set UVM_LVGL_SOURCE`); }
+			} catch (error) {
+				const setup = managed ? 'node tools/setup-lvgl.mjs' : 'python platforms/lvgl/setup.py or set UVM_LVGL_SOURCE';
+				throw new Error(`Cannot compile default display fonts: ${error.message}. Run ${setup}`);
+			}
 		}
 		return this.selectable(family, bold);
 	}

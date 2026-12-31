@@ -1,4 +1,5 @@
 // SilicTS firmware LVGL selection tests. Project license not yet selected.
+import { toolchainPaths } from '../tools/toolchain-paths.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
@@ -252,7 +253,7 @@ test('inherited LVGL base classes can remain after unused base constructors are 
 
 let clang, missing;
 try { clang = findClang(); } catch (error) { missing = error.message; }
-const lvgl = join(root, '.cache/vendor/lvgl');
+const lvgl = process.env.UVM_LVGL_SOURCE || join(toolchainPaths().vendorRoot, 'vendor/lvgl');
 if (!existsSync(join(lvgl, 'lvgl.h'))) missing ??= 'Pinned LVGL source missing; run python platforms/lvgl/setup.py';
 
 test('native bridge and LVGL dependencies compile with each selected control and without unused references', {

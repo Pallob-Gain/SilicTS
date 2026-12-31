@@ -1,5 +1,6 @@
 // SilicTS typed ESP transport ownership, limits and cross-language ABI checks.
 // Project license not yet selected.
+import { toolchainPaths } from '../tools/toolchain-paths.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync, rmSync, readdirSync, statSync } from 'node:fs';
@@ -9,7 +10,7 @@ import { findClang } from '../tools/aot.mjs';
 import { ensureEspTools } from '../tools/setup-esp.mjs';
 const root = resolve(import.meta.dirname, '..');
 const includes = join(root, 'platforms/esp32s3/main');
-const json = join(root, '.cache/esp/esp-idf/components/json/cJSON');
+const json = join(process.env.UVM_ESP_IDF || resolve(toolchainPaths().packages, 'esp-idf'), 'components/json/cJSON');
 let clang, missing;
 try { clang = findClang(); } catch (error) { missing = error.message; }
 const options = { skip: missing && process.env.UVM_REQUIRE_LLVM !== '1' ? missing : false, timeout: 60000 };
@@ -260,16 +261,15 @@ fn main(){verify_bridge!(network::Network,0,8,"silicts.tcp.accept");verify_bridg
 
 test('Xtensa32 C and Rust transport layouts agree under the actual ESP toolchains', options, async context => {
 	let tools;
-	const deps = process.env.UVM_FIRMWARE_CARGO_TARGET_DIR
-		? resolve(root, process.env.UVM_FIRMWARE_CARGO_TARGET_DIR, 'xtensa-esp32s3-espidf/release/deps')
-		: join(root, '.cache/esp/target/xtensa-esp32s3-espidf/release/deps');
-	const libraries = name => existsSync(deps) ? readdirSync(deps)
-		.filter(file => file.startsWith(`lib${name}-`) && file.endsWith('.rlib'))
-		.map(file => join(deps, file)).sort((a, b) => statSync(b).mtimeMs - statSync(a).mtimeMs) : [];
 	try { tools = await ensureEspTools(); } catch (error) {
 		if (process.env.UVM_REQUIRE_ESP === '1') throw error;
 		context.skip(error.message); return;
 	}
+	const target = resolve(root, process.env.UVM_FIRMWARE_CARGO_TARGET_DIR ?? tools.paths.cargoTarget);
+	const deps = [target, join(target, 'opt2')].map(dir => join(dir, 'xtensa-esp32s3-espidf/release/deps')).find(existsSync);
+	const libraries = name => deps ? readdirSync(deps)
+		.filter(file => file.startsWith(`lib${name}-`) && file.endsWith('.rlib'))
+		.map(file => join(deps, file)).sort((a, b) => statSync(b).mtimeMs - statSync(a).mtimeMs) : [];
 	const cores = libraries('core'), builtins = libraries('compiler_builtins');
 	if (!cores.length || !builtins.length) {
 		const message = 'Build one ESP firmware first to cache target core/compiler_builtins for layout assertions';

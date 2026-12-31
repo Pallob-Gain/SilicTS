@@ -42,6 +42,9 @@ test('firmware build paths become virtual roots in Rust and C strings and are re
 	assert.deepEqual(firmwarePathPrefixRecord(prefixes),{version:1,prefixes:FIRMWARE_PATH_PREFIXES.map(([virtual,kind])=>({virtual,kind}))});
 	assert.doesNotMatch(JSON.stringify(firmwarePathPrefixRecord(prefixes)),/[\\/]/);
 	assert.equal(firmwareMacroPrefixCmake(prefixes),`idf_build_set_property(COMPILE_OPTIONS "-fmacro-prefix-map=${root.replaceAll('\\','/')}=silicts" APPEND)\n`);
+	const managed=firmwareMacroPrefixCmake(prefixes,{managed:true,vendorRoot:'shared vendor',packages:'shared packages'});
+	assert.ok(managed.includes('shared vendor=silicts/.cache"'));
+	assert.ok(managed.includes('shared packages/arduino-esp32=silicts/.cache/esp/arduino-esp32"'));
 	// Space-containing paths need the encoded variable; RUSTFLAGS moves into it.
 	const env=firmwareRustEnvironment({RUSTFLAGS:'-Copt-level=s  -Cdebuginfo=0',PATH:'kept'},{pathPrefixes:prefixes});
 	assert.equal(env.RUSTFLAGS,undefined);

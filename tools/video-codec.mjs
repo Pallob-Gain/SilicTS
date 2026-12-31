@@ -4,6 +4,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createHash, randomUUID } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
+import { toolchainPaths } from './toolchain-paths.mjs';
 const root=path.resolve(path.dirname(fileURLToPath(import.meta.url)),'..');
 export const VIDEO_CODEC_VERSION='1.0.2';
 export const VIDEO_CODEC_SHA256='7d80c5f055fc327b588c7b30e4c081f5be42c06e890f705d52657c65c9679f50';
@@ -32,7 +33,7 @@ async function verify(directory){
 	if(found.length!==Object.keys(files).length||found.some(name=>!Object.hasOwn(files,name)))throw new Error('Video codec cache contains unexpected files');
 	for(const [name,hash]of Object.entries(files))if(digest(await fs.readFile(path.join(directory,name)))!==hash)throw new Error(`Video codec cache content mismatch: ${name}`);
 }
-export async function prepareVideoCodec({cacheDirectory=path.join(root,'.cache','video-codec'),python=process.env.UVM_PYTHON??'python',archive:providedArchive}={}){
+export async function prepareVideoCodec({setup=false,cacheDirectory=path.join(toolchainPaths({root}).vendorRoot,'video-codec'),python=process.env.UVM_PYTHON??'python',archive:providedArchive}={}){
 	cacheDirectory=path.resolve(cacheDirectory);
 	await fs.mkdir(cacheDirectory,{recursive:true});
 	const directory=path.join(cacheDirectory,'esp_new_jpeg-'+VIDEO_CODEC_VERSION+'-'+VIDEO_CODEC_SHA256.slice(0,12));
@@ -43,6 +44,7 @@ export async function prepareVideoCodec({cacheDirectory=path.join(root,'.cache',
 		try{bytes=await fs.readFile(providedArchive??archive);}catch(error){if(error.code!=='ENOENT'||providedArchive)throw error;}
 		if(bytes&&digest(bytes)!==VIDEO_CODEC_SHA256)throw new Error('Pinned video codec archive checksum mismatch');
 		if(!bytes){
+			if(!setup&&toolchainPaths({root}).managed)throw new Error('Missing pinned JPEG codec archive. Run firmware with --setup.');
 			const response=await fetch(VIDEO_CODEC_URL,{signal:AbortSignal.timeout(60000)});
 			if(!response.ok)throw new Error(`Video codec download failed: HTTP ${response.status}`);
 			const parts=[];let size=0;

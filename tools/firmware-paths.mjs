@@ -37,11 +37,19 @@ export function firmwarePathPrefixRecord(prefixes) {
 }
 
 // IDF's own project (`.`) and IDF (`/IDF`) maps come later and win.
-export function firmwareMacroPrefixCmake(prefixes) {
+export function firmwareMacroPrefixCmake(prefixes, managed) {
 	const repository = prefixes.find(prefix => prefix.kind === 'repository');
 	if (!repository) return '';
-	const option = JSON.stringify(`-fmacro-prefix-map=${repository.path.replaceAll('\\', '/')}=${repository.virtual}`);
-	return `idf_build_set_property(COMPILE_OPTIONS ${option} APPEND)\n`;
+	const maps = [repository];
+	// Give shared SDK sources the same virtual paths they used in the checkout.
+	if (managed?.managed) {
+		maps.push({ path: managed.vendorRoot, virtual: repository.virtual + '/.cache' });
+		maps.push({ path: path.join(managed.packages, 'arduino-esp32'), virtual: repository.virtual + '/.cache/esp/arduino-esp32' });
+	}
+	return maps.map(({ path: directory, virtual }) => {
+		const option = JSON.stringify(`-fmacro-prefix-map=${directory.replaceAll('\\', '/')}=${virtual}`);
+		return `idf_build_set_property(COMPILE_OPTIONS ${option} APPEND)\n`;
+	}).join('');
 }
 
 // Any spelling of an absolute prefix: either separator, any case.
