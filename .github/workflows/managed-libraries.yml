@@ -69,6 +69,8 @@ jobs:
       - run: npm ci --ignore-scripts --no-audit
       - name: Compile the first example before installing project bindings
         run: npm run build:primitives:package
+      - name: Prepare the pinned LVGL fonts for Touch Counter
+        run: npm run setup:lvgl
       - name: Test project settings and VS Code commands
         run: npm run test:editor
       - name: Check local release metadata and reject damaged previews

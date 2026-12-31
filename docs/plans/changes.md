@@ -4,7 +4,7 @@
 
 ## Clean checkout startup
 
-The first Windows CI run found two starter tests reaching the checkout's optional native examples. Standalone checks now use the same library boundary as the preview. The source workspace skips uninstalled generated bindings for unrelated examples. Referencing a missing import, a partially installed binding or missing application pins still fails. CI now compiles the Primitives package before installing bindings. All eight local starter tests passed, including a workspace with no generated native folders.
+The first Windows CI run found two starter tests reaching the checkout's optional native examples. Standalone checks now use the same library boundary as the preview. The source workspace skips uninstalled generated bindings for unrelated examples. Referencing a missing import, a partially installed binding or missing application pins still fails. CI now compiles the Primitives package before installing bindings. All eight local starter tests passed, including a workspace with no generated native folders. The clean runner subsequently compiled Primitives and Hello and exposed the missing LVGL font setup. CI now prepares the pinned fonts before running the touchscreen tests. The local preview and all 24 editor and project tests passed.
 
 ## Local VS Code workflow, project firmware settings and distribution checks
 
