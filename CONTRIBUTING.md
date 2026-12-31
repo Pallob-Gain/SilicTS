@@ -93,6 +93,8 @@ Use the [chip description](hardware/chips/esp32s3.json) for capabilities. A work
 
 ## Share a library
 
+To list a source library, board or chip profile in the [community registry](docs/community-registry.md#contribute-a-package-through-github), submit an entry for an immutable GitHub commit. Include a license, example and test evidence. Existing versions stay pinned.
+
 Follow the [TypeScript library guide](docs/libraries-guide.md) or [native binding guide](docs/native-libraries-guide.md). For Arduino libraries, the [TFT_eSPI recipe](native/recipes/tft-espi.json) shows how to describe an existing library. Include a minimal caller, upstream version, license notices and any native dependencies. Run `npm run test:managed-libraries` for changes to library installation or binding setup.
 
 ## Improve examples and documentation

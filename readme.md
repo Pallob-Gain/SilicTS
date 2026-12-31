@@ -83,6 +83,10 @@ The C++ programs use `std::string`, `std::unordered_map` and a handwritten JSON 
 
 ## Quick start
 
+### Install from VS Code
+
+Install [SilicTS for VS Code](https://marketplace.visualstudio.com/items?itemName=silicts.silicts-typescript). On Windows x64, press **Ctrl+Shift+P**, run **SilicTS: Install SilicTS from GitHub Releases** and confirm the download. Then choose **SilicTS: New Project → Desktop simulator → desktop → Touch Counter** and click **Simulate**. See the [VS Code guide](docs/vscode-guide.md) for prerequisites, updates and rollback.
+
 ### Install SilicTS from GitHub Releases
 
 **Windows x64 · [SilicTS 0.1.0](https://github.com/Pallob-Gain/SilicTS/releases/tag/v0.1.0)**
@@ -161,6 +165,8 @@ Keep the driver you already use. SilicTS can generate typed functions and a nati
 - [Add TFT_eSPI](examples/tft-espi) or [manage project and shared libraries](docs/native-libraries-guide.md#manage-libraries-in-a-standalone-app). Installs belong to the project unless you choose `--global`.
 
 ## Documentation and examples
+
+[Look up SDK APIs and share project context](docs/sdk-editor.md) · [Find libraries, boards and chip profiles on GitHub](docs/community-registry.md)
 
 | Build something | Learn how |
 | --- | --- |

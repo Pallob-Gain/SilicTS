@@ -13,7 +13,10 @@ SilicTS   TypeScript and TSX for embedded devices
 
   silicts new <folder> [--template touch-counter|hello] [--target <board-id>]
   silicts init [folder]          Create the starter in an empty folder
-  silicts targets                List built-in boards and desktop
+  silicts targets                List built-in and project boards and desktop
+  silicts registry search [query]
+  silicts registry install library|board|core <id> [version]
+  silicts registry verify|restore [--offline]
   silicts target <board-id>      Set the app target and update its lock
   silicts doctor                 Check the installation and current project
   silicts check                  Compile and verify the selected entry

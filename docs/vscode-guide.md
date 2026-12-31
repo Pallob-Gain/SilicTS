@@ -4,7 +4,9 @@
 
 Install [SilicTS from the Visual Studio Marketplace](https://marketplace.visualstudio.com/items?itemName=silicts.silicts-typescript). In VS Code, press **Ctrl+Shift+X**, search for `@id:silicts.silicts-typescript` and select **Install**. You can also run `code --install-extension silicts.silicts-typescript` in a terminal.
 
-The extension uses a separate [Windows x64 toolchain](../readme.md#install-silicts-from-github-releases). After installation, restart VS Code or select `%LOCALAPPDATA%\Programs\SilicTS\releases\0.1.0\bin\silicts.exe` directly. Open **Get started with SilicTS**, press **Ctrl+Shift+P** and run **SilicTS: Set Up SilicTS**. Choose the installed CLI, then run **SilicTS: New Project** to create Touch Counter.
+Press **Ctrl+Shift+P** and run **SilicTS: Install SilicTS from GitHub Releases**. On Windows x64, review the version, download size and location and confirm. The installer needs the [Microsoft Visual C++ x64 runtime](https://aka.ms/vc14/vc_redist.x64.exe). If you already have the tools, use **SilicTS: Set Up SilicTS** to choose a trusted copy.
+
+Run **SilicTS: New Project** and choose **Desktop simulator → desktop → Touch Counter**. Select a parent folder, enter a new project name, then click **Simulate**. **SilicTS: Open Toolchain Terminal** starts a terminal with the selected compiler on its PATH. You can also [install from PowerShell](../readme.md#install-silicts-from-github-releases) for use outside VS Code.
 
 You can test the extension locally in two ways. Use **F5** while editing the extension. Use a **VSIX** to try the installable package in a separate profile. Neither route needs a Marketplace account or a published release.
 
@@ -24,7 +26,7 @@ See [VS Code's development workflow](https://code.visualstudio.com/api/get-start
 
 Both local and Marketplace builds render the [SilicTS logo](assets/silicts.svg) as a 256 × 256 PNG. After changing the SVG, run `npm run build:editor -- --update-icon` and commit the refreshed `tools/vscode-extension/icon.png` for the Extension Development Host. CI checks that this copy matches the packaged logo.
 
-Run `npm run build:editor` from the checkout. It uses Microsoft's [VSIX packaging tool](https://code.visualstudio.com/api/working-with-extensions/publishing-extension) via npm. The first run requires an internet connection. The output is `out/silicts-local-0.1.0.vsix`. In a test profile, run **Extensions: Install from VSIX…** and select the file.
+Run `npm run build:editor` from the checkout. It uses Microsoft's [VSIX packaging tool](https://code.visualstudio.com/api/working-with-extensions/publishing-extension) via npm. The first run requires an internet connection. The output is `out/silicts-local-0.1.1.vsix`. In a test profile, run **Extensions: Install from VSIX…** and select the file.
 
 The VSIX contains the project commands. It uses a separate installation of the compiler, SDK and simulator. The [VS Code Marketplace workflow](https://github.com/Pallob-Gain/SilicTS/actions/workflows/vscode-marketplace.yml) also produces a `silicts-vscode` artifact on branches that contain the workflow. Download the ZIP from the trusted run and extract the VSIX before installing.
 
@@ -32,12 +34,33 @@ The VSIX contains the project commands. It uses a separate installation of the c
 
 | Choice | What it does |
 | --- | --- |
+| Install SilicTS from GitHub Releases | Check for a reusable release, then download verified Windows tools if needed. Hidden offline. |
+| Switch Toolchain Version | Choose another installed release by version and directory. Works offline. |
 | Get SilicTS | Opens the setup guide in your browser. This option is hidden in offline mode. |
 | Use an existing CLI | Shows the previously selected executable and matches on PATH. Confirms the path before running it. |
 | Locate SilicTS | Select the `bin/silicts.exe` inside your trusted portable folder. |
 | Install Local Preview | Choose an unpacked Windows x64 build. Review its size and destination. Confirm to copy the inventoried files into `%LOCALAPPDATA%\Programs\SilicTS\previews\<digest-prefix>`. |
 
 The local installer checks every copied file and refuses to replace an existing version. A checksum detects damage. Only install builds whose origin you trust. Review the [Windows verification instructions](plans/managed/github-delivery.md#verify-a-windows-candidate-with-sigstore) for a signed build. The extension remembers the selected executable, without changing your system PATH. To use the same copy from a terminal, add its `bin` directory to the terminal PATH. For public downloads see [GitHub Releases](https://github.com/Pallob-Gain/SilicTS/releases).
+
+## Update, repair or roll back
+
+SilicTS installs releases side by side in `%LOCALAPPDATA%\Programs\SilicTS\releases`. The first Windows release is **0.1.0**. The extension and compiler have independent version numbers. The list of approved installers and file inventories ships inside the extension. Update the extension to receive new release pins.
+
+| Command or user setting | Effect |
+| --- | --- |
+| **Check for Toolchain Updates** | Compare the managed installation with the latest approved version in this extension. |
+| `silicts.toolchainUpdates` | `notify` asks when a newer release is available. `automatic` installs it on activation. `off` leaves checks to you. Offline mode prevents downloads. |
+| **Repair Toolchain** | Verify the current release. If it is damaged, install a fresh copy of the same version alongside it. A failed attempt leaves the previous selection in place. |
+| **Switch Toolchain Version (Rollback)** | Select an installed release after verifying its complete inventory and running `doctor`. Selecting an older release pauses automatic upgrades until you choose to update. |
+
+Automatic updates apply only to extension-managed releases. Manually selected development builds stay in place. If setup is interrupted, run setup again. It can reuse a completely installed release. The bootstrap digest, package digest and installed inventory must match before activation. [Sigstore provenance](plans/managed/github-delivery.md#verify-a-windows-candidate-with-sigstore) is available for independent verification.
+
+New projects use the selected version. When a project pins a different release in `silicts.lock.json`, the extension looks for a verified local copy with that version and digest. Keep earlier versions for those projects. A missing version needs a matching installation. An extension update never rewrites your project lock. Already running terminals keep their environment. The extension leaves the Windows user PATH and installations managed outside VS Code alone.
+
+## Community packages
+
+Open the project and run **SilicTS: Browse Community Registry**. Choose a library, board or chip profile, review its GitHub commit and license and confirm. **Verify Registry Packages** checks the locked contents. **Restore Registry Packages** retrieves missing packages. See the [registry guide](community-registry.md) for the project layout, CLI compatibility and contribution process.
 
 ## Select a chip, board or port
 
@@ -77,6 +100,8 @@ silicts check
 The `target` command requires a matching project lock. After copying a project without a lock, first run `silicts restore --offline` with its required dependencies available. See [project build settings](checkout-guide.md#project-build-settings) for the firmware options in `silicts.json`.
 
 ## Completion and diagnostics
+
+Save your source and open **Problems** to see diagnostics from the selected compiler. Use **SilicTS: Browse SDK Reference** for offline lookup or **SilicTS: Open Project Context for AI** to prepare a read-only project summary. See [SDK reference, diagnostics and project context](sdk-editor.md) for examples and privacy details.
 
 Managed apps have generated SDK paths and a local JSON schema. Run `silicts restore` to refresh them after moving an installation. The VSIX uses those declarations for completions and the CLI for project checks.
 

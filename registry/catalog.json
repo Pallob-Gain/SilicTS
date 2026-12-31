@@ -1,0 +1,101 @@
+{
+	"schemaVersion": 1,
+	"packages": [
+		{
+			"kind": "library",
+			"id": "pallob-gain.protocol",
+			"name": "Byte protocol",
+			"description": "Encode and decode frames and compute CRC-16 for byte arrays.",
+			"version": "0.1.0",
+			"repository": "Pallob-Gain/SilicTS",
+			"commit": "d381a13feebe4f0b7a988d457a3026b5db93a0ee",
+			"license": "MIT",
+			"files": [
+				{
+					"path": "index.ts",
+					"source": "examples/libraries/src/protocol.ts",
+					"bytes": 1869,
+					"sha256": "f1bb267429a1b759e73f011784e9edf521e2c8ff9b2984b23643bfdd1e559476"
+				},
+				{
+					"path": "LICENSE",
+					"source": "LICENSE",
+					"bytes": 1071,
+					"sha256": "0426bd8ba559dc516df2fb61962e4a0dfc9363dda81c60a471faaea6b69612ff"
+				}
+			]
+		},
+		{
+			"kind": "library",
+			"id": "pallob-gain.event-emitter",
+			"name": "Event emitter",
+			"description": "Subscribe to typed events and remove listeners.",
+			"version": "0.1.0",
+			"repository": "Pallob-Gain/SilicTS",
+			"commit": "d381a13feebe4f0b7a988d457a3026b5db93a0ee",
+			"license": "MIT",
+			"files": [
+				{
+					"path": "index.ts",
+					"source": "examples/libraries/src/event-emitter.ts",
+					"bytes": 1158,
+					"sha256": "f5f6453137667b91235dd9c4c73e528c39119d885546d0b4d36e15b1e8b9533b"
+				},
+				{
+					"path": "LICENSE",
+					"source": "LICENSE",
+					"bytes": 1071,
+					"sha256": "0426bd8ba559dc516df2fb61962e4a0dfc9363dda81c60a471faaea6b69612ff"
+				}
+			]
+		},
+		{
+			"kind": "board",
+			"id": "ES3C28P",
+			"name": "ES3C28P",
+			"description": "ESP32-S3 board with a 2.8-inch capacitive touchscreen, SD slot and audio.",
+			"version": "0.1.0",
+			"repository": "Pallob-Gain/SilicTS",
+			"commit": "d381a13feebe4f0b7a988d457a3026b5db93a0ee",
+			"license": "MIT",
+			"files": [
+				{
+					"path": "board.json",
+					"source": "hardware/boards/ES3C28P.json",
+					"bytes": 3012,
+					"sha256": "d879d47b21334603f769e8a646ef59145f2d3d94e8a34d62fce8741c9eea515b"
+				},
+				{
+					"path": "LICENSE",
+					"source": "LICENSE",
+					"bytes": 1071,
+					"sha256": "0426bd8ba559dc516df2fb61962e4a0dfc9363dda81c60a471faaea6b69612ff"
+				}
+			]
+		},
+		{
+			"kind": "core",
+			"id": "esp32s3",
+			"name": "ESP32-S3",
+			"description": "Chip capabilities for the managed ESP32-S3 toolchain. Install the tools separately.",
+			"version": "0.1.0",
+			"repository": "Pallob-Gain/SilicTS",
+			"commit": "d381a13feebe4f0b7a988d457a3026b5db93a0ee",
+			"license": "MIT",
+			"files": [
+				{
+					"path": "chip.json",
+					"source": "hardware/chips/esp32s3.json",
+					"bytes": 8677,
+					"sha256": "ae7c80e0859dccd33442790f1752f181ef44107424061ce5f23da537f7e27669"
+				},
+				{
+					"path": "LICENSE",
+					"source": "LICENSE",
+					"bytes": 1071,
+					"sha256": "0426bd8ba559dc516df2fb61962e4a0dfc9363dda81c60a471faaea6b69612ff"
+				}
+			]
+		}
+	]
+}

@@ -23,12 +23,13 @@ async function findManagers(searchPath, saved) {
 }
 
 // An explicit selection is required before we launch even a version probe.
-async function run(exe, args) {
+async function run(exe, args, { signal, diagnostics = false } = {}) {
 	if (!path.isAbsolute(exe)) throw new Error('Select an absolute SilicTS executable path.');
+	const env = Object.fromEntries(Object.entries(process.env).filter(([name]) => !/^NODE_(OPTIONS|PATH)$/i.test(name)));
 	let output, failed;
 	try {
 		({ stdout: output } = await exec(exe, [...args, '--json'], {
-			cwd: path.dirname(exe), windowsHide: true, timeout: 30000, maxBuffer: 2 * 1024 * 1024,
+			cwd: path.dirname(exe), windowsHide: true, signal, env, timeout: 30000, maxBuffer: 2 * 1024 * 1024,
 		}));
 	} catch (error) {
 		if (!error.stdout || error.killed) throw error;
@@ -40,6 +41,7 @@ async function run(exe, args) {
 		throw new Error('Expected JSON from SilicTS. Choose a compatible preview using Set Up SilicTS.');
 	}
 	if (reply?.protocolVersion !== 1) throw new Error('Unsupported SilicTS CLI protocol. Select a matching preview.');
+	if (diagnostics && reply.status === 'error' && reply.command === 'check' && reply.diagnostics?.length) return reply;
 	if (reply.status !== 'ok') {
 		const problem = reply.diagnostics?.[0];
 		throw new Error([problem?.message, problem?.hint].filter(Boolean).join(' ') || 'SilicTS command failed.');

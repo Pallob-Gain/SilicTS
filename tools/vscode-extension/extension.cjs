@@ -32,12 +32,15 @@ function register(vscode, context, cli = host) {
 	const { commands, window, workspace } = vscode;
 	const state = context.workspaceState;
 	const selected = () => context.globalState.get('manager');
+	const insights = require('./insights.cjs').register(vscode, context, {
+		selected, cli, resolveProject: root => tools.forProject(root),
+	});
 	const offline = () => workspace.getConfiguration('silicts').get('offline', false);
 	const items = {};
 	const idle = {};
 	const running = new Set(vscode.tasks.taskExecutions.filter(isDeviceTask));
 	for (const [key, command, tooltip, icon, label] of [
-		['setup', 'setup', 'Set up a local SilicTS installation', 'tools', 'Set Up SilicTS'],
+		['setup', 'setup', 'Install SilicTS from GitHub Releases or select an existing installation', 'tools', 'Set Up SilicTS'],
 		['chip', 'selectChip', 'Choose a chip and compatible board'],
 		['board', 'selectBoard', 'Change this project’s board'],
 		['port', 'selectPort', 'Choose the upload port on this computer'],
@@ -167,8 +170,10 @@ function register(vscode, context, cli = host) {
 		}
 	}
 
-	async function catalog(exe) {
-		const { targets } = await cli.run(exe, ['targets']);
+	async function catalog(exe, current) {
+		const locked = current && await fs.stat(path.join(current.uri.fsPath, 'silicts.registry.lock.json'))
+			.then(file => file.isFile(), error => { if (error.code !== 'ENOENT') throw error; });
+		const { targets } = await cli.run(exe, locked ? ['targets', '--project', current.uri.fsPath] : ['targets']);
 		if (!Array.isArray(targets) || !targets.length) throw new Error('The selected installation has no board definitions.');
 		chips.clear();
 		for (const board of targets) chips.set(board.id, board.chip);
@@ -198,12 +203,18 @@ function register(vscode, context, cli = host) {
 		if (process.platform === 'win32' && process.arch === 'x64' && process.env.LOCALAPPDATA)
 			options.push({ label: 'Install Local Preview…', description: 'Copy a trusted unpacked build to your user account', install: true });
 		if (!offline()) {
+			if (tools.supported) options.unshift({ label: 'Install SilicTS from GitHub Releases…',
+				description: tools.latest.version + ' · Windows x64 · Compiler, SDK and simulator', download: true });
 			const guide = { label: 'Get SilicTS', description: 'Open the Windows setup guide on GitHub', guide: true };
-			if (found.length) options.push(guide);
+			if (found.length || tools.supported) options.push(guide);
 			else options.unshift(guide);
 		}
+		if (tools.supported) options.push({ label: 'Switch Toolchain Version…',
+			description: 'Verify and select another installed release offline', switchVersion: true });
 		const choice = await window.showQuickPick(options, { title: 'Set Up SilicTS', placeHolder: 'Choose a local installation or view setup options' });
 		if (!choice) return;
+		if (choice.switchVersion) return tools.switchVersion();
+		if (choice.download) return tools.download();
 		if (choice.guide) {
 			const guide = 'https://github.com/Pallob-Gain/SilicTS/blob/main/docs/portable-preview.md';
 			if (!await vscode.env.openExternal(vscode.Uri.parse(guide))) throw new Error('Open the SilicTS setup guide at ' + guide);
@@ -223,25 +234,37 @@ function register(vscode, context, cli = host) {
 			}, 'Use SilicTS');
 			if (!confirm) return;
 		}
-		if (!exe) return;
+		if (exe) {
+			const active = tools.activeRelease();
+			if (active && !path.relative(active.exe, exe)) return use(exe, active);
+			return use(exe);
+		}
+	}
+
+	async function use(exe, release) {
 		const version = await cli.run(exe, ['--version']);
 		if (version.mode !== 'preview' || !version.engine?.version) throw new Error('Select a complete SilicTS preview.');
+		if (release && version.engine.version !== release.version) throw new Error('Unexpected SilicTS version.');
 		await catalog(exe);
-		await context.globalState.update('manager', exe);
 		await context.globalState.update('boardChips', [...chips]);
+		await context.globalState.update('silictsRelease', release && { ...release, exe });
+		await context.globalState.update('manager', exe);
+		insights.reset();
 		await refresh();
 		void window.showInformationMessage('SilicTS ' + version.engine.version + ' is ready. ' + exe);
 		return exe;
 	}
 
-	async function manager() {
+	async function manager(current) {
 		const exe = selected();
-		if (exe && await fs.stat(exe).then(file => file.isFile(), () => false)) return exe;
-		return setup();
+		if (!exe || !await fs.stat(exe).then(file => file.isFile(), () => false)) {
+			if (!await (tools.activeRelease() ? tools.recover() : setup())) return;
+		}
+		return tools.forProject(current?.uri.fsPath);
 	}
 
 	async function pickBoard(exe, chooseChip, current) {
-		let boards = await catalog(exe);
+		let boards = await catalog(exe, current);
 		if (chooseChip) {
 			const options = [...new Set(boards.map(board => board.chip))].map(id => ({
 				label: chipLabel(id), description: id, id,
@@ -251,13 +274,25 @@ function register(vscode, context, cli = host) {
 			boards = boards.filter(board => board.chip === chip.id);
 		}
 		const options = boards.map(board => ({
-			label: board.id, description: chipLabel(board.chip) + (current === board.id ? ' · current' : ''),
+			label: board.id, description: chipLabel(board.chip) + (current?.target === board.id ? ' · current' : ''),
 			detail: board.name + (board.touch && board.display ? '' : ' · no built-in touchscreen'), board,
 		}));
 		const choice = await window.showQuickPick(options, {
 			title: 'Select Board', matchOnDescription: true, matchOnDetail: true, placeHolder: 'Choose a board definition',
 		});
 		return choice?.board;
+	}
+
+	async function openTerminal() {
+		const scope = folder();
+		const current = local(scope) ? await application(scope).catch(() => undefined) : undefined;
+		const exe = await manager(current);
+		if (!exe) return;
+		const terminal = window.createTerminal({
+			name: 'SilicTS', cwd: current?.uri,
+			env: { PATH: path.dirname(exe) + path.delimiter + (process.env.PATH || '') },
+		});
+		terminal.show();
 	}
 
 	async function newProject() {
@@ -292,11 +327,15 @@ function register(vscode, context, cli = host) {
 	async function changeBoard(chooseChip) {
 		const current = await project();
 		if (!current) return;
-		const exe = await manager();
+		const exe = await manager(current);
 		if (!exe) return;
+		const board = await pickBoard(exe, chooseChip, current);
+		if (board) return retarget(exe, current, board);
+	}
+
+	async function retarget(exe, current, board) {
 		const before = current.target;
-		const board = await pickBoard(exe, chooseChip, before);
-		if (!board || board.id === before) return refresh();
+		if (board.id === before) return refresh();
 		const yes = await window.showInformationMessage('Change ' + current.name + ' from ' + before + ' to ' + board.id + '?',
 			{ modal: true, detail: 'Update silicts.json and silicts.lock.json together. Application source and wiring overrides stay unchanged.' }, 'Change Board');
 		if (!yes) return;
@@ -378,8 +417,11 @@ function register(vscode, context, cli = host) {
 	async function task(action) {
 		const current = await project();
 		if (!current) return;
-		const exe = await manager();
+		const exe = await manager(current);
 		if (!exe) return;
+		// Also enforce registry pins for the original Windows CLI, which
+		// predates the registry. A serial monitor never reads project code.
+		if (action !== 'monitor') await tools.verifyProject(current);
 		const args = [action, '--project', current.uri.fsPath];
 		if (action === 'check' || action === 'sim') {
 			await runTask(exe, action, args, current);
@@ -388,7 +430,7 @@ function register(vscode, context, cli = host) {
 
 		if (activeTask(action, current)) throw new Error('This ' + action + ' is already running for ' + current.name + '.');
 		const target = await savedTarget(current);
-		const board = (await catalog(exe)).find(item => item.id === target);
+		const board = (await catalog(exe, current)).find(item => item.id === target);
 		if (!board || board.chip === 'desktop') throw new Error('Select a hardware board with SilicTS: Select Board.');
 		const core = (await coreList(exe)).find(item => item.id === board.chip);
 		if (!core) throw new Error('No chip core is available for ' + target + ' in this installation.');
@@ -414,8 +456,29 @@ function register(vscode, context, cli = host) {
 		await runTask(exe, action, args, current);
 	}
 
+	const tools = require('./management.cjs').management(vscode, context, {
+		selected, offline, use, project,
+		async activateBoard(current, id) {
+			const exe = await manager(current);
+			if (!exe) return;
+			const board = (await catalog(exe, current)).find(item => item.id === id);
+			if (!board) throw new Error('Board saved. Update your SilicTS toolchain to select ' + id + '.');
+			return retarget(exe, current, board);
+		},
+		async activateCore(current, id) {
+			const exe = await manager(current);
+			if (!exe) return;
+			const core = (await coreList(exe)).find(item => item.id === id);
+			if (!core) throw new Error('Core profile saved. A compatible SilicTS toolchain is required for ' + id + '.');
+			return confirmInstall(exe, core);
+		},
+	});
 	for (const [id, handler] of Object.entries({
-		setup, newProject, selectChip: () => changeBoard(true), selectBoard: () => changeBoard(false),
+		install: () => tools.download(), update: () => tools.updates(), repair: () => tools.download({ repair: true }),
+		switchVersion: tools.switchVersion, registry: tools.browse, verifyPackages: () => tools.packages(false),
+		restorePackages: () => tools.packages(true), sdkDocs: () => insights.sdkDocs(),
+		projectHelp: async () => { const app = await project(); if (app) return insights.projectHelp(app.uri); },
+		setup, newProject, openTerminal, selectChip: () => changeBoard(true), selectBoard: () => changeBoard(false),
 		selectPort: () => port(true), uploadPort: () => port(false), check: () => task('check'), sim: () => task('sim'),
 		installCore, buildFlags, build: () => task('build'), upload: () => task('upload'), monitor: () => task('monitor'),
 		cancelBuild: () => cancel('build'), cancelUpload: () => cancel('upload'),
@@ -439,6 +502,7 @@ function register(vscode, context, cli = host) {
 	const watch = workspace.createFileSystemWatcher('**/silicts.json');
 	context.subscriptions.push(watch, watch.onDidCreate(refresh), watch.onDidChange(refresh), watch.onDidDelete(refresh),
 		window.onDidChangeActiveTextEditor(refresh), workspace.onDidChangeWorkspaceFolders(refresh));
+	void tools.startup().catch(error => window.showErrorMessage('SilicTS: ' + error.message));
 	return refresh();
 }
 

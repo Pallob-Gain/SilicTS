@@ -92,12 +92,12 @@ test('first use offers setup help without running a CLI or downloading anything 
 	cli.findManagers = async () => [];
 	vscode.Uri.parse = url => new URL(url);
 	vscode.env.openExternal = async url => { events.push(url.href); return true; };
-	picks.push(options => options[0]);
+	picks.push(options => options.find(item => item.guide));
 	await command('newProject');
 	assert.deepEqual(events, ['https://github.com/Pallob-Gain/SilicTS/blob/main/docs/portable-preview.md']);
 	assert.equal(context.globalState.get('manager'), undefined);
 	workspace.getConfiguration = () => ({ get: key => key === 'offline' });
-	picks.push(options => { assert.ok(!options.some(option => option.guide)); });
+	picks.push(options => { assert.ok(!options.some(option => option.guide || option.download)); });
 	await command('setup');
 	assert.equal(events.length, 1);
 	assert.deepEqual(errors, []);
@@ -427,4 +427,31 @@ test('port filtering and project folder names', () => {
 		['/dev/cu.modem', '/dev/ttyACM0', '/dev/ttyUSB1']);
 	for (const name of ['.', '..', '../x', 'CON', 'file.', 'a/b', 'D:\\x']) assert.ok(extension.validateName(name));
 	assert.equal(extension.validateName('Sample project'), undefined);
+});
+
+test('a toolchain terminal receives the project directory and a private PATH', async t => {
+	const { command, window, root, exe } = await hardware(t);
+	const before = process.env.PATH;
+	let options, visible;
+	window.createTerminal = config => { options = config; return { show: () => { visible = true; } }; };
+	await command('openTerminal');
+	assert.ok(visible);
+	assert.equal(options.cwd.fsPath, root);
+	assert.equal(options.env.PATH, path.dirname(exe) + path.delimiter + before);
+	assert.equal(process.env.PATH, before);
+});
+
+test('an older CLI cannot bypass registry lock checks on simulator or device tasks', async t => {
+	const { command, tasks, root, errors, workspace } = await hardware(t);
+	const file = path.join(root, 'silicts.registry.lock.json');
+	await fs.writeFile(file, JSON.stringify({ schemaVersion: 1, packages: [{ kind: 'library', id: 'absent' }] }));
+	for (const key of ['check', 'sim', 'build', 'upload']) {
+		await command(key);
+		assert.match(errors.pop(), /registry|unavailable/);
+	}
+	assert.equal(tasks.length, 0);
+	workspace.textDocuments = [{ uri: { fsPath: file, scheme: 'file' }, isDirty: true }];
+	await command('sim');
+	assert.match(errors.pop(), /Save silicts.registry.lock/);
+	assert.equal(tasks.length, 0);
 });

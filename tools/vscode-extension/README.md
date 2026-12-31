@@ -7,17 +7,23 @@ Write embedded applications in TypeScript and build reactive touchscreens in TSX
 
 [Explore the TSX source for the LVGL Widgets demo](https://github.com/Pallob-Gain/SilicTS/tree/main/examples/widgets)
 
-## Requirements
+## Run your first touchscreen
 
-Use a trusted local workspace in VS Code 1.90 or newer. The current standalone tools target Windows x64. The extension connects to a separate SilicTS compiler, SDK and simulator. A board is optional.
+You need Windows x64, the [Microsoft Visual C++ x64 runtime](https://aka.ms/vc14/vc_redist.x64.exe) and VS Code 1.90 or later. A board is optional.
 
-If you don't have the tools yet, open **SilicTS: Set Up SilicTS** and choose **Get SilicTS** for the [Windows setup guide](https://github.com/Pallob-Gain/SilicTS/blob/main/docs/portable-preview.md). Until a public download is available, [build the tools from source](https://github.com/Pallob-Gain/SilicTS/blob/main/docs/portable-preview.md#build-the-local-preview-from-source).
+1. Press **Ctrl+Shift+P** in a trusted local window. Run **SilicTS: Install SilicTS from GitHub Releases**. Review the version, size and destination, then confirm. Already installed the tools? Use **SilicTS: Set Up SilicTS** to choose an existing compiler.
+2. Run **SilicTS: New Project**. Choose **Desktop simulator**, **desktop** and **Touch Counter**. Select a parent folder and enter a name.
+3. Click **Simulate**. Try **Tap here** and **Reset**. Close the simulator, change `taps.value++` in `src/app.tsx` to `taps.value += 2`, save and simulate again.
 
-## First project
+The installer downloads the [Windows release](https://github.com/Pallob-Gain/SilicTS/releases/tag/v0.1.0) and GTK simulator dependencies. An existing verified release in the default folder is reused. No separate Node.js or Rust setup is required.
 
-1. Press **Ctrl+Shift+P** and run **SilicTS: Set Up SilicTS**. Choose a detected executable, locate `bin/silicts.exe` or select **Install Local Preview**. For a local install, select the unpacked Windows x64 folder containing `bin`, `engine` and `notices`. Only use a build you trust.
-2. Run **SilicTS: New Project**. Pick a chip or Desktop simulator, then choose a compatible board. If a touchscreen is available, choose **Touch Counter** or **Hello**. Boards without default touch and display wiring start with **Hello**.
-3. Choose the parent folder, enter a project name and open the new window. Run **SilicTS: Check Project** and **SilicTS: Run Simulator**. Save changes before checking. Stop the simulator from the task terminal or close its window.
+## Work in the editor
+
+- Save a file to see SilicTS compiler errors in **Problems**. The checker runs offline. Set `silicts.checkOnSave` to `false` if you prefer manual checks.
+- Run **SilicTS: Browse SDK Reference** to look up signatures, board pins, numeric types and starter code offline.
+- Run **SilicTS: Open Project Context for AI** for a read-only summary you can share with a coding assistant. The extension sends nothing to a chat service.
+- Run **SilicTS: Browse Community Registry** to find [libraries, boards and chip profiles](https://github.com/Pallob-Gain/SilicTS/blob/main/docs/community-registry.md) from GitHub. Review the source and license before adding a package.
+- Run **SilicTS: Open Toolchain Terminal** to use `silicts` with the selected tools in a new terminal.
 
 ## Change hardware
 
@@ -48,11 +54,13 @@ By default, chip core setup and firmware builds can download missing components.
 
 The extension checks that the selected port is still available before use. If you have several projects open, focus a file from the project you want to run.
 
-## Installation scope
+## Updates and recovery
 
-Using an existing compiler runs it in place. A local install copies a verified file inventory into a versioned folder under `%LOCALAPPDATA%\Programs\SilicTS\previews`. The selected executable is saved in VS Code on this computer. Setup leaves the system PATH alone. A checksum detects damaged files. Verify the origin of a preview before running it.
+The extension verifies the installer against a SHA-256 digest shipped in the extension. It verifies the installed files and runs `silicts doctor` before selecting that version. Windows releases live under `%LOCALAPPDATA%\Programs\SilicTS\releases`. Setup leaves your Windows PATH unchanged.
 
-This extension uses the CLI to discover boards, create projects and manage target settings. The generated project supplies SDK completion and hover information. The separate numeric diagnostics plugin is currently available in a development checkout only.
+New extension versions can include newer toolchain releases. By default the extension asks before updating. Set `silicts.toolchainUpdates` to `automatic` for unattended installation or `off` for manual checks. Use **Check for Toolchain Updates**, **Repair Toolchain** or **Switch Toolchain Version (Rollback)** from the Command Palette. Verified older installations stay available to projects that pin them.
+
+For your own build, run **Set Up SilicTS** and locate `bin/silicts.exe` or choose **Install Local Preview**. Only select a build you trust. [Installation options](https://github.com/Pallob-Gain/SilicTS/blob/main/docs/vscode-guide.md)
 
 ## Help and license
 

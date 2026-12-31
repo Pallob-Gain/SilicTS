@@ -6,7 +6,7 @@
 
 Ship prebuilt SilicTS bundles by default. Keep compiling SilicTS from source as an explicit fallback for contributors, unsupported hosts and people auditing a build. Never install Rust in the background. A failed download, signature or checksum check stops installation. It cannot trigger a source build.
 
-The [Windows preview](../../portable-preview.md) currently runs from a local folder. Its developer build uses `npm run build:preview` on a configured source machine. The [library workflow](../../../.github/workflows/managed-libraries.yml) runs read-only checks on GitHub. The [Windows workflow](#verify-a-windows-candidate-with-sigstore) attests development builds on `dev` and release candidates on `main`. The [Windows release](https://github.com/Pallob-Gain/SilicTS/releases/tag/v0.1.0) and [VS Code extension](https://marketplace.visualstudio.com/items?itemName=silicts.silicts-typescript) are public. Authenticode signing and the community catalog remain planned. The commands below for downloading community libraries are design examples.
+The [Windows preview](../../portable-preview.md) currently runs from a local folder. Its developer build uses `npm run build:preview` on a configured source machine. The [library workflow](../../../.github/workflows/managed-libraries.yml) runs read-only checks on GitHub. The [Windows workflow](#verify-a-windows-candidate-with-sigstore) attests development builds on `dev` and release candidates on `main`. The [Windows release](https://github.com/Pallob-Gain/SilicTS/releases/tag/v0.1.0) and [VS Code extension](https://marketplace.visualstudio.com/items?itemName=silicts.silicts-typescript) are public. The [community registry](../../community-registry.md) uses reviewed GitHub commits. Authenticode signing remains planned.
 
 ## Verify a local release candidate
 
@@ -84,9 +84,9 @@ A successful attestation records build origin. The [MIT license](../../../LICENS
 
 ## VS Code and the terminal
 
-The [development extension](../../vscode-guide.md) can reuse an existing CLI or copy a trusted unpacked Windows x64 preview into the per-user Programs folder. Keep each preview version independent. Selecting a board or port does not install a toolchain or start an upload.
+The [VS Code extension](../../vscode-guide.md#update-repair-or-roll-back) reuses the terminal installer and its per-user release directory. It runs the installer with `--portable` to leave PATH unchanged. Only an explicit selection activates a manual build. Registry packages, chip tools and SDK updates have separate commands.
 
-For release, publish a small extension and a separate signed installer. On the first SilicTS command, discover a compatible manager. If absent, offer **Install SilicTS**, showing publisher, version, size and destination. On approval, verify the bootstrap against the trusted release identity and run the same per-user installer as the terminal. Activate the selection only after `--version --json` and `doctor` succeed. Leave the previous working selection and project lock intact on failure. Do not download anything in an untrusted workspace. No unsigned local fallback may occur automatically.
+For a new Windows release, verify the GitHub attestation and installer first. Append the new version to `releases` in [toolchain.cjs](../../../tools/vscode-extension/toolchain.cjs). Copy the exact executable size and SHA-256, inventory SHA-256, package and ABI versions from the verified artifacts. Record the installer + ZIP + GTK download bytes, expanded bytes including GTK, and the `silicts doctor` installed file count. Retain earlier pins for rollback. Exercise install, offline reuse, repair and version selection before publishing the new extension. The VSIX carries the trusted pins, so the extension never treats a checksum returned by a download server as authority.
 
 ### Publish the VS Code extension
 
@@ -113,22 +113,7 @@ Run the build in a separate directory with pinned dependencies. [Cargo build scr
 
 ## A community library
 
-Contributors keep ownership of their GitHub repositories. Each publishes a versioned release containing a library manifest, sources, API declarations, documentation, examples, license and tests. A release for native code also declares its supported hosts, chips, build inputs and ABI. Library names include a publisher to prevent name collisions.
-
-1. A maintainer tags a release in the library repository. Its CI validates the package and its sample app, produces a deterministic archive with an inventory, and attaches it to the versioned release.
-2. The maintainer proposes a catalog entry by pull request in a separate index repository. The entry records publisher, package, version, exact commit, release asset URL and digest, platform requirements and dependency versions. Check ownership and license before accepting it. Community libraries never need write access to the SilicTS engine.
-3. Validate pull requests with read-only permissions and no publishing credentials. Treat native builds and tests as untrusted. Use disposable runners. Keep publishing in a separate protected job that signs only the reviewed catalog and validated artifacts. Never run a contributor's scripts with registry credentials.
-4. After approval, publish an immutable index snapshot and signed catalog metadata. An IDE or CLI can cache it for search and completion. A package installed by name must resolve against a trusted index. Direct, unreviewed GitHub imports need an explicit trust decision and an immutable revision.
-5. Resolve dependencies once and check every archive before extraction. Record the commit, content digest and complete dependency graph in `silicts.lock.json`. Prefer explicitly uploaded release assets. GitHub's [generated source archives](https://docs.github.com/en/repositories/working-with-files/using-files/downloading-source-code-archives#stability-of-source-code-archives) may be recompressed. Never treat a mutable branch or tag as a lock.
-6. Apply the same scopes as [native libraries](../../native-libraries-guide.md#manage-libraries-in-a-standalone-app). Install locally unless `--global` is explicit. Select shared versions per application. Keep machine paths out of project locks. An offline restore must identify missing packages without making a network request.
-
-Proposed developer experience, pending the registry stage:
-
-```text
-silicts library search environment
-silicts add @maker/environment --version 1.2.0
-silicts restore --locked --offline
-```
+Follow the [registry guide](../../community-registry.md). The released extension includes a snapshot of reviewed source libraries, boards and chip profiles. Pull request checks verify pinned GitHub files and reject changes to existing versions. A project records content identities in `silicts.registry.lock.json`. Native dependencies continue to use the [native library workflow](../../native-libraries-guide.md#manage-libraries-in-a-standalone-app).
 
 ## Release automation gates
 
@@ -141,6 +126,6 @@ silicts restore --locked --offline
 | Proposed release candidate | Build each supported host, create an inventory and archive, verify offline relocation, restore, simulation and native examples on clean machines | Isolated builds without release secrets |
 | Proposed device release | Compare firmware built with installed and source tools. Exercise an explicitly assigned board and verify memory reports, upload and monitor | Trusted device lab |
 | Proposed promotion | Confirm licenses, notices, signing authority, version and approvals. Sign and promote the tested bytes once. Verify a fresh install, update and rollback | Protected release environment |
-| Proposed library submission | Validate metadata and examples in isolated CI, review publisher and code, then sign and publish the approved catalog snapshot | Separate untrusted checks and protected publishing |
+| Registry pull request | Verify pinned content, source syntax, profile schemas and immutable previous versions | Read-only checks, maintainer review and inclusion in a subsequent release |
 
 Do not expose release signing on pull requests. A normal development push must never publish binaries, change the stable channel or flash a board.

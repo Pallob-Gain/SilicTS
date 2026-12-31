@@ -1,7 +1,7 @@
 {
 	"name": "silicts-typescript",
 	"publisher": "silicts",
-	"version": "0.1.0",
+	"version": "0.1.1",
 	"displayName": "SilicTS",
 	"description": "Build embedded TypeScript apps and reactive TSX touchscreens. Simulate on your desktop, flash ESP32-S3 boards and monitor serial output.",
 	"preview": true,
@@ -64,6 +64,56 @@
 				"command": "silicts.setup",
 				"category": "SilicTS",
 				"title": "Set Up SilicTS"
+			},
+			{
+				"command": "silicts.install",
+				"category": "SilicTS",
+				"title": "Install SilicTS from GitHub Releases"
+			},
+			{
+				"command": "silicts.update",
+				"category": "SilicTS",
+				"title": "Check for Toolchain Updates"
+			},
+			{
+				"command": "silicts.repair",
+				"category": "SilicTS",
+				"title": "Repair Toolchain"
+			},
+			{
+				"command": "silicts.switchVersion",
+				"category": "SilicTS",
+				"title": "Switch Toolchain Version (Rollback)"
+			},
+			{
+				"command": "silicts.registry",
+				"category": "SilicTS",
+				"title": "Browse Community Registry"
+			},
+			{
+				"command": "silicts.verifyPackages",
+				"category": "SilicTS",
+				"title": "Verify Registry Packages"
+			},
+			{
+				"command": "silicts.restorePackages",
+				"category": "SilicTS",
+				"title": "Restore Registry Packages"
+			},
+			{
+				"command": "silicts.sdkDocs",
+				"category": "SilicTS",
+				"title": "Browse SDK Reference"
+			},
+			{
+				"command": "silicts.projectHelp",
+				"category": "SilicTS",
+				"title": "Open Project Context for AI"
+			},
+			{
+				"command": "silicts.openTerminal",
+				"category": "SilicTS",
+				"title": "Open Toolchain Terminal"
 			},
 			{
 				"command": "silicts.newProject",
@@ -145,6 +195,23 @@
 					"default": false,
 					"scope": "machine",
 					"description": "Use installed components and cached dependencies only when setting up chip cores, checking, simulating and building projects."
+				},
+				"silicts.toolchainUpdates": {
+					"type": "string",
+					"enum": [
+						"notify",
+						"automatic",
+						"off"
+					],
+					"default": "notify",
+					"scope": "machine",
+					"description": "When this extension includes a newer verified toolchain release, ask first, install automatically or wait for a manual check. Applies to extension-managed installations only."
+				},
+				"silicts.checkOnSave": {
+					"type": "boolean",
+					"default": true,
+					"scope": "resource",
+					"description": "Check saved SilicTS applications offline and report compiler diagnostics in Problems."
 				}
 			}
 		},
@@ -156,14 +223,15 @@
 				"steps": [
 					{
 						"id": "silicts.start.setup",
-						"title": "Connect the SilicTS tools",
-						"description": "Choose an existing SilicTS installation or open the setup guide to get the compiler and simulator.\n[Set up SilicTS](command:silicts.setup)",
+						"title": "Install the compiler and simulator",
+						"description": "Download the Windows x64 tools from GitHub Releases, or connect an existing installation.\n[Set up SilicTS](command:silicts.setup)",
 						"media": {
 							"image": "icon.png",
 							"altText": "SilicTS logo"
 						},
 						"completionEvents": [
-							"onCommand:silicts.setup"
+							"onCommand:silicts.setup",
+							"onCommand:silicts.install"
 						]
 					},
 					{

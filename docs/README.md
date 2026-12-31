@@ -5,6 +5,8 @@
 | I want to | Read |
 | --- | --- |
 | Run my first touchscreen | [Quick start](../readme.md#quick-start) · [Portable Windows setup](portable-preview.md#download-the-portable-zip-from-github-releases) · [Local preview](portable-preview.md#start-from-a-local-zip) |
+| Look up the SDK and diagnose a project | [Editor diagnostics, offline SDK reference and project context](sdk-editor.md) |
+| Add or publish a community package | [Libraries, boards and chip profiles from GitHub](community-registry.md) |
 | Create an app in VS Code | [Install SilicTS for VS Code](vscode-guide.md) · [Test with F5](vscode-guide.md#run-from-source-with-f5) · [Choose the chip, board and port](vscode-guide.md#select-a-chip-board-or-port) |
 | Build for a device | [Supported hardware](../readme.md#supported-hardware) · [Install the chip core](portable-preview.md#build-and-flash-a-device) · [Project build settings](checkout-guide.md#project-build-settings) · [Build and flash](firmware-guide.md) |
 | Find an example | [Example projects](../examples/README.md) · [Application structure](application-guide.md) · [TypeScript support](feature-status.md) |

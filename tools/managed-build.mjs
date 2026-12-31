@@ -10,9 +10,9 @@ import { coreEnvironment, listCores } from './managed-core.mjs';
 const hash = data => createHash('sha256').update(data).digest('hex');
 const worker = fileURLToPath(import.meta.url);
 
-export async function selectCore(target) {
+export async function selectCore(target, registeredChip) {
 	const { BOARD_PROFILES } = await import('../hardware/catalog.mjs');
-	const chip = BOARD_PROFILES[target]?.chip;
+	const chip = registeredChip ?? BOARD_PROFILES[target]?.chip;
 	const core = (await listCores()).find(item => item.id === chip);
 	if (!core || !core.supported)
 		fail('SIL1503', core?.problem ?? 'No chip core for ' + target + '.', 'Choose a supported board with silicts target.');

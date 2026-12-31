@@ -85,7 +85,7 @@ The unpacked folder is your local installation. Keep it intact. Follow the next 
 
 ## Try Touch Counter
 
-Prefer a graphical workflow? The [VS Code extension](vscode-guide.md) can use an existing local CLI or install an unpacked, trusted preview. After installation, restart VS Code so it picks up the new PATH.
+Prefer a graphical workflow? The [VS Code extension](vscode-guide.md) installs the verified Windows release directly. It can also select an existing CLI or install an unpacked preview. Use **SilicTS: Open Toolchain Terminal** to run the selected CLI without editing your PATH.
 
 In PowerShell, start in the unpacked preview folder. These commands affect only this terminal. Choose an empty project directory outside the preview.
 

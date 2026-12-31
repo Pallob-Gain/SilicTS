@@ -9,6 +9,13 @@ on:
       - 'docs/assets/silicts.svg'
       - 'tools/vscode-extension/**'
       - 'tools/package-editor.mjs'
+      - 'tools/editor-reference.mjs'
+      - 'tests/editor-*.test.mjs'
+      - 'tests/registry.test.mjs'
+      - 'registry/**'
+      - 'sdk/**'
+      - 'templates/**'
+      - 'docs/numeric-types.md'
       - 'tools/check-vsix.py'
       - 'LICENSE'
   workflow_dispatch:

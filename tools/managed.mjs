@@ -16,6 +16,7 @@ const result = { protocolVersion: 1, requestId, status: 'ok', command: 'launcher
 function options() {
 	const rest = args.filter(a => a !== '--json' && a !== '--offline');
 	const command = result.command = rest[0] === '--version' ? 'version' : rest[0] ?? 'help';
+	if (command === 'registry') return { registry: rest.slice(1) };
 	if (['bind', 'add', 'library', 'remove'].includes(command)) {
 		return { libraries: rest, shared: rest.includes('--global') || rest.includes('-g') };
 	}
@@ -80,7 +81,16 @@ function diagnostic(d, severity) {
 	return detail;
 }
 
+let registered = Object.create(null);
+async function readRegistry(root, restore = false) {
+	if (!fs.lstatSync(path.join(root, 'silicts.registry.lock.json'), { throwIfNoEntry: false })) return;
+	const { registryCommand, projectBoards } = await import('./managed-community.mjs');
+	if (restore) await registryCommand(['restore'], { project: root, offline: args.includes('--offline'), signal });
+	registered = projectBoards(root);
+}
+
 async function validateTarget(target) {
+	if (Object.hasOwn(registered, target)) return target;
 	const { BOARD_PROFILES } = await import('../hardware/catalog.mjs');
 	if (!Object.hasOwn(BOARD_PROFILES, target))
 		fail('SIL1106', 'Unknown preview target ' + target, 'Choose one of ' + Object.keys(BOARD_PROFILES).join(', '));
@@ -93,6 +103,11 @@ async function run() {
 	const engine = result.engine = selectEngine(request);
 	if (command === 'version') return;
 	const offline = args.includes('--offline');
+	if (flags.registry?.[0] === 'search') {
+		const { registryCommand } = await import('./managed-community.mjs');
+		result.packages = await registryCommand(flags.registry);
+		return;
+	}
 	if (command === 'core') {
 		const { listCores, installCore } = await import('./managed-core.mjs');
 		if (flags.list) result.cores = await listCores();
@@ -101,7 +116,10 @@ async function run() {
 	}
 	if (command === 'targets') {
 		const { BOARD_PROFILES } = await import('../hardware/catalog.mjs');
-		result.targets = Object.values(BOARD_PROFILES).map(({ id, name, chip, defaultDisplay, defaultTouch }) => ({
+		if (request.project) await readRegistry(projectFolder(path.dirname(request.project), mode));
+		const boards = { ...BOARD_PROFILES };
+		for (const [id, item] of Object.entries(registered)) boards[id] = item.board;
+		result.targets = Object.values(boards).map(({ id, name, chip, defaultDisplay, defaultTouch }) => ({
 			id, name, chip, display: Boolean(defaultDisplay), touch: Boolean(defaultTouch),
 		}));
 		return;
@@ -148,6 +166,13 @@ async function run() {
 		fail('SIL1108', 'Choose a workspace member.', 'Use --project with one of ' + result.members.join(', '));
 	}
 	if (project.kind !== 'app') fail('SIL1108', 'Expected a schema v1 application in silicts.json.');
+	if (flags.registry) {
+		if (mode === 'source' && flags.registry[0] !== 'verify') fail('SIL1005', 'Use the installed CLI to change registry pins.');
+		const { registryCommand } = await import('./managed-community.mjs');
+		result.packages = await registryCommand(flags.registry, { project: root, offline, signal });
+		return;
+	}
+	await readRegistry(root, command === 'restore');
 	const native = Object.keys(project.dependencies).length > 0;
 	if (Object.values(project.dependencies).some(spec => typeof spec === 'string'))
 		fail('SIL1109', 'This preview supports native library specifications only.');
@@ -175,7 +200,7 @@ async function run() {
 	}
 	if (['build', 'upload', 'monitor'].includes(command)) {
 		const { selectCore, deviceEnvironment } = await import('./managed-build.mjs');
-		result.core = await selectCore(result.target);
+		result.core = await selectCore(result.target, registered[result.target]?.board.chip);
 		if (command === 'monitor') {
 			const { monitorDevice } = await import('./managed-device-io.mjs');
 			const { ensureEspTools } = await import('./setup-esp.mjs');
@@ -199,7 +224,7 @@ async function run() {
 	const { compileFileArtifact } = await import('../compiler/index.mjs');
 	const { publishArtifact } = await import('./managed-artifacts.mjs');
 	const { verifyPackage, runSimulation } = await import('./managed-sim.mjs');
-	const artifact = compileFileArtifact(entry, { target, assets: project.assets, publicDir, projectRoot: root,
+	const artifact = compileFileArtifact(entry, { target: registered[target]?.file ?? target, assets: project.assets, publicDir, projectRoot: root,
 		libraryRoot: mode === 'preview' ? root : undefined, sdkDirectory: path.join(engineRoot, 'sdk') });
 	result.diagnostics.push(...artifact.warnings.map(d => diagnostic(d, 'warning')));
 	const device = { project, engine, core: result.core, entry: result.entry, mode, offline, signal, json };
@@ -256,6 +281,10 @@ function print() {
 		if (d.hint) console.error(d.hint);
 	}
 	if (result.status !== 'ok') return;
+	if (command === 'registry') {
+		for (const p of result.packages) console.log(p.kind, p.id, p.version, p.hint ?? p.description);
+		return;
+	}
 	if (command === 'core') {
 		for (const c of result.cores ?? [result.core]) {
 			const status = c.installed ? (c.reused ? 'verified' : 'installed') : (c.problem ?? 'available');

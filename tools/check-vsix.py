@@ -33,9 +33,13 @@ def check(path):
 
         files = {'LICENSE.txt': ROOT / 'LICENSE'}
         for name in ('extension.cjs', 'build-settings.cjs', 'host.cjs',
-                     'preview.cjs', 'first-app.md'):
+                     'preview.cjs', 'management.cjs', 'toolchain.cjs', 'insights.cjs', 'catalog.cjs', 'first-app.md'):
             files[name] = SOURCE / name
-        metadata = {icon, '[Content_Types].xml', 'extension.vsixmanifest', 'extension/package.json',
+        files['catalog.json'] = ROOT / 'registry/catalog.json'
+        reference = json.loads(archive.read('extension/sdk-reference.json'))
+        if not all(reference.get(key) for key in ('version', 'boards', 'modules', 'numeric', 'examples')):
+            raise ValueError('Missing SDK reference information')
+        metadata = {icon, 'extension/sdk-reference.json', '[Content_Types].xml', 'extension.vsixmanifest', 'extension/package.json',
                     'extension/readme.md', 'extension/changelog.md'}
         allowed = metadata | {'extension/' + name for name in files}
         if len(archive.namelist()) != len(allowed) or set(archive.namelist()) != allowed:

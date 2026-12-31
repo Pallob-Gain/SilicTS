@@ -1,5 +1,6 @@
 // Package the SilicTS extension without checkout-only dependencies.
 import { initWasm, Resvg } from '@resvg/resvg-wasm';
+import { editorReference } from './editor-reference.mjs';
 import { spawnSync } from 'node:child_process';
 import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -10,7 +11,8 @@ const out = fileURLToPath(new URL('../out/', import.meta.url));
 const manifest = JSON.parse(readFileSync(join(source, 'package.json'), 'utf8'));
 // The checkout-only language server plugin imports the compiler by relative
 // path. Installed apps already have the SDK declarations and CLI checker.
-manifest.files = ['extension.cjs', 'build-settings.cjs', 'host.cjs', 'preview.cjs', 'first-app.md', 'CHANGELOG.md'];
+manifest.files = ['extension.cjs', 'build-settings.cjs', 'host.cjs', 'preview.cjs', 'management.cjs',
+	'toolchain.cjs', 'insights.cjs', 'catalog.cjs', 'first-app.md', 'CHANGELOG.md'];
 delete manifest.private;
 delete manifest.dependencies;
 delete manifest.contributes.typescriptServerPlugins;
@@ -31,7 +33,9 @@ try {
 		copyFileSync(join(source, name), join(temp, name));
 	copyFileSync(new URL('../LICENSE', import.meta.url), join(temp, 'LICENSE'));
 	writeFileSync(join(temp, 'icon.png'), icon);
-	manifest.files.push('LICENSE', 'icon.png');
+	copyFileSync(new URL('../registry/catalog.json', import.meta.url), join(temp, 'catalog.json'));
+	writeFileSync(join(temp, 'sdk-reference.json'), JSON.stringify(editorReference()));
+	manifest.files.push('LICENSE', 'icon.png', 'catalog.json', 'sdk-reference.json');
 	writeFileSync(join(temp, 'package.json'), JSON.stringify(manifest, null, '\t'));
 	const prefix = process.argv.includes('--marketplace') ? manifest.name + '-' : 'silicts-local-';
 	const output = join(out, prefix + manifest.version + '.vsix');
