@@ -1,6 +1,7 @@
 [package]
 name = "uvm-aot"
 version = "0.1.0"
+license = "MIT"
 edition = "2021"
 description = "uVM verified package to LLVM ahead-of-time compiler"
 publish = false

@@ -1,4 +1,4 @@
-<!-- SilicTS product planning. Project license not selected. -->
+<!-- SilicTS product planning. -->
 
 # SilicTS toolchain and developer experience
 
@@ -69,7 +69,7 @@ These are proposed acceptance tests. A milestone stays open until its evidence e
 | M3 · Reliable distribution | Add signed installer and update metadata, side-by-side versions, interrupted-download recovery, rollback, offline restore and an optional npm launcher. Restore a project on another machine. Verify no second engine is installed by the extension. |
 | M4 · Everyday IDE use | Complete the VS Code project wizard, diagnostics, board and library pickers, device actions and versioned local docs. Prove that terminal, editor and AI lookup agree on the selected board and SDK. |
 | M5 · Community packages | Have an independent contributor submit a board and library from separate repositories. Validate them, install by name and reproduce the examples. Exercise the new-core interface with a second backend fixture before calling it portable. |
-| M6 · Public launch | Resolve licensing and redistribution, validate each advertised host, publish installation and troubleshooting guides, tag examples and run a first-use pilot. Expand Linux and macOS support as each host passes the same checks. |
+| M6 · Public launch | Review third-party licenses and redistribution, validate each advertised host, publish installation and troubleshooting guides, tag examples and run a first-use pilot. Expand Linux and macOS support as each host passes the same checks. |
 
 ### First implementation boundary
 
@@ -86,4 +86,4 @@ Do not build a registry service, graphical installer or new compiler to prove th
 | How will projects share dependencies? | Use `silicts.json` for project identity and settings and `silicts.lock.json` for exact dependencies. Keep native binding identities and support an explicit migration from the current lock. |
 | How will community packages be distributed? | Start with a reviewed Git-backed catalog and immutable downloads. Keep local development possible without publishing. |
 | Should the first release support CSS? | Keep typed TSX styles for now. Consider a build-time CSS subset later with clear layout, firmware and editor tests. |
-| What needs owner approval before launch? | Project license, third-party redistribution, official signing and registry owners, release names and final headline. No license is selected here. |
+| What needs owner approval before launch? | Third-party redistribution, official signing and registry owners, release names and final headline. Original SilicTS work uses [MIT](../../../LICENSE). |

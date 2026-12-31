@@ -1,4 +1,4 @@
-// SilicTS Touch Counter starter and offline editor setup. Project license not selected.
+// SilicTS Touch Counter starter and offline editor setup.
 import { randomUUID } from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
@@ -120,6 +120,7 @@ export async function createStarter(directoryPath, {
 	if (typeof target !== 'string' || !target.trim()) throw new Error('Set a board target or use desktop.');
 	const root = path.resolve(directoryPath);
 	const source = path.join(engineRoot, 'templates', template, 'src');
+	const license = await fs.readFile(path.join(engineRoot, 'LICENSE'));
 	const main = await fs.readFile(path.join(source, 'main.ts'));
 	const app = template === 'touch-counter' && await fs.readFile(path.join(source, 'app.tsx'));
 	await directory(root);
@@ -134,6 +135,8 @@ export async function createStarter(directoryPath, {
 	await fs.mkdir(path.join(root, 'src'));
 	await fs.mkdir(path.join(root, 'assets'));
 	await fs.writeFile(path.join(root, 'assets/.gitkeep'), '', { flag: 'wx' });
+	// Attribute the template without assigning a license to the user's application.
+	await fs.writeFile(path.join(root, 'LICENSE-SilicTS.txt'), license, { flag: 'wx' });
 	await fs.writeFile(path.join(root, 'src/main.ts'), main, { flag: 'wx' });
 	if (app) await fs.writeFile(path.join(root, 'src/app.tsx'), app, { flag: 'wx' });
 	await fs.writeFile(path.join(root, '.gitignore'), '/.silicts/\n/out/\n*.simulator.json\n', { flag: 'wx' });

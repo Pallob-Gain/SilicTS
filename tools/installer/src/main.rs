@@ -1,4 +1,4 @@
-// SilicTS Windows release installer. Project license not selected.
+// SilicTS Windows release installer.
 // Each signed executable embeds one manifest. No channel lookup or checksum
 // supplied by the download server can change what this executable installs.
 mod archive;
@@ -219,9 +219,13 @@ fn run() -> Result<()> {
             "--yes" => yes = true,
             "--no-modify-path" => path = false,
             "--dry-run" => dry = true,
+            "--license" => {
+                print!("{}", include_str!("../../../LICENSE"));
+                return Ok(());
+            }
             "--help" | "-h" => {
                 println!(
-                    "silicts-init [--yes] [--no-modify-path] [--dry-run]\nInstall the matching Windows x64 CLI, SDK and simulator for this user."
+                    "silicts-init [--yes] [--no-modify-path] [--dry-run] [--license]\nInstall the matching Windows x64 CLI, SDK and simulator for this user."
                 );
                 return Ok(());
             }

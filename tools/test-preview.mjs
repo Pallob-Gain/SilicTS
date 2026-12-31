@@ -1,4 +1,4 @@
-// SilicTS Windows x64 portable preview integration test. Project license not selected.
+// SilicTS Windows x64 portable preview integration test.
 import { strict as assert } from 'node:assert';
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
@@ -58,6 +58,8 @@ function checkEditor() {
 
 try {
 	const before = snapshot(bundle);
+	const license = read(path.join(root, 'LICENSE'));
+	assert.equal(read(path.join(bundle, 'engine/LICENSE')), license);
 	const doctor = run(temp, ['doctor']);
 	assert.ok(doctor.installation.files > 0);
 	const listed = run(temp, ['core', 'list']).cores;
@@ -73,6 +75,8 @@ try {
 	assert.equal(run(basic, ['monitor'], { fails: true }).diagnostics[0].code, 'SIL1005');
 	assert.equal(run(basic, ['check']).artifacts.target, 'uvm-esp32s3-reference');
 	const created = run(temp, ['new', path.basename(app)]);
+	assert.equal(read(file('LICENSE-SilicTS.txt')), license);
+	assert.equal(read(path.join(basic, 'LICENSE-SilicTS.txt')), license);
 	assert.equal(created.lock, 'created');
 	assert.equal(created.target, 'desktop');
 	run(temp, ['new', app], { fails: true });

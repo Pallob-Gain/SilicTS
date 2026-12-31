@@ -1,4 +1,4 @@
-// SilicTS local VS Code preview. Project license not selected.
+// SilicTS local VS Code preview.
 import { spawnSync } from 'node:child_process';
 import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -16,13 +16,15 @@ if (!process.env.npm_execpath) throw new Error('Use npm run build:editor to pack
 mkdirSync(out, { recursive: true });
 const temp = mkdtempSync(join(out, 'vsix-'));
 try {
-	writeFileSync(join(temp, 'package.json'), JSON.stringify(manifest, null, '\t'));
 	for (const name of [...manifest.files, 'README.md'])
 		copyFileSync(join(source, name), join(temp, name));
+	copyFileSync(new URL('../LICENSE', import.meta.url), join(temp, 'LICENSE'));
+	manifest.files.push('LICENSE');
+	writeFileSync(join(temp, 'package.json'), JSON.stringify(manifest, null, '\t'));
 	const output = join(out, 'silicts-local-' + manifest.version + '.vsix');
 	const result = spawnSync(process.execPath, [process.env.npm_execpath, 'exec', '--yes', '--ignore-scripts',
 		'--package=@vscode/vsce@4.1.1', '--', 'vsce', 'package', '--no-dependencies', '--allow-missing-repository',
-		'--skip-license', '--out', output], { cwd: temp, stdio: 'inherit', windowsHide: true });
+		'--out', output], { cwd: temp, stdio: 'inherit', windowsHide: true });
 	if (result.error) throw result.error;
 	if (result.status !== 0) throw new Error('Could not package the SilicTS extension.');
 	console.log('Local development extension. Do not redistribute. ' + output);

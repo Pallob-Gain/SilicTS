@@ -1,7 +1,8 @@
-# SilicTS portable launcher. Project license not selected.
+# SilicTS portable launcher.
 [package]
 name = "silicts-cli"
 version = "0.1.0"
+license = "MIT"
 edition = "2024"
 rust-version = "1.95"
 publish = false

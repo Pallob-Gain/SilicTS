@@ -10,6 +10,10 @@ If you have a board on your desk, a library you rely on or a setup step that tri
 | A TypeScript package, C/C++ library or Arduino driver | [Share a library](#share-a-library) |
 | A working project or a clearer explanation | [Improve examples and documentation](#improve-examples-and-documentation) |
 
+## License for contributions
+
+Submit original code, examples and documentation under the [MIT License](LICENSE). Keep existing copyright notices. For third-party material, identify its source, version and license and include the required notices. Libraries maintained in separate repositories can use their own licenses.
+
 ## Set up a checkout
 
 Install Git, Node.js 22+, Rust 1.95+ with Cargo and your platform's C compiler and linker. For the graphical simulator, follow the [desktop setup](platforms/desktop-rust/README.md#build-and-run) for Python, GTK 4 and the native libraries.

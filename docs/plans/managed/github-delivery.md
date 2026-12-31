@@ -1,4 +1,4 @@
-<!-- SilicTS delivery plan. Project license not selected. -->
+<!-- SilicTS delivery plan. -->
 
 # GitHub delivery and contributor libraries
 
@@ -76,7 +76,7 @@ openssl cms -decrypt -binary -inform DER -in candidate.cms -recip recipient.pem 
 if ($LASTEXITCODE -eq 0) { tar.exe -xf candidate.tar -C .\out\candidate }
 ```
 
-A successful attestation records build origin. Licensing, redistribution review and approval to publish are still required. Any later change to the binaries, including Authenticode signing, requires regenerating the affected inventory, ZIP, installer and attestations.
+A successful attestation records build origin. The [MIT license](../../../LICENSE) covers SilicTS. Third-party distribution review and approval to publish are still required. Any later change to the binaries, including Authenticode signing, requires regenerating the affected inventory, ZIP, installer and attestations.
 
 ## VS Code and the terminal
 

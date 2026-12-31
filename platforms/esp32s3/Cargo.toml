@@ -1,7 +1,8 @@
-# uVM ESP32-S3 firmware runtime. Project license not yet selected.
+# uVM ESP32-S3 firmware runtime.
 [package]
 name = "uvm-esp32s3"
 version = "0.1.0"
+license = "MIT"
 edition = "2021"
 publish = false
 

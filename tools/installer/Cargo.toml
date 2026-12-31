@@ -1,7 +1,8 @@
-# SilicTS Windows release bootstrap. Project license not selected.
+# SilicTS Windows release bootstrap.
 [package]
 name = "silicts-init"
 version = "0.1.0"
+license = "MIT"
 edition = "2024"
 rust-version = "1.95"
 publish = false

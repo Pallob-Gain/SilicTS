@@ -1,4 +1,4 @@
-// SilicTS starter generation and offline editor smoke tests. Project license not selected.
+// SilicTS starter generation and offline editor smoke tests.
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -14,6 +14,18 @@ function fixture(t) {
 	t.after(() => fs.rmSync(root, { recursive: true, force: true }));
 	return root;
 }
+
+test('starter attribution follows the template and leaves the app license to its author', async t => {
+	const root = fixture(t);
+	const license = fs.readFileSync(new URL('../LICENSE', import.meta.url), 'utf8');
+	for (const template of ['hello', 'touch-counter']) {
+		const app = path.join(root, template);
+		await createStarter(app, { template });
+		assert.equal(fs.readFileSync(path.join(app, 'LICENSE-SilicTS.txt'), 'utf8'), license);
+		assert.equal(fs.existsSync(path.join(app, 'LICENSE')), false);
+		assert.match(fs.readFileSync(path.join(app, 'src/main.ts'), 'utf8'), /LICENSE-SilicTS\.txt/);
+	}
+});
 
 test('Touch Counter compiles from a standalone project with desktop, rectangular and round display defaults', async t => {
 	const root = fixture(t);

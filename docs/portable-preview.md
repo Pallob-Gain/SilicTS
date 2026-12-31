@@ -1,8 +1,10 @@
-<!-- SilicTS portable preview. Project license not selected. -->
+<!-- SilicTS portable preview. -->
 
 # Run a SilicTS project on Windows x64
 
 The portable ZIP includes the SilicTS compiler, SDK, a private Node.js runtime and the GTK simulator. You can try a TSX app without installing development tools or connecting a board. Keep the unpacked folder together. For a physical board, [install the optional ESP32-S3 core](#build-and-flash-a-device).
+
+The [SilicTS MIT license](../LICENSE) is included in `engine/LICENSE`. See `notices/` for bundled dependencies. Run `silicts-init.exe --license` to read the installer license without installing. New projects include `LICENSE-SilicTS.txt` for the starter code. Choose your own application license separately. A firmware build copies the SilicTS notice into `licenses/SilicTS-LICENSE` beside the build outputs.
 
 ## Download the portable ZIP from GitHub Releases
 
@@ -77,7 +79,7 @@ The build creates `out/preview-win32-x64/`. The archive command verifies the fil
 
 ## Start from a local ZIP
 
-This option is for a trusted, [locally built preview](#build-the-local-preview-from-source). Keep unsigned development builds local while licensing and distribution review are open. Open PowerShell in the folder containing a single `SilicTS-local-win32-x64-*.zip` and use a fresh destination.
+This option is for a trusted, [locally built preview](#build-the-local-preview-from-source). Keep development builds local while the third-party distribution review is open. Open PowerShell in the folder containing a single `SilicTS-local-win32-x64-*.zip` and use a fresh destination.
 
 ```powershell
 $zip = @(Get-ChildItem -File -Path '.\SilicTS-local-win32-x64-*.zip')

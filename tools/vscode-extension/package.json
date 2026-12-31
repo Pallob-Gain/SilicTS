@@ -4,6 +4,7 @@
 	"version": "0.1.0",
 	"displayName": "SilicTS",
 	"description": "Create and simulate embedded TypeScript and TSX projects, build firmware, upload and monitor devices.",
+	"license": "MIT",
 	"private": true,
 	"engines": {
 		"vscode": "^1.90.0"

@@ -1,4 +1,4 @@
-// SilicTS Touch Counter. Project license not selected.
+// SilicTS Touch Counter. Starter code under MIT. See LICENSE-SilicTS.txt.
 import { Button, Text, View, state } from '@silicts/ui';
 
 export function App() {

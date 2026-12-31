@@ -1,4 +1,4 @@
-// uVM ESP-IDF firmware assembly. Project license not yet selected.
+// uVM ESP-IDF firmware assembly.
 import { selectEmitter } from './ownership-audit.mjs';
 import { spawnSync } from 'node:child_process';
 import { existsSync, realpathSync } from 'node:fs';
@@ -331,19 +331,20 @@ export async function buildFirmware(options, { bundledEmitter = false, tools: in
 	const selectedTouch=selectedDrivers.find(item=>item.driver.kind==='touch');
 	const touchProfileSources=firmwareTouchProfileSources(selectedTouch);
 	const selectedAudio=selectedDrivers.find(item=>item.driver.kind==='audio');
+	// Keep notices beside the firmware, outside the flashed image.
+	await mkdir(join(directory,'licenses'),{recursive:true});
+	await copyFile(join(root,'LICENSE'),join(directory,'licenses','SilicTS-LICENSE'));
 	let audioCodec;
 	if(selectedAudio?.driver.vendor){
 		const vendor=selectedAudio.driver.vendor;
 		if(vendor.name!=='espressif/esp_codec_dev'||vendor.version!==AUDIO_CODEC_VERSION||vendor.sha256!==AUDIO_CODEC_SHA256)throw new Error('Unsupported selected audio vendor dependency');
 		audioCodec=await prepareAudioCodec({python:tools.python,setup:options.setup});
-		await mkdir(join(directory,'licenses'),{recursive:true});
 		await copyFile(audioCodec.license,join(directory,'licenses','esp_codec_dev-LICENSE'));
 
 	}
 	let decoderDependency;
 	if(audioDecoders.codecs.length){
 		decoderDependency=await prepareAudioDecoders({python:tools.python,setup:options.setup});
-		await mkdir(join(directory,'licenses'),{recursive:true});
 		await copyFile(decoderDependency.license,join(directory,'licenses','esp_audio_codec-LICENSE'));
 		await copyFile(decoderDependency.readme,join(directory,'licenses','esp_audio_codec-README.md'));
 	}
@@ -351,7 +352,6 @@ export async function buildFirmware(options, { bundledEmitter = false, tools: in
 	if(videoDecoder.h264){
 		if(!gui)throw new Error('Native H.264 presentation requires a display');
 		h264Dependency=await (videoDecoder.openh264?prepareOpenH264Codec:prepareH264Codec)({python:tools.python,setup:options.setup});
-		await mkdir(join(directory,'licenses'),{recursive:true});
 		if(videoDecoder.openh264){
 			for(const file of h264Dependency.licenses)await copyFile(file,join(directory,'licenses','openh264-'+basename(file)));
 		}else await copyFile(h264Dependency.license,join(directory,'licenses','esp_h264-LICENSE'));
@@ -360,7 +360,6 @@ export async function buildFirmware(options, { bundledEmitter = false, tools: in
 	if(videoDecoder.jpeg){
 		if(!gui)throw new Error('Native JPEG presentation requires a display');
 		videoDependency=await prepareVideoCodec({python:tools.python,setup:options.setup});
-		await mkdir(join(directory,'licenses'),{recursive:true});
 		await copyFile(videoDependency.license,join(directory,'licenses','esp_new_jpeg-LICENSE'));
 	}
 	await writeFile(join(directory,'drivers.json'),JSON.stringify(selectedDrivers.map(({driver})=>driverSnapshot(driver)),null,'\t')+'\n');

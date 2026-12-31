@@ -2,6 +2,8 @@
 
 Build a device UI in TSX, change boards and test your application on the desktop. This local preview works in a trusted, local VS Code window. It has no Marketplace release yet.
 
+This extension is licensed under MIT. The VSIX includes the license text.
+
 ## First project
 
 1. Open the Command Palette and run **SilicTS: Set Up SilicTS**. Choose a detected executable, locate `bin/silicts.exe` or select **Install Local Preview**. For a local install, select the unpacked Windows x64 folder containing `bin`, `engine` and `notices`. Only use a build you trust.

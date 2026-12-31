@@ -1,4 +1,4 @@
-<!-- SilicTS planning document. Project license not selected. -->
+<!-- SilicTS planning document. -->
 
 # Native-performance work: handoff
 
@@ -155,7 +155,7 @@ The design's §14 item 1 (flash before RAM) is settled by the priority order: co
 
 **Code style:**
 - Tabs in JS/TS/JSON.
-- A SilicTS header and "Project license not selected" on new files.
+- Identify new SilicTS files and follow the [MIT license](../../LICENSE). Preserve third-party notices.
 - Keep each file's existing line endings.
 - Change producer, consumer, docs and tests together.
 

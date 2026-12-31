@@ -1,7 +1,8 @@
-# uVM native simulator. Project license not yet selected.
+# uVM native simulator.
 [package]
 name = "uvm-simulator"
 version = "0.1.0"
+license = "MIT"
 edition = "2024"
 rust-version = "1.95"
 description = "Native Rust desktop simulator for compiled uVM applications"

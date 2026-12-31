@@ -1,7 +1,8 @@
-# uVM LVGL renderer. Project license not yet selected.
+# uVM LVGL renderer.
 [package]
 name = "uvm-lvgl"
 version = "0.1.0"
+license = "MIT"
 edition = "2024"
 publish = false
 

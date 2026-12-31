@@ -1,4 +1,4 @@
-// SilicTS local preview notice inventory. Project license not selected.
+// SilicTS local preview notice inventory.
 import { execFileSync } from 'node:child_process';
 import { existsSync, readdirSync } from 'node:fs';
 import { dirname, join } from 'node:path';
@@ -24,6 +24,7 @@ function rustNotices(root, copy) {
 
 export function previewNotices({ root, gtk, version, copy, write }) {
 	const include = (source, path) => copy(source, 'notices/' + path);
+	copy(join(root, 'LICENSE'), 'engine/LICENSE', 'notices');
 	include(join(root, 'platforms/lvgl/THIRD_PARTY_NOTICES.md'), 'LVGL-and-fonts.md');
 	include(join(root, 'platforms/lvgl/vendor.json'), 'lvgl.json');
 	include(join(root, 'Cargo.lock'), 'Cargo.lock');
@@ -45,8 +46,9 @@ export function previewNotices({ root, gtk, version, copy, write }) {
 	const adjacent = existsSync(nodeLicense);
 	if (adjacent) include(nodeLicense, 'node-LICENSE');
 	write('notices/README.txt', [
-		'SilicTS unsigned local preview for development only. Do not redistribute.',
-		'The project license and third-party redistribution review are outstanding.',
+		'SilicTS is licensed under MIT. See engine/LICENSE for the copyright and permission notice.',
+		'Third-party components retain their own licenses. Distribution review is pending.',
+		'This development bundle is for local testing only. Do not redistribute.',
 		'See engine/preview.json for the file inventory, sizes and SHA-256 digests.',
 		'Node.js ' + process.version + ' (node.exe), https://github.com/nodejs/node/blob/' + process.version + '/LICENSE',
 		adjacent ? 'The Node distribution license accompanies this inventory.' : 'The installed Node runtime lacks an adjacent LICENSE. Collect its full notices before release.',

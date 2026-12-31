@@ -1,6 +1,10 @@
-<!-- SilicTS planning document. Project license not selected. -->
+<!-- SilicTS planning document. -->
 
 # Change log: native-performance work
+
+## Adopt MIT for SilicTS
+
+The [MIT license](../../LICENSE) covers original SilicTS code and documentation. The Windows bundle, installer, VS Code extension, project starters and firmware output include the notice. Third-party files retain their original terms. The existing signed builds predate this change.
 
 ## Sign Windows builds on dev and main
 
