@@ -2,13 +2,61 @@
 
 # Run a SilicTS project on Windows x64
 
-The local preview runs a TSX touchscreen application on your computer. It includes the compiler, SDK, a private Node.js runtime and the GTK simulator. The starter and bundled SDK work without installing development tools or connecting a board. Keep the whole folder together. For a physical board, [install the optional ESP32-S3 core](#build-and-flash-a-device).
+The portable ZIP includes the SilicTS compiler, SDK, a private Node.js runtime and the GTK simulator. You can try a TSX app without installing development tools or connecting a board. Keep the unpacked folder together. For a physical board, [install the optional ESP32-S3 core](#build-and-flash-a-device).
 
-This is an unsigned development preview. Keep it local while the project license, third-party notices and distribution review are open.
+## Download the portable ZIP from GitHub Releases
+
+**First release pending.** These commands will work once the Windows x64 bundle is on [GitHub Releases](https://github.com/Pallob-Gain/SilicTS/releases). If you have a development build today, [use your local ZIP](#start-from-a-local-zip) or [go straight to Touch Counter](#try-touch-counter) from its unpacked folder.
+
+Open PowerShell in an empty folder. Choose **one** of the following commands to download the latest Windows x64 ZIP and its checksum manifest. The **Source code (zip)** link on GitHub contains the repository source and cannot run the simulator directly.
+
+**With [GitHub CLI](https://cli.github.com/manual/gh_release_download)**
+
+```powershell
+gh release download --repo Pallob-Gain/SilicTS --pattern 'SilicTS-*-win32-x64.zip' --pattern 'release.json'
+```
+
+**With PowerShell alone**
+
+```powershell
+& {
+    $ErrorActionPreference = 'Stop'
+    $base = 'https://github.com/Pallob-Gain/SilicTS/releases'
+    if (Test-Path .\release.json) { throw 'Start in an empty folder.' }
+    Invoke-WebRequest -UseBasicParsing "$base/latest/download/release.json" -OutFile .\release.json
+    $version = (Get-Content .\release.json -Raw | ConvertFrom-Json).version
+    if ($version -notmatch '^[0-9]+\.[0-9]+\.[0-9]+$') { throw 'Invalid release version.' }
+    $zip = "SilicTS-$version-win32-x64.zip"
+    if (Test-Path -LiteralPath $zip) { throw "$zip already exists." }
+    Invoke-WebRequest -UseBasicParsing "$base/download/v$version/$zip" -OutFile $zip
+}
+```
+
+### Verify and unpack the release
+
+After either download, run this in the same folder. It checks the ZIP against the release manifest and extracts it for your account. For publisher verification, use the [signed installer](../readme.md#install-silicts-from-github-releases) when available.
+
+```powershell
+& {
+    $ErrorActionPreference = 'Stop'
+    $release = Get-Content .\release.json -Raw | ConvertFrom-Json
+    $zip = @(Get-ChildItem -File -Path '.\SilicTS-*-win32-x64.zip')
+    if ($zip.Count -ne 1 -or $zip[0].Name -cne $release.archive) { throw 'Expected the matching release ZIP.' }
+    if ((Get-FileHash -LiteralPath $zip[0].FullName -Algorithm SHA256).Hash -ne $release.sha256) {
+        throw 'ZIP checksum mismatch. Download the release again.'
+    }
+    $install = Join-Path $env:LOCALAPPDATA "Programs\SilicTS\portable\$($zip[0].BaseName)"
+    if (Test-Path -LiteralPath $install) { throw "$install already exists." }
+    Expand-Archive -LiteralPath $zip[0].FullName -DestinationPath $install
+    Set-Location -LiteralPath $install
+}
+```
+
+Continue with [Try Touch Counter](#try-touch-counter) in this terminal. The portable setup leaves your permanent PATH unchanged.
 
 ## Start from a local ZIP
 
-If you already have the unpacked preview, skip to [Try Touch Counter](#try-touch-counter). Otherwise, open PowerShell in the folder containing a single trusted local preview ZIP. Use a fresh destination for each build.
+This option is for a trusted, [locally built preview](#build-the-local-preview-from-source). Keep unsigned development builds local while licensing and distribution review are open. Open PowerShell in the folder containing a single `SilicTS-local-win32-x64-*.zip` and use a fresh destination.
 
 ```powershell
 $zip = @(Get-ChildItem -File -Path '.\SilicTS-local-win32-x64-*.zip')

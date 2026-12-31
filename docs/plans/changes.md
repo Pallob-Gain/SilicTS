@@ -2,6 +2,10 @@
 
 # Change log: native-performance work
 
+## Download the portable Windows release
+
+The [Windows guide](../portable-preview.md#download-the-portable-zip-from-github-releases) now starts with GitHub CLI and PowerShell download options. Both use the versioned ZIP and `release.json` produced by the release packager. The local preview instructions remain separate.
+
 ## Windows release installer and terminal quick start
 
 The README begins the quick start with the planned GitHub Releases install, lists current chips and boards under Supported hardware and links to the contributor workflow for source builds. The first signed release is pending.
