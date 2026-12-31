@@ -132,13 +132,22 @@ export function installedLibraries(directory) {
 	if (!fs.existsSync(lockPath)) return [];
 	const lock = json(lockPath);
 	if (lock.format !== 'uvm-libraries-v1' || !Array.isArray(lock.libraries) || lock.libraries.length > 64) throw new Error('Invalid uVM native library lockfile');
-	return lock.libraries.map(entry => {
+	// A source workspace can pin bindings for optional examples in version
+	// control. A fresh checkout has no generated .uvm folders. Only register
+	// installed bindings, so missing imports still fail at their use site.
+	let workspace;
+	return lock.libraries.flatMap(entry => {
 		if (!libraryId.test(entry.id) || typeof entry.manifest !== 'string') throw new Error('Invalid library lock entry');
 		if (entry.id.startsWith(SDK_LIBRARY_PREFIX)) throw new Error(`Library names starting with ${SDK_LIBRARY_PREFIX} are reserved for SDK native libraries; rebind ${entry.id} with another --name`);
 		const expected = `.uvm/libraries/${entry.id}/binding.json`;
 		if (entry.manifest !== expected) throw new Error('Native library manifest must use its generated project path');
 		const file = path.join(directory, expected);
-		if (!fs.existsSync(file)) throw new Error(`Native bindings for ${entry.id} are missing; repeat the SilicTS add or bind command to restore them`);
+		if (!fs.existsSync(file)) {
+			const manifest = path.join(directory, 'silicts.json');
+			workspace ??= fs.existsSync(manifest) && json(manifest).kind === 'workspace';
+			if (workspace && !fs.existsSync(path.dirname(file))) return [];
+			throw new Error(`Native bindings for ${entry.id} are missing; repeat the SilicTS add or bind command to restore them`);
+		}
 		const binding = json(file);
 		if (binding.format !== 'uvm-native-binding-v1' || binding.id !== entry.id || !Array.isArray(binding.exports) || binding.exports.length > 64
 			|| !/^@(uvm|silicts)-libs\/[a-z0-9][a-z0-9-]{0,63}$/.test(binding.module)) throw new Error('Invalid native binding manifest');

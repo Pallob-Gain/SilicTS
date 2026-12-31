@@ -2,6 +2,10 @@
 
 # Change log: native-performance work
 
+## Clean checkout startup
+
+The first Windows CI run found two starter tests reaching the checkout's optional native examples. Standalone checks now use the same library boundary as the preview. The source workspace skips uninstalled generated bindings for unrelated examples. Referencing a missing import, a partially installed binding or missing application pins still fails. CI now compiles the Primitives package before installing bindings. All eight local starter tests passed, including a workspace with no generated native folders.
+
 ## Local VS Code workflow, project firmware settings and distribution checks
 
 The [new front page](../../readme.md) shows three real Smart Hub LVGL frames, a tested counter, the earlier ES3C28P measurements, installation choices and [contribution paths](../../CONTRIBUTING.md). The [checkout guide](../checkout-guide.md) keeps advanced commands and the compilation diagram. No new performance claims come from the simulator.

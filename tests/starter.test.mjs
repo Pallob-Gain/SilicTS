@@ -26,7 +26,7 @@ test('Touch Counter compiles from a standalone project with desktop, rectangular
 		assert.equal(project.name, path.basename(app));
 		assert.equal(project.target, target);
 		assert.deepEqual(project.entries, [path.join(app, 'src/main.ts')]);
-		const artifact = compileFileArtifact(project.entries[0], { projectRoot: app, target: project.target });
+		const artifact = compileFileArtifact(project.entries[0], { projectRoot: app, libraryRoot: app, target: project.target });
 		assert.deepEqual(artifact.warnings, []);
 		assert.ok(artifact.binary.length > 0);
 	}
@@ -146,7 +146,30 @@ test('the default project works without onboard touch or display and rejects unk
 	await assert.rejects(createStarter(app, { template: '../hello' }), /Unknown template/);
 	await createStarter(app, { target });
 	assert.equal(fs.existsSync(path.join(app, 'src/app.tsx')), false);
-	const artifact = compileFileArtifact(path.join(app, 'src/main.ts'), { projectRoot: app, target });
+	const artifact = compileFileArtifact(path.join(app, 'src/main.ts'), { projectRoot: app, libraryRoot: app, target });
 	assert.deepEqual(artifact.warnings, []);
 	assert.ok(artifact.binary.length > 0);
+});
+
+test('uninstalled checkout examples do not block a first build or mask a missing import', t => {
+	const root = fixture(t);
+	const config = path.join(root, 'silicts.json');
+	const registry = { format: 'uvm-libraries-v1', libraries: [
+		{ id: 'optional', manifest: '.uvm/libraries/optional/binding.json' },
+	] };
+	fs.writeFileSync(config, JSON.stringify({ schemaVersion: 1, name: 'samples', kind: 'workspace', members: ['examples/*/silicts.json'] }));
+	fs.writeFileSync(path.join(root, 'uvm.lock.json'), JSON.stringify(registry));
+	const entry = path.join(root, 'examples/plain/src/main.ts');
+	fs.mkdirSync(path.dirname(entry), { recursive: true });
+	fs.writeFileSync(entry, "console.log('Hello');");
+	assert.ok(compileFileArtifact(entry).binary.length);
+	fs.writeFileSync(entry, "import { f } from '@silicts-libs/optional'; f();");
+	assert.throws(() => compileFileArtifact(entry), /@silicts-libs\/optional/);
+	// A partial installation and missing pins in an ordinary app are errors.
+	const partial = path.join(root, '.uvm/libraries/optional');
+	fs.mkdirSync(partial, { recursive: true });
+	assert.throws(() => compileFileArtifact(entry), /Native bindings for optional are missing/);
+	fs.rmdirSync(partial);
+	fs.unlinkSync(config);
+	assert.throws(() => compileFileArtifact(entry), /Native bindings for optional are missing/);
 });
