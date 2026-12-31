@@ -40,8 +40,18 @@ function defaultRoot(localAppData = process.env.LOCALAPPDATA) {
 }
 
 async function regularDirectory(dir) {
-	if (!path.isAbsolute(dir) || !(await fs.lstat(dir)).isDirectory() || path.relative(dir, await fs.realpath(dir)))
-		throw new Error('Expected a local directory without links at ' + dir);
+	if (!path.isAbsolute(dir)) throw new Error('Expected an absolute SilicTS directory.');
+	// Windows can expand short names such as RUNNER~1 in realpath(). Check
+	// each ancestor directly, so junctions remain forbidden even above a
+	// destination that has not been created yet.
+	const full = path.resolve(dir);
+	let current = path.parse(full).root;
+	for (const part of full.slice(current.length).split(path.sep)) {
+		current = path.join(current, part);
+		const info = await fs.lstat(current);
+		if (info.isSymbolicLink() || !info.isDirectory())
+			throw new Error('Expected a local directory without links at ' + current);
+	}
 }
 
 // Check the release before starting even the version probe. The inventory

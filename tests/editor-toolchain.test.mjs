@@ -202,3 +202,14 @@ test('wrong engine identity stops activation before doctor', async t => {
 	await assert.rejects(engine.verifyInstalled(exe, current), /--version/);
 	assert.equal(probes, 1);
 });
+
+test('a junction above a missing release root cannot redirect installation', async t => {
+	const { root, calls, make } = await environment(t);
+	const folder = path.join(root, 'local');
+	await fs.mkdir(folder);
+	const link = path.join(root, 'link');
+	await fs.symlink(folder, link, process.platform === 'win32' ? 'junction' : 'dir');
+	await assert.rejects(make().install({ root: path.join(link, 'new') }), /without links/);
+	assert.deepEqual(await fs.readdir(folder), []);
+	assert.deepEqual(calls, []);
+});
