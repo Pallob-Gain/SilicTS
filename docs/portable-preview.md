@@ -63,7 +63,7 @@ Install Git, Node.js 22+, Python 3.10+, Rust 1.95+ with Cargo for `x86_64-pc-win
 In that PowerShell session, go to the folder where you keep source checkouts. If you already have the repository, start at its root and skip the first two commands.
 
 ```powershell
-git clone --branch managed_dev https://github.com/Pallob-Gain/SilicTS.git
+git clone --branch main https://github.com/Pallob-Gain/SilicTS.git
 Set-Location -LiteralPath .\SilicTS
 npm.cmd ci
 npm.cmd run setup:lvgl

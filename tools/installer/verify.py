@@ -14,17 +14,20 @@ from subjects import subjects
 
 REPO = 'Pallob-Gain/SilicTS'
 WORKFLOW = f'{REPO}/.github/workflows/windows-release.yml'
+BRANCHES = ('main', 'dev')
 
 
-def verify(folder, commit, bundle=None):
+def verify(folder, commit, bundle=None, *, branch='main'):
+    if branch not in BRANCHES:
+        raise ValueError('Choose main for release candidates or dev for development builds')
     if not re.fullmatch('[0-9a-f]{40}', commit):
-        raise ValueError('Supply the complete release commit from the trusted Actions run')
+        raise ValueError('Supply the complete commit from the trusted Actions run')
     # Let gh validate the signature, build identity and source before using
     # any filename or hash from the download. Never execute a candidate.
     command = [
         'gh', 'attestation', 'verify', str(folder / 'release.json'),
         '--repo', REPO, '--signer-workflow', WORKFLOW, '--deny-self-hosted-runners',
-        '--source-ref', 'refs/heads/release', '--source-digest', commit, '--format', 'json',
+        '--source-ref', f'refs/heads/{branch}', '--source-digest', commit, '--format', 'json',
     ]
     if bundle:
         command.extend(['--bundle', str(bundle)])
@@ -47,13 +50,15 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('folder', type=Path, help='directory with release.json, installer and ZIP')
     parser.add_argument('--commit', required=True, help='trusted 40-character source SHA')
+    parser.add_argument('--branch', choices=BRANCHES, default='main',
+                        help='expected source branch (default: main, use dev only for development builds)')
     parser.add_argument('--bundle', type=Path, help='verify a detached bundle instead of querying GitHub')
     args = parser.parse_args()
     try:
-        result = verify(args.folder.resolve(), args.commit, args.bundle)
+        result = verify(args.folder.resolve(), args.commit, args.bundle, branch=args.branch)
     except (OSError, ValueError, KeyError, TypeError, zipfile.BadZipFile, subprocess.CalledProcessError) as error:
         sys.exit(f'Candidate verification failed: {error}')
-    print(f'Verified SilicTS release commit {args.commit}')
+    print(f'Verified SilicTS {args.branch} commit {args.commit}')
     print(result, end='')
 
 

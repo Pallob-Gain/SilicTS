@@ -2,6 +2,10 @@
 
 # Change log: native-performance work
 
+## Sign Windows builds on dev and main
+
+The [Windows workflow](managed/github-delivery.md#verify-a-windows-candidate-with-sigstore) now signs development builds on `dev` and release candidates on `main`. The verifier requires the reviewed commit and defaults to `main`. Use `--branch dev` for a development build. Promotion no longer needs a separate release branch. Publishing binaries remains a separate step.
+
 ## Sigstore provenance on the release branch
 
 The Windows build initializes the x64 MSVC and Windows SDK paths before adding GTK and tests a Clang 20 DLL link before compiling the application.

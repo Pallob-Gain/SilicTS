@@ -1,16 +1,20 @@
 # SilicTS Windows candidate signing. Project license not selected.
 name: Sign Windows candidate
+run-name: Sign Windows candidate from ${{ github.ref_name }}
 
 on:
   push:
-    branches: [release]
+    branches: [dev, main]
   workflow_dispatch:
 
 permissions: {}
 
 jobs:
   windows:
-    if: github.repository == 'Pallob-Gain/SilicTS' && github.ref == 'refs/heads/release'
+    # Keep manual runs on the same two trusted branches as pushes.
+    if: >-
+      github.repository == 'Pallob-Gain/SilicTS' &&
+      (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/dev')
     # VS 2022 headers support our Clang 20. VS 2026 requires Clang 22.
     runs-on: windows-2022
     timeout-minutes: 60

@@ -94,7 +94,7 @@ class ArchiveTests(unittest.TestCase):
             cmd = gh.call_args.args[0]
             for flag, expected in [('--repo', 'Pallob-Gain/SilicTS'),
                                    ('--signer-workflow', 'Pallob-Gain/SilicTS/.github/workflows/windows-release.yml'),
-                                   ('--source-ref', 'refs/heads/release'), ('--source-digest', commit)]:
+                                   ('--source-ref', 'refs/heads/main'), ('--source-digest', commit)]:
                 self.assertEqual(cmd[cmd.index(flag) + 1], expected)
             self.assertIn('--deny-self-hosted-runners', cmd)
             gh.return_value = response(files[:4], files[4:])
@@ -105,8 +105,23 @@ class ArchiveTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'one signed build'):
                 verify.verify(self.root, commit)
             gh.side_effect = subprocess.CalledProcessError(1, cmd)
+            gh.reset_mock()
             with self.assertRaises(subprocess.CalledProcessError):
                 verify.verify(self.root, commit)
+            # A failed main check must never retry with a dev signature.
+            gh.assert_called_once_with(cmd)
+
+    def test_development_verification_requires_an_explicit_branch(self):
+        self.candidate()
+        with mock.patch('subprocess.check_output', return_value='[]') as gh:
+            for branch in ('release', 'managed_dev', 'refs/heads/dev', ''):
+                with self.assertRaisesRegex(ValueError, 'Choose main'):
+                    verify.verify(self.root, 'a' * 40, branch=branch)
+            gh.assert_not_called()
+            with self.assertRaisesRegex(ValueError, 'No matching GitHub attestation'):
+                verify.verify(self.root, 'a' * 40, branch='dev')
+            cmd = gh.call_args.args[0]
+            self.assertEqual(cmd[cmd.index('--source-ref') + 1], 'refs/heads/dev')
 
     def test_build_then_check_without_build_tree(self):
         folder = self.root / 'preview-win32-x64'

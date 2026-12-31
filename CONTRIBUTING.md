@@ -15,7 +15,7 @@ If you have a board on your desk, a library you rely on or a setup step that tri
 Install Git, Node.js 22+, Rust 1.95+ with Cargo and your platform's C compiler and linker. For the graphical simulator, follow the [desktop setup](platforms/desktop-rust/README.md#build-and-run) for Python, GTK 4 and the native libraries.
 
 ```sh
-git clone --branch managed_dev https://github.com/Pallob-Gain/SilicTS.git
+git clone --branch dev https://github.com/Pallob-Gain/SilicTS.git
 cd SilicTS
 npm ci
 npm run sim:primitives
