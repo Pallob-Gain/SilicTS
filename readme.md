@@ -6,7 +6,7 @@
 <p align="center"><strong>TypeScript for Silicon</strong></p>
 
 <p align="center">
-  Build embedded apps in TypeScript. Design touchscreens in TSX.<br>
+  Write device logic in TypeScript. Build reactive touchscreens in TSX.<br>
   Compile to native firmware and reuse your Arduino libraries through the C/C++ FFI.
 </p>
 
@@ -19,22 +19,27 @@
 </p>
 
 <p align="center">
-  <img src="docs/assets/smart-hub-home.png" width="32%" alt="Smart Hub overview with charging, home, energy and climate tiles">
-  <img src="docs/assets/smart-hub-charging.png" width="32%" alt="EV charging screen with a 67 percent charge gauge">
-  <img src="docs/assets/smart-hub-energy.png" width="32%" alt="Energy use chart showing consumption and solar generation">
+  <a href="examples/widgets/src/screens/profile.tsx"><img src="docs/assets/widgets-profile.png" width="32%" alt="Profile tab with an avatar, contact details and buttons"></a>
+  <a href="examples/widgets/src/screens/analytics.tsx"><img src="docs/assets/widgets-analytics.png" width="32%" alt="Analytics tab with a line chart of monthly visitors"></a>
+  <a href="examples/widgets/src/screens/shop.tsx"><img src="docs/assets/widgets-shop.png" width="32%" alt="Shop tab with monthly sales and a bar chart"></a>
 </p>
 
-<p align="center"><a href="examples/smart-hub">Smart Hub</a> · Three 320 × 240 screens rendered by the desktop simulator</p>
+<p align="center">
+  The <a href="https://github.com/lvgl/lvgl/tree/71d59e8d9727f7e0e1d45d0f6b382f80dec440d6/demos/widgets">LVGL Widgets demo</a>, <a href="examples/widgets">rebuilt in TSX with SilicTS</a>.<br>
+  <sub>Rendered on a 320 × 320 virtual display. Select a screen to see its TSX source.</sub>
+</p>
 
-A thermostat needs a sensor reading, a temperature display and two buttons. With SilicTS, you describe the screen in TSX and change one state value when a reading arrives or someone taps a button. The UI layer handles hit testing, updates the affected LVGL widgets and redraws the changed regions.
+**SilicTS brings reactive TSX to embedded displays.** Bind a label and a chart to the same state value. Change that value once and both stay in sync. SilicTS updates the affected native LVGL widgets and redraws only the changed regions.
 
-Try the interface on your computer, then compile the same application to native machine code with LLVM. The default firmware runs without a JavaScript engine or bytecode interpreter. A [board definition](docs/board-and-driver-guide.md) supplies the wiring and drivers. A [headless application](examples/headless) can leave out the GUI entirely.
+**Touch handling is part of the component.** Add `onClick` to a button or `onChange` to a slider. The [board definition](docs/board-and-driver-guide.md) supplies the display and touch configuration. SilicTS routes each touch to the right control, so moving a button in your layout also moves its touch target.
+
+Preview your app in the desktop simulator, then compile the same source to native machine code with LLVM. The default firmware runs without a JavaScript engine or bytecode interpreter. [Headless applications](examples/headless) can leave out the GUI entirely.
 
 **SilicTS is experimental.** It supports a [strict subset of TypeScript](docs/feature-status.md). The first firmware target is **ESP32-S3** using ESP-IDF and FreeRTOS. We aim to bring TypeScript to more chips, including bare-metal targets, and to match hand-written C++ performance on the same hardware.
 
 ## A touchscreen in TSX
 
-Here is the whole counter component. Each tap updates both labels.
+Both labels below read from the same `count` state. Each tap changes it once.
 
 ```tsx
 import { Button, Text, View, state } from '@silicts/ui';

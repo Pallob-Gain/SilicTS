@@ -1,11 +1,13 @@
 # Native widgets demo
 
-This TSX adaptation of the [LVGL Widgets demo](https://github.com/lvgl/lvgl/tree/master/demos/widgets)
-uses reusable controls from `@silicts/widgets`. Profile contains real text editing,
-an on-screen keyboard, dropdown, calendar, slider, and switches. Analytics contains
-native charts and gauges; **Update sample data** updates the last visitor point and
-gauges without recreating the page. Shop contains a chart, products, and checkboxes.
-The values are sample data; this application does not use networking.
+This [TSX port of the LVGL Widgets demo](src/app.tsx) uses native controls from
+`@silicts/widgets`. Compare it with the [original C demo](https://github.com/lvgl/lvgl/tree/71d59e8d9727f7e0e1d45d0f6b382f80dec440d6/demos/widgets).
+
+- [Profile](src/screens/profile.tsx) combines text fields, an on-screen keyboard, a dropdown, a calendar, a slider and switches.
+- [Analytics](src/screens/analytics.tsx) binds a chart and gauges to shared state. Tap **Update sample data** to change them together.
+- [Shop](src/screens/shop.tsx) shows monthly sales, product images and notification settings.
+
+All data is local. Run these commands from the repository root.
 
 ```powershell
 npm run sim:widgets
@@ -13,8 +15,9 @@ npm run build:widgets
 npm run upload:widgets
 ```
 
-The build targets `hosyond-esp32s3-2.8cap`, uses its display/touch defaults, and routes
-the firmware console to native USB. The upload script selects COM46; for another port:
+The build targets `ES3C28P` with its 320 × 240 display, touch controller and USB console.
+The [README gallery](../../readme.md) uses a 320 × 320 virtual display to show more of
+each scrollable tab. The upload script selects COM46. To use a different port, run
 
 ```powershell
 npm run upload:binary -- --directory out/widgets-device --port COM45
@@ -26,17 +29,16 @@ Drag within a page to scroll. Select a text field to open the native keyboard an
 use its confirmation/close key to dismiss it. State survives tab changes and resets
 with the application. Disabled controls do not deliver events.
 
-`src/app.tsx` assembles the tabs and selects the inherited font family. Each page lives
-in `screens/`. The TSX source runs as compiled SilicTS application code; LVGL
-implements the actual controls. See the [widget SDK guide](../../docs/widgets-guide.md)
+[`src/app.tsx`](src/app.tsx) assembles the tabs and selects the inherited font family.
+LVGL implements the controls. See the [widget SDK guide](../../docs/widgets-guide.md)
 for properties and limits, and [third-party notices](THIRD_PARTY_NOTICES.md) for
 artwork and font attribution.
 
-The font files are imported directly in `src/app.tsx`:
+`src/app.tsx` imports both fonts directly.
 
 ```tsx
-import regularFont from './assets/fonts/DejaVuSans.ttf';
-import boldFont from './assets/fonts/Montserrat-Bold.ttf';
+import regularFont from '../assets/fonts/DejaVuSans.ttf';
+import boldFont from '../assets/fonts/Montserrat-Bold.ttf';
 ```
 
 The root `View` sets `fontFamily: { normal: regularFont, bold: boldFont }` in its

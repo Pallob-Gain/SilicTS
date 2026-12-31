@@ -2,6 +2,10 @@
 
 # Change log: native-performance work
 
+## Widgets in the project README
+
+The opening gallery links each screen of the SilicTS TSX port to its component. Captured the Profile, Analytics and Shop tabs with the native LVGL widget probe at 320 × 320 on a virtual display. The example keeps its board defaults. The introduction explains how reactive state and touch events connect to the controls.
+
 ## Reproducible device builds
 
 The previous Windows preview added 1,936 bytes to ES3C28P Touch Counter despite an identical application object. Path-dependent Cargo identities changed the linked Rust code. The firmware builder now stages the local Rust dependencies inside one locked workspace and normalizes debug paths and ESP-IDF metadata. The project retains full source paths for debugging locally.
