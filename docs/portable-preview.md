@@ -6,7 +6,7 @@ The portable ZIP includes the SilicTS compiler, SDK, a private Node.js runtime a
 
 ## Download the portable ZIP from GitHub Releases
 
-**First release pending.** These commands will work once the Windows x64 bundle is on [GitHub Releases](https://github.com/Pallob-Gain/SilicTS/releases). If you have a development build today, [use your local ZIP](#start-from-a-local-zip) or [go straight to Touch Counter](#try-touch-counter) from its unpacked folder.
+**First release pending.** These commands will work once the Windows x64 bundle is on [GitHub Releases](https://github.com/Pallob-Gain/SilicTS/releases). To get started today, [build from Git](#build-the-local-preview-from-source), [install a local ZIP](#start-from-a-local-zip) or [try Touch Counter](#try-touch-counter) from an unpacked folder.
 
 Open PowerShell in an empty folder. Choose **one** of the following commands to download the latest Windows x64 ZIP and its checksum manifest. The **Source code (zip)** link on GitHub contains the repository source and cannot run the simulator directly.
 
@@ -54,6 +54,27 @@ After either download, run this in the same folder. It checks the ZIP against th
 
 Continue with [Try Touch Counter](#try-touch-counter) in this terminal. The portable setup leaves your permanent PATH unchanged.
 
+## Build the local preview from source
+
+You can build and install SilicTS directly from the Git repository on **Windows x64**. This works before a public release is available. Skip to [Install from a local ZIP](#start-from-a-local-zip) if you already have the archive.
+
+Install Git, Node.js 22+, Python 3.10+, Rust 1.95+ with Cargo for `x86_64-pc-windows-msvc`, and Visual Studio Build Tools with **Desktop development with C++** and the Windows SDK. Configure the [GTK 4 MSVC kit and pkg-config](../platforms/desktop-rust/README.md#build-and-run) and [LLVM/Clang 20](aot-guide.md#requirements) in the same PowerShell session.
+
+In that PowerShell session, go to the folder where you keep source checkouts. If you already have the repository, start at its root and skip the first two commands.
+
+```powershell
+git clone --branch managed_dev https://github.com/Pallob-Gain/SilicTS.git
+Set-Location -LiteralPath .\SilicTS
+npm.cmd ci
+npm.cmd run setup:lvgl
+cargo fetch --locked --target x86_64-pc-windows-msvc
+npm.cmd run build:preview
+python -B tools/archive-preview.py
+Set-Location -LiteralPath .\out
+```
+
+The build creates `out/preview-win32-x64/`. The archive command verifies the files and writes `SilicTS-local-win32-x64-<digest>.zip` alongside it. Continue below to install the ZIP for your Windows account. If you prefer VS Code, choose [Install Local Preview](vscode-guide.md#use-a-local-package) and select the unpacked `out/preview-win32-x64` folder.
+
 ## Start from a local ZIP
 
 This option is for a trusted, [locally built preview](#build-the-local-preview-from-source). Keep unsigned development builds local while licensing and distribution review are open. Open PowerShell in the folder containing a single `SilicTS-local-win32-x64-*.zip` and use a fresh destination.
@@ -66,6 +87,8 @@ if (Test-Path -LiteralPath $install) { throw 'This preview folder already exists
 Expand-Archive -LiteralPath $zip[0].FullName -DestinationPath $install -ErrorAction Stop
 Set-Location -LiteralPath $install
 ```
+
+The unpacked folder is your local installation. Keep it intact. Follow the next step to check the CLI version and run `silicts doctor` before creating your first app.
 
 ## Try Touch Counter
 
@@ -189,21 +212,19 @@ To compare two verified AOT builds from the checkout, run `node tools/compare-de
 
 For a reproducible comparison, keep the SilicTS revision, chip core, toolchain, project sources, dependencies, assets and flags identical. Use the same `SOURCE_DATE_EPOCH` (the default is zero). A custom native library can still embed its own paths or timestamps. See the [Touch Counter comparison](plans/changes.md#reproducible-device-builds).
 
-### Build the local preview from source
+### Check a local build
 
-On a configured Windows x64 MSVC development machine, install the checkout dependencies and prepare the pinned LVGL sources and native simulator first. Packaging uses the local GTK MSVC kit, Visual C++ redistributable directory, cached Cargo metadata and LLVM Clang 20 for the desktop SDK library. See [desktop setup](../platforms/desktop-rust/README.md).
+After [building from source](#build-the-local-preview-from-source), run these optional contributor checks from the repository root.
 
 ```powershell
-npm run build:preview
-npm run test:preview
-npm run test:device
-npm run test:managed-libraries
+npm.cmd run test:preview
+npm.cmd run test:device
+npm.cmd run test:managed-libraries
 node tools/test-example-projects.mjs --native-only
 node tools/test-example-projects.mjs --simulate-callback
-python tools/archive-preview.py
 ```
 
-The last three commands need the native development tools and local inputs listed in the [example checks](../examples/README.md#develop-in-the-checkout). The callback check runs trusted C++ code on this PC. The archive command checks the preview inventory and verifies the ZIP in `out/`. See [release candidate verification](plans/managed/github-delivery.md#verify-a-local-release-candidate) for offline rechecks. The build stays unsigned and local.
+The example checks need the [native tools and local inputs](../examples/README.md#develop-in-the-checkout). The callback check runs trusted C++ code on this PC. See [release candidate verification](plans/managed/github-delivery.md#verify-a-local-release-candidate) for offline ZIP checks.
 
 The build writes `out/preview-win32-x64/`. It checks the launcher before replacing an earlier generated preview and refuses to overwrite modified or additional files. Keep applications elsewhere. For custom kit locations pass `-- --gtk <prefix> --crt <x64-CRT-directory>` to the build script.
 

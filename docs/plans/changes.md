@@ -2,6 +2,10 @@
 
 # Change log: native-performance work
 
+## Local installation from Git
+
+The quick start links directly to the Windows source build. The guide covers cloning the repository, preparing dependencies, building the local ZIP and checking the installed CLI. Contributor tests are separate.
+
 ## Download the portable Windows release
 
 The [Windows guide](../portable-preview.md#download-the-portable-zip-from-github-releases) now starts with GitHub CLI and PowerShell download options. Both use the versioned ZIP and `release.json` produced by the release packager. The local preview instructions remain separate.

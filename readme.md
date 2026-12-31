@@ -85,7 +85,7 @@ The C++ programs use `std::string`, `std::unordered_map` and a handwritten JSON 
 
 ### Install SilicTS from GitHub Releases
 
-**Windows x64 · First signed release pending.** The command below will work once the [first release](https://github.com/Pallob-Gain/SilicTS/releases) is published. Prefer a portable copy? [Download the ZIP from the terminal](docs/portable-preview.md#download-the-portable-zip-from-github-releases) using GitHub CLI or PowerShell. For a development build today, [use a local preview](docs/portable-preview.md#start-from-a-local-zip).
+**Windows x64 · First signed release pending.** The command below will work once the [first release](https://github.com/Pallob-Gain/SilicTS/releases) is published. Prefer a portable copy? [Download the ZIP from the terminal](docs/portable-preview.md#download-the-portable-zip-from-github-releases) using GitHub CLI or PowerShell.
 
 In PowerShell, download and run the Windows installer. Review the version, download size and destination before confirming.
 
@@ -101,6 +101,9 @@ if ((Get-AuthenticodeSignature -LiteralPath $setup -ErrorAction Stop).Status -eq
 ```
 
 The installer downloads the matching CLI, SDK and desktop simulator. You can run your first touchscreen app without a board, Node.js or Rust.
+
+> [!NOTE]
+> You can [build and install SilicTS from source](docs/portable-preview.md#build-the-local-preview-from-source) on Windows x64 today. The guide walks you through cloning the Git repository, building the tools and verifying your installation.
 
 ### Run your first app
 
