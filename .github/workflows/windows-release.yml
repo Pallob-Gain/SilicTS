@@ -1,4 +1,4 @@
-# SilicTS Windows candidate signing. Project license not selected.
+# SilicTS Windows candidate signing. MIT.
 name: Sign Windows candidate
 run-name: Sign Windows candidate from ${{ github.ref_name }}
 
@@ -6,6 +6,12 @@ on:
   push:
     branches: [dev, main]
   workflow_dispatch:
+    inputs:
+      release_version:
+        description: 'From main only, enter the exact version to stage a public payload. Blank runs a private rehearsal.'
+        type: string
+        required: false
+        default: ''
 
 permissions: {}
 
@@ -18,6 +24,8 @@ jobs:
     # VS 2022 headers support our Clang 20. VS 2026 requires Clang 22.
     runs-on: windows-2022
     timeout-minutes: 60
+    env:
+      SILICTS_PUBLIC_RELEASE: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.release_version != '' && '1' || '0' }}
     permissions:
       contents: read
     outputs:
@@ -33,6 +41,16 @@ jobs:
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         with:
           python-version: '3.12'
+      - name: Check public build request
+        if: inputs.release_version != ''
+        shell: pwsh
+        env:
+          REQUESTED: ${{ inputs.release_version }}
+        run: |
+          $version = (Get-Content -Raw package.json | ConvertFrom-Json).version
+          if ($env:SILICTS_PUBLIC_RELEASE -ne '1' -or $version -cne $env:REQUESTED) {
+            throw "Request version $version from main."
+          }
       - name: Prepare Windows build tools
         shell: pwsh
         run: |
@@ -61,11 +79,13 @@ jobs:
           if ($LASTEXITCODE) { throw 'Cannot compile and link the native SDK with Clang 20' }
           "UVM_CLANG=$clang" >> $env:GITHUB_ENV
           Install-VerifiedKit 'https://github.com/wingtk/gvsbuild/releases/download/2024.12.0/GTK4_Gvsbuild_2024.12.0_x64.zip' 'd70b905047a590fa69b7c292c2cfa2281071a39a46a8e8e522cce8756b5370ef' 'C:\gtk'
+          "SILICTS_GTK_ZIP=$env:RUNNER_TEMP\GTK4_Gvsbuild_2024.12.0_x64.zip" >> $env:GITHUB_ENV
           'C:\gtk\bin' >> $env:GITHUB_PATH
           'PKG_CONFIG_PATH=C:\gtk\lib\pkgconfig' >> $env:GITHUB_ENV
       - run: npm ci --ignore-scripts --no-audit
       - run: npm run setup:lvgl
       - run: cargo fetch --locked --target x86_64-pc-windows-msvc
+      - run: cargo fetch --locked --manifest-path tools/installer/Cargo.toml --target x86_64-pc-windows-msvc
       - run: npm run build:preview
       - run: python -B tests/test_archive_preview.py
       - run: cargo test --locked --manifest-path tools/installer/Cargo.toml
@@ -80,10 +100,23 @@ jobs:
           # Preserve LF inside the job output for the Linux signing runner.
           $sums = Get-Content -LiteralPath out/candidate/SHA256SUMS -Raw
           [IO.File]::AppendAllText($env:GITHUB_OUTPUT, "checksums<<END`n${sums}END`n")
+      # The public build omits the vendor runtime DLLs and GTK assets.
+      # Upload only the verified versioned payload, never the staging directory.
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: env.SILICTS_PUBLIC_RELEASE == '1'
+        with:
+          name: windows-installation
+          path: |
+            out/candidate/silicts-init.exe
+            out/candidate/release.json
+            out/candidate/SilicTS-*-win32-x64.zip
+          retention-days: 7
+          compression-level: 0
+          if-no-files-found: error
       # Only a designated tester can open this optional, short-lived copy.
       # Never upload unencrypted binaries from the development preview.
       - name: Encrypt the candidate for local verification
-        if: vars.SILICTS_PREVIEW_RECIPIENT != ''
+        if: env.SILICTS_PUBLIC_RELEASE != '1' && vars.SILICTS_PREVIEW_RECIPIENT != ''
         shell: pwsh
         env:
           RECIPIENT_PEM: ${{ vars.SILICTS_PREVIEW_RECIPIENT }}
@@ -95,7 +128,7 @@ jobs:
           & 'C:\Program Files\Git\usr\bin\openssl.exe' cms -encrypt -binary -aes-256-gcm -outform DER -in out/candidate.tar -out out/candidate.cms $certificate
           if ($LASTEXITCODE) { throw 'Cannot encrypt transfer' }
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: vars.SILICTS_PREVIEW_RECIPIENT != ''
+        if: env.SILICTS_PUBLIC_RELEASE != '1' && vars.SILICTS_PREVIEW_RECIPIENT != ''
         with:
           name: windows-test-copy
           path: out/candidate.cms

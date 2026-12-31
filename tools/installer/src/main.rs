@@ -32,6 +32,13 @@ struct Release {
     protocol_version: u32,
     package_version: u32,
     aot_abi_version: u32,
+    gtk: Option<archive::Gtk>,
+}
+
+fn valid_hash(s: &str) -> bool {
+    s.len() == 64
+        && s.bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
 }
 
 impl Release {
@@ -39,11 +46,16 @@ impl Release {
         let r: Self = serde_json::from_str(data).map_err(
             |_| "Missing or invalid release manifest. Use an official silicts-init.exe.",
         )?;
-        let hash = |s: &str| {
-            s.len() == 64
-                && s.bytes()
-                    .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
-        };
+        if let Some(gtk) = &r.gtk {
+            gtk.validate()?;
+            r.entries
+                .checked_add(gtk.files.len())
+                .ok_or("Too many GTK files")?;
+            gtk.files
+                .iter()
+                .try_fold(r.unpacked_bytes, |sum, file| sum.checked_add(file.bytes))
+                .ok_or("Invalid GTK expanded size")?;
+        }
         if r.schema_version != 1
             || r.protocol_version != 1
             || r.host != "win32-x64"
@@ -53,8 +65,8 @@ impl Release {
                 .all(|n| n.parse::<u32>().is_ok_and(|v| v.to_string() == n))
             || r.version.split('.').count() != 3
             || r.archive != format!("SilicTS-{}-win32-x64.zip", r.version)
-            || !hash(&r.sha256)
-            || !hash(&r.inventory_sha256)
+            || !valid_hash(&r.sha256)
+            || !valid_hash(&r.inventory_sha256)
             || r.bytes == 0
             || r.unpacked_bytes == 0
             || r.entries < 2
@@ -80,6 +92,10 @@ impl Release {
                 .env_remove("NODE_PATH")
                 .output()
                 .map_err(|e| format!("Cannot start silicts {action}: {e}"))?;
+            #[cfg(windows)]
+            if output.status.code() == Some(0xc0000135_u32 as i32) {
+                return Err("A required DLL is missing. Install the Microsoft Visual C++ Redistributable (x64) and retry.".into());
+            }
             let value: Value = serde_json::from_slice(&output.stdout)
                 .map_err(|_| format!("Invalid response from silicts {action}"))?;
             let engine = &value["engine"];
@@ -92,7 +108,9 @@ impl Release {
                 || engine["digest"] != self.inventory_sha256
                 || engine["packageVersion"] != self.package_version
                 || engine["aotAbiVersion"] != self.aot_abi_version
-                || (action == "doctor" && value["installation"]["files"] != self.entries - 1)
+                || (action == "doctor"
+                    && value["installation"]["files"]
+                        != self.entries - 1 + self.gtk.as_ref().map_or(0, |gtk| gtk.files.len()))
             {
                 return Err(format!(
                     "silicts {action} did not verify the selected release."
@@ -104,20 +122,28 @@ impl Release {
 
     fn install(
         &self,
-        parent: &Path,
-        fetch: impl FnOnce(&str, &Path, u64) -> Result<()>,
+        dest: &Path,
+        portable: bool,
+        fetch: impl Fn(&str, &Path, u64) -> Result<()>,
     ) -> Result<PathBuf> {
-        let dest = parent.join(&self.version);
+        let parent = dest.parent().ok_or("Choose a new directory for SilicTS")?;
         fs::create_dir_all(parent).map_err(io_error)?;
-        let lock = fs::OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .open(parent.join("install.lock"))
-            .map_err(io_error)?;
-        lock.try_lock()
-            .map_err(|_| "Another SilicTS install is in progress.")?;
-        if dest.try_exists().map_err(io_error)? {
+        // Portable installations never write install.lock in a user-selected
+        // directory. Activation on Windows fails if the destination exists.
+        let _lock = if portable {
+            None
+        } else {
+            let lock = fs::OpenOptions::new()
+                .create(true)
+                .truncate(false)
+                .write(true)
+                .open(parent.join("install.lock"))
+                .map_err(io_error)?;
+            lock.try_lock()
+                .map_err(|_| "Another SilicTS install is in progress.")?;
+            Some(lock)
+        };
+        if !matches!(dest.symlink_metadata(), Err(e) if e.kind() == io::ErrorKind::NotFound) {
             return Err(format!(
                 "{} already exists. Existing installations are never replaced.",
                 dest.display()
@@ -139,13 +165,18 @@ impl Release {
             self.unpacked_bytes,
             self.entries,
         )?;
+        if let Some(gtk) = &self.gtk {
+            let kit = stage.path().join("gtk.zip");
+            fetch(archive::Gtk::URL, &kit, gtk.bytes)?;
+            gtk.extract(&kit, &bundle)?;
+        }
         self.check(&bundle)?;
         // After doctor exits, Windows can briefly retain a handle to the
         // staged executable. Retry only sharing failures, never copy over
         // another installation or fall back to an in-place extraction.
         let mut attempts = 0;
         loop {
-            match fs::rename(&bundle, &dest) {
+            match fs::rename(&bundle, dest) {
                 Ok(()) => break,
                 Err(e)
                     if cfg!(windows)
@@ -168,7 +199,7 @@ fn io_error(e: io::Error) -> String {
 }
 
 #[cfg(windows)]
-fn download(url: &str, path: &Path, bytes: u64) -> Result<()> {
+fn system_directory() -> Result<PathBuf> {
     use std::os::windows::ffi::OsStringExt;
     use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
     let mut dir = [0u16; 512];
@@ -177,7 +208,12 @@ fn download(url: &str, path: &Path, bytes: u64) -> Result<()> {
     if n == 0 || n >= dir.len() {
         return Err("Could not locate the Windows system directory.".into());
     }
-    let curl = PathBuf::from(std::ffi::OsString::from_wide(&dir[..n])).join("curl.exe");
+    Ok(PathBuf::from(std::ffi::OsString::from_wide(&dir[..n])))
+}
+
+#[cfg(windows)]
+fn download(url: &str, path: &Path, bytes: u64) -> Result<()> {
+    let curl = system_directory()?.join("curl.exe");
     let status = Command::new(curl)
         .args([
             "--disable",
@@ -214,18 +250,28 @@ fn run() -> Result<()> {
     let mut yes = false;
     let mut path = true;
     let mut dry = false;
-    for arg in env::args().skip(1) {
+    let mut portable = None;
+    let mut args = env::args().skip(1);
+    while let Some(arg) = args.next() {
         match arg.as_str() {
             "--yes" => yes = true,
             "--no-modify-path" => path = false,
             "--dry-run" => dry = true,
+            "--portable" if portable.is_none() => {
+                let dir = args
+                    .next()
+                    .filter(|p| !p.is_empty() && !p.starts_with('-'))
+                    .ok_or("Expected a new directory after --portable")?;
+                portable = Some(std::path::absolute(dir).map_err(io_error)?);
+                path = false;
+            }
             "--license" => {
                 print!("{}", include_str!("../../../LICENSE"));
                 return Ok(());
             }
             "--help" | "-h" => {
                 println!(
-                    "silicts-init [--yes] [--no-modify-path] [--dry-run] [--license]\nInstall the matching Windows x64 CLI, SDK and simulator for this user."
+                    "silicts-init [--yes] [--portable NEW_DIRECTORY] [--no-modify-path] [--dry-run] [--license]\nInstall the matching Windows x64 CLI, SDK and simulator for this user."
                 );
                 return Ok(());
             }
@@ -236,18 +282,36 @@ fn run() -> Result<()> {
         return Err("This installer requires Windows x64.".into());
     }
     let r = Release::parse(MANIFEST)?;
-    let base = env::var_os("LOCALAPPDATA")
-        .map(PathBuf::from)
-        .filter(|p| p.is_absolute())
-        .ok_or("Windows LocalAppData directory is unavailable.")?;
-    let parent = base.join("Programs/SilicTS/releases");
+    let is_portable = portable.is_some();
+    let dest = match portable {
+        Some(dir) => dir,
+        None => env::var_os("LOCALAPPDATA")
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+            .ok_or("Windows LocalAppData directory is unavailable.")?
+            .join("Programs/SilicTS/releases")
+            .join(&r.version),
+    };
+    let mut installed = r.unpacked_bytes;
     println!(
-        "SilicTS {} for Windows x64\n{}\nDownload {} bytes, installed {} bytes\nDestination: {}\nUpdate user PATH: {}",
+        "SilicTS {} for Windows x64\n{} ({} bytes)",
         r.version,
         r.url(),
-        r.bytes,
-        r.unpacked_bytes,
-        parent.join(&r.version).display(),
+        r.bytes
+    );
+    if let Some(gtk) = &r.gtk {
+        installed += gtk.files.iter().map(|file| file.bytes).sum::<u64>();
+        println!(
+            "GTK simulator dependencies from wingtk\n{} ({} bytes)",
+            archive::Gtk::URL,
+            gtk.bytes
+        );
+        println!("Requires Microsoft Visual C++ Redistributable (x64).");
+    }
+    println!(
+        "Installed {} bytes\nDestination: {}\nUpdate user PATH: {}",
+        installed,
+        dest.display(),
         path
     );
     if dry {
@@ -263,7 +327,18 @@ fn run() -> Result<()> {
             return Ok(());
         }
     }
-    let bin = r.install(&parent, download)?;
+    #[cfg(windows)]
+    if r.gtk.is_some() {
+        let system = system_directory()?;
+        for dll in ["vcruntime140.dll", "vcruntime140_1.dll", "msvcp140.dll"] {
+            if !system.join(dll).is_file() {
+                return Err(format!(
+                    "Missing {dll}. Install the Microsoft Visual C++ Redistributable (x64) from https://aka.ms/vs/17/release/vc_redist.x64.exe and retry."
+                ));
+            }
+        }
+    }
+    let bin = r.install(&dest, is_portable, download)?;
     println!("Verified SilicTS at {}", bin.join("silicts.exe").display());
     if path {
         user_path::activate(&bin)

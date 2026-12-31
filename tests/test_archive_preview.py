@@ -15,6 +15,7 @@ from unittest import mock
 SCRIPT = Path(__file__).resolve().parents[1] / 'tools' / 'archive-preview.py'
 preview = runpy.run_path(str(SCRIPT))
 sys.path.insert(0, str(SCRIPT.parent / 'installer'))
+import package as installer
 import subjects as signing
 import verify
 
@@ -62,6 +63,33 @@ class ArchiveTests(unittest.TestCase):
         (self.root / 'release.json').write_text(json.dumps(release))
         (self.root / 'silicts-init.exe').write_bytes(b'installer')
         return self.root / name
+
+    def test_windows_public_zip_preserves_inventory_and_only_delegates_exact_gtk_files(self):
+        gtk = self.root / 'gtk.zip'
+        cache = 'engine/lib/loaders.cache'
+        self.files.update({'notices/node-LICENSE': b'notice', cache: b'local mapping'})
+        with zipfile.ZipFile(gtk, 'w') as output:
+            output.writestr('bin/GTK-4-1.dll', b'sample')
+            output.writestr('lib/loaders.cache', b'build paths')
+        source = self.pack(self.manifest())
+        report = preview['check'](source)
+        size = report['unpackedBytes']
+        dest = self.root / 'public.zip'
+        with self.assertRaisesRegex(ValueError, 'Unexpected upstream'):
+            installer.split_release(source, dest, report, gtk)
+        with mock.patch.object(installer, 'GTK_SHA256', hashlib.sha256(gtk.read_bytes()).hexdigest()):
+            installer.split_release(source, dest, report, gtk)
+            with zipfile.ZipFile(dest) as result:
+                self.assertEqual(len(result.infolist()), report['entries'])
+                self.assertEqual(result.read(cache), b'local mapping')
+                self.assertEqual(json.loads(result.read('engine/preview.json')), self.manifest())
+                self.assertNotIn('engine/bin/gtk-4-1.dll', result.namelist())
+            self.assertEqual(report['sha256'], hashlib.sha256(dest.read_bytes()).hexdigest())
+            self.assertEqual(report['unpackedBytes'], size - len(b'sample'))
+            self.assertEqual(report['gtk']['files'][0]['path'], 'engine/bin/gtk-4-1.dll')
+            self.files['engine/bin/gtk-4-1.dll'] = b'different'
+            with self.assertRaisesRegex(ValueError, 'Upstream GTK bytes differ'):
+                installer.split_release(self.pack(self.manifest()), self.root / 'other.zip', report, gtk)
 
     def test_signing_subjects_come_from_the_checked_download(self):
         archive = self.candidate()

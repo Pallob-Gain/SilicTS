@@ -166,7 +166,12 @@ async function stage(stageDir, options) {
 		['engine/bin/', [runtime, simulator, release('uvm-aot'), join(gtk, loader), ...(nativeSdk ? [nativeSdk.library] : [])]]]) {
 		const dlls = dependencies(inputs, windows);
 		if (dir === 'engine/bin/' && !dlls.has('gtk-4-1.dll')) throw new Error('Expected a GTK 4 MSVC simulator build');
-		for (const [name, source] of dlls) copy(source, dir + name, dirname(source) === windows.crt ? 'visualCpp' : 'gtk');
+		for (const [name, source] of dlls) {
+			const crt = dirname(source) === windows.crt;
+			// Public installations use the Microsoft-provided x64 redistributable.
+			if (crt && process.env.SILICTS_PUBLIC_RELEASE === '1') continue;
+			copy(source, dir + name, crt ? 'visualCpp' : 'gtk');
+		}
 	}
 	const schemas = 'share/glib-2.0/schemas/gschemas.compiled';
 	copy(join(gtk, schemas), 'engine/' + schemas, 'gtk');
