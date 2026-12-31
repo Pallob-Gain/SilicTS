@@ -1,5 +1,5 @@
 // SilicTS offline Windows x64 preview staging. Project license not selected.
-// Build silicts-cli, uvm-runtime and uvm-simulator in target/release first.
+// Build silicts-cli, uvm-aot, uvm-runtime and uvm-simulator in target/release first.
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import {
@@ -55,6 +55,29 @@ async function stage(stageDir, options) {
 	copy(manager, 'bin/silicts.exe', 'manager');
 	copy(runtime, 'engine/bin/uvm-runtime.exe', 'runtime');
 	copy(simulator, 'engine/bin/uvm-simulator.exe', 'simulator');
+	// Host emitter and fixed platform sources belong to this exact engine.
+	// IDF, the cross compiler and optional vendor sources stay in the shared core.
+	copy(release('uvm-aot'), 'engine/target/release/uvm-aot.exe', 'firmware');
+	const firmware = file => engine(file, 'firmware');
+	for (const file of ['ownership-audit.mjs', 'aot-layout.mjs', 'aot-integer-loops.mjs',
+		'verify-firmware.mjs', 'upload-firmware.mjs', 'device-lock.mjs', 'host-lock.mjs', 'host_lock.py',
+		'managed-monitor.py', 'setup-esp.mjs', 'setup-lvgl.mjs', 'setup-usb-dfu.mjs',
+		'audio-codec.mjs', 'h264-codec.mjs', 'openh264-codec.mjs', 'video-codec.mjs']) firmware('tools/' + file);
+	for (const file of readdirSync(join(root, 'tools'))) {
+		if (/^firmware(?:-[\w-]+)?\.mjs$/.test(file)) firmware('tools/' + file);
+	}
+	for (const file of ['aot/prelude/uvm_prelude.c', 'aot/prelude/uvm_prelude.h',
+		'runtime/Cargo.toml', 'platforms/esp32s3/Cargo.toml', 'platforms/esp32s3/Cargo.lock',
+		'platforms/esp32s3/build.rs', 'platforms/lvgl/Cargo.toml', 'platforms/lvgl/build.rs',
+		'platforms/lvgl/prepare_tiny_ttf.py', 'platforms/lvgl/setup.py', 'platforms/lvgl/vendor.json',
+		'platforms/lvgl/THIRD_PARTY_NOTICES.md']) firmware(file);
+	for (const file of readdirSync(join(root, 'platforms/esp32s3'))) {
+		if (/^(sdkconfig(?:\.[\w-]+)?\.defaults|partitions(?:-[\w-]+)?\.csv)$/.test(file)) firmware('platforms/esp32s3/' + file);
+	}
+	for (const dir of ['runtime/src', 'platforms/esp32s3/src', 'platforms/esp32s3/main',
+		'platforms/lvgl/native', 'platforms/lvgl/src', 'platforms/common']) walk(join(root, dir), name => {
+		if (/\.(rs|c|cpp|h|inc|projbuild)$/.test(name)) firmware(dir + '/' + name);
+	});
 	copy(process.execPath, 'engine/node.exe', 'node');
 
 	const pkg = json(join(root, 'package.json'));
@@ -140,7 +163,7 @@ async function stage(stageDir, options) {
 	write('engine/' + cache, data + '\n\n', 'gtk');
 	copy(join(gtk, loader), 'engine/' + loader, 'gtk');
 	for (const [dir, inputs] of [['bin/', [manager]], ['engine/', [process.execPath]],
-		['engine/bin/', [runtime, simulator, join(gtk, loader), ...(nativeSdk ? [nativeSdk.library] : [])]]]) {
+		['engine/bin/', [runtime, simulator, release('uvm-aot'), join(gtk, loader), ...(nativeSdk ? [nativeSdk.library] : [])]]]) {
 		const dlls = dependencies(inputs, windows);
 		if (dir === 'engine/bin/' && !dlls.has('gtk-4-1.dll')) throw new Error('Expected a GTK 4 MSVC simulator build');
 		for (const [name, source] of dlls) copy(source, dir + name, dirname(source) === windows.crt ? 'visualCpp' : 'gtk');

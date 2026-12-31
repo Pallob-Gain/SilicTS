@@ -278,7 +278,7 @@ async function generateProject(directory,tools,native,rustLibrary,object,feature
 	if(native.needsArduino)await appendFile(join(main,'CMakeLists.txt'),`# Keep Arduino and native-library log macros on the selected ESP-IDF console.\nidf_component_get_property(silicts_arduino_lib arduino-esp32 COMPONENT_LIB)\ntarget_compile_definitions(\${silicts_arduino_lib} PUBLIC CORE_DEBUG_LEVEL=${CORE_DEBUG_LEVELS.indexOf(buildOptions.coreDebugLevel)} USE_ESP_IDF_LOG)\n`);
 	return project;
 }
-export async function buildFirmware(options) {
+export async function buildFirmware(options, { bundledEmitter = false, tools: installedTools } = {}) {
 	const input=resolve(options.input),mode=options.mode??'aot',consoleMode=options.console??'uart';
 	const opt=options.opt??'2';
 	if(!['0','1','2','3','s','z'].includes(opt))throw new Error('--opt must be 0, 1, 2, 3, s, or z');
@@ -308,10 +308,10 @@ export async function buildFirmware(options) {
 	const packaged=join(directory,'application.uvm');await writeFile(packaged,binary);
 	if(sourceMap)await writeFile(`${packaged}.map.json`,JSON.stringify(sourceMap)+'\n');
 	else await unlink(`${packaged}.map.json`).catch(error=>{if(error.code!=='ENOENT')throw error;});
-	const tools=await ensureEspTools({setup:options.setup});
+	const tools=installedTools ?? await ensureEspTools({setup:options.setup});
 	const hostTarget=process.env.CARGO_TARGET_DIR?resolve(root,process.env.CARGO_TARGET_DIR):join(root,'target');
 	const {emitter,ownershipAudit}=await selectEmitter(hostTarget,fastOnly);
-	if(!ownershipAudit)run('cargo',['build','--release','-p','uvm-aot']);
+	if(!ownershipAudit && !bundledEmitter)run('cargo',['build','--release','-p','uvm-aot']);
 	const projectRoot=resolve(options.projectRoot??process.cwd());
 	const registry=await nativeRegistryForProject(projectRoot,{directory:join(directory,'all-native')});
 	const {asyncInputs,...description}=JSON.parse(run(emitter,[packaged,'--describe',...asyncMemoryArgs,'--native-registry',registry.registryTsv],{capture:true}));

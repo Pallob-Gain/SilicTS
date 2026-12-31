@@ -40,7 +40,9 @@ Open an **application folder** containing `silicts.json` in a trusted local wind
 | **SilicTS: Select Board** | Shows available boards across chips. Confirm to change the target in `silicts.json` and `silicts.lock.json` together. The board determines the chip. |
 | **SilicTS: Select Upload Port** | Lists local serial devices without opening them. Choose **Rescan ports** after attaching a board. The selection is local to this workspace and computer. |
 
-A board change leaves the program untouched. Review any explicit pins, wiring and hardware assumptions and run **Check Project** again. **Select Upload Port** does not flash a board. A custom VS Code process task can use `"${command:silicts.uploadPort}"` as the argument following `"--port"`. The command rechecks availability before returning a saved choice. The [firmware builder and uploader](../readme.md#set-up-the-firmware-toolchain) still run from the checkout.
+A board change leaves the program untouched. Review any explicit pins, wiring and hardware assumptions and run **Check Project** again. **Select Upload Port** does not flash a board. A custom VS Code process task can use `"${command:silicts.uploadPort}"` as the argument following `"--port"`. The command rechecks availability before returning a saved choice.
+
+To use the selected board, run **SilicTS: Install Chip Core** once or accept the installation prompt from **Build Firmware**. After installation, rerun **Build Firmware**. It verifies the output without flashing. **Upload Firmware** asks for confirmation and uses the saved board and port. **Serial Monitor** opens a separate task. Stop that task before the next upload. Enable `silicts.offline` in user settings to require cached components. See [device prerequisites and console settings](portable-preview.md#build-and-flash-a-device).
 
 The CLI has the same target selection. Compare a one-off simulation with a lasting project change.
 

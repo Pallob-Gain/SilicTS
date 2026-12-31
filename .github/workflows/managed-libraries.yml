@@ -73,6 +73,8 @@ jobs:
         run: npm run setup:lvgl
       - name: Test project settings and VS Code commands
         run: npm run test:editor
+      - name: Check standalone chip core, device builds and serial handoff without hardware
+        run: npm run test:device
       - name: Check local release metadata and reject damaged previews
         run: python -B tests/test_archive_preview.py
       - run: npm run test:managed-libraries

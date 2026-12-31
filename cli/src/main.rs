@@ -20,6 +20,11 @@ SilicTS   TypeScript and TSX for embedded devices
   silicts sim                    Run the interactive simulator
   silicts sim --headless [--click ID]   Inspect the app without a window
   silicts sim --smoke            Exercise a control and close the window
+  silicts core list                       Show available chip cores
+  silicts core install esp32s3            Install or verify the shared ESP32-S3 tools
+  silicts build                           Build and verify firmware for this project
+  silicts upload --port <port> [--dry-run]    Verify and flash an existing build
+  silicts monitor --port <port> [--baud 115200] [--duration-ms <ms>]
   silicts restore [--locked]     Restore bindings and prepare editor files
   silicts --version              Display the manager and engine versions
 
@@ -132,7 +137,8 @@ fn native_environment(cmd: &mut Command, engine: &Path, args: &[String]) {
     let Some(command) = args.iter().find(|s| !s.starts_with('-')) else {
         return;
     };
-    if !matches!(command.as_str(), "bind" | "add" | "sim" | "restore") {
+    let device = matches!(command.as_str(), "core" | "build" | "upload" | "monitor");
+    if !device && !matches!(command.as_str(), "bind" | "add" | "sim" | "restore") {
         return;
     }
     let paths = env::var_os("PATH").unwrap_or_default();
@@ -151,7 +157,7 @@ fn native_environment(cmd: &mut Command, engine: &Path, args: &[String]) {
             cmd.env("SILICTS_PATH_CLANG", clang);
         }
     }
-    if matches!(command.as_str(), "add" | "restore") {
+    if device || matches!(command.as_str(), "add" | "restore") {
         let python = absolute("UVM_PYTHON")
             .or_else(|| path_tool(&paths, "python.exe".as_ref()))
             .unwrap_or_else(|| engine.join("bin/python.exe"));
@@ -233,7 +239,21 @@ fn launch(mut args: Vec<String>, request_id: &str) -> Result<u8, String> {
             .map(PathBuf::from)
             .ok_or("Windows SystemRoot is unavailable")?;
         native_environment(&mut cmd, &engine, &args);
-        let paths = [engine.join("bin"), system.join("System32"), system];
+        let mut paths = vec![engine.join("bin"), system.join("System32"), system];
+        // IDF uses Git for checkout and version discovery. Keep the rest of
+        // the user's PATH out of the portable engine, including global Cargo.
+        let command = args
+            .iter()
+            .find(|s| !s.starts_with('-'))
+            .map(String::as_str);
+        if matches!(command, Some("core" | "build" | "upload" | "monitor")) {
+            let path = env::var_os("PATH").unwrap_or_default();
+            if let Some(git) = path_tool(&path, "git.exe".as_ref()) {
+                if let Some(dir) = git.parent() {
+                    paths.push(dir.to_owned());
+                }
+            }
+        }
         cmd.env("PATH", env::join_paths(paths).map_err(|e| e.to_string())?);
     }
     let request = json!({

@@ -12,7 +12,18 @@ Build a device UI in TSX, change boards and test your application on the desktop
 
 The status bar has chip, board and upload port selectors. Selecting a chip filters the boards. Only a confirmed board selection updates `silicts.json` and `silicts.lock.json`. The board definition identifies the chip. Keep explicit wiring and your application's hardware requirements in sync when switching.
 
-**SilicTS: Select Upload Port** lists serial devices without opening them. Rescan after connecting a board. The selected port stays in local workspace storage. A custom VS Code task can use `${command:silicts.uploadPort}` as the value after `--port`. It asks again if the port disappeared. The preview does not build or upload firmware from the editor.
+**SilicTS: Select Upload Port** lists serial devices without opening them. Rescan after connecting a board. The selected port stays in local workspace storage. A custom VS Code task can use `${command:silicts.uploadPort}` as the value after `--port`. It asks again if the port disappeared.
+
+## Run on a device
+
+1. Select your hardware board and save the project. Run **SilicTS: Install Chip Core** and choose the chip. Confirm the installation and wait for the task to finish. This setup can download development tools. The simulator works without a chip core.
+2. Run **SilicTS: Build Firmware**. If the chip core is missing, the command offers to install it. Once that task finishes, run **Build Firmware** again.
+3. Connect the board and choose its port. Run **SilicTS: Upload Firmware** and confirm the board and port. This writes the last verified build. Build again after source changes.
+4. Use **SilicTS: Serial Monitor** to see output from the selected port. Stop the monitor with **Tasks: Terminate Task** before uploading again.
+
+By default, chip core setup and firmware builds can download missing components. The first build of a project may need dependencies such as LVGL, Arduino or a codec. Turn on **SilicTS: Offline** (`"silicts.offline": true` in User Settings) to use installed tools and cached components only. The setting also applies to **Check Project** and **Run Simulator**. If a component is missing, go online and retry.
+
+The extension checks that the selected port is still available before use. If you have several projects open, focus a file from the project you want to run.
 
 ## Installation scope
 

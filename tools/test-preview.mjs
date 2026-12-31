@@ -60,11 +60,17 @@ try {
 	const before = snapshot(bundle);
 	const doctor = run(temp, ['doctor']);
 	assert.ok(doctor.installation.files > 0);
+	const listed = run(temp, ['core', 'list']).cores;
+	assert.equal(listed.find(c => c.id === 'esp32s3')?.installed, false);
+	assert.equal(run(temp, ['core', 'install', 'esp32s3'], { fails: true }).diagnostics[0].code, 'SIL1501');
 	const boards = run(temp, ['targets']).targets;
 	assert.ok(boards.some(b => b.id === 'ES3C28P' && b.chip === 'esp32s3' && b.touch && b.display));
 	const basic = path.join(temp, 'Console app');
 	run(temp, ['new', basic, '--target', 'uvm-esp32s3-reference']);
 	assert.ok(!fs.existsSync(path.join(basic, 'src/app.tsx')));
+	assert.equal(run(basic, ['build'], { fails: true }).diagnostics[0].code, 'SIL1501');
+	assert.equal(run(basic, ['upload'], { fails: true }).diagnostics[0].code, 'SIL1005');
+	assert.equal(run(basic, ['monitor'], { fails: true }).diagnostics[0].code, 'SIL1005');
 	assert.equal(run(basic, ['check']).artifacts.target, 'uvm-esp32s3-reference');
 	const created = run(temp, ['new', path.basename(app)]);
 	assert.equal(created.lock, 'created');

@@ -2,7 +2,7 @@
 
 # Run a SilicTS project on Windows x64
 
-The local preview runs a TSX touchscreen application on your computer. It includes the compiler, SDK, a private Node.js runtime and the GTK simulator. The starter and bundled SDK work without installing development tools or connecting a board. Keep the whole folder together. The standalone device build and upload commands come in a later stage.
+The local preview runs a TSX touchscreen application on your computer. It includes the compiler, SDK, a private Node.js runtime and the GTK simulator. The starter and bundled SDK work without installing development tools or connecting a board. Keep the whole folder together. For a physical board, [install the optional ESP32-S3 core](#build-and-flash-a-device).
 
 This is an unsigned development preview. Keep it local while the project license, third-party notices and distribution review are open.
 
@@ -28,6 +28,43 @@ Click **Tap here** twice, then **Reset**. The count should go from 0 to 2 and ba
 List installed boards with `silicts targets`. To change a project permanently, run `silicts target ES3C28P`. This updates the selected board in both project and lock without changing your source. For a console-only app use `silicts new my-console --template hello`. Boards without a default touchscreen use this template automatically.
 
 To start in an existing empty folder, use `silicts init --template touch-counter`. To create a project pinned to a different built-in board, use `silicts new my-board-app --target ES3C28P`.
+
+## Build and flash a device
+
+The optional ESP32-S3 core provides ESP-IDF, the cross compiler and device tools. The preview includes the matching SilicTS AOT compiler and platform sources. The CLI uses the same firmware generator, optimization defaults, driver selection and verifier as the checkout. There is no additional code on the microcontroller for installation or project management.
+
+On Windows x64, use Python 3.10 or newer, Git and tar for setup. Have Visual Studio Build Tools with **Desktop development with C++** and the Windows SDK available for the host-side build steps. The standalone device path uses its own Node.js and the core's Rust compiler. The simulator works without a chip core.
+
+Run these commands from the Touch Counter project on an ES3C28P. Choose the board that matches your wiring.
+
+```powershell
+silicts core list
+silicts core install esp32s3
+silicts target ES3C28P
+silicts build
+```
+
+For a board without a display, create a separate project from its parent directory.
+
+```powershell
+silicts new hello --template hello --target uvm-esp32s3-reference
+silicts build --project hello
+```
+
+* `core list` inspects local installations. `core install` checks an existing installation before downloading anything. ESP tools are shared with development checkouts under `%LOCALAPPDATA%\SilicTS`. See [shared tools](shared-toolchain.md) for the cache layout and `SILICTS_HOME`.
+* The first build may fetch Cargo dependencies and any required vendor components such as LVGL. Use `--offline` to require local inputs. A verified core alone does not guarantee every optional component is cached.
+* `build` checks the selected entry, generates its package, builds firmware and verifies the linked image. It never opens the serial port. The result includes `firmware.bin`, `firmware-merged.bin`, `firmware.elf` and `firmware.json` under `out/fw-…/`. `silicts build --json` reports the exact paths, image hashes and memory estimates. Pass the same `--entry` to build and upload for a multi-entry project.
+* The [`build` object](checkout-guide.md#project-build-settings) in `silicts.json` controls firmware flags. The default console is UART. Set `"build": { "console": "usb" }` before building for native USB console output. Serial port selection does not change the firmware configuration.
+
+Replace `COM46` with the connected port. The dry run checks the selected project and existing firmware without opening a port. The second command replaces the firmware on the device.
+
+```powershell
+silicts upload --port COM46 --dry-run
+silicts upload --port COM46
+silicts monitor --port COM46
+```
+
+Upload checks the current package hash, target and flash files. Rebuild after changing the program, native bindings, board, engine or build settings. The uploader and serial monitor share a port lock. Close other serial tools and press Ctrl+C to stop monitoring before uploading again. Monitoring defaults to 115200 baud. Use `--baud` to override it. For a timed JSON capture, run `silicts monitor --port COM46 --duration-ms 5000 --json`. The capture is limited to 1 MiB.
 
 ## Try an existing example
 
@@ -84,7 +121,10 @@ Use a trusted checkout and a configured [development environment](shared-toolcha
 silicts --from-source 'E:\Work\SilicTS' doctor
 silicts --from-source 'E:\Work\SilicTS' check
 silicts --from-source 'E:\Work\SilicTS' sim
+silicts --from-source 'E:\Work\SilicTS' build --offline
 ```
+
+To compare two verified AOT builds from the checkout, run `node tools/compare-device-builds.mjs <source-directory> <preview-directory>`. Pass the directories containing `firmware.json`. The tool compares application objects without debug information, package bytes, assets, device configuration and static RAM. It reports both final hashes and the flash size difference separately. Timestamps, linked Rust code and build paths can affect the final image. See the [device comparison](plans/changes.md#m2-device-builds-from-the-windows-preview).
 
 ### Build the local preview from source
 
@@ -93,6 +133,7 @@ On a configured Windows x64 MSVC development machine, install the checkout depen
 ```powershell
 npm run build:preview
 npm run test:preview
+npm run test:device
 npm run test:managed-libraries
 node tools/test-example-projects.mjs --native-only
 node tools/test-example-projects.mjs --simulate-callback

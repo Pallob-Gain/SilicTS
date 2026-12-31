@@ -4,6 +4,7 @@ import { lstat, open, readFile, unlink } from 'node:fs/promises';
 import { dirname, resolve, join, basename } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { spawnSync } from 'node:child_process';
+import { withDeviceLock } from './device-lock.mjs';
 import { ensureEspTools } from './setup-esp.mjs';
 import { assertFirmwareOutputPath } from './firmware-validation.mjs';
 import { firmwareFlashLayout, validateFirmwarePartitionLayout } from './firmware-layout.mjs';
@@ -125,12 +126,23 @@ export async function uploadFirmware(options, frozen) {
 	});
 	try {
 		await lock.writeFile(String(process.pid));
-		const tools = await ensureEspTools();
+		options.signal?.throwIfAborted();
+		const log = options.quiet ? () => {} : console.log;
+		const manifest = JSON.parse((await regularFile(directory, join(directory, 'firmware.json'), 1024 * 1024)).toString('utf8'));
+		const { format } = manifest;
+		if (options.expectedTarget !== undefined && format !== 'uvm-firmware-v1') throw new Error('Expected a SilicTS application build');
+		const checkSelection = build => {
+			if (options.expectedTarget !== undefined && options.expectedTarget !== build.target)
+				throw new Error('Firmware target differs from the selected board. Rebuild before upload.');
+			if (options.packageSha256 !== undefined && options.packageSha256 !== build.packageSha256)
+				throw new Error('Stale firmware. Rebuild the current project before uploading.');
+		};
+		checkSelection(manifest);
+		const tools = options.tools ?? await ensureEspTools();
 		const segments = await prepareFlashSegments(directory);
 		// Pinned controls use their own verifier. ABI and prelude identities
 		// must match the revision that actually built each image.
 		// A C or C++ benchmark reference holds no package and has its own check.
-		const { format } = JSON.parse(await readFile(join(directory, 'firmware.json'), 'utf8'));
 		const [tool, check] = format === 'silicts-reference-v1' ? ['reference-firmware.mjs', 'verifyReference'] :
 			['verify-firmware.mjs', 'verifyFirmware'];
 		let tree = root;
@@ -140,30 +152,42 @@ export async function uploadFirmware(options, frozen) {
 		}
 		const { [check]: verify } = await import(pathToFileURL(join(tree, 'tools', tool)).href);
 		const verification = await verify(directory, tools);
+		checkSelection(verification);
+		options.signal?.throwIfAborted();
 		const args = buildFlashArgs(options, segments);
-		console.log(`Verified ${verification.mode} firmware: ${directory}`);
-		console.log(`Board: ${verification.target}; console: ${verification.console.transport} (configured during firmware build)`);
-		for (const segment of segments) console.log(`  ${segment.name}: 0x${segment.offset.toString(16)}, ${segment.bytes} bytes`);
+		log(`Verified ${verification.mode} firmware: ${directory}`);
+		if (options.expectedTarget) log('Package SHA-256:', verification.packageSha256);
+		log(`Board: ${verification.target}; console: ${verification.console.transport} (configured during firmware build)`);
+		for (const segment of segments) log(`  ${segment.name}: 0x${segment.offset.toString(16)}, ${segment.bytes} bytes`);
 		if (options.dryRun) {
-			console.log('Dry run: no serial device opened and no flash written.');
-			console.log(JSON.stringify({ executable: tools.python, arguments: args }, null, '\t'));
+			log('Dry run: no serial device opened and no flash written.');
+			log(JSON.stringify({ executable: tools.python, arguments: args }, null, '\t'));
 			return { verification, segments, uploaded: false };
 		}
-		if (frozen) {
-			if (verification.target !== frozen.record.spec.target) throw new Error('Unexpected board revision');
-			await frozen.check();
-		}
-		console.log(`Checking ESP32-S3 on ${options.port}...`);
-		const probe = run(tools.python, ['-m', 'esptool', '--chip', 'esp32s3', '--port', options.port, '--after', 'no_reset', 'flash_id'], tools.env, true);
-		if (!frozen) process.stdout.write(probe);
-		const board = validateConnectedBoard(probe, verification.hardware ?? verification.target);
-		console.log(`Uploading to ${options.port} at ${options.baud} baud; only the listed flash regions are replaced.`);
-		// The kit checks every segment and the USB identity again while
-		// this uploader still holds the output lock, immediately before I/O.
-		if (frozen) await frozen.check();
-		run(tools.python, args, tools.env, Boolean(frozen));
-		console.log(`Firmware uploaded and verified on ${options.port}; board reset requested.`);
-		return { verification, segments, board, uploaded: true };
+		// Board-kit owns the port across its entire upload/capture session.
+		const flash = async check => {
+			if (frozen) {
+				if (verification.target !== frozen.record.spec.target) throw new Error('Unexpected board revision');
+				await frozen.check();
+			}
+			check();
+			options.signal?.throwIfAborted();
+			log(`Checking ESP32-S3 on ${options.port}...`);
+			const probe = run(tools.python, ['-m', 'esptool', '--chip', 'esp32s3', '--port', options.port, '--after', 'no_reset', 'flash_id'], tools.env, true);
+			if (!frozen && !options.quiet) process.stdout.write(probe);
+			const board = validateConnectedBoard(probe, verification.hardware ?? verification.target);
+			log(`Uploading to ${options.port} at ${options.baud} baud; only the listed flash regions are replaced.`);
+			// The kit checks every segment and the USB identity again while
+			// this uploader still holds the output lock, immediately before I/O.
+			if (frozen) await frozen.check();
+			check();
+			options.signal?.throwIfAborted();
+			run(tools.python, args, tools.env, Boolean(frozen || options.quiet));
+			log(`Firmware uploaded and verified on ${options.port}; board reset requested.`);
+			return { verification, segments, board, uploaded: true };
+		};
+		if (frozen) return await flash(() => {});
+		return await withDeviceLock({ python: tools.python, port: options.port }, flash);
 	} finally { await lock.close(); await unlink(lockPath); }
 }
 

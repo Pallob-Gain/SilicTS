@@ -18,6 +18,7 @@ import { analyzeNg4, ng4Job } from './board-kit-ng4.mjs';
 import { analyzeProfile, diagnosticJob, workloadMemory } from './board-kit-profile.mjs';
 import { uploadFirmware } from './upload-firmware.mjs';
 import { withHostLock } from './host-lock.mjs';
+import { withDeviceLock } from './device-lock.mjs';
 import { decodeOutput } from './protocol.mjs';
 import { ensureEspTools } from './setup-esp.mjs';
 
@@ -320,6 +321,15 @@ function commonLock(port) {
 	return join(createFolder(parent, 'out'), port.toLowerCase() + '.lock');
 }
 
+// Keep the checkout lock for sessions in older worktrees. Installed
+// monitors and uploaders share the user-wide lock across checkouts.
+function withBoardLock(python, port, wave, waitSec, action) {
+	const start = performance.now();
+	return withHostLock({ python, path: commonLock(port), label: 'SilicTS wave ' + wave + ' ' + port, waitSec },
+		checkTree => withDeviceLock({ python, port, waitSec: Math.max(0, waitSec - (performance.now() - start) / 1000) },
+			checkPort => action(() => { checkTree(); checkPort(); })));
+}
+
 // Attribute each flagged suite to the first stage that regresses against
 // its predecessor. A later stage can erase a prior regression.
 export function stagePairs(config, suite) {
@@ -375,8 +385,7 @@ async function runSession(config, base, session, referenceOnly = false) {
 	const stored = referenceOnly ? null : analyzePairCapture(raw(output(config.driftCapture)), primary.suite);
 	const folder = join(base, key(session));
 	mkdirSync(folder);
-	await withHostLock({ python, path: commonLock(port), label: 'SilicTS wave ' + config.wave + ' ' + port,
-		waitSec: (board.maxWaitMin ?? 15) * 60 }, async check => {
+	await withBoardLock(python, port, config.wave, (board.maxWaitMin ?? 15) * 60, async check => {
 		const identify = async () => {
 			check();
 			serial(python, 'check', { ...request, waitSec: 30 });

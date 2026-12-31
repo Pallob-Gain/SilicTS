@@ -1,5 +1,6 @@
 // SilicTS local engine adapter. Project license not selected.
 import fs from 'node:fs';
+import { createHash } from 'node:crypto';
 import path from 'node:path';
 import { changeTarget, checkLock, engineRoot, fail, hostPrograms, inspectBundle, outputFolder, projectFolder, selectEngine } from './managed-project.mjs';
 
@@ -18,7 +19,13 @@ function options() {
 	if (['bind', 'add', 'library', 'remove'].includes(command)) {
 		return { libraries: rest, shared: rest.includes('--global') || rest.includes('-g') };
 	}
+	if (command === 'core') {
+		if (rest.length === 2 && rest[1] === 'list') return { list: true };
+		if (rest.length === 3 && rest[1] === 'install' && !rest[2].startsWith('-')) return { install: rest[2] };
+		fail('SIL1005', 'Use silicts core list or silicts core install <chip>.');
+	}
 	const allowed = {
+		build: ['entry'], upload: ['entry', 'port', 'dry-run'], monitor: ['port', 'baud', 'duration-ms'],
 		new: ['template', 'target'], init: ['template', 'target'], targets: [], target: [], doctor: [], version: [],
 		restore: ['locked'], check: ['target', 'entry'], sim: ['target', 'entry', 'smoke', 'headless', 'click'],
 	};
@@ -37,7 +44,7 @@ function options() {
 		const key = token.slice(2);
 		if (!token.startsWith('--') || !allowed[command].includes(key) || Object.hasOwn(flags, key))
 			fail('SIL1005', 'Unexpected argument ' + token + ' for ' + command, 'Run silicts --help.');
-		if (['locked', 'headless', 'smoke'].includes(key)) flags[key] = true;
+		if (['locked', 'headless', 'smoke', 'dry-run'].includes(key)) flags[key] = true;
 		else {
 			const value = rest[++i];
 			if (!value || value.startsWith('-')) fail('SIL1005', 'Missing value for ' + token);
@@ -46,6 +53,7 @@ function options() {
 	}
 	if (command === 'new' && !flags.folder) fail('SIL1005', 'Choose a project folder.', 'Run silicts new my-project.');
 	if (command === 'target' && !flags.board) fail('SIL1005', 'Choose a board ID.', 'Run silicts targets.');
+	if (['upload', 'monitor'].includes(command) && !flags.port) fail('SIL1005', 'Choose a serial port with --port.');
 	if (flags.headless && flags.smoke) fail('SIL1005', 'Choose --headless or --smoke.');
 	if (flags.click !== undefined) {
 		if (!flags.headless || !/^\d+$/.test(flags.click) || Number(flags.click) > 4095)
@@ -84,6 +92,13 @@ async function run() {
 	const { command } = result;
 	const engine = result.engine = selectEngine(request);
 	if (command === 'version') return;
+	const offline = args.includes('--offline');
+	if (command === 'core') {
+		const { listCores, installCore } = await import('./managed-core.mjs');
+		if (flags.list) result.cores = await listCores();
+		else result.core = await installCore(flags.install, { offline, signal, json });
+		return;
+	}
 	if (command === 'targets') {
 		const { BOARD_PROFILES } = await import('../hardware/catalog.mjs');
 		result.targets = Object.values(BOARD_PROFILES).map(({ id, name, chip, defaultDisplay, defaultTouch }) => ({
@@ -158,6 +173,18 @@ async function run() {
 		await prepareEditor(root, { engineRoot, entries: project.entries });
 		return;
 	}
+	if (['build', 'upload', 'monitor'].includes(command)) {
+		const { selectCore, deviceEnvironment } = await import('./managed-build.mjs');
+		result.core = await selectCore(result.target);
+		if (command === 'monitor') {
+			const { monitorDevice } = await import('./managed-device-io.mjs');
+			const { ensureEspTools } = await import('./setup-esp.mjs');
+			const tools = await ensureEspTools({ environment: deviceEnvironment(mode, true) });
+			result.monitor = await monitorDevice({ port: flags.port, baud: flags.baud,
+				durationMs: flags['duration-ms'], signal, json, tools });
+			return;
+		}
+	}
 	const { appBuildInputs } = await import('../compiler/project-identity.mjs');
 	const { entry, publicDir } = appBuildInputs(project, flags.entry) ?? {};
 	if (!entry)
@@ -175,6 +202,14 @@ async function run() {
 	const artifact = compileFileArtifact(entry, { target, assets: project.assets, publicDir, projectRoot: root,
 		libraryRoot: mode === 'preview' ? root : undefined, sdkDirectory: path.join(engineRoot, 'sdk') });
 	result.diagnostics.push(...artifact.warnings.map(d => diagnostic(d, 'warning')));
+	const device = { project, engine, core: result.core, entry: result.entry, mode, offline, signal, json };
+	if (command === 'upload' || command === 'build')
+		device.packageSha256 = createHash('sha256').update(artifact.binary).digest('hex');
+	if (command === 'upload') {
+		const { uploadBuild } = await import('./managed-build.mjs');
+		result.upload = await uploadBuild({ ...device, port: flags.port, dryRun: !!flags['dry-run'] });
+		return;
+	}
 	const hosts = await hostPrograms(mode, command === 'sim' && !flags.headless, signal);
 	const outputDir = outputFolder(project, engine, target, result.entry);
 	const packageFile = path.join(outputDir, 'app.uvm');
@@ -191,6 +226,11 @@ async function run() {
 	const verified = await verifyPackage(host);
 	if (verified.target !== target) fail('SIL1201', 'The verified package targets a different board.');
 	result.artifacts = { packageFile, bytes: artifact.binary.length, ...verified };
+	if (command === 'build') {
+		const { buildDevice } = await import('./managed-build.mjs');
+		result.firmware = await buildDevice({ ...device, packageFile });
+		return;
+	}
 	if (command !== 'sim') return;
 	if (!verified.imports) result.simulation = await runSimulation({ ...host, ...flags });
 	else if (mode === 'source' || verified.imports.some(name => !name.startsWith('native.silicts-'))) {
@@ -216,6 +256,13 @@ function print() {
 		if (d.hint) console.error(d.hint);
 	}
 	if (result.status !== 'ok') return;
+	if (command === 'core') {
+		for (const c of result.cores ?? [result.core]) {
+			const status = c.installed ? (c.reused ? 'verified' : 'installed') : (c.problem ?? 'available');
+			console.log(c.id, c.version, status, c.directory);
+		}
+		return;
+	}
 	if (command === 'version' || command === 'doctor') {
 		console.log('SilicTS', request.managerVersion, '· engine', engine.version, '· UVM' + engine.packageVersion, '· ABI', engine.aotAbiVersion);
 		if (result.installation) console.log('Verified', result.installation.files, 'files in', path.dirname(engineRoot));
@@ -233,6 +280,7 @@ function print() {
 	if (['new', 'init'].includes(command)) console.log('Try silicts sim --project "' + projectRoot + '"');
 	if (command === 'restore') console.log('Editor files ready. Project lock', result.lock);
 	if (artifacts) console.log('Verified', artifacts.packageFile, '(' + artifacts.bytes + ' bytes)');
+	if (result.firmware) console.log('Verified firmware', result.firmware.appBin, 'SHA-256', result.firmware.applicationSha256);
 	if (simulation && simulation.mode !== 'interactive') console.log(JSON.stringify(simulation, null, 2));
 }
 

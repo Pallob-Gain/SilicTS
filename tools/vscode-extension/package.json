@@ -3,7 +3,7 @@
 	"publisher": "silicts",
 	"version": "0.1.0",
 	"displayName": "SilicTS",
-	"description": "Create TypeScript and TSX embedded projects, select hardware and run the SilicTS simulator.",
+	"description": "Create and simulate embedded TypeScript and TSX projects, build firmware, upload and monitor devices.",
 	"private": true,
 	"engines": {
 		"vscode": "^1.90.0"
@@ -60,6 +60,26 @@
 				"command": "silicts.sim",
 				"category": "SilicTS",
 				"title": "Run Simulator"
+			},
+			{
+				"command": "silicts.installCore",
+				"category": "SilicTS",
+				"title": "Install Chip Core"
+			},
+			{
+				"command": "silicts.build",
+				"category": "SilicTS",
+				"title": "Build Firmware"
+			},
+			{
+				"command": "silicts.upload",
+				"category": "SilicTS",
+				"title": "Upload Firmware"
+			},
+			{
+				"command": "silicts.monitor",
+				"category": "SilicTS",
+				"title": "Serial Monitor"
 			}
 		],
 		"typescriptServerPlugins": [
@@ -67,6 +87,17 @@
 				"name": "@silicts/typescript-plugin",
 				"enableForWorkspaceTypeScriptVersions": true
 			}
-		]
+		],
+		"configuration": {
+			"title": "SilicTS",
+			"properties": {
+				"silicts.offline": {
+					"type": "boolean",
+					"default": false,
+					"scope": "machine",
+					"description": "Use installed components and cached dependencies only when setting up chip cores, checking, simulating and building projects."
+				}
+			}
+		}
 	}
 }

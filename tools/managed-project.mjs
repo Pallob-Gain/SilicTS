@@ -45,6 +45,7 @@ export async function inspectBundle() {
 	const { files } = read(path.join(engineRoot, 'preview.json'));
 	const required = new Set(['bin/silicts.exe', 'engine/node.exe', 'engine/tools/managed.mjs', 'engine/compiler/index.mjs',
 		'engine/bin/uvm-runtime.exe', 'engine/bin/uvm-simulator.exe', 'engine/bin/gtk-4-1.dll',
+		'engine/target/release/uvm-aot.exe', 'engine/platforms/esp32s3/Cargo.lock', 'engine/tools/firmware.mjs',
 		'engine/share/glib-2.0/schemas/gschemas.compiled', 'engine/share/icons/Adwaita/index.theme',
 		'engine/share/icons/hicolor/index.theme']);
 	const errors = [];
@@ -175,8 +176,12 @@ export async function changeTarget(project, engine, target) {
 
 export function outputFolder(project, engine, target, entry) {
 	const variant = engine.digest ? 'preview-' + engine.digest.slice(0, 16) : 'source-' + sha(engineRoot).slice(0, 16);
-	let output = project.root;
-	for (const part of ['out', variant, target, sha(entry).slice(0, 16)]) {
+	return outputPath(project.root, ['out', variant, target, sha(entry).slice(0, 16)]);
+}
+
+export function outputPath(root, parts) {
+	let output = root;
+	for (const part of parts) {
 		output = path.join(output, part);
 		try { fs.mkdirSync(output); } catch (e) { if (e.code !== 'EEXIST') throw e; }
 		const stat = fs.lstatSync(output);

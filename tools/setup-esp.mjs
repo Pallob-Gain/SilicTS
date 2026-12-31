@@ -13,9 +13,9 @@ export { ESP_VERSIONS };
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const windows = process.platform === 'win32';
 const suffix = windows ? '.exe' : '';
-export function run(command, args, env, { capture = false, cwd = root } = {}) {
+export function run(command, args, env, { capture = false, cwd = root, signal } = {}) {
 	return new Promise((resolve, reject) => {
-		const child = spawn(command, args, { cwd, env, windowsHide: true, stdio: capture ? ['ignore', 'pipe', 'pipe'] : ['ignore', 'inherit', 'inherit'] });
+		const child = spawn(command, args, { cwd, env, signal, windowsHide: true, stdio: capture ? ['ignore', 'pipe', 'pipe'] : ['ignore', 'inherit', 'inherit'] });
 		let output = '', error = '';
 		child.stdout?.on('data', data => { output += data; if (output.length > 8 * 1024 * 1024) child.kill(); });
 		child.stderr?.on('data', data => { error = (error + data).slice(-65536); });
@@ -97,7 +97,7 @@ async function download(url, file, checksum) {
 	} finally { await handle.close().catch(() => {}); await unlink(temporary).catch(error => { if (error.code !== 'ENOENT') throw error; }); }
 }
 
-function isImported(paths, name) {
+export function isImported(paths, name) {
 	if (!paths.managed) return false;
 	const receipt = path.join(paths.packages, 'import.json');
 	if (!fs.existsSync(receipt)) return false;
@@ -141,7 +141,7 @@ async function install(env, arduino, paths) {
 }
 
 /** Return a process-scoped toolchain. No rustup, global install or PATH mutation. */
-export async function ensureEspTools({ setup = false, arduino = false, environment = process.env, cacheDirectory } = {}) {
+export async function ensureEspTools({ setup = false, arduino = false, readOnly = false, environment = process.env, cacheDirectory } = {}) {
 	const paths = toolchainPaths({ root, environment, cacheDirectory });
 	cacheDirectory = paths.packages;
 	const env = scopedEnvironment(environment, paths);
@@ -150,7 +150,10 @@ export async function ensureEspTools({ setup = false, arduino = false, environme
 		const key = `UVM_ESP_${name}`;
 		if (Object.hasOwn(environment, key) && !firstFile([environment[key]])) throw new Error(`${key} must name an existing executable file: ${environment[key]}`);
 	}
-	for (const directory of [env.CARGO_HOME, env.TEMP, env.PIP_CACHE_DIR]) await mkdir(directory, { recursive: true });
+	if (setup && readOnly) throw new Error('Read-only ESP discovery cannot install tools');
+	if (!readOnly) {
+		for (const directory of [env.CARGO_HOME, env.TEMP, env.PIP_CACHE_DIR]) await mkdir(directory, { recursive: true });
+	}
 	if (setup) {
 		if (paths.managed) {
 			await withHostLock({ python: env.UVM_PYTHON ?? 'python', path: path.join(paths.envRoot, 'setup.lock'), label: 'ESP toolchain' },
@@ -171,7 +174,8 @@ export async function ensureEspTools({ setup = false, arduino = false, environme
 	const missing = Object.entries(tools).filter(([name, value]) => (name !== 'arduino' || arduino) && (!value || !fs.existsSync(value))).map(([name]) => name);
 	if (!missing.includes('idf') && !firstFile([path.join(tools.idf, 'tools', 'idf.py')])) missing.push('idf (tools/idf.py)');
 	if (arduino && !missing.includes('arduino') && !firstFile([path.join(tools.arduino, 'cores', 'esp32', 'Arduino.h')])) missing.push('arduino (cores/esp32/Arduino.h)');
-	if (missing.length) throw new Error(`ESP32-S3 tools missing: ${missing.join(', ')}. Run firmware with --setup to install into ${paths.packages}, or set UVM_ESP_<NAME> paths.`);
+	if (missing.length) throw Object.assign(new Error(`ESP32-S3 tools missing: ${missing.join(', ')}. Run firmware with --setup to install into ${paths.packages}, or set UVM_ESP_<NAME> paths.`),
+		{ code: 'ESP_TOOLS_MISSING', missing });
 	for (const name of ['rustc', 'cargo', 'gcc', 'clang', 'python', 'cmake', 'ninja']) tools[name] = path.resolve(tools[name]);
 	if (paths.managed) isImported(paths, 'idf'); // Also reject a colliding or mismatched import receipt on normal builds.
 	env.IDF_PATH = tools.idf;
@@ -180,6 +184,28 @@ export async function ensureEspTools({ setup = false, arduino = false, environme
 	env.RUSTC = tools.rustc;
 	env.PATH = [...new Set([tools.rustc, tools.cargo, tools.gcc, tools.clang, tools.python, tools.cmake, tools.ninja].map(file => path.dirname(file)))].join(path.delimiter) + path.delimiter + env.PATH;
 	return { ...tools, paths, env };
+}
+
+// Keep the standalone core and source toolchain verifier on identical version checks.
+export async function verifyEspTools(tools, { signal } = {}) {
+	const capture = { capture: true, signal };
+	const versions = {};
+	for (const [key, args] of Object.entries({ rustc: ['--version'], cargo: ['--version'], gcc: ['-dumpmachine'], clang: ['--version'],
+		cmake: ['--version'], ninja: ['--version'], python: ['--version'], esptool: ['-m', 'esptool', 'version'],
+		idf: [path.join(tools.idf, 'tools', 'idf.py'), '--version'] })) {
+		const text = await run(['esptool', 'idf'].includes(key) ? tools.python : tools[key], args, tools.env, capture);
+		versions[key] = text.split(/\r?\n/)[0];
+	}
+	if (versions.gcc !== 'xtensa-esp-elf' && versions.gcc !== 'xtensa-esp32s3-elf') throw new Error('Unexpected GCC target ' + versions.gcc);
+	versions.compiler = (await run(tools.gcc, ['--version'], tools.env, capture)).split(/\r?\n/)[0];
+	const pins = { rustc: ESP_VERSIONS.rust, cargo: ESP_VERSIONS.rust, idf: ESP_VERSIONS.idf, clang: ESP_VERSIONS.clang,
+		compiler: ESP_VERSIONS.gcc, cmake: '3.30.2', ninja: '1.12.1' };
+	for (const [tool, pin] of Object.entries(pins)) {
+		if (!versions[tool].includes(pin)) throw new Error('Expected ' + tool + ' ' + pin + ', found ' + versions[tool]);
+	}
+	if (!fs.existsSync(path.join(tools.env.ESP_ROM_ELF_DIR, 'esp32s3_rev0_rom.elf'))) throw new Error('ESP32-S3 ROM symbols are missing');
+	await run(tools.python, [path.join(tools.idf, 'tools/idf_tools.py'), '--non-interactive', 'check-python-dependencies'], tools.env, capture);
+	return versions;
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {

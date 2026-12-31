@@ -118,9 +118,23 @@ silicts sim
 
 Open `my-counter` in VS Code. The project includes `silicts.json`, an engine and dependency lock, SDK completions and [tasks for checking and simulation](docs/portable-preview.md#open-the-project-in-an-editor). Your application lives in `src/`.
 
+### Run Touch Counter on a board
+
+From the project directory, install the shared chip tools once. This example uses the ES3C28P touchscreen. Choose the port for your device.
+
+```powershell
+silicts core install esp32s3
+silicts target ES3C28P
+silicts build
+silicts upload --port COM46
+silicts monitor --port COM46
+```
+
+Only `upload` writes to the board. For [prerequisites, USB logging, offline builds and a dry run](docs/portable-preview.md#build-and-flash-a-device), see the device guide. You can also run these commands from [VS Code](docs/vscode-guide.md#select-a-chip-board-or-port).
+
 ## Set up the firmware toolchain
 
-For the **ES3C28P touchscreen** on Windows x64, use the source checkout after `npm ci`. Install the MSVC Rust toolchain, Python 3.10+ and Visual Studio Build Tools with **Desktop development with C++** and the Windows SDK.
+To build the ES3C28P Display example directly in the **source checkout**, run `npm ci` on Windows x64. Install the MSVC Rust toolchain, Python 3.10+ and Visual Studio Build Tools with **Desktop development with C++** and the Windows SDK.
 
 ```powershell
 npm.cmd run setup:firmware

@@ -5,7 +5,7 @@ import { copyFile, lstat, mkdir, mkdtemp, readFile, rename, statfs, unlink, writ
 import { createHash, randomUUID } from 'node:crypto';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { ensureEspTools, run } from './setup-esp.mjs';
+import { ensureEspTools, run, verifyEspTools } from './setup-esp.mjs';
 import { ESP_ARCHIVES, ESP_VERSIONS, toolchainId, toolchainPaths } from './toolchain-paths.mjs';
 import { withHostLock } from './host-lock.mjs';
 import { importVendorArchives, vendorArchives } from './vendor-archives.mjs';
@@ -137,28 +137,6 @@ async function importPackages(check) {
 	return vendor;
 }
 
-async function verify() {
-	const arduino = existsSync(join(paths.packages, 'arduino-esp32'));
-	const tools = await ensureEspTools({ environment, arduino });
-	const versions = {};
-	for (const [key, args] of Object.entries({ rustc: ['--version'], cargo: ['--version'], gcc: ['-dumpmachine'], clang: ['--version'],
-		cmake: ['--version'], ninja: ['--version'], python: ['--version'], esptool: ['-m', 'esptool', 'version'],
-		idf: [join(tools.idf, 'tools', 'idf.py'), '--version'] })) {
-		const text = await run(['esptool', 'idf'].includes(key) ? tools.python : tools[key], args, tools.env, capture);
-		versions[key] = text.split(/\r?\n/)[0];
-	}
-	if (versions.gcc !== 'xtensa-esp-elf' && versions.gcc !== 'xtensa-esp32s3-elf') throw new Error('Unexpected GCC target ' + versions.gcc);
-	versions.compiler = (await run(tools.gcc, ['--version'], tools.env, capture)).split(/\r?\n/)[0];
-	const pins = { rustc: ESP_VERSIONS.rust, cargo: ESP_VERSIONS.rust, idf: ESP_VERSIONS.idf, clang: ESP_VERSIONS.clang,
-		compiler: ESP_VERSIONS.gcc, cmake: '3.30.2', ninja: '1.12.1' };
-	for (const [tool, pin] of Object.entries(pins)) {
-		if (!versions[tool].includes(pin)) throw new Error('Expected ' + tool + ' ' + pin + ', found ' + versions[tool]);
-	}
-	if (!existsSync(join(tools.env.ESP_ROM_ELF_DIR, 'esp32s3_rev0_rom.elf'))) throw new Error('ESP32-S3 ROM symbols are missing');
-	await run(tools.python, [join(tools.idf, 'tools/idf_tools.py'), '--non-interactive', 'check-python-dependencies'], tools.env, capture);
-	return { paths, versions, arduino };
-}
-
 export async function manage(action) {
 	if (action === 'inventory') return inventory();
 	if (!['import', 'verify', 'activate'].includes(action)) throw new Error('Usage: node tools/manage-esp.mjs inventory|import|verify|activate');
@@ -173,7 +151,9 @@ export async function manage(action) {
 	await mkdir(paths.envRoot, { recursive: true });
 	return withHostLock({ python, path: join(paths.envRoot, 'setup.lock'), label: 'ESP toolchain' }, async check => {
 		const vendor = action === 'import' ? await importPackages(check) : undefined;
-		const result = await verify();
+		const arduino = existsSync(join(paths.packages, 'arduino-esp32'));
+		const tools = await ensureEspTools({ environment, arduino });
+		const versions = await verifyEspTools(tools);
 		if (action === 'activate') {
 			await mkdir(dirname(paths.selection), { recursive: true });
 			const temporary = paths.selection + '.' + randomUUID() + '.tmp';
@@ -181,7 +161,7 @@ export async function manage(action) {
 			check();
 			await rename(temporary, paths.selection);
 		}
-		return { ...result, vendor, activated: existsSync(paths.selection) };
+		return { paths, versions, arduino, vendor, activated: existsSync(paths.selection) };
 	});
 }
 

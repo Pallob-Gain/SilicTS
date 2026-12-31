@@ -21,6 +21,7 @@ function register(vscode, context, cli = host) {
 	const { commands, window, workspace } = vscode;
 	const state = context.workspaceState;
 	const selected = () => context.globalState.get('manager');
+	const offline = () => workspace.getConfiguration('silicts').get('offline', false);
 	const items = {};
 	for (const [key, command, tooltip] of [
 		['setup', 'setup', 'Set up a local SilicTS installation'],
@@ -198,17 +199,14 @@ function register(vscode, context, cli = host) {
 		const yes = await window.showInformationMessage('Change ' + current.name + ' from ' + before + ' to ' + board.id + '?',
 			{ modal: true, detail: 'Update silicts.json and silicts.lock.json together. Application source and wiring overrides stay unchanged.' }, 'Change Board');
 		if (!yes) return;
-		const names = ['silicts.json', 'silicts.lock.json'].map(file => path.join(current.uri.fsPath, file));
-		if (workspace.textDocuments.some(doc => doc.isDirty && names.includes(doc.uri.fsPath)) ||
-			JSON.parse(await fs.readFile(names[0], 'utf8')).target !== before)
-			throw new Error('Save the project and lock files and select the board again.');
+		if (await savedTarget(current) !== before) throw new Error('The project target changed. Select the board again.');
 		await cli.run(exe, ['target', board.id, '--project', current.uri.fsPath]);
 		await state.update(portKey(current), undefined);
 		await refresh();
 	}
 
-	async function port(select) {
-		const current = await project();
+	async function port(select, current) {
+		current ??= await project();
 		if (!current) return;
 		const key = portKey(current);
 		const saved = state.get(key);
@@ -228,18 +226,95 @@ function register(vscode, context, cli = host) {
 		}
 	}
 
+	function runTask(exe, action, args, current) {
+		if (offline() && ['installCore', 'build', 'check', 'sim'].includes(action)) args = [...args, '--offline'];
+		const execution = new vscode.ProcessExecution(exe, args, { cwd: current?.uri.fsPath ?? path.dirname(exe) });
+		const task = new vscode.Task({ type: 'silicts', action }, current ?? vscode.TaskScope.Global, action, 'SilicTS', execution);
+		return vscode.tasks.executeTask(task);
+	}
+
+	async function coreList(exe) {
+		const { cores } = await cli.run(exe, ['core', 'list']);
+		if (!Array.isArray(cores) || !cores.length) throw new Error('The selected installation has no chip cores.');
+		return cores;
+	}
+
+	async function confirmInstall(exe, core, retry = '') {
+		if (core.problem || core.supported === false)
+			throw new Error(core.problem || chipLabel(core.id) + ' is unavailable on this computer.');
+		if (core.installed) {
+			void window.showInformationMessage(chipLabel(core.id) + ' is already installed.');
+			return;
+		}
+		const yes = await window.showInformationMessage('Install the ' + chipLabel(core.id) + ' chip core?', {
+			modal: true, detail: (offline()
+				? 'Offline mode only uses installed components. Disable silicts.offline to download missing tools.'
+				: 'SilicTS may download and run development tools. Firmware builds may also download project dependencies such as LVGL or Arduino.') + retry,
+		}, 'Install Chip Core');
+		if (yes === 'Install Chip Core') await runTask(exe, 'installCore', ['core', 'install', core.id]);
+	}
+
+	async function installCore() {
+		const exe = await manager();
+		if (!exe) return;
+		const cores = await coreList(exe);
+		const options = cores.map(core => ({
+			label: chipLabel(core.id), detail: core.problem, core,
+			description: core.problem || core.supported === false ? 'Unavailable' : core.installed ? 'Installed' : 'Available',
+		}));
+		const choice = await window.showQuickPick(options, { title: 'Install Chip Core' });
+		if (choice) await confirmInstall(exe, choice.core);
+	}
+
+	async function savedTarget(current) {
+		const names = ['silicts.json', 'silicts.lock.json'].map(file => path.join(current.uri.fsPath, file));
+		if (workspace.textDocuments.some(doc => doc.isDirty && names.includes(doc.uri.fsPath)))
+			throw new Error('Save the project and lock files first.');
+		return JSON.parse(await fs.readFile(names[0], 'utf8')).target;
+	}
+
 	async function task(action) {
 		const current = await project();
 		if (!current) return;
 		const exe = await manager();
 		if (!exe) return;
-		const execution = new vscode.ProcessExecution(exe, [action, '--project', current.uri.fsPath], { cwd: current.uri.fsPath });
-		await vscode.tasks.executeTask(new vscode.Task({ type: 'silicts', action }, current, action, 'SilicTS', execution));
+		const args = [action, '--project', current.uri.fsPath];
+		if (action === 'check' || action === 'sim') {
+			await runTask(exe, action, args, current);
+			return;
+		}
+
+		const target = await savedTarget(current);
+		const board = (await catalog(exe)).find(item => item.id === target);
+		if (!board || board.chip === 'desktop') throw new Error('Select a hardware board with SilicTS: Select Board.');
+		const core = (await coreList(exe)).find(item => item.id === board.chip);
+		if (!core) throw new Error('No chip core is available for ' + target + ' in this installation.');
+		if (!core.installed) {
+			await confirmInstall(exe, core, ' Run the command again when installation finishes.');
+			return;
+		}
+		if (action === 'upload' || action === 'monitor') {
+			const selectedPort = await port(false, current);
+			if (!selectedPort) return;
+			if (action === 'upload') {
+				const yes = await window.showWarningMessage('Upload firmware to ' + target + ' on ' + selectedPort + '?', {
+					modal: true, detail: 'This replaces the firmware on the connected device with the last verified build of ' +
+						current.uri.fsPath + '. Run Build Firmware first to include source changes.',
+				}, 'Upload Firmware');
+				if (yes !== 'Upload Firmware') return;
+			}
+			if (state.get(portKey(current)) !== selectedPort || !(await cli.serialPorts()).includes(selectedPort))
+				throw new Error('The serial port changed. Select the connected board and try again.');
+			args.push('--port', selectedPort);
+		}
+		if (await savedTarget(current) !== target) throw new Error('The project target changed. Check the board and try again.');
+		await runTask(exe, action, args, current);
 	}
 
 	for (const [id, handler] of Object.entries({
 		setup, newProject, selectChip: () => changeBoard(true), selectBoard: () => changeBoard(false),
 		selectPort: () => port(true), uploadPort: () => port(false), check: () => task('check'), sim: () => task('sim'),
+		installCore, build: () => task('build'), upload: () => task('upload'), monitor: () => task('monitor'),
 	})) {
 		context.subscriptions.push(commands.registerCommand('silicts.' + id, async () => {
 			try {

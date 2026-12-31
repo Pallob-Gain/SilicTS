@@ -2,6 +2,14 @@
 
 # Change log: native-performance work
 
+## M2 device builds from the Windows preview
+
+The CLI and VS Code share the ESP32-S3 core. They reuse the checkout builder, AOT emitter and firmware checks. The package contains the matching host emitter and target sources. IDF, cross compilers and vendor dependencies stay in the shared installation. Builds leave serial devices alone. An explicit upload checks the board, current package and flash segments under the build lock. Installation identity, project location, target, entry, options and native locks separate build directories. The monitor, uploader and board kit also share a serial port lock.
+
+On the development PC the installer verified an existing shared core offline. A separate preview installed outside the checkout flashed a USB-logging Touch Counter to an ES3C28P. The standalone monitor captured startup and a competing monitor received a busy result. The operator confirmed both Tap here and Reset. The physical test used a temporary project with additional console messages. The shipped starter is unchanged. Clean-machine installation and signed distribution remain open.
+
+The two unmodified starters matched the checkout in UVM bytes, fixed image, application object after stripping debug paths, assets, selected drivers, SDK configuration and static RAM. Hello Serial used 402,976 application bytes and 76,219 static internal bytes. Touch Counter used 1,594,096 application bytes in the checkout and 1,596,032 in the packaged tree, with 91,771 static internal bytes in both. The extra 1,936 bytes appeared in linked flash code and read-only data, with different Rust crate identities and collection symbols. Building through the new CLI with the original checkout restored the exact size and LLVM IR. The resulting application differed only in the timestamp, ELF digest and integrity fields. These checks establish application code parity for these builds. They do not establish byte-for-byte reproducibility of linked images across directories.
+
 ## Clean checkout startup
 
 The first Windows CI run found two starter tests reaching the checkout's optional native examples. Standalone checks now use the same library boundary as the preview. The source workspace skips uninstalled generated bindings for unrelated examples. Referencing a missing import, a partially installed binding or missing application pins still fails. CI now compiles the Primitives package before installing bindings. All eight local starter tests passed, including a workspace with no generated native folders. The clean runner subsequently compiled Primitives and Hello and exposed the missing LVGL font setup. CI now prepares the pinned fonts before running the touchscreen tests. The local preview and all 24 editor and project tests passed.
