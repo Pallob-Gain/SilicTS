@@ -1,4 +1,5 @@
 // Package the SilicTS extension without checkout-only dependencies.
+import { initWasm, Resvg } from '@resvg/resvg-wasm';
 import { spawnSync } from 'node:child_process';
 import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -9,18 +10,28 @@ const out = fileURLToPath(new URL('../out/', import.meta.url));
 const manifest = JSON.parse(readFileSync(join(source, 'package.json'), 'utf8'));
 // The checkout-only language server plugin imports the compiler by relative
 // path. Installed apps already have the SDK declarations and CLI checker.
-manifest.files = ['extension.cjs', 'build-settings.cjs', 'host.cjs', 'preview.cjs', 'icon.png', 'first-app.md', 'CHANGELOG.md'];
+manifest.files = ['extension.cjs', 'build-settings.cjs', 'host.cjs', 'preview.cjs', 'first-app.md', 'CHANGELOG.md'];
 delete manifest.private;
 delete manifest.dependencies;
 delete manifest.contributes.typescriptServerPlugins;
 if (!process.env.npm_execpath) throw new Error('Use npm run build:editor to package the local extension.');
+// VS Code requires a PNG for the Marketplace. Render the same artwork as the
+// project README for both local and Marketplace packages.
+await initWasm(readFileSync(new URL(import.meta.resolve('@resvg/resvg-wasm/index_bg.wasm'))));
+const logo = new Resvg(readFileSync(new URL('../docs/assets/silicts.svg', import.meta.url)), {
+	fitTo: { mode: 'width', value: 256 },
+});
+const icon = logo.render().asPng();
+if (process.argv.includes('--update-icon')) writeFileSync(join(source, 'icon.png'), icon);
+
 mkdirSync(out, { recursive: true });
 const temp = mkdtempSync(join(out, 'vsix-'));
 try {
 	for (const name of [...manifest.files, 'README.md'])
 		copyFileSync(join(source, name), join(temp, name));
 	copyFileSync(new URL('../LICENSE', import.meta.url), join(temp, 'LICENSE'));
-	manifest.files.push('LICENSE');
+	writeFileSync(join(temp, 'icon.png'), icon);
+	manifest.files.push('LICENSE', 'icon.png');
 	writeFileSync(join(temp, 'package.json'), JSON.stringify(manifest, null, '\t'));
 	const prefix = process.argv.includes('--marketplace') ? manifest.name + '-' : 'silicts-local-';
 	const output = join(out, prefix + manifest.version + '.vsix');

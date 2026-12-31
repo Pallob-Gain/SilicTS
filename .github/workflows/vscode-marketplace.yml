@@ -6,6 +6,7 @@ on:
     branches: [managed_dev, dev, main]
     paths:
       - '.github/workflows/vscode-marketplace.yml'
+      - 'docs/assets/silicts.svg'
       - 'tools/vscode-extension/**'
       - 'tools/package-editor.mjs'
       - 'tools/check-vsix.py'

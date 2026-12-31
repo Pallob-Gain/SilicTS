@@ -226,6 +226,7 @@
 		"upload:round-display": "npm run upload:binary -- --directory out/round-display-device --port COM46"
 	},
 	"devDependencies": {
+		"@resvg/resvg-wasm": "2.6.2",
 		"@silicts/typescript-plugin": "file:tools/typescript-plugin"
 	},
 	"dependencies": {

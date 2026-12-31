@@ -2,6 +2,7 @@
 import json
 from pathlib import Path
 import sys
+import xml.etree.ElementTree as ET
 import zipfile
 
 
@@ -21,11 +22,20 @@ def check(path):
         if manifest.get('dependencies') or 'typescriptServerPlugins' in manifest['contributes']:
             raise ValueError('Development-only dependencies in the Marketplace extension')
 
+        vsix = ET.fromstring(archive.read('extension.vsixmanifest'))
+        icon = 'extension/icon.png'
+        if (manifest['icon'] != 'icon.png' or vsix.findtext('{*}Metadata/{*}Icon') != icon
+                or not any(asset.get('Type') == 'Microsoft.VisualStudio.Services.Icons.Default'
+                           and asset.get('Path') == icon for asset in vsix.iterfind('{*}Assets/{*}Asset'))):
+            raise ValueError('Missing or incorrect Marketplace logo')
+        if archive.read(icon) != (SOURCE / 'icon.png').read_bytes():
+            raise ValueError('Refresh the development logo with npm run build:editor -- --update-icon')
+
         files = {'LICENSE.txt': ROOT / 'LICENSE'}
-        for name in ('icon.png', 'extension.cjs', 'build-settings.cjs', 'host.cjs',
+        for name in ('extension.cjs', 'build-settings.cjs', 'host.cjs',
                      'preview.cjs', 'first-app.md'):
             files[name] = SOURCE / name
-        metadata = {'[Content_Types].xml', 'extension.vsixmanifest', 'extension/package.json',
+        metadata = {icon, '[Content_Types].xml', 'extension.vsixmanifest', 'extension/package.json',
                     'extension/readme.md', 'extension/changelog.md'}
         allowed = metadata | {'extension/' + name for name in files}
         if len(archive.namelist()) != len(allowed) or set(archive.namelist()) != allowed:
