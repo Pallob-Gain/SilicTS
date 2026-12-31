@@ -14,7 +14,7 @@ on:
       - 'native/**'
       - 'package*.json'
   push:
-    branches: [managed_dev, dev, main]
+    branches: [dev, main]
     paths:
       - '.github/workflows/managed-libraries.yml'
       - 'cli/**'

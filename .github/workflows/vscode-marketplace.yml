@@ -3,7 +3,7 @@ name: VS Code Marketplace
 
 on:
   push:
-    branches: [managed_dev, dev, main]
+    branches: [dev, main]
     paths:
       - '.github/workflows/vscode-marketplace.yml'
       - 'docs/assets/silicts.svg'
