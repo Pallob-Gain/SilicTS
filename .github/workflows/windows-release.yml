@@ -1,0 +1,122 @@
+# SilicTS Windows candidate signing. Project license not selected.
+name: Sign Windows candidate
+
+on:
+  push:
+    branches: [release]
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  windows:
+    if: github.repository == 'Pallob-Gain/SilicTS' && github.ref == 'refs/heads/release'
+    runs-on: windows-2025
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    outputs:
+      checksums: ${{ steps.subjects.outputs.checksums }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: '24.16.0'
+          package-manager-cache: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: '3.12'
+      - name: Prepare Windows build tools
+        shell: pwsh
+        run: |
+          function Install-VerifiedKit($url, $sha256, $destination) {
+            $archive = Join-Path $env:RUNNER_TEMP ($url.Split('/')[-1])
+            curl.exe --fail --location --retry 3 --output $archive $url
+            if ($LASTEXITCODE -or (Get-FileHash -LiteralPath $archive).Hash -ne $sha256) {
+              throw "Download or checksum failed for $url"
+            }
+            7z x $archive "-o$destination" -y | Out-Null
+            if ($LASTEXITCODE) { throw "Extraction failed for $archive" }
+          }
+          $llvm = Join-Path $env:RUNNER_TEMP 'llvm-20'
+          Install-VerifiedKit 'https://github.com/llvm/llvm-project/releases/download/llvmorg-20.1.8/LLVM-20.1.8-win64.exe' '3197846a2b19063687dd56e93e34cd941e3548d907f23a6131571321bdf9fe7b' $llvm
+          "UVM_CLANG=$llvm\bin\clang.exe" >> $env:GITHUB_ENV
+          Install-VerifiedKit 'https://github.com/wingtk/gvsbuild/releases/download/2024.12.0/GTK4_Gvsbuild_2024.12.0_x64.zip' 'd70b905047a590fa69b7c292c2cfa2281071a39a46a8e8e522cce8756b5370ef' 'C:\gtk'
+          'C:\gtk\bin' >> $env:GITHUB_PATH
+          'PKG_CONFIG_PATH=C:\gtk\lib\pkgconfig' >> $env:GITHUB_ENV
+          "LIB=C:\gtk\lib;$env:LIB" >> $env:GITHUB_ENV
+      - run: npm ci --ignore-scripts --no-audit
+      - run: npm run setup:lvgl
+      - run: cargo fetch --locked --target x86_64-pc-windows-msvc
+      - run: npm run build:preview
+      - run: python -B tests/test_archive_preview.py
+      - run: cargo test --locked --manifest-path tools/installer/Cargo.toml
+      - name: Package CLI and installer and test the staged installation
+        run: python -B tools/archive-preview.py --installer out/candidate
+      - name: Hash the tested files and the first-party binaries inside the ZIP
+        id: subjects
+        shell: pwsh
+        run: |
+          python -B tools/installer/subjects.py out/candidate
+          if ($LASTEXITCODE) { throw 'Invalid candidate' }
+          'checksums<<END' >> $env:GITHUB_OUTPUT
+          Get-Content -LiteralPath out/candidate/SHA256SUMS >> $env:GITHUB_OUTPUT
+          'END' >> $env:GITHUB_OUTPUT
+      # Only a designated tester can open this optional, short-lived copy.
+      # Never upload unencrypted binaries from the development preview.
+      - name: Encrypt the candidate for local verification
+        if: vars.SILICTS_PREVIEW_RECIPIENT != ''
+        shell: pwsh
+        env:
+          RECIPIENT_PEM: ${{ vars.SILICTS_PREVIEW_RECIPIENT }}
+        run: |
+          $certificate = Join-Path $env:RUNNER_TEMP 'recipient.pem'
+          $env:RECIPIENT_PEM | Set-Content -LiteralPath $certificate -Encoding ascii
+          tar.exe -cf out/candidate.tar -C out/candidate .
+          if ($LASTEXITCODE) { throw 'Cannot prepare transfer' }
+          & 'C:\Program Files\Git\usr\bin\openssl.exe' cms -encrypt -binary -aes-256-gcm -outform DER -in out/candidate.tar -out out/candidate.cms $certificate
+          if ($LASTEXITCODE) { throw 'Cannot encrypt transfer' }
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: vars.SILICTS_PREVIEW_RECIPIENT != ''
+        with:
+          name: windows-test-copy
+          path: out/candidate.cms
+          retention-days: 1
+          compression-level: 0
+          if-no-files-found: error
+
+  sign:
+    needs: windows
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      # No checkout, dependencies, or build scripts in the signing job.
+      - name: Import the build's subject list
+        env:
+          CHECKSUMS: ${{ needs.windows.outputs.checksums }}
+        run: |
+          printf '%s\n' "$CHECKSUMS" > SHA256SUMS
+          test "$(wc -l < SHA256SUMS)" = 8
+          test "$(grep -Ec '^[0-9a-f]{64}  [A-Za-z0-9_./-]+$' SHA256SUMS)" = 8
+      - name: Sign GitHub build provenance with Sigstore
+        id: attest
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-checksums: SHA256SUMS
+      - name: Collect detached verification data
+        env:
+          BUNDLE: ${{ steps.attest.outputs.bundle-path }}
+        run: cp "$BUNDLE" provenance.sigstore.json
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: windows-provenance
+          path: |
+            SHA256SUMS
+            provenance.sigstore.json
+          if-no-files-found: error
