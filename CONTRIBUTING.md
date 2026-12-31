@@ -12,9 +12,49 @@ If you have a board on your desk, a library you rely on or a setup step that tri
 
 ## Set up a checkout
 
-Follow the [development setup](readme.md#quick-start) and run commands from the repository root. Use `node tools/silicts.mjs` to exercise your checkout's compiler and SDK. For ESP32-S3 builds, see the [shared toolchain guide](docs/shared-toolchain.md).
+Install Git, Node.js 22+, Rust 1.95+ with Cargo and your platform's C compiler and linker. For the graphical simulator, follow the [desktop setup](platforms/desktop-rust/README.md#build-and-run) for Python, GTK 4 and the native libraries.
 
-See the [development guide](docs/checkout-guide.md) for advanced commands or [start the VS Code extension with F5](docs/vscode-guide.md#run-from-source-with-f5).
+```sh
+git clone --branch managed_dev https://github.com/Pallob-Gain/SilicTS.git
+cd SilicTS
+npm ci
+npm run sim:primitives
+```
+
+Look for `Primitive numeric example complete` in the output. This first check runs without a display or GTK. On Windows, use `npm.cmd` if PowerShell blocks `npm.ps1`.
+
+To try a touchscreen in the simulator, run the following commands from the repository root.
+
+```sh
+npm run setup:lvgl
+npm run sim:display
+```
+
+Press **Tap here** twice. The screen should show **Touch count: 2**. Press **Reset count**, edit the title in [src/app.tsx](examples/display/src/app.tsx), close the simulator and run `npm run sim:display` again.
+
+Use `node tools/silicts.mjs` to exercise your checkout’s compiler and SDK. See the [development guide](docs/checkout-guide.md), [build the standalone preview](docs/portable-preview.md#build-the-local-preview-from-source) or [start the VS Code extension with F5](docs/vscode-guide.md#run-from-source-with-f5).
+
+## Set up the firmware toolchain
+
+To build the ES3C28P Display example from the checkout on Windows x64, install the MSVC Rust toolchain, Python 3.10+ and Visual Studio Build Tools with **Desktop development with C++** and the Windows SDK.
+
+```powershell
+npm.cmd run setup:firmware
+npm.cmd run build:display:package
+node tools/silicts.mjs firmware out/display.uvm -o out/display-device --project examples/display --setup
+```
+
+The [Display project](examples/display/silicts.json) selects USB logging in [its build settings](docs/checkout-guide.md#project-build-settings). The first build downloads dependencies. Later builds can omit `--setup`. Inspect `out/display-device` for the firmware, bootloader, partition table and upload manifest. When you're ready to flash an ES3C28P, replace `COM7` with its actual port. Uploading replaces the firmware on the board.
+
+```powershell
+npm.cmd run upload:binary -- --directory out/display-device --port COM7
+```
+
+For a plain development board, start with [GPIO](examples/gpios). See [shared tool locations](docs/shared-toolchain.md), [firmware options](docs/firmware-guide.md) and the [compilation diagram](docs/checkout-guide.md#compilation-and-execution).
+
+## Tests
+
+Run `npm test` for the workspace checks. Run `npm run test:gui` on a graphical desktop for the GUI smoke tests. See [how to submit results](#open-a-pull-request).
 
 ## Add a board
 

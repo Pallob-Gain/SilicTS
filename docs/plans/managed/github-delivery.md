@@ -33,6 +33,21 @@ python -B tools/archive-preview.py --check $zip[0].FullName --output out/recheck
 - The verifier checks names, file types, byte counts, required components and per-file hashes against the embedded inventory. These checks detect corruption. Authenticating the publisher requires a trusted signature.
 - The [CI workflow](../../../.github/workflows/managed-libraries.yml) exercises synthetic archives, installation and editor flows. Local builds still need clean-machine validation, license review and release signing. No push or pull request uploads the local files.
 
+## Rehearse the Windows installer
+
+On Windows x64 with the MSVC Rust toolchain, use the verified ZIP from the previous step. Choose an empty output location that does not exist yet.
+
+```powershell
+python -B tools/archive-preview.py --check $zip[0].FullName --installer out/installer-rc
+.\out\installer-rc\silicts-init.exe --dry-run
+```
+
+The [packager](../../../tools/installer/package.py) creates `silicts-init.exe`, `release.json` and `SilicTS-X.Y.Z-win32-x64.zip`. The executable embeds the manifest, including the package hash and inventory digest. The rehearsal installs the local archive into a temporary directory, checks the CLI identity and installation, creates Touch Counter and runs a simulator smoke test. It leaves the user PATH alone.
+
+For a release, the installer fetches that exact ZIP from the GitHub release tagged `vX.Y.Z`. It verifies the archive, extracts it to staging and runs `silicts --version --json` and `silicts doctor --json` before moving it into `%LOCALAPPDATA%\Programs\SilicTS\releases\X.Y.Z`. Existing versions stay in place. By default the installer adds the new version’s `bin` directory to the user PATH for new terminals. Use `--no-modify-path` to skip that step or `--dry-run` to inspect the URL, sizes and destination without installing.
+
+**Keep rehearsal artifacts local.** Before publication, approve redistribution and the signing identity, sign the installer with its final manifest embedded, publish the matching signed metadata and verify the expected publisher in the terminal instructions. Check a fresh installation and an update on clean Windows systems. The rehearsal does not exercise the live download, persistent PATH changes or rollback.
+
 ## VS Code and the terminal
 
 The [development extension](../../vscode-guide.md) can reuse an existing CLI or copy a trusted unpacked Windows x64 preview into the per-user Programs folder. Keep each preview version independent. Selecting a board or port does not install a toolchain or start an upload.

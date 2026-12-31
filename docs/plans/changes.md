@@ -2,6 +2,12 @@
 
 # Change log: native-performance work
 
+## Windows release installer and terminal quick start
+
+The README begins the quick start with the planned GitHub Releases install, lists current chips and boards under Supported hardware and links to the contributor workflow for source builds. The first signed release is pending.
+
+The [Windows installer rehearsal](managed/github-delivery.md#rehearse-the-windows-installer) embedded a verified preview manifest and installed the matching 1,829-entry ZIP under a temporary path. The CLI identity, doctor, project creation, check and Touch Counter simulator smoke test passed. No public release, physical upload or persistent PATH change was made.
+
 ## Application settings in the starter and editor
 
 New apps list the schema defaults under `build`, leaving the instruction cache size to the selected performance profile. The Build Flags picker also edits `assets` and `warningsAsErrors` at the project level. The desktop target has a labeled Build Flags button. Checked Touch Counter with both modes. Embedded packaged the fonts in the app. External produced two separate font files.

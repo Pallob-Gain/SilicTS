@@ -148,6 +148,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--check', type=Path, metavar='ZIP', help='check a previously built archive')
     parser.add_argument('--output', type=Path, metavar='DIR', help='write unsigned metadata to a fresh folder')
+    parser.add_argument('--installer', type=Path, metavar='DIR', help='rehearse the signed-release layout locally on Windows without publishing')
     args = parser.parse_args()
     try:
         if args.check:
@@ -156,6 +157,9 @@ def main():
             path, report = archive(Path(__file__).resolve().parents[1] / 'out')
         if args.output:
             stage_report(report, args.output)
+        if args.installer:
+            from installer.package import build_installer
+            build_installer(path, report, args.installer.resolve())
     except (OSError, ValueError, KeyError, TypeError, AttributeError, zipfile.BadZipFile, RuntimeError) as error:
         parser.error(str(error))
     print(path, report['bytes'], 'bytes', report['entries'], 'entries verified')

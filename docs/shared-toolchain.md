@@ -2,7 +2,7 @@
 
 # Shared ESP32-S3 tools for source development
 
-A checkout runs its own compiler, SDK, drivers, simulator and firmware sources. On Windows x64 it can use the same per-user ESP tools as another checkout with the same pins. Edits in either tree take effect on the next local build. The current commands still require a source checkout and the [development prerequisites](../readme.md#quick-start).
+A checkout runs its own compiler, SDK, drivers, simulator and firmware sources. On Windows x64 it can use the same per-user ESP tools as another checkout with the same pins. Edits in either tree take effect on the next local build. The current commands still require a source checkout and the [development prerequisites](../CONTRIBUTING.md#set-up-a-checkout).
 
 ## Check the active selection
 

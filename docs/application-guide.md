@@ -2,7 +2,7 @@
 
 This guide describes the implemented desktop workflow. Applications compile into `.uvm` bytecode packages; the Rust runtime executes instructions and callbacks, while the native Rust host renders widgets and transports serial bytes. TypeScript source is never evaluated by either host.
 
-Run commands from the repository root. Install the dependencies described in the [quick start](../readme.md#quick-start). Use `npm.cmd` instead of `npm` in Windows PowerShell if `npm.ps1` is blocked.
+Run commands from the repository root. Install the dependencies described in the [checkout guide](../CONTRIBUTING.md#set-up-a-checkout). Use `npm.cmd` instead of `npm` in Windows PowerShell if `npm.ps1` is blocked.
 
 ## Entry point and files
 

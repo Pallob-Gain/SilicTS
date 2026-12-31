@@ -81,3 +81,5 @@ jobs:
         env:
           UVM_REQUIRE_LLVM: '1'
       - run: cargo test --locked -p silicts-cli
+      - name: Test the Windows release installer without downloading a release or editing PATH
+        run: cargo test --locked --manifest-path tools/installer/Cargo.toml

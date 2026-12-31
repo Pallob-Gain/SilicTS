@@ -12,6 +12,7 @@
 
 <p align="center">
   <a href="#quick-start">Get started</a> ·
+  <a href="#supported-hardware">Hardware</a> ·
   <a href="#performance-on-the-esp32-s3">Benchmarks</a> ·
   <a href="examples/README.md">Examples</a> ·
   <a href="docs/README.md">Documentation</a> ·
@@ -35,7 +36,7 @@
 
 Preview your app in the desktop simulator, then compile the same source to native machine code with LLVM. The default firmware runs without a JavaScript engine or bytecode interpreter. [Headless applications](examples/headless) can leave out the GUI entirely.
 
-**SilicTS is experimental.** It supports a [strict subset of TypeScript](docs/feature-status.md). The first firmware target is **ESP32-S3** using ESP-IDF and FreeRTOS. We aim to bring TypeScript to more chips, including bare-metal targets, and to match hand-written C++ performance on the same hardware.
+SilicTS supports a [strict subset of TypeScript](docs/feature-status.md). Our goal is to match hand-written C++ and Rust performance on the same hardware while bringing TSX to more embedded platforms, including bare-metal targets.
 
 ## A touchscreen in TSX
 
@@ -82,50 +83,54 @@ The C++ programs use `std::string`, `std::unordered_map` and a handwritten JSON 
 
 ## Quick start
 
-**Start from source today.** The standalone Windows x64 bundle is a local development preview. A public installer is [planned through GitHub Releases](docs/plans/managed/github-delivery.md).
+### Install SilicTS from GitHub Releases
 
-### Run an example without a board
+**Windows x64 · First signed release pending.** The command below will work once the [first release](https://github.com/Pallob-Gain/SilicTS/releases) is published. Testing a local build today? Follow the [Windows preview guide](docs/portable-preview.md).
 
-Install Git, Node.js 22+, Rust 1.95+ with Cargo and your platform's C compiler and linker. For the graphical simulator, follow the [desktop setup](platforms/desktop-rust/README.md#build-and-run) for Python, GTK 4 and the native libraries.
-
-```sh
-git clone --branch managed_dev https://github.com/Pallob-Gain/SilicTS.git
-cd SilicTS
-npm ci
-npm run sim:primitives
-```
-
-Look for `Primitive numeric example complete` in the output. This first check runs without a display or GTK. On Windows, use `npm.cmd` if PowerShell blocks `npm.ps1`.
-
-Now try a touchscreen.
-
-```sh
-npm run setup:lvgl
-npm run sim:display
-```
-
-Press **Tap here** twice. The screen should show **Touch count: 2**. Press **Reset count**, edit the title in [src/app.tsx](examples/display/src/app.tsx), close the simulator and run `npm run sim:display` again.
-
-### Create your own project with the Windows preview
-
-Prefer VS Code? Use [F5 to try the extension locally](docs/vscode-guide.md#run-from-source-with-f5), then choose **SilicTS: New Project**. Select a chip, board and starter. You can also use the terminal commands below.
-
-If you have [built the portable preview](docs/portable-preview.md#build-the-local-preview-from-source), open PowerShell in `out/preview-win32-x64`. Use an unused project name outside the bundle.
+In PowerShell, download and run the Windows installer. Review the version, download size and destination before confirming.
 
 ```powershell
-$env:Path = (Resolve-Path .\bin).Path + [IO.Path]::PathSeparator + $env:Path
-Set-Location -LiteralPath $HOME
+$url = 'https://github.com/Pallob-Gain/SilicTS/releases/latest/download/silicts-init.exe'
+$setup = Join-Path $env:TEMP "silicts-init-$(New-Guid).exe"
+Invoke-WebRequest -UseBasicParsing -Uri $url -OutFile $setup -ErrorAction Stop
+if ((Get-AuthenticodeSignature -LiteralPath $setup -ErrorAction Stop).Status -eq 'Valid') {
+    & $setup
+} else {
+    throw 'Invalid installer signature'
+}
+```
+
+The installer downloads the matching CLI, SDK and desktop simulator. You can run your first touchscreen app without a board, Node.js or Rust.
+
+### Run your first app
+
+Open a **new terminal** in the folder where you keep your projects.
+
+```powershell
+silicts --version
 silicts new my-counter
 cd my-counter
 silicts check
 silicts sim
 ```
 
-Open `my-counter` in VS Code. The project includes `silicts.json`, an engine and dependency lock, SDK completions and [tasks for checking and simulation](docs/portable-preview.md#open-the-project-in-an-editor). Your application lives in `src/`.
+Press **Tap here** twice, then **Reset**. The count should go from 0 to 2 and back to 0. Close the simulator, edit the title in `src/app.tsx` and run `silicts sim` again.
+
+Open the `my-counter` folder in [VS Code](docs/vscode-guide.md). The project includes SDK completions and a [`silicts.json` file](docs/checkout-guide.md#project-build-settings) for the board, asset packaging and build flags.
+
+## Supported hardware
+
+| Chip | Board | Target ID | Support |
+| --- | --- | --- | --- |
+| ESP32-S3 | [LCDWIKI ES3C28P](hardware/boards/ES3C28P.json) | `ES3C28P` | 2.8-inch touchscreen, speaker and microphone |
+| ESP32-S3 | [Reference development board](hardware/boards/uvm-esp32s3-reference.json) | `uvm-esp32s3-reference` | Example wiring for custom hardware |
+| ESP32-S3 | [Waveshare 1.28-inch round LCD](hardware/boards/waveshare-esp32-s3-touch-lcd-1.28/README.md) | `waveshare-esp32-s3-touch-lcd-1.28` | Display and touch drivers included. Hardware testing pending. |
+
+Run `silicts targets` to list available targets. The Hosyond ID `hosyond-esp32s3-2.8cap` is an alias for `ES3C28P`. ESP32-S3 firmware uses ESP-IDF and FreeRTOS. The simulator uses the `desktop` target.
 
 ### Run Touch Counter on a board
 
-From the project directory, install the shared chip tools once. This example uses the ES3C28P touchscreen. Choose the port for your device.
+For an ES3C28P, check the [device prerequisites](docs/portable-preview.md#build-and-flash-a-device), then run these commands in `my-counter`. Install the chip core once per computer. Replace `COM46` with your board’s port.
 
 ```powershell
 silicts core install esp32s3
@@ -135,25 +140,7 @@ silicts upload --port COM46
 silicts monitor --port COM46
 ```
 
-Only `upload` writes to the board. For [prerequisites, USB logging, offline builds and a dry run](docs/portable-preview.md#build-and-flash-a-device), see the device guide. You can also run these commands from [VS Code](docs/vscode-guide.md#select-a-chip-board-or-port).
-
-## Set up the firmware toolchain
-
-To build the ES3C28P Display example directly in the **source checkout**, run `npm ci` on Windows x64. Install the MSVC Rust toolchain, Python 3.10+ and Visual Studio Build Tools with **Desktop development with C++** and the Windows SDK.
-
-```powershell
-npm.cmd run setup:firmware
-npm.cmd run build:display:package
-node tools/silicts.mjs firmware out/display.uvm -o out/display-device --project examples/display --setup
-```
-
-The [Display project](examples/display/silicts.json) selects USB logging in [its build settings](docs/checkout-guide.md#project-build-settings). The first build downloads dependencies. Later builds can omit `--setup`. Inspect `out/display-device` for the firmware, bootloader, partition table and upload manifest. When you're ready to flash an ES3C28P, replace `COM7` with its actual port. Uploading replaces the firmware on the board.
-
-```powershell
-npm.cmd run upload:binary -- --directory out/display-device --port COM7
-```
-
-For a plain development board, start with [GPIO](examples/gpios). See [shared tool locations](docs/shared-toolchain.md), [firmware options](docs/firmware-guide.md) and the [compilation diagram](docs/checkout-guide.md#compilation-and-execution).
+Only `upload` writes to the board. For native USB logging, set `build.console` to `"usb"` in `silicts.json` before building. You can also [build and upload in VS Code](docs/vscode-guide.md#select-a-chip-board-or-port).
 
 ## Bring an Arduino or C++ library
 
@@ -175,13 +162,11 @@ Browse the **[full documentation](docs/README.md)** and [example projects](examp
 
 ## Contribute
 
+To work on SilicTS itself, [set up a source checkout](CONTRIBUTING.md#set-up-a-checkout) and [run the tests](CONTRIBUTING.md#tests).
+
 A board definition for hardware you own is a useful first contribution. If the chip and drivers are supported, you can add the board in JSON without modifying the compiler.
 
 [Add a board](CONTRIBUTING.md#add-a-board) · [Write a native driver](CONTRIBUTING.md#add-a-native-driver) · [Port a chip core](CONTRIBUTING.md#port-silicts-to-a-new-chip) · [Share a library](CONTRIBUTING.md#share-a-library) · [Improve the guides](CONTRIBUTING.md#improve-examples-and-documentation)
-
-## Tests
-
-Run `npm test` for the workspace checks. Run `npm run test:gui` on a graphical desktop for the GUI smoke tests. See [how to submit results](CONTRIBUTING.md#open-a-pull-request).
 
 ## Provenance and licensing
 

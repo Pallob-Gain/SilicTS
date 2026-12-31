@@ -6,6 +6,19 @@ The local preview runs a TSX touchscreen application on your computer. It includ
 
 This is an unsigned development preview. Keep it local while the project license, third-party notices and distribution review are open.
 
+## Start from a local ZIP
+
+If you already have the unpacked preview, skip to [Try Touch Counter](#try-touch-counter). Otherwise, open PowerShell in the folder containing a single trusted local preview ZIP. Use a fresh destination for each build.
+
+```powershell
+$zip = @(Get-ChildItem -File -Path '.\SilicTS-local-win32-x64-*.zip')
+if ($zip.Count -ne 1) { throw 'Select one SilicTS preview ZIP.' }
+$install = Join-Path $env:LOCALAPPDATA "Programs\SilicTS\$($zip[0].BaseName)"
+if (Test-Path -LiteralPath $install) { throw 'This preview folder already exists.' }
+Expand-Archive -LiteralPath $zip[0].FullName -DestinationPath $install -ErrorAction Stop
+Set-Location -LiteralPath $install
+```
+
 ## Try Touch Counter
 
 Prefer a graphical workflow? The [VS Code extension](vscode-guide.md) can use an existing local CLI or install an unpacked, trusted preview. No Marketplace publication is needed.

@@ -365,7 +365,7 @@ npm run upload:audio
 npm run sim:audio
 ```
 
-The upload script targets COM46. Firmware uses the native USB console. First-time builds provision the pinned codec source; subsequent verified-cache builds work offline. See [firmware setup](../readme.md#set-up-the-firmware-toolchain) and [board/driver packages](board-and-driver-guide.md) for toolchain and custom-board details.
+The upload script targets COM46. Firmware uses the native USB console. First-time builds provision the pinned codec source; subsequent verified-cache builds work offline. See [firmware setup](../CONTRIBUTING.md#set-up-the-firmware-toolchain) and [board/driver packages](board-and-driver-guide.md) for toolchain and custom-board details.
 
 ## Playback pacing and drain validation (2026-12-04)
 

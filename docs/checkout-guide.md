@@ -39,7 +39,7 @@ Install Node.js 22 or newer, Rust 1.95 or newer with Cargo and a native linker f
 | --- | --- |
 | Open a simulator window | GTK 4.8+ development and runtime libraries, pkg-config, a C compiler and Python 3. Run `npm run setup:lvgl`. Match the GTK libraries to the Rust toolchain on Windows. See [desktop setup](../platforms/desktop-rust/README.md#build-and-run). |
 | Build a desktop executable or discover C/C++ bindings | LLVM/Clang 20 and the host development headers. See [LLVM requirements](aot-guide.md#requirements). |
-| Build ESP32-S3 firmware | Follow [firmware setup](../readme.md#set-up-the-firmware-toolchain). The [shared toolchain guide](shared-toolchain.md) explains how to inspect or reuse an existing installation. |
+| Build ESP32-S3 firmware | Follow [firmware setup](../CONTRIBUTING.md#set-up-the-firmware-toolchain). The [shared toolchain guide](shared-toolchain.md) explains how to inspect or reuse an existing installation. |
 
 Open the checkout in your editor. The [workspace manifest](../silicts.json) discovers examples and their entry points. The [schema](spec/silicts.schema.json) provides offline completion. Run `npm run prepare` after moving the checkout to refresh local editor paths. `npm run typecheck` checks the workspace using the project's type rules.
 
@@ -94,7 +94,7 @@ On Linux use `out/aot` as the output path. Select a specific Clang executable wi
 
 ## Project build settings
 
-In an application's `silicts.json`, put shared firmware settings under `build`. Keep `target`, `assets`, `numericWarnings` and `warningsAsErrors` at the top level. Start with only the settings your project needs. [Display](../examples/display/silicts.json) selects the USB console.
+In an application's `silicts.json`, put shared firmware settings under `build`. Keep `target`, `assets`, `numericWarnings` and `warningsAsErrors` at the top level. New projects show the default firmware flags. Omit a field to use the toolchain default. Leave `icache` unset to follow the performance profile. Set `assets` to `embedded` to include resources in the application package or `external` to build separate asset files. [Display](../examples/display/silicts.json) selects the USB console.
 
 ```json
 {
@@ -103,6 +103,8 @@ In an application's `silicts.json`, put shared firmware settings under `build`. 
 	"name": "panel",
 	"entries": ["src/main.ts"],
 	"target": "ES3C28P",
+	"assets": "external",
+	"warningsAsErrors": false,
 	"build": {
 		"console": "usb",
 		"coreDebugLevel": "info",
@@ -140,7 +142,7 @@ Explicit CLI options take precedence over project settings, followed by the buil
 
 ## Firmware options
 
-After [toolchain setup](../readme.md#set-up-the-firmware-toolchain), build and verify the display-free GPIO workbench. The reference profile describes [specific example wiring](../hardware/boards/uvm-esp32s3-reference.json). Check the pins and memory against your hardware before flashing.
+After [toolchain setup](../CONTRIBUTING.md#set-up-the-firmware-toolchain), build and verify the display-free GPIO workbench. The reference profile describes [specific example wiring](../hardware/boards/uvm-esp32s3-reference.json). Check the pins and memory against your hardware before flashing.
 
 ```sh
 npm run build:gpios:package

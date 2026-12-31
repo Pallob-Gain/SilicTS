@@ -6,7 +6,7 @@
 | --- | --- |
 | Run my first touchscreen | [Quick start](../readme.md#quick-start) · [Windows portable preview](portable-preview.md) |
 | Create an app in VS Code | [Local extension and F5 testing](vscode-guide.md) · [Choose the chip, board and port](vscode-guide.md#select-a-chip-board-or-port) |
-| Build for a device | [Toolchain setup](../readme.md#set-up-the-firmware-toolchain) · [Project build settings](checkout-guide.md#project-build-settings) · [Build and flash](firmware-guide.md) |
+| Build for a device | [Supported hardware](../readme.md#supported-hardware) · [Install the chip core](portable-preview.md#build-and-flash-a-device) · [Project build settings](checkout-guide.md#project-build-settings) · [Build and flash](firmware-guide.md) |
 | Find an example | [Example projects](../examples/README.md) · [Application structure](application-guide.md) · [TypeScript support](feature-status.md) |
 | Connect hardware | [Board definitions](board-and-driver-guide.md) · [GPIO](gpios-guide.md) · [Displays](display-touch-guide.md) · [Audio](audio-guide.md) |
 | Bring a library | [TypeScript libraries](libraries-guide.md) · [C/C++ walkthrough](native-binding-walkthrough.md) · [Arduino and shared libraries](native-libraries-guide.md) |
