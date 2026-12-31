@@ -43,14 +43,22 @@ jobs:
           }
           $llvm = Join-Path $env:RUNNER_TEMP 'llvm-20'
           Install-VerifiedKit 'https://github.com/llvm/llvm-project/releases/download/llvmorg-20.1.8/LLVM-20.1.8-win64.exe' '3197846a2b19063687dd56e93e34cd941e3548d907f23a6131571321bdf9fe7b' $llvm
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+          $vs = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (!$vs) { throw 'Visual Studio C++ tools missing' }
+          & "$vs\Common7\Tools\Launch-VsDevShell.ps1" -Arch amd64 -HostArch amd64 -SkipAutomaticLocation
+          if (!$env:LIB -or !$env:INCLUDE) { throw 'MSVC x64 environment missing' }
+          # Clang stops discovering the CRT when LIB is set to GTK alone.
+          $env:LIB = "C:\gtk\lib;$env:LIB"
+          "LIB=$env:LIB" >> $env:GITHUB_ENV
+          "INCLUDE=$env:INCLUDE" >> $env:GITHUB_ENV
           $clang = Join-Path $llvm 'bin\clang.exe'
-          '#include <cstring>' | & $clang -x c++ -fsyntax-only -
-          if ($LASTEXITCODE) { throw 'Incompatible native SDK headers' }
+          '#include <cstring>' | & $clang -x c++ -shared -fuse-ld=lld -fms-runtime-lib=dll - '-Wl,/NODEFAULTLIB:libcmt' -o "$env:RUNNER_TEMP\sdk-check.dll"
+          if ($LASTEXITCODE) { throw 'Cannot compile and link the native SDK with Clang 20' }
           "UVM_CLANG=$clang" >> $env:GITHUB_ENV
           Install-VerifiedKit 'https://github.com/wingtk/gvsbuild/releases/download/2024.12.0/GTK4_Gvsbuild_2024.12.0_x64.zip' 'd70b905047a590fa69b7c292c2cfa2281071a39a46a8e8e522cce8756b5370ef' 'C:\gtk'
           'C:\gtk\bin' >> $env:GITHUB_PATH
           'PKG_CONFIG_PATH=C:\gtk\lib\pkgconfig' >> $env:GITHUB_ENV
-          "LIB=C:\gtk\lib;$env:LIB" >> $env:GITHUB_ENV
       - run: npm ci --ignore-scripts --no-audit
       - run: npm run setup:lvgl
       - run: cargo fetch --locked --target x86_64-pc-windows-msvc

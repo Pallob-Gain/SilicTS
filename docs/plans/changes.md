@@ -4,6 +4,8 @@
 
 ## Sigstore provenance on the release branch
 
+The Windows build initializes the x64 MSVC and Windows SDK paths before adding GTK and tests a Clang 20 DLL link before compiling the application.
+
 The [Windows release workflow](managed/github-delivery.md#verify-a-windows-candidate-with-sigstore) builds and tests the installer and package, then sends only their hashes and the hashes of the five first-party binaries plus release metadata to the signing job. The local verifier checks the commit and all eight subjects together. A tester can request an encrypted copy. Public binary distribution remains separate.
 
 ## Local installation from Git
