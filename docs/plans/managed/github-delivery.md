@@ -84,6 +84,16 @@ The [development extension](../../vscode-guide.md) can reuse an existing CLI or 
 
 For release, publish a small extension and a separate signed installer. On the first SilicTS command, discover a compatible manager. If absent, offer **Install SilicTS**, showing publisher, version, size and destination. On approval, verify the bootstrap against the trusted release identity and run the same per-user installer as the terminal. Activate the selection only after `--version --json` and `doctor` succeed. Leave the previous working selection and project lock intact on failure. Do not download anything in an untrusted workspace. No unsigned local fallback may occur automatically.
 
+### Publish the VS Code extension
+
+The [Marketplace workflow](../../../.github/workflows/vscode-marketplace.yml) builds a small VSIX that contains the extension, walkthrough and MIT license. The Windows compiler bundle follows its own release process. The extension works with a separately installed toolchain. Keep the setup guide accessible before inviting new users.
+
+1. Sign in to [Manage publishers](https://marketplace.visualstudio.com/manage). Use a publisher you control with ID `silicts` and display name **SilicTS**. Check the ID carefully before creating it. If unavailable, change the publisher in the manifest, validation and installation instructions together.
+2. Protect the GitHub environment `vscode-marketplace` so only `main` can deploy. Enable reviewer approval when available. In the Microsoft publisher's **Trusted Publishing** settings, create a [GitHub Actions policy](https://code.visualstudio.com/api/working-with-extensions/publishing-extension#_publish-with-github-actions-and-trusted-publishing) for owner `Pallob-Gain`, repository `SilicTS`, workflow filename `vscode-marketplace.yml` and environment `vscode-marketplace`. No personal access token is required.
+3. Before a new version, update `tools/vscode-extension/package.json` and `CHANGELOG.md`. Run `npm run build:editor -- --marketplace` to package it locally. Test the VSIX in a separate profile and confirm the walkthrough, setup and project commands.
+4. In **Actions → VS Code Marketplace**, run on `main`. Leave the version field empty for a rehearsal. Enter the exact extension version to publish. The workflow tests the extension, checks its packaged files and verifies the VSIX digest in a separate publishing job. Only that job can request a GitHub identity token. A push alone cannot publish.
+5. After Microsoft accepts the submission, check the [listing](https://marketplace.visualstudio.com/items?itemName=silicts.silicts-typescript). Install the listed version in a fresh profile by searching for `@id:silicts.silicts-typescript`. Verify the setup guide, create Touch Counter, run the simulator and update the first-publication status in the [guide](../../vscode-guide.md).
+
 ## A first installation
 
 1. Publish the installer, the release manifest, its signature and the versioned host packages as assets of a GitHub Release. Use a public repository with anonymous downloads. If the development repository stays private, use a separate public distribution repository. Keep project sources and local configuration out of the distribution.
@@ -121,6 +131,8 @@ silicts restore --locked --offline
 | Event | Checks and output | Access |
 | --- | --- | --- |
 | Current managed library changes | Windows CLI tests, local and global dependency checks, offline Arduino fixtures and header snapshots | Read-only CI |
+| Extension changes | Test commands and inspect the installable VSIX | Read-only source access |
+| Manual Marketplace publication | Publish the checked VSIX from `main` for an exact version | Isolated `vscode-marketplace` environment with GitHub OIDC |
 | Windows build on `dev` or `main` | Build, stage, test and sign the Windows preview with Sigstore | Build has read access only. The isolated signing job can write attestations. |
 | Proposed release candidate | Build each supported host, create an inventory and archive, verify offline relocation, restore, simulation and native examples on clean machines | Isolated builds without release secrets |
 | Proposed device release | Compare firmware built with installed and source tools. Exercise an explicitly assigned board and verify memory reports, upload and monitor | Trusted device lab |

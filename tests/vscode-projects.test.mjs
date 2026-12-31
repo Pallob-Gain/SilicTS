@@ -1,4 +1,4 @@
-// SilicTS VS Code command flows without a display or physical serial device. Project license not selected.
+// SilicTS VS Code command flows without a display or physical serial device.
 import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import os from 'node:os';
@@ -86,6 +86,22 @@ async function fixture(t, target = 'desktop') {
 	return { exe, command, context, cli, workspace, window, events, picks, tasks, errors, file, root,
 		items, bar, listeners, vscode, click: key => handlers[items['silicts.' + key].command]() };
 }
+
+test('first use offers setup help without running a CLI or downloading anything in offline mode', async t => {
+	const { cli, command, context, errors, events, picks, vscode, workspace } = await fixture(t);
+	cli.findManagers = async () => [];
+	vscode.Uri.parse = url => new URL(url);
+	vscode.env.openExternal = async url => { events.push(url.href); return true; };
+	picks.push(options => options[0]);
+	await command('newProject');
+	assert.deepEqual(events, ['https://github.com/Pallob-Gain/SilicTS/blob/main/docs/portable-preview.md']);
+	assert.equal(context.globalState.get('manager'), undefined);
+	workspace.getConfiguration = () => ({ get: key => key === 'offline' });
+	picks.push(options => { assert.ok(!options.some(option => option.guide)); });
+	await command('setup');
+	assert.equal(events.length, 1);
+	assert.deepEqual(errors, []);
+});
 
 test('setup, chip-filtered board selection and opening a new project use separate process arguments', async t => {
 	const { exe, command, events, picks, errors, root } = await fixture(t);

@@ -2,6 +2,10 @@
 
 # Change log: native-performance work
 
+## Prepare the VS Code Marketplace package
+
+The [extension](../vscode-guide.md) includes the SilicTS icon, searchable metadata, a setup guide and a first-project walkthrough. The [Marketplace workflow](managed/github-delivery.md#publish-the-vs-code-extension) builds and checks a VSIX independently of the Windows installer. Only an explicit version request from `main` can publish through the publisher's GitHub policy.
+
 ## Adopt MIT for SilicTS
 
 The [MIT license](../../LICENSE) covers original SilicTS code and documentation. The Windows bundle, installer, VS Code extension, project starters and firmware output include the notice. Third-party files retain their original terms. The existing signed builds predate this change.

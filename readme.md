@@ -119,7 +119,7 @@ silicts sim
 
 Press **Tap here** twice, then **Reset**. The count should go from 0 to 2 and back to 0. Close the simulator, edit the title in `src/app.tsx` and run `silicts sim` again.
 
-Open the `my-counter` folder in [VS Code](docs/vscode-guide.md). The project includes SDK completions and a [`silicts.json` file](docs/checkout-guide.md#project-build-settings) for the board, asset packaging and build flags.
+[Install the SilicTS extension for VS Code](docs/vscode-guide.md#use-a-local-package) and open the `my-counter` folder. The project includes SDK completions and a [`silicts.json` file](docs/checkout-guide.md#project-build-settings) for the board, asset packaging and build flags.
 
 ## Supported hardware
 

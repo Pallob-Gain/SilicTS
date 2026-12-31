@@ -1,4 +1,4 @@
-// SilicTS preview CLI and local serial discovery. Project license not selected.
+// SilicTS preview CLI and local serial discovery.
 'use strict';
 
 const fs = require('node:fs/promises');

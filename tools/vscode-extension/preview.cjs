@@ -1,4 +1,4 @@
-// SilicTS offline local preview setup. Project license not selected.
+// SilicTS offline local preview setup.
 // Inventory checks detect damage. Only install a local build trusted by the user.
 'use strict';
 

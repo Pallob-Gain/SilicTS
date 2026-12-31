@@ -1,4 +1,4 @@
-// SilicTS local VS Code preview.
+// Package the SilicTS extension without checkout-only dependencies.
 import { spawnSync } from 'node:child_process';
 import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -9,7 +9,8 @@ const out = fileURLToPath(new URL('../out/', import.meta.url));
 const manifest = JSON.parse(readFileSync(join(source, 'package.json'), 'utf8'));
 // The checkout-only language server plugin imports the compiler by relative
 // path. Installed apps already have the SDK declarations and CLI checker.
-manifest.files = ['extension.cjs', 'build-settings.cjs', 'host.cjs', 'preview.cjs'];
+manifest.files = ['extension.cjs', 'build-settings.cjs', 'host.cjs', 'preview.cjs', 'icon.png', 'first-app.md', 'CHANGELOG.md'];
+delete manifest.private;
 delete manifest.dependencies;
 delete manifest.contributes.typescriptServerPlugins;
 if (!process.env.npm_execpath) throw new Error('Use npm run build:editor to package the local extension.');
@@ -21,13 +22,14 @@ try {
 	copyFileSync(new URL('../LICENSE', import.meta.url), join(temp, 'LICENSE'));
 	manifest.files.push('LICENSE');
 	writeFileSync(join(temp, 'package.json'), JSON.stringify(manifest, null, '\t'));
-	const output = join(out, 'silicts-local-' + manifest.version + '.vsix');
+	const prefix = process.argv.includes('--marketplace') ? manifest.name + '-' : 'silicts-local-';
+	const output = join(out, prefix + manifest.version + '.vsix');
 	const result = spawnSync(process.execPath, [process.env.npm_execpath, 'exec', '--yes', '--ignore-scripts',
-		'--package=@vscode/vsce@4.1.1', '--', 'vsce', 'package', '--no-dependencies', '--allow-missing-repository',
+		'--package=@vscode/vsce@4.1.1', '--', 'vsce', 'package', '--no-dependencies',
 		'--out', output], { cwd: temp, stdio: 'inherit', windowsHide: true });
 	if (result.error) throw result.error;
 	if (result.status !== 0) throw new Error('Could not package the SilicTS extension.');
-	console.log('Local development extension. Do not redistribute. ' + output);
+	console.log('Packaged ' + manifest.publisher + '.' + manifest.name + ' at ' + output);
 } finally {
 	rmSync(temp, { recursive: true, force: true });
 }

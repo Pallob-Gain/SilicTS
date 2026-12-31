@@ -1,4 +1,4 @@
-// SilicTS desktop project commands. Project license not selected.
+// SilicTS desktop project commands.
 'use strict';
 
 const fs = require('node:fs/promises');
@@ -197,8 +197,18 @@ function register(vscode, context, cli = host) {
 		options.push({ label: 'Locate SilicTS…', description: 'Choose an existing ' + cli.launcher });
 		if (process.platform === 'win32' && process.arch === 'x64' && process.env.LOCALAPPDATA)
 			options.push({ label: 'Install Local Preview…', description: 'Copy a trusted unpacked build to your user account', install: true });
-		const choice = await window.showQuickPick(options, { title: 'Set Up SilicTS', placeHolder: 'Select a local installation' });
+		if (!offline()) {
+			const guide = { label: 'Get SilicTS', description: 'Open the Windows setup guide on GitHub', guide: true };
+			if (found.length) options.push(guide);
+			else options.unshift(guide);
+		}
+		const choice = await window.showQuickPick(options, { title: 'Set Up SilicTS', placeHolder: 'Choose a local installation or view setup options' });
 		if (!choice) return;
+		if (choice.guide) {
+			const guide = 'https://github.com/Pallob-Gain/SilicTS/blob/main/docs/portable-preview.md';
+			if (!await vscode.env.openExternal(vscode.Uri.parse(guide))) throw new Error('Open the SilicTS setup guide at ' + guide);
+			return;
+		}
 		let exe = choice.file;
 		if (choice.install) exe = await install();
 		else {

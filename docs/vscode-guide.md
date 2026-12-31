@@ -1,6 +1,10 @@
-<!-- SilicTS developer guide. Project license not selected. -->
+<!-- SilicTS developer guide. MIT. -->
 
 # Use SilicTS in VS Code
+
+The extension ID is `silicts.silicts-typescript`. **First Marketplace publication pending.** Until then, use the [installable VSIX](#use-a-local-package) or run the extension from source. After publication, search for **SilicTS** or `@id:silicts.silicts-typescript` in the Extensions view, select **Install** and open the **Get started with SilicTS** walkthrough.
+
+The extension uses a separate Windows x64 toolchain. Press **Ctrl+Shift+P**, choose **SilicTS: Set Up SilicTS** and select a trusted installation. If you need the tools, **Get SilicTS** opens the [Windows guide](portable-preview.md). Run **SilicTS: New Project** to start with the desktop simulator.
 
 You can test the extension locally in two ways. Use **F5** while editing the extension. Use a **VSIX** to try the installable package in a separate profile. Neither route needs a Marketplace account or a published release.
 
@@ -20,15 +24,18 @@ See [VS Code's development workflow](https://code.visualstudio.com/api/get-start
 
 Run `npm run build:editor` from the checkout. It uses Microsoft's [VSIX packaging tool](https://code.visualstudio.com/api/working-with-extensions/publishing-extension) via npm. The first run requires an internet connection. The output is `out/silicts-local-0.1.0.vsix`. In a test profile, run **Extensions: Install from VSIX…** and select the file.
 
-The VSIX contains the project commands. It uses a separate installation of the compiler, SDK and simulator. **Set Up SilicTS** offers three choices.
+The VSIX contains the project commands. It uses a separate installation of the compiler, SDK and simulator. The [VS Code Marketplace workflow](https://github.com/Pallob-Gain/SilicTS/actions/workflows/vscode-marketplace.yml) also produces a `silicts-vscode` artifact on branches that contain the workflow. Download the ZIP from the trusted run and extract the VSIX before installing.
+
+**Set Up SilicTS** offers these choices.
 
 | Choice | What it does |
 | --- | --- |
+| Get SilicTS | Opens the setup guide in your browser. This option is hidden in offline mode. |
 | Use an existing CLI | Shows the previously selected executable and matches on PATH. Confirms the path before running it. |
 | Locate SilicTS | Select the `bin/silicts.exe` inside your trusted portable folder. |
 | Install Local Preview | Choose an unpacked Windows x64 build. Review its size and destination. Confirm to copy the inventoried files into `%LOCALAPPDATA%\Programs\SilicTS\previews\<digest-prefix>`. |
 
-The local installer checks every copied file and refuses to replace an existing version. A checksum detects damage. Only install builds whose origin you trust. The current preview is unsigned and stays local. The extension remembers the selected executable, without changing your system PATH. To use the same copy from a terminal, add its `bin` directory to the terminal PATH. For public downloads see the [GitHub release plan](plans/managed/github-delivery.md).
+The local installer checks every copied file and refuses to replace an existing version. A checksum detects damage. Only install builds whose origin you trust. Review the [Windows verification instructions](plans/managed/github-delivery.md#verify-a-windows-candidate-with-sigstore) for a signed build. The extension remembers the selected executable, without changing your system PATH. To use the same copy from a terminal, add its `bin` directory to the terminal PATH. For public downloads see the [GitHub release plan](plans/managed/github-delivery.md).
 
 ## Select a chip, board or port
 

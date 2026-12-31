@@ -3,7 +3,39 @@
 	"publisher": "silicts",
 	"version": "0.1.0",
 	"displayName": "SilicTS",
-	"description": "Create and simulate embedded TypeScript and TSX projects, build firmware, upload and monitor devices.",
+	"description": "Build embedded TypeScript apps and reactive TSX touchscreens. Simulate on your desktop, flash ESP32-S3 boards and monitor serial output.",
+	"preview": true,
+	"icon": "icon.png",
+	"categories": [
+		"Programming Languages",
+		"Other"
+	],
+	"keywords": [
+		"SilicTS",
+		"embedded",
+		"TypeScript",
+		"TSX",
+		"ESP32",
+		"ESP32-S3",
+		"ESP-IDF",
+		"LVGL",
+		"microcontroller",
+		"firmware",
+		"serial monitor"
+	],
+	"repository": {
+		"type": "git",
+		"url": "https://github.com/Pallob-Gain/SilicTS.git",
+		"directory": "tools/vscode-extension"
+	},
+	"homepage": "https://github.com/Pallob-Gain/SilicTS/blob/main/docs/vscode-guide.md",
+	"bugs": {
+		"url": "https://github.com/Pallob-Gain/SilicTS/issues"
+	},
+	"galleryBanner": {
+		"color": "#c3e6b2",
+		"theme": "light"
+	},
 	"license": "MIT",
 	"private": true,
 	"engines": {
@@ -115,6 +147,38 @@
 					"description": "Use installed components and cached dependencies only when setting up chip cores, checking, simulating and building projects."
 				}
 			}
-		}
+		},
+		"walkthroughs": [
+			{
+				"id": "silicts.start",
+				"title": "Get started with SilicTS",
+				"description": "Run your first reactive touchscreen on a Windows x64 PC. No board required.",
+				"steps": [
+					{
+						"id": "silicts.start.setup",
+						"title": "Connect the SilicTS tools",
+						"description": "Choose an existing SilicTS installation or open the setup guide to get the compiler and simulator.\n[Set up SilicTS](command:silicts.setup)",
+						"media": {
+							"image": "icon.png",
+							"altText": "SilicTS logo"
+						},
+						"completionEvents": [
+							"onCommand:silicts.setup"
+						]
+					},
+					{
+						"id": "silicts.start.counter",
+						"title": "Try Touch Counter",
+						"description": "Choose **Desktop simulator**, **desktop** and **Touch Counter**. In the new project window, click **Simulate** in the status bar.\n[Create a project](command:silicts.newProject)",
+						"media": {
+							"markdown": "first-app.md"
+						},
+						"completionEvents": [
+							"onCommand:silicts.newProject"
+						]
+					}
+				]
+			}
+		]
 	}
 }

@@ -1,12 +1,21 @@
-# SilicTS for VS Code
+# SilicTS for Visual Studio Code
 
-Build a device UI in TSX, change boards and test your application on the desktop. This local preview works in a trusted, local VS Code window. It has no Marketplace release yet.
+Write embedded applications in TypeScript and build reactive touchscreens in TSX. Try your UI in the desktop simulator, then select an ESP32-S3 board, build firmware and upload it over USB.
 
-This extension is licensed under MIT. The VSIX includes the license text.
+![SilicTS Widgets demo showing a profile](https://raw.githubusercontent.com/Pallob-Gain/SilicTS/main/docs/assets/widgets-profile.png)
+![Touchscreen charts in the SilicTS simulator](https://raw.githubusercontent.com/Pallob-Gain/SilicTS/main/docs/assets/widgets-analytics.png)
+
+[Explore the TSX source for the LVGL Widgets demo](https://github.com/Pallob-Gain/SilicTS/tree/main/examples/widgets)
+
+## Requirements
+
+Use a trusted local workspace in VS Code 1.90 or newer. The current standalone tools target Windows x64. The extension connects to a separate SilicTS compiler, SDK and simulator. A board is optional.
+
+If you don't have the tools yet, open **SilicTS: Set Up SilicTS** and choose **Get SilicTS** for the [Windows setup guide](https://github.com/Pallob-Gain/SilicTS/blob/main/docs/portable-preview.md). Until a public download is available, [build the tools from source](https://github.com/Pallob-Gain/SilicTS/blob/main/docs/portable-preview.md#build-the-local-preview-from-source).
 
 ## First project
 
-1. Open the Command Palette and run **SilicTS: Set Up SilicTS**. Choose a detected executable, locate `bin/silicts.exe` or select **Install Local Preview**. For a local install, select the unpacked Windows x64 folder containing `bin`, `engine` and `notices`. Only use a build you trust.
+1. Press **Ctrl+Shift+P** and run **SilicTS: Set Up SilicTS**. Choose a detected executable, locate `bin/silicts.exe` or select **Install Local Preview**. For a local install, select the unpacked Windows x64 folder containing `bin`, `engine` and `notices`. Only use a build you trust.
 2. Run **SilicTS: New Project**. Pick a chip or Desktop simulator, then choose a compatible board. If a touchscreen is available, choose **Touch Counter** or **Hello**. Boards without default touch and display wiring start with **Hello**.
 3. Choose the parent folder, enter a project name and open the new window. Run **SilicTS: Check Project** and **SilicTS: Run Simulator**. Save changes before checking. Stop the simulator from the task terminal or close its window.
 
@@ -41,6 +50,12 @@ The extension checks that the selected port is still available before use. If yo
 
 ## Installation scope
 
-Using an existing compiler runs it in place. A local install copies a verified file inventory into a versioned folder under `%LOCALAPPDATA%\Programs\SilicTS\previews`. The selected executable is saved in VS Code on this computer. Setup leaves the system PATH alone. A checksum detects damaged files. These development builds are unsigned.
+Using an existing compiler runs it in place. A local install copies a verified file inventory into a versioned folder under `%LOCALAPPDATA%\Programs\SilicTS\previews`. The selected executable is saved in VS Code on this computer. Setup leaves the system PATH alone. A checksum detects damaged files. Verify the origin of a preview before running it.
 
 This extension uses the CLI to discover boards, create projects and manage target settings. The generated project supplies SDK completion and hover information. The separate numeric diagnostics plugin is currently available in a development checkout only.
+
+## Help and license
+
+[VS Code guide](https://github.com/Pallob-Gain/SilicTS/blob/main/docs/vscode-guide.md) · [Examples](https://github.com/Pallob-Gain/SilicTS/tree/main/examples) · [Report an issue](https://github.com/Pallob-Gain/SilicTS/issues)
+
+The extension is licensed under MIT. The VSIX includes the license text.

@@ -1,4 +1,4 @@
-// SilicTS firmware defaults for VS Code. Project license not selected.
+// SilicTS firmware defaults for VS Code.
 'use strict';
 
 // Keep the standalone extension in sync with the build schema (checked in tests).
