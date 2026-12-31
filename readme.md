@@ -170,6 +170,10 @@ the linker included.
 
 ## Quick start
 
+The [local Windows x64 preview](docs/portable-preview.md) runs a touchscreen app from an unpacked folder. With its `bin` on your PATH, run `silicts new my-counter` and then `silicts sim --project my-counter`. The preview includes the compiler, SDK and simulator. It is a development build. Firmware still uses the checkout workflow below.
+
+### Develop from source
+
 Open the checkout in your IDE. [silicts.json](silicts.json) identifies the workspace. The [Display](examples/display/silicts.json) and [Buffer](examples/buffer/silicts.json) examples declare their own target and entry point. The [JSON schema](docs/spec/silicts.schema.json) provides offline completions for those files. The current checkout CLI still takes an explicit entry and board.
 
 To run the desktop simulator, install Node.js 22+, Rust 1.95+ with Cargo,

@@ -6,7 +6,17 @@
 
 **Available now.** [The workspace](../../../silicts.json), [Display](../../../examples/display/silicts.json) and [Buffer](../../../examples/buffer/silicts.json) use the [v1 schema](../../spec/silicts.schema.json). The editor uses the nearest manifest for entries, numeric warnings and board-specific diagnostics. A workspace lists members with a literal relative path or a single-directory wildcard. Package roles can point to a local manifest. Discovery reads metadata only. Earlier settings-only files still work.
 
-**Planned.** Project-driven builds, dependency resolution, the release lock and standalone commands below belong to later stages. The current checkout CLI still uses the supplied source and build flags.
+**Local preview.** The [Windows x64 CLI](../../portable-preview.md) supports `new`, `init`, `doctor`, `version`, `check`, `sim` and local `restore` for apps using the bundled SDK. The lock pins one exact preview and target. Registry dependencies, core installation, release switching and device commands are planned. The checkout CLI still uses explicit source and build flags.
+
+### Example migration proposal
+
+Every runnable example should be a project a user can copy and open independently. The repository stays a workspace. Use the starter structure below for ordinary apps, adding assets, native sources or a public directory only where used. Keep the project-relative schema and portable editor settings. Exclude machine paths, outputs, credentials and local tool caches. During the unsigned preview, create a fresh lock in the copied project with `silicts restore`. A published example should pin a reproducible release.
+
+1. Pilot Display and Buffer. Move entry files and components together, update the board check allowlist, scripts, tests and documentation in the same change, and keep the existing custom-wiring tutorial intact.
+2. Copy each pilot without the checkout, restore offline, run check and simulate it, and verify editor completion. Compare target, settings and behavior with the checkout version. Keep device checks separate.
+3. Group the remaining examples by requirements. Resolve the desktop import from Counter, the firmware image from Assets and the UDP config from Wi-Fi Server. Give each app local inputs or explicit dependencies. Keep test fixtures, benchmark harnesses and package examples distinct from end-user applications.
+
+The existing flat paths stay valid during the proposal. A manifest declares the entry explicitly.
 
 ## Shareable project
 

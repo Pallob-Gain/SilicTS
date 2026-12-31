@@ -2,7 +2,7 @@
 
 # SilicTS toolchain and developer experience
 
-**M1a is available for source development.** The [shared ESP toolchain](../../shared-toolchain.md) and [project manifests](../../../silicts.json) work in the checkout. The installer, standalone commands and registry below are proposals. For commands that work today, use the [source checkout guide](../../../readme.md#quick-start).
+**Current status.** M1a provides the [shared ESP toolchain](../../shared-toolchain.md) and [workspace manifests](../../../silicts.json). M1b has a [local Windows x64 preview](../../portable-preview.md) with a standalone launcher and simulator. An isolated VS Code session passed on the development PC. Clean-machine acceptance, the installer and registry are pending. Firmware uses the [source checkout](../../../readme.md#quick-start).
 
 **Proposed headline — Build devices in TypeScript.**
 

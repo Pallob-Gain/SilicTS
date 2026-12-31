@@ -7,6 +7,8 @@
 		"node": ">=22"
 	},
 	"scripts": {
+		"build:preview": "node tools/development-cargo.mjs build --locked --release -p silicts-cli -p uvm-runtime -p uvm-simulator && node tools/package-preview.mjs",
+		"test:preview": "node tools/test-preview.mjs",
 		"toolchain": "node tools/manage-esp.mjs",
 		"setup:lvgl": "node tools/setup-lvgl.mjs",
 		"setup:firmware": "node tools/setup-esp.mjs --install",

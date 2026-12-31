@@ -1,0 +1,178 @@
+// SilicTS local engine adapter. Project license not selected.
+import fs from 'node:fs';
+import path from 'node:path';
+import { checkLock, engineRoot, fail, hostPrograms, inspectBundle, outputFolder, projectFolder, selectEngine } from './managed-project.mjs';
+
+const request = JSON.parse(fs.readFileSync(0, 'utf8'));
+const { mode, requestId, manager, args, cwd } = request;
+const json = args.includes('--json');
+const controller = new AbortController();
+const { signal } = controller;
+process.on('SIGINT', () => controller.abort());
+const result = { protocolVersion: 1, requestId, status: 'ok', command: 'launcher', manager,
+	mode, engineRoot, diagnostics: [] };
+
+function options() {
+	const rest = args.filter(a => a !== '--json' && a !== '--offline');
+	const command = result.command = rest[0] === '--version' ? 'version' : rest[0] ?? 'help';
+	const allowed = {
+		new: ['template', 'target'], init: ['template', 'target'], doctor: [], version: [],
+		restore: ['locked'], check: ['target', 'entry'], sim: ['target', 'entry', 'smoke', 'headless', 'click'],
+	};
+	if (!Object.hasOwn(allowed, command)) fail('SIL1005', 'Unknown command ' + command, 'Run silicts --help.');
+	const flags = {};
+	for (let i = 1; i < rest.length; ++i) {
+		const token = rest[i];
+		if (!token.startsWith('-') && ['new', 'init'].includes(command) && !flags.folder) {
+			flags.folder = token;
+			continue;
+		}
+		const key = token.slice(2);
+		if (!token.startsWith('--') || !allowed[command].includes(key) || Object.hasOwn(flags, key))
+			fail('SIL1005', 'Unexpected argument ' + token + ' for ' + command, 'Run silicts --help.');
+		if (['locked', 'headless', 'smoke'].includes(key)) flags[key] = true;
+		else {
+			const value = rest[++i];
+			if (!value || value.startsWith('-')) fail('SIL1005', 'Missing value for ' + token);
+			flags[key] = value;
+		}
+	}
+	if (command === 'new' && !flags.folder) fail('SIL1005', 'Choose a project folder.', 'Run silicts new my-project.');
+	if (flags.headless && flags.smoke) fail('SIL1005', 'Choose --headless or --smoke.');
+	if (flags.click !== undefined) {
+		if (!flags.headless || !/^\d+$/.test(flags.click) || Number(flags.click) > 4095)
+			fail('SIL1005', 'Use --headless --click with a widget ID from 0 to 4095.');
+		flags.click = Number(flags.click);
+	}
+	return flags;
+}
+
+const relative = file => path.relative(result.projectRoot, file).replaceAll('\\', '/');
+function diagnostic(d, severity) {
+	const detail = { severity, code: d.code ?? 'SIL1200', message: d.message || String(d.messageText) };
+	if (typeof d.file === 'string') {
+		detail.file = relative(d.file);
+		if (d.line && d.column) {
+			const start = { line: d.line - 1, character: d.column - 1 };
+			detail.range = { start, end: start };
+		}
+	} else if (d.file) {
+		detail.file = relative(d.file.fileName);
+		const at = offset => d.file.getLineAndCharacterOfPosition(offset);
+		if (d.start !== undefined) detail.range = { start: at(d.start), end: at(d.start + (d.length || 0)) };
+	}
+	return detail;
+}
+
+async function validateTarget(target) {
+	const { BOARD_PROFILES } = await import('../hardware/catalog.mjs');
+	if (!Object.hasOwn(BOARD_PROFILES, target))
+		fail('SIL1106', 'Unknown preview target ' + target, 'Choose one of ' + Object.keys(BOARD_PROFILES).join(', '));
+	return target;
+}
+
+async function run() {
+	const flags = options();
+	const { command } = result;
+	const engine = result.engine = selectEngine(request);
+	if (command === 'version') return;
+	if (mode === 'source' && ['new', 'init', 'restore'].includes(command))
+		fail('SIL1005', 'Source comparisons never change the project lock.', 'Use the portable preview to create or restore an app.');
+	if (command === 'doctor' && mode === 'preview') result.installation = await inspectBundle();
+	if (command === 'new' || command === 'init') {
+		if (request.explicit) fail('SIL1005', 'Pass the new folder directly instead of --project.');
+		const root = result.projectRoot = projectFolder(path.resolve(cwd, flags.folder || '.'), mode);
+		const target = result.target = await validateTarget(flags.target || 'desktop');
+		const { createStarter } = await import('./starter.mjs');
+		await createStarter(root, { engineRoot, target, template: flags.template });
+		result.lock = checkLock({ root, target }, engine, true);
+		return;
+	}
+	if (!request.project) {
+		if (command === 'doctor') return;
+		fail('SIL1107', 'No silicts.json found in this folder or its parents.', 'Run silicts new my-project or pass --project <folder>.');
+	}
+	const root = result.projectRoot = projectFolder(path.dirname(request.project), mode);
+	const { readProject, listWorkspaceMembers } = await import('../compiler/numeric-config.mjs');
+	const project = readProject(path.join(root, 'silicts.json'), { explicit: true, root });
+	if (project.diagnostics.length) throw Object.assign(new Error('Invalid silicts.json'), { diagnostics: project.diagnostics });
+	result.project = { kind: project.kind, name: project.name };
+	if (project.kind === 'workspace') {
+		result.members = listWorkspaceMembers(project).map(relative);
+		if (command === 'doctor') return;
+		fail('SIL1108', 'Choose a workspace member.', 'Use --project with one of ' + result.members.join(', '));
+	}
+	if (project.kind !== 'app') fail('SIL1108', 'Expected a schema v1 application in silicts.json.');
+	if (Object.keys(project.dependencies).length) fail('SIL1109', 'The offline preview supports only the bundled SDK.');
+	result.target = await validateTarget(project.target);
+	if (mode === 'preview') result.lock = checkLock(project, engine, command === 'restore' && !flags.locked);
+	else result.lock = 'source-override';
+	if (command === 'doctor') return;
+	if (command === 'restore') {
+		const { prepareEditor } = await import('./starter.mjs');
+		await prepareEditor(root, { engineRoot, entries: project.entries });
+		return;
+	}
+	const entry = flags.entry ? path.resolve(root, flags.entry) : project.entries.length === 1 ? project.entries[0] : null;
+	if (!entry || !project.entries.includes(entry))
+		fail('SIL1110', 'Select a declared entry.', 'Use --entry with one of ' + project.entries.map(relative).join(', '));
+	result.entry = relative(entry);
+	if (flags.target) result.target = await validateTarget(flags.target);
+	const { target } = result;
+	process.chdir(root);
+	const { projectDirectory } = await import('../compiler/libraries.mjs');
+	if (mode === 'preview' && fs.existsSync(path.join(projectDirectory(entry), 'uvm.lock.json')))
+		fail('SIL1109', 'This preview cannot resolve a legacy uvm.lock.json.', 'Use the checkout CLI for native libraries.');
+	const { compileFileArtifact } = await import('../compiler/index.mjs');
+	const { publishArtifact } = await import('./managed-artifacts.mjs');
+	const { verifyPackage, runSimulation } = await import('./managed-sim.mjs');
+	const artifact = compileFileArtifact(entry, { target, assets: project.assets, projectRoot: root,
+		sdkDirectory: path.join(engineRoot, 'sdk') });
+	result.diagnostics.push(...artifact.warnings.map(d => diagnostic(d, 'warning')));
+	const hosts = await hostPrograms(mode, command === 'sim' && !flags.headless, signal);
+	const outputDir = outputFolder(project, engine, target, result.entry);
+	const packageFile = path.join(outputDir, 'app.uvm');
+	await publishArtifact(packageFile, artifact);
+	const host = { ...hosts, projectRoot: root, engineRoot, packageFile, outputDir, signal, json };
+	const verified = await verifyPackage(host);
+	if (verified.target !== target) fail('SIL1201', 'The verified package targets a different board.');
+	result.artifacts = { packageFile, bytes: artifact.binary.length, ...verified };
+	if (command === 'sim') result.simulation = await runSimulation({ ...host, ...flags });
+}
+
+function print() {
+	if (json) return console.log(JSON.stringify(result));
+	const { engine, projectRoot, command, artifacts, simulation } = result;
+	if (mode === 'source') console.log('SOURCE', engineRoot, engine?.revision || '', engine?.dirty ? '(modified)' : '');
+	for (const d of result.diagnostics) {
+		const at = d.range?.start;
+		const location = (d.file || '') + (at ? ':' + (at.line + 1) + ':' + (at.character + 1) : '');
+		console.error([location, d.severity, d.code, d.message].filter(Boolean).join(' '));
+		if (d.hint) console.error(d.hint);
+	}
+	if (result.status !== 'ok') return;
+	if (command === 'version' || command === 'doctor') {
+		console.log('SilicTS', request.managerVersion, '· engine', engine.version, '· UVM' + engine.packageVersion, '· ABI', engine.aotAbiVersion);
+		if (result.installation) console.log('Verified', result.installation.files, 'files in', path.dirname(engineRoot));
+		if (result.members) console.log('Workspace members', ...result.members);
+	}
+	if (projectRoot) console.log(projectRoot, result.target || '', result.entry || '');
+	if (['new', 'init'].includes(command)) console.log('Try silicts sim --project "' + projectRoot + '"');
+	if (command === 'restore') console.log('Editor files ready. Project lock', result.lock);
+	if (artifacts) console.log('Verified', artifacts.packageFile, '(' + artifacts.bytes + ' bytes)');
+	if (simulation && simulation.mode !== 'interactive') console.log(JSON.stringify(simulation, null, 2));
+}
+
+try {
+	await run();
+} catch (error) {
+	result.status = signal.aborted ? 'cancelled' : 'error';
+	process.exitCode = signal.aborted ? 130 : 1;
+	if (error.diagnostics?.length) {
+		const { default: ts } = await import('typescript');
+		for (const d of error.diagnostics) result.diagnostics.push({ ...diagnostic(d, 'error'),
+			message: ts.flattenDiagnosticMessageText(d.messageText, '\n') });
+	} else result.diagnostics.push({ severity: 'error', code: error.diagnosticCode || (signal.aborted ? 'SIL1300' : 'SIL1200'),
+		message: error.message, hint: error.hint });
+}
+print();

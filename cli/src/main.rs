@@ -1,0 +1,281 @@
+// SilicTS portable manager. Project license not selected.
+use serde_json::{Value, json};
+use std::env;
+use std::fs;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, ExitCode, Stdio};
+
+const VERSION: &str = env!("CARGO_PKG_VERSION");
+const PROTOCOL: u64 = 1;
+const HELP: &str = "\
+SilicTS   TypeScript and TSX for embedded devices
+
+  silicts new <folder> [--template touch-counter] [--target desktop|ES3C28P]
+  silicts init [folder]          Create the starter in an empty folder
+  silicts doctor                 Check the installation and current project
+  silicts check                  Compile and verify the selected entry
+  silicts sim                    Run the interactive simulator
+  silicts sim --headless [--click ID]   Inspect the app without a window
+  silicts sim --smoke            Exercise a control and close the window
+  silicts restore [--locked]     Prepare editor files from the local engine
+  silicts --version              Display the manager and engine versions
+
+Global options
+  --project <folder|silicts.json>   Select an app explicitly
+  --entry <path>                    Choose a declared entry relative to the app
+  --from-source <checkout>          Use a trusted local development checkout
+  --offline                         Require local components (default)
+  --json                            Emit one machine-readable result";
+
+fn main() -> ExitCode {
+    let args: Vec<_> = env::args().skip(1).collect();
+    let structured = args.iter().any(|a| a == "--json");
+    let request_id = format!(
+        "{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+    );
+    if args.is_empty() || args.iter().any(|a| matches!(a.as_str(), "--help" | "-h")) {
+        if structured {
+            println!(
+                "{}",
+                json!({"protocolVersion": PROTOCOL, "requestId": request_id, "command":"help","status":"ok","help":HELP})
+            );
+        } else {
+            println!("{HELP}");
+        }
+        return ExitCode::SUCCESS;
+    }
+    match launch(args, &request_id) {
+        Ok(code) => ExitCode::from(code),
+        Err(message) => {
+            if structured {
+                println!(
+                    "{}",
+                    json!({"protocolVersion": PROTOCOL, "requestId": request_id,
+                    "command":"launcher", "status":"error", "diagnostics":[{"code":"SIL1001",
+                    "severity":"error", "message":message}]})
+                );
+            } else {
+                eprintln!("SilicTS: {message}");
+            }
+            ExitCode::from(2)
+        }
+    }
+}
+
+fn option(args: &mut Vec<String>, flag: &str) -> Result<Option<String>, String> {
+    let Some(index) = args.iter().position(|s| s == flag) else {
+        return Ok(None);
+    };
+    args.remove(index);
+    if args
+        .get(index)
+        .is_none_or(|s| s.is_empty() || s.starts_with('-'))
+        || args.iter().any(|s| s == flag)
+    {
+        return Err(format!("Supply exactly one path after {flag}"));
+    }
+    Ok(Some(args.remove(index)))
+}
+
+fn locate(cwd: &Path, project: Option<String>) -> Option<PathBuf> {
+    if let Some(value) = project {
+        let selected = cwd.join(value);
+        return Some(
+            if selected
+                .file_name()
+                .is_some_and(|name| name == "silicts.json")
+            {
+                selected
+            } else {
+                selected.join("silicts.json")
+            },
+        );
+    }
+    cwd.ancestors()
+        .map(|p| p.join("silicts.json"))
+        .find(|p| match p.symlink_metadata() {
+            Err(error) => error.kind() != std::io::ErrorKind::NotFound,
+            Ok(_) => true,
+        })
+}
+
+fn launch(mut args: Vec<String>, request_id: &str) -> Result<u8, String> {
+    let exe = env::current_exe().map_err(|e| e.to_string())?;
+    let cwd = env::current_dir().map_err(|e| e.to_string())?;
+    let source = option(&mut args, "--from-source")?;
+    let explicit = option(&mut args, "--project")?;
+    let engine = exe
+        .parent()
+        .and_then(Path::parent)
+        .ok_or("Invalid launcher path")?
+        .join("engine");
+    let script_root = source
+        .as_ref()
+        .map_or_else(|| engine.clone(), |path| cwd.join(path));
+    let script = script_root.join("tools/managed.mjs");
+    let node = engine.join(if cfg!(windows) { "node.exe" } else { "node" });
+    let packaged = engine.join("preview.json");
+    let preview = if packaged.is_file() {
+        let data = fs::read(&packaged).map_err(|e| e.to_string())?;
+        let manifest: Value = serde_json::from_slice(&data)
+            .map_err(|_| "Damaged preview.json. Extract a complete SilicTS preview.")?;
+        if manifest["protocolVersion"] != PROTOCOL
+            || manifest["version"] != VERSION
+            || manifest["host"] != "win32-x64"
+            || !cfg!(all(windows, target_arch = "x86_64"))
+        {
+            return Err("Manager and preview versions or host do not match. Extract a matching SilicTS preview.".into());
+        }
+        true
+    } else {
+        false
+    };
+    if !preview && source.is_none() {
+        return Err("Missing engine/preview.json. Extract the complete preview or select --from-source <checkout>.".into());
+    }
+    if !script.is_file() {
+        return Err(format!(
+            "Missing {}. Select a compatible engine or checkout.",
+            script.display()
+        ));
+    }
+    let mut cmd = if preview {
+        if !node.is_file() {
+            return Err(format!(
+                "Missing private runtime at {}. Extract the complete preview.",
+                node.display()
+            ));
+        }
+        Command::new(&node)
+    } else {
+        // Only a developer explicitly running a source tree may use host Node.
+        Command::new("node")
+    };
+    for (name, _) in env::vars_os() {
+        let upper = name.to_string_lossy().to_ascii_uppercase();
+        if upper.starts_with("NODE_")
+            || (source.is_none()
+                && (upper.starts_with("UVM_")
+                    || upper.starts_with("GTK_")
+                    || upper.starts_with("GDK_")
+                    || upper.starts_with("GIO_")
+                    || upper.starts_with("GSETTINGS_")
+                    || matches!(
+                        upper.as_str(),
+                        "SILICTS_TOOLCHAIN" | "LD_PRELOAD" | "GI_TYPELIB_PATH"
+                    )))
+        {
+            cmd.env_remove(name);
+        }
+    }
+    if source.is_none() {
+        let system = env::var_os("SystemRoot")
+            .map(PathBuf::from)
+            .ok_or("Windows SystemRoot is unavailable")?;
+        let paths = [engine.join("bin"), system.join("System32"), system];
+        cmd.env("PATH", env::join_paths(paths).map_err(|e| e.to_string())?);
+    }
+    let request = json!({
+        "protocolVersion": PROTOCOL, "requestId": request_id, "managerVersion": VERSION,
+        "manager": exe, "mode": if source.is_some() { "source" } else { "preview" },
+        "cwd": cwd, "explicit": explicit.is_some(), "project": locate(&cwd,explicit), "args": args,
+    });
+    let mut child = cmd
+        .current_dir(&script_root)
+        .args(["--no-global-search-paths", "--no-addons"])
+        .arg(&script)
+        .stdin(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("Cannot start the SilicTS engine. {e}"))?;
+    // The engine waits for the request on stdin. Attach our process group
+    // before releasing it so cancellation cannot leave a simulator behind.
+    let _guard = match supervise(&child) {
+        Ok(guard) => guard,
+        Err(e) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(format!("Cannot supervise SilicTS processes. {e}"));
+        }
+    };
+    let data = serde_json::to_vec(&request).map_err(|e| e.to_string())?;
+    let sent = child
+        .stdin
+        .take()
+        .ok_or("Missing request channel")?
+        .write_all(&data);
+    let status = child.wait().map_err(|e| e.to_string())?;
+    sent.map_err(|e| e.to_string())?;
+    Ok(status
+        .code()
+        .and_then(|n| u8::try_from(n).ok())
+        .unwrap_or(130))
+}
+
+#[cfg(windows)]
+fn supervise(child: &Child) -> std::io::Result<std::os::windows::io::OwnedHandle> {
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+    use windows_sys::Win32::System::JobObjects::{
+        AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
+        SetInformationJobObject,
+    };
+    // SAFETY: the unnamed job has a single owned handle, the process handle
+    // is borrowed for assignment only, and the information buffer is live.
+    unsafe {
+        let raw = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+        if raw.is_null() {
+            return Err(std::io::Error::last_os_error());
+        }
+        let job = OwnedHandle::from_raw_handle(raw);
+        let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        if SetInformationJobObject(
+            raw,
+            JobObjectExtendedLimitInformation,
+            std::ptr::from_ref(&info).cast(),
+            std::mem::size_of_val(&info) as u32,
+        ) == 0
+            || AssignProcessToJobObject(raw, child.as_raw_handle()) == 0
+        {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(job)
+    }
+}
+
+#[cfg(not(windows))]
+fn supervise(_child: &Child) -> std::io::Result<()> {
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn overrides_are_explicit_and_unique() {
+        let mut args = vec!["sim".into(), "--project".into(), "my project".into()];
+        assert_eq!(
+            option(&mut args, "--project").unwrap().as_deref(),
+            Some("my project")
+        );
+        assert_eq!(args, ["sim"]);
+        assert!(
+            option(
+                &mut vec!["--project".into(), "--project".into()],
+                "--project"
+            )
+            .is_err()
+        );
+        let base = Path::new("workspace");
+        assert_eq!(
+            locate(base, Some("app".into())),
+            locate(base, Some("app/silicts.json".into()))
+        );
+    }
+}

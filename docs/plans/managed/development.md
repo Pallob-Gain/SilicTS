@@ -11,7 +11,7 @@
 | Mode | How the developer selects it | What runs |
 | --- | --- | --- |
 | Installed | Plain `silicts` in a user project | The manager and verified release selected by the project's lock |
-| Source | Today's checkout commands, or a proposed explicit `--from-source <checkout>` for an external application | The selected working tree, including uncommitted edits on disk, plus matching local native tools |
+| Source | Today's checkout commands, or an explicit `--from-source <checkout>` for an external application | The selected working tree, including uncommitted edits on disk, plus matching local native tools |
 | Packaged preview | Invoke the staged executable by path with an isolated home | Only files included in the proposed release, with no checkout or system developer-tool fallback |
 
 Keep existing development commands operational from the repository root throughout the migration. For example, in Windows PowerShell, with the current developer prerequisites installed, these commands remain available.
@@ -23,9 +23,9 @@ npm.cmd run build:display
 
 The first command builds a package and opens the GUI simulator. The second builds firmware without flashing. Preserve direct use of [the current CLI](../../../tools/silicts.mjs), focused tests, the native debugger and board validation tools. Developing SilicTS itself can continue to require Node, Cargo and native build tools.
 
-### Proposed workflow for a maintainer
+### Compare a checkout with a preview
 
-Open the same external project in two terminals. Run the installed version and source version with separate output folders. These example flags are proposals.
+Open the same external project in two terminals. Put the [local preview](../../portable-preview.md) on the terminal PATH. The following commands use separate output folders.
 
 ```powershell
 silicts doctor
@@ -49,7 +49,7 @@ try {
 }
 ```
 
-Provide an automated equivalent for CI. A preview must never repair a missing bundled program by finding a developer installation. Test once on the development computer and separately on a fresh OS image before release.
+Run `npm run test:preview` for the packaged workflow and a source comparison. A preview must never repair a missing bundled program by finding a developer installation. Test once on the development computer and separately on a fresh OS image before release.
 
 ## Share the tools, keep builds separate
 

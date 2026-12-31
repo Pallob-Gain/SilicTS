@@ -1,6 +1,8 @@
 /node_modules/
 /target/
 /out/
+/examples/*/out/
+/examples/*/.silicts/
 /.cache/
 /.uvm/
 **/__pycache__/

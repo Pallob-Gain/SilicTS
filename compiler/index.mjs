@@ -107,7 +107,7 @@ function throwSourceDiagnostics(diagnostics, exactThreads) {
 		const { line, character } = diagnostic.file.getLineAndCharacterOfPosition(diagnostic.start);
 		return diagnostic.file.fileName + ':' + (line + 1) + ':' + (character + 1) + ': ' + message;
 	}).join('\n'));
-	throw Object.assign(error, { isSource: true, exactThreads });
+	throw Object.assign(error, { isSource: true, exactThreads, diagnostics });
 }
 
 export function compileSourceArtifact(source, options) {
@@ -335,7 +335,10 @@ class Compiler {
 	fail(node, message) {
 		const sourceFile = node.getSourceFile();
 		const { line, character } = sourceFile.getLineAndCharacterOfPosition(node.getStart(sourceFile));
-		throw new Error(`${sourceFile.fileName}:${line + 1}:${character + 1}: ${message}`);
+		throw Object.assign(new Error(`${sourceFile.fileName}:${line + 1}:${character + 1}: ${message}`), {
+			diagnostics: [{ file: sourceFile, start: node.getStart(sourceFile), length: node.getWidth(sourceFile),
+				code: 98030, category: ts.DiagnosticCategory.Error, messageText: message }],
+		});
 	}
 	/** A limit is reached. The copies of `finally` blocks or the expanded calls can be the reason. */
 	full(node, message) {

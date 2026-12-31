@@ -2,7 +2,7 @@
 
 # Native-performance roadmap
 
-The [SilicTS product plan](managed/README.md) tracks host tooling separately from native firmware. M1a provides [shared Windows tools](../shared-toolchain.md) and project identity in the source checkout. M1b is the portable simulator preview.
+The [SilicTS product plan](managed/README.md) tracks host tooling separately from native firmware. M1a provides [shared Windows tools](../shared-toolchain.md) and project identity in the source checkout. M1b has a [portable Windows simulator preview](../portable-preview.md). Validate on a clean PC and in VS Code. [Pilot self-contained examples](managed/projects.md#example-migration-proposal) with Display and Buffer before broad migration. Keep hardware delivery separate in M2.
 
 ### Firmware selection across driver families
 

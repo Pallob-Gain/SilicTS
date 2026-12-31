@@ -2,6 +2,12 @@
 
 # Change log: native-performance work
 
+## M1b portable Windows simulator preview
+
+Added a [Windows x64 preview](../portable-preview.md) built from this checkout. The Rust launcher finds the app and owns child process lifetime. Its versioned local adapter uses the existing project parser, compiler, package publisher and Rust hosts. The preview includes its own Node runtime, SDK, fonts, GTK libraries and notices. Touch Counter gets local schema completion, SDK declaration paths, VS Code tasks and an exact preview lock. A source comparison keeps separate outputs and uses the live checkout. Existing example locations are unchanged. The [migration proposal](managed/projects.md#example-migration-proposal) covers standalone copies.
+
+On the development PC, the launcher unit test and 29 focused tests passed. The packaged integration test verified an app on a different drive, spaces and Unicode, nested lookup, syntax ranges, a visible edit, GTK button and reset, standalone copies of Display and Buffer, source comparison, locked offline relocation, unchanged install files, mismatched versions and missing files. An isolated VS Code 1.151.1 session returned SDK hover text, discovered both generated tasks and completed SilicTS check with exit code zero. Stopping the launcher closed the owned GTK and Node processes. An initial Windows staging rename encountered a transient sharing error. Packaging now retries before rollback. Clean-machine validation and redistribution review remain open. No device image was produced or flashed.
+
 ## M1a shared tools and project identity
 
 The [product plan](managed/README.md) now has a working first step. The checkout, firmware builder and verification tools use a common resolver for installed or checkout-local ESP tools. Windows import validates source pins and archive checksums, recreates Python, seeds both Cargo locks and separates build state by checkout. Managed LVGL, USB and media dependencies are available offline. The simulator CLI, npm Cargo commands and development checks use those selected paths. The desktop simulator built offline. The IDE recognizes the workspace and two example apps via the v1 schema. See [setup and rollback](../shared-toolchain.md).
