@@ -11,7 +11,8 @@ function sdkModule(name, imports, events = []) {
 	}});
 	const api = {};
 	new Function('exports', 'require', 'console', 'i64', 'int', outputText)(api, name => imports[name],
-		{log: (...args) => events.push(args)}, Number, Math.trunc);
+		{log: (...args) => events.push(args), error: (...args) => events.push(args)}, Number,
+		Object.assign(n => Math.trunc(n), {tryFrom: n => Number.isInteger(n) ? n : undefined}));
 	return api;
 }
 
@@ -31,7 +32,7 @@ function speaker(decoder, packets) {
 	};
 	const api = sdkModule('soundtrack', imports, events);
 	const controls = {interrupted: () => false, notify: () => events.push('done')};
-	return {audio: new api.Soundtrack('/sd/video/clip.mp4', 25, controls), events};
+	return {audio: new api.Soundtrack('/sd/video/clip.mp4', undefined, controls), events};
 }
 
 test('a paused AAC drain retries after resume, without replaying any accepted bytes', {timeout: 3000}, async () => {
@@ -75,7 +76,7 @@ test('a paused AAC drain retries after resume, without replaying any accepted by
 	assert.deepEqual(pauses, [true, false]);
 	await audio.close();
 	assert.equal(closed, 1);
-	assert.deepEqual(events, [['seek', 6000], ['AAC decoder opened, volume', 25], 'file closed', ['MP4 AAC', 32000, 'Hz', 1, 'channels'], 'done']);
+	assert.deepEqual(events, [['seek', 6000], ['AAC decoder opened'], 'file closed', ['MP4 AAC', 32000, 'Hz', 1, 'channels'], 'done']);
 });
 
 test('skipping during speaker backpressure cancels the pending write and releases the SD cursor', {timeout: 3000}, async () => {
@@ -94,7 +95,7 @@ test('skipping during speaker backpressure cancels the pending write and release
 	await new Promise(resolve => setImmediate(resolve));
 	assert.equal(writes, 2);
 	await audio.close();
-	assert.deepEqual(events, [['seek', 0], ['AAC decoder opened, volume', 25], 'file closed', 'done']);
+	assert.deepEqual(events, [['seek', 0], ['AAC decoder opened'], 'file closed', 'done']);
 	assert.equal(audio.done, true);
 });
 
@@ -106,24 +107,25 @@ test('live volume coalesces during EOF drain and follows a paused seek', {timeou
 	let acknowledge, drain;
 	const controlsApi = sdkModule('controls', {});
 	const controls = new controlsApi.VideoControls();
+	const {createAudioOutput} = sdkModule('../audio/output', {});
+	const output = createAudioOutput({volume: 80});
+	const native = {
+		isSimulated: () => true,
+		async aacOpen(level) { events.push(['open', level]); return {}; },
+		async encodedWrite(handle, data) { return data.length; },
+		async encodedFinish() { await new Promise(resolve => { drain = resolve; }); },
+		async audioVolume(handle, value) {
+			events.push(['volume', value]);
+			if (value === 40) await new Promise(resolve => { acknowledge = resolve; });
+		},
+		async encodedPause(handle, paused) { events.push(['pause', paused]); },
+		async audioClose() { events.push(['close']); drain(); },
+	};
+	const encoded = sdkModule('../audio/encoded', {'./native': native});
+	const aac = sdkModule('../audio/aac', {'./native': native, './encoded': encoded});
 	const {Soundtrack} = sdkModule('soundtrack', {
 		'../fs/index': { async open() { return {async close() {}}; } },
-		'../audio/aac': {
-			async open({volume}) {
-				events.push(['open', volume]);
-				return {
-					simulated: true,
-					async write(data) { return data.length; },
-					async finish() { await new Promise(resolve => { drain = resolve; }); },
-					async setVolume(value) {
-						events.push(['volume', value]);
-						if (value === 40) await new Promise(resolve => { acknowledge = resolve; });
-					},
-					async pause(paused) { events.push(['pause', paused]); },
-					async close() { events.push(['close']); drain(); },
-				};
-			},
-		},
+		'../audio/aac': aac,
 		'./mp4-aac': {
 			async readMp4Aac(file, size, sink) {
 				sink.configure(32000, 1);
@@ -144,35 +146,78 @@ test('live volume coalesces during EOF drain and follows a paused seek', {timeou
 		'./controls': controlsApi,
 		'./soundtrack': {Soundtrack},
 	});
-	assert.throws(() => controls.setVolume(-1), /0\.\.100/);
-	assert.throws(() => controls.setVolume(101), /0\.\.100/);
-	const playing = player.playVideoFile({}, '/sd/video/clip.mp4', { controls });
+	assert.throws(() => output.setVolume(-1), /0\.\.100/);
+	assert.throws(() => output.setVolume(101), /0\.\.100/);
+	assert.throws(() => output.setVolume(1.5), /0\.\.100/);
+	assert.equal(output.getVolume(), 80);
+	const playing = player.playVideoFile({}, '/sd/video/clip.mp4', { controls, audio: output });
 	await tick();
-	assert.deepEqual(events, [['open', 25]]);
-	controls.setVolume(31);
-	controls.setVolume(40);
+	assert.deepEqual(events, [['open', 80]]);
+	output.setVolume(40);
 	await tick();
-	controls.setVolume(60);
-	controls.setVolume(70);
+	output.setVolume(60);
+	output.setVolume(70);
 	await tick();
-	assert.deepEqual(events, [['open', 25], ['volume', 40]]);
+	assert.deepEqual(events, [['open', 80], ['volume', 40]]);
 	acknowledge();
 	await tick();
 	controls.pause(true);
 	await tick();
-	controls.setVolume(0);
+	output.setVolume(0);
 	await tick();
 	assert.deepEqual(events.slice(2), [['volume', 70], ['pause', true], ['volume', 0]]);
 	controls.seek(1000);
 	await tick();
 	assert.deepEqual(events.slice(5), [['close']]);
-	controls.setVolume(85);
+	output.setVolume(85);
 	controls.pause(false);
 	await tick();
 	assert.deepEqual(events.slice(6), [['open', 85]]);
 	drain();
 	await playing;
 	assert.deepEqual(events.slice(7), [['close']]);
+});
+
+test('speaker keeps the latest level across an in-flight open and an old session completion', async () => {
+	const {createAudioOutput} = sdkModule('../audio/output', {});
+	const output = createAudioOutput({volume: 20});
+	const events = [];
+	const pending = [];
+	let session = 0;
+	const native = {
+		isSimulated: () => true,
+		async aacOpen(level) { events.push(['open', level]); return ++session; },
+		async audioVolume(handle, level) {
+			events.push([handle, level]);
+			await new Promise(resolve => pending.push(resolve));
+		},
+		async audioClose() {},
+	};
+	const encoded = sdkModule('../audio/encoded', {'./native': native});
+	const aac = sdkModule('../audio/aac', {'./native': native, './encoded': encoded});
+	const opening = aac.open({output});
+	output.setVolume(30);
+	const first = await opening;
+	await first.close();
+	output.setVolume(40);
+	const second = await aac.open({output});
+	output.setVolume(50);
+	pending.shift()();
+	await new Promise(resolve => setImmediate(resolve));
+	output.setVolume(60);
+	assert.deepEqual(events, [['open', 20], [1, 30], ['open', 40], [2, 50]]);
+	pending.shift()();
+	await new Promise(resolve => setImmediate(resolve));
+	assert.deepEqual(events.at(-1), [2, 60]);
+	pending.shift()();
+	await new Promise(resolve => setImmediate(resolve));
+	const muted = second.setVolume(0);
+	pending.shift()();
+	await muted;
+	output.setVolume(60);
+	assert.deepEqual(events.slice(-2), [[2, 0], [2, 60]]);
+	pending.shift()();
+	await second.close();
 });
 
 test('a file with no audio track reports why it is silent without opening a decoder', async () => {
@@ -207,7 +252,7 @@ test('the speaker clock suppresses late painting while decoding references and p
 		'../system/deadline': deadline,
 		'./controls': sdkModule('controls', {}),
 		'./soundtrack': {Soundtrack: class {
-			constructor(path, volume) { this.volume = volume; audio = this; }
+			constructor() { audio = this; }
 			async start() {}
 			async playedMicros() { return now - 1000000; }
 			async close() { events.push('speaker closed'); }

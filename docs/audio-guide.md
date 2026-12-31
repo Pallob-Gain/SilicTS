@@ -29,9 +29,9 @@ them. With no selectors, existing calls use the board's `defaultAudio`.
 ```ts
 import { createAudioInput, createAudioOutput, open } from '@silicts/audio';
 
-const speaker = createAudioOutput();
+const speaker = createAudioOutput({ volume: 20 });
 const mic = createAudioInput();
-const device = await open({ output: speaker, input: mic, sampleRate: 16000, volume: 20 });
+const device = await open({ output: speaker, input: mic, sampleRate: 16000 });
 try {
   const samples = await device.read(1024);
   console.log('Recorded bytes', samples.length);
@@ -49,9 +49,43 @@ try {
 | [Video with controls](video-guide.md#mp4-sound) | `playVideoFile(surface, path, { audio: speaker })` or `{ audio: false }` for silent video |
 
 Declare the handles as top-level constants. Use a literal options object or
-a `const` object reserved for these calls. Hardware settings must be static.
-Volume, playback controls and progress callbacks remain ordinary runtime values.
-A declaration that no reachable call selects reserves no GPIOs or drivers.
+a `const` object reserved for these calls. The compiler resolves the wiring
+and initial speaker volume at build time. A declaration that no reachable
+call selects reserves no GPIOs or drivers.
+
+### Speaker volume
+
+`createAudioOutput({ volume: 100 })` starts the speaker at full volume.
+The default is 25%. Use whole percentages from 0 (muted) to 100.
+
+```tsx
+import { createAudioOutput } from '@silicts/audio';
+import { Slider, state } from '@silicts/ui';
+
+const speaker = createAudioOutput({ volume: 100 });
+
+export function VolumeSlider() {
+  const level = state(100);
+  return <Slider value={level.value} onChange={value => {
+    speaker.setVolume(value);
+    level.value = speaker.getVolume();
+  }} />;
+}
+```
+
+`speaker.setVolume(value)` returns immediately. The output remembers the
+requested level across seeks and files. `speaker.getVolume()` reads that
+request without querying the codec. Keep the slider's display in sync by
+updating its state in the same callback.
+
+Pass `output: speaker` to the PCM, AAC or MP3 open call, or `audio: speaker`
+to the video player, so live changes reach that session. An explicit
+`volume` supplied to a PCM or decoder open call takes precedence at open.
+You can still await `device.setVolume(percent)` or `decoder.setVolume(percent)`
+to control an individual session. Those methods do not change the saved
+speaker level. Use the speaker setter for a slider that follows the user
+across files. Rapid changes during a pending write keep only the latest
+request.
 
 ### External ES8311 example
 
@@ -93,7 +127,7 @@ and only selects operations used by the program.
 
 | Operation | Behavior |
 | --- | --- |
-| `open(options?)` | Open the build-selected codec. Defaults: 16000 Hz, one channel, volume 25%. One open device owns the controller. |
+| `open(options?)` | Open the build-selected codec. Defaults to 16000 Hz, one channel and the selected speaker level (25% by default). One open device owns the controller. |
 | `openStream(options?)` | Open the same device with buffered speaker playback. Requires a speaker. The microphone remains available between replies. |
 | `read(bytes = 2048, timeoutMs = 1000)` | Return owned mono PCM bytes; request an even count from 2 through 4096. A timeout after partial progress returns that aligned progress. |
 | `write(pcm, timeoutMs = 1000)` | Submit 2 to 4096 bytes of even-sized PCM. Advance by the returned byte count. Native submission snapshots the bytes before returning control. |
@@ -162,7 +196,7 @@ ESP32-S3 runs the optimized native decoder on its CPU. It has no dedicated MP3/A
 
 | Operation | Behavior |
 | --- | --- |
-| `open({ volume?: number })` | Acquire the exclusive board audio capability; default volume 25%. PCM and compressed playback cannot own it simultaneously. Open reserves the decoder/ring; the physical speaker is configured after the first decoded frame identifies its sample rate. |
+| `open(options?)` | Open one decoder with optional `output` and `volume`. The speaker uses the selected output level or defaults to 25%. PCM and compressed playback cannot own the codec simultaneously. The first decoded frame supplies the speaker sample rate. |
 | `write(bytes, timeoutMs = 10000)` | Copy/enqueue 1..4096 encoded bytes; return the count accepted. Partial acceptance requires submitting the remaining bytes. Await each write before the next write or finish. |
 | `finish(timeoutMs = 30000)` | Mark EOF, finish decoding and drain the speaker DMA tail. Call only at actual source EOF. EOF is permanent for this handle, including when waiting for finish times out; retry finish or close, rather than writing more data. |
 | `pause(paused)` | Pause/resume native decoding while retaining buffered data. Already queued DMA audio can still finish before silence. Pausing is not an immediate speaker mute. |

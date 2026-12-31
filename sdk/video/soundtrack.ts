@@ -2,6 +2,7 @@
 import * as fs from '../fs/index';
 import { open } from '../audio/aac';
 import type { EncodedAudio } from '../audio/aac';
+import type { AudioOutput } from '../audio/types';
 import type { VideoControls } from './controls';
 import { readMp4Aac } from './mp4-aac';
 
@@ -18,7 +19,7 @@ export class Soundtrack {
 	private batch = Buffer.alloc(4096);
 	private used: int = 0;
 	private ready: (() => void) | null = null;
-	constructor(private path: string, public volume: int, private controls: VideoControls) {}
+	constructor(private path: string, private output: AudioOutput | undefined, private controls: VideoControls) {}
 
 	start(size: int, startMs: int): Promise<void> {
 		return new Promise<void>(resolve => {
@@ -37,16 +38,6 @@ export class Soundtrack {
 		const resume = this.resumed;
 		this.resumed = null;
 		if (resume !== null) resume();
-	}
-
-	// The timeline serializes this with pause and close. It may overlap
-	// a pending write or finish, even when a seek has not opened the codec yet.
-	async setVolume(percent: int): Promise<void> {
-		const decoder = this.decoder;
-		this.volume = percent;
-		if (decoder === null || this.done) return;
-		try { await decoder.setVolume(percent); }
-		catch (error) { if (!this.done) throw error; }
 	}
 
 	// Position at the I2S submission boundary. The simulated sink and an
@@ -94,9 +85,10 @@ export class Soundtrack {
 		if (!this.used) return;
 		let decoder = this.decoder;
 		if (decoder === null) {
-			decoder = await open({ volume: this.volume });
+			const output = this.output;
+			decoder = output === undefined ? await open() : await open({ output });
 			this.decoder = decoder;
-			console.log('AAC decoder opened, volume', this.volume);
+			console.log('AAC decoder opened');
 		}
 		let at = 0;
 		while (at < this.used) {

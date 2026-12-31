@@ -104,7 +104,7 @@ export class BindingRegistry {
 			this.staticOptions.set(declaration, { ...binding, silent });
 		}
 		for (const binding of resources) {
-			this.nativeSources.add(path.resolve(binding.source));
+			if (!binding.runtimeOption) this.nativeSources.add(path.resolve(binding.source));
 			const symbol = exported(binding);
 			if (symbol) this.resources.set(symbol, binding);
 			if (!Object.hasOwn(this.records, binding.collection)) this.records[binding.collection] = binding.singleton ? null : [];

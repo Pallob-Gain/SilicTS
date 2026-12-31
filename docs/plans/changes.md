@@ -13,6 +13,28 @@ This file records every change made in the native-performance work so far and ev
 - Raw evidence that lived in the Claude scratch folder (`C:/Users/pallo/AppData/Local/Temp/claude/s/836346528116/scratchpad`) is temporary. Text copies are in [design/phase1-baseline-evidence/](design/phase1-baseline-evidence/) and [design/board-config-evidence/](design/board-config-evidence/). Anything else from the scratch folder is marked "evidence not preserved" below.
 - Historical references to `out/overnight-report.md` point to a local journal. The current checkout does not include it.
 
+## Speaker volume in the audio SDK
+
+The compiler validates `createAudioOutput({ volume })` and resolves the
+selected driver and pins at build time. Wiring-only declarations still
+compile away. A live speaker keeps its requested level across PCM, streaming
+PCM, MP3 and AAC sessions. `speaker.setVolume(percent)` submits a change
+without waiting for a video frame. While one change is pending, the speaker
+retains just the latest request. Closing a session detaches its volume
+callback so a late completion cannot modify the next session.
+
+Card Video starts at 100% and reuses one speaker across seeks and files.
+The `volume` playback option and `VideoControls.setVolume` have been removed.
+The [audio guide](../audio-guide.md#speaker-volume) shows the new slider.
+Silent video still excludes the audio driver and decoder.
+
+Both SD clips finished on ES3C28P with zero reported speaker underruns and
+60 and 151 picture updates respectively. The Card Video app image grew
+from 2,347,280 to 2,357,472 bytes. Static internal RAM stayed at 107,835
+bytes. These figures exclude dynamic allocations. The targeted audio and
+video tests passed, including volume changes during open, pause and seek.
+Music and Voice Assistant compiled as packages only.
+
 ## Card Video playback and partial refresh
 
 Card Video uses a full-screen video surface with transparent touch targets,

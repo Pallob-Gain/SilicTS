@@ -34,19 +34,19 @@ export interface EncodedAudio {
 function timeout(value: int): void {
 	if (!Number.isFinite(value) || value < 1 || value > 60000) throw new Error('Decoder timeout must be 1..60000 ms');
 }
-export function checkedVolume(options: DecoderOptions): int {
-	const value = options.volume ?? 25;
+export function checkedVolume(options: DecoderOptions, initial: int = 25): int {
+	const value = options.volume ?? initial;
 	if (!Number.isFinite(value) || value < 0 || value > 100) throw new Error('Audio volume must be within 0..100');
 	return value;
 }
-let construct: ((handle: NativeAudioHandle, simulated: boolean) => EncodedAudio) | undefined;
-function constructor(): (handle: NativeAudioHandle, simulated: boolean) => EncodedAudio {
+let construct: ((handle: NativeAudioHandle, simulated: boolean, output: AudioOutput | undefined) => EncodedAudio) | undefined;
+function constructor(): (handle: NativeAudioHandle, simulated: boolean, output: AudioOutput | undefined) => EncodedAudio {
 	class Decoder implements EncodedAudio {
 		private closed = false;
 		private closing = false;
 		private writing = false;
 		private finishing = false;
-		constructor(private handle: NativeAudioHandle, readonly simulated: boolean) {}
+		constructor(private handle: NativeAudioHandle, readonly simulated: boolean, private output: AudioOutput | undefined) {}
 		private active(): void { if (this.closed || this.closing) throw new Error('Audio decoder is closed or closing'); }
 		async write(bytes: Buffer, timeoutMs: int = 10000): Promise<int> {
 			this.active(); timeout(timeoutMs);
@@ -72,13 +72,15 @@ function constructor(): (handle: NativeAudioHandle, simulated: boolean) => Encod
 			if (this.closed) return;
 			if (this.closing) throw new Error('Audio close is already pending');
 			this.closing = true;
+			if (this.output) this.output.disconnectVolume();
 			try { await native.audioClose(this.handle); this.closed = true; }
 			finally { this.closing = false; }
 		}
 	}
-	return (handle: NativeAudioHandle, simulated: boolean) => new Decoder(handle, simulated);
+	return (handle: NativeAudioHandle, simulated: boolean, output: AudioOutput | undefined) => new Decoder(handle, simulated, output);
 }
-export function wrap(handle: NativeAudioHandle): EncodedAudio {
+export function wrap(handle: NativeAudioHandle, output: AudioOutput | undefined, percent: int, previous: int): EncodedAudio {
+	if (output) output.connectVolume((level: int) => native.audioVolume(handle, level), percent, previous);
 	const create = construct ?? (construct = constructor());
-	return create(handle, native.isSimulated());
+	return create(handle, native.isSimulated(), output);
 }

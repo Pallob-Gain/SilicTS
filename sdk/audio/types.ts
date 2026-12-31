@@ -1,7 +1,16 @@
 // SilicTS buffered PCM audio. Project license not selected.
 export interface NativeAudioHandle { readonly __nativeAudio: unique symbol }
-/** Compile-time endpoint descriptions. The SDK opens the codec on first use. */
-export interface AudioOutput { readonly __audioOutput: unique symbol }
+/** Static speaker routing with a level shared by sessions using this output. */
+export interface AudioOutput {
+	/** Latest requested whole percent, including when the device is closed. */
+	getVolume(): int;
+	/** Request a level on the active session and remember it for the next one. */
+	setVolume<V extends NativeNumeric>(percent: V): void;
+	/** @internal Only the owner of a successfully opened session may connect. */
+	connectVolume(apply: (percent: int) => Promise<void>, opened: int, previous: int): void;
+	/** @internal Detach before closing the speaker. */
+	disconnectVolume(): void;
+}
 export interface AudioInput { readonly __audioInput: unique symbol }
 
 export interface AudioControl {
@@ -18,6 +27,8 @@ export interface AudioClock {
 	ws?: int;
 }
 export interface AudioOutputOptions {
+	/** Initial speaker level, a static whole percent from 0 (mute) to 100. Default 25. */
+	volume?: int;
 	/** Installed audio driver or local manifest. Defaults to the board codec. */
 	driver?: string;
 	control?: AudioControl;

@@ -5,9 +5,16 @@ const handles = [{ source: source('./types.ts'), type: 'NativeAudioHandle', kind
 export const SDK_MODULES = Object.freeze({ '@uvm/audio': source('./index.ts'), '@uvm/audio/mp3': source('./mp3.ts'), '@uvm/audio/aac': source('./aac.ts') });
 // Static handles are consumed by the compiler, never sent to the decoder.
 export const RESOURCE_BINDINGS = Object.freeze(['Output', 'Input'].map(direction => ({
-	source: source('./native.d.ts'), export: 'createAudio' + direction,
+	source: source(direction === 'Output' ? './output.ts' : './native.d.ts'), export: 'createAudio' + direction,
+	...(direction === 'Output' && { runtimeOption: 'volume' }),
 	collection: 'audio' + direction + 's', handleKind: 'audio' + direction,
-	handle: {}, optionalOptions: true, configure: value => value,
+	handle: {}, optionalOptions: true, configure(value) {
+		if (direction !== 'Output' || !Object.hasOwn(value, 'volume')) return value;
+		const { volume, ...wiring } = value;
+		if (!Number.isInteger(volume) || volume < 0 || volume > 100)
+			throw new Error('Audio volume must be a whole percent within 0..100');
+		return wiring;
+	},
 })));
 export const STATIC_OPTION_BINDINGS = Object.freeze([
 	...['open', 'openStream'].map(name => ({

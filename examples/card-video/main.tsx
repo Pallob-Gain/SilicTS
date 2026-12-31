@@ -8,7 +8,7 @@ import { createDisplay } from '@silicts/display';
 import { createTouch } from '@silicts/touch';
 import * as fs from '@silicts/fs/promises';
 
-const speaker = createAudioOutput();
+const speaker = createAudioOutput({ volume: 100 });
 const video = createVideoRef();
 const message = state('Opening /sd/video');
 const detail = state('Insert a FAT card before startup');
@@ -110,8 +110,8 @@ function toggleControls(): void {
 
 function changeVolume(value: int): void {
 	showControls();
-	volume.value = value;
-	controls.setVolume(value);
+	speaker.setVolume(value);
+	volume.value = speaker.getVolume();
 }
 
 function App() {
@@ -202,7 +202,7 @@ async function run(surface: VideoSurface): Promise<void> {
 			message.value = '';
 			showControls();
 			try {
-				const frames = await playVideoFile(surface, path, { audio: speaker, volume: volume.value, controls, onProgress: progress });
+				const frames = await playVideoFile(surface, path, { audio: speaker, controls, onProgress: progress });
 				if (controls.stopped) break;
 				if (frames === 0) throw new Error('Empty video');
 				console.log('Played', frames, 'frames from', path);

@@ -1,8 +1,6 @@
 // SilicTS trusted native audio declarations. Project license not selected.
-import type { NativeAudioHandle, AudioOutput, AudioInput, AudioOutputOptions, AudioInputOptions } from './types';
+import type { NativeAudioHandle, AudioInput, AudioInputOptions } from './types';
 import type { DecoderInfo } from './encoded';
-/** Declare the output wiring at module scope. This does not open the speaker. */
-export declare function createAudioOutput(options?: AudioOutputOptions): AudioOutput;
 /** Declare the input wiring at module scope. This does not start capture. */
 export declare function createAudioInput(options?: AudioInputOptions): AudioInput;
 export declare function audioOpen(rate: u32, channels: u8, volume: int): Promise<NativeAudioHandle>;

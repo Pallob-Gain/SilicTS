@@ -54,7 +54,7 @@ try {
 
 | Entry point | Use |
 | --- | --- |
-| `@silicts/video/av` | `playVideoFile(surface, path, { volume: 25, mjpegFps: 7 })` plays MP4 with AAC-LC or silent MJPEG. The options object can be omitted. |
+| `@silicts/video/av` | `playVideoFile(surface, path, { mjpegFps: 7 })` plays MP4 with AAC-LC or silent MJPEG. The options object can be omitted. |
 | `@silicts/video/file` | `playVideoFile(surface, path, mjpegFps = 7)` selects by extension. `playMp4File(surface, path)` and `playMjpegFile(surface, path, fps = 7)` are available for known formats. |
 | `@silicts/video/mp4` | `playMp4(surface, reader, size)` plays one video track from a seekable source. `probeMp4(reader, size)` inspects track metadata. `readMp4(reader, size, sink)` delivers compressed samples to `jpeg`, `h264` or `av1`. |
 | `@silicts/video/mjpeg` | `playMjpeg(surface, reader, maximumFrames)` reads a sequential MJPEG source at the available display rate. |
@@ -77,7 +77,7 @@ const playback = playVideoFile(surface, path, {
   },
 });
 // UI callbacks can call controls.pause(true), controls.pause(false),
-// controls.setVolume(60), controls.seek(12000) or controls.stop() during playback.
+// controls.seek(12000) or controls.stop() during playback.
 await playback;
 ```
 
@@ -86,9 +86,8 @@ The next picture comes from the preceding sync sample. AAC resumes using that
 picture's timestamp. Progress reports the actual position in the file.
 For H.264, the SDK resends the parameter sets after a seek. The reader skips
 whole chunks using the MP4 index and does not decode intervening frames.
-`controls.setVolume(percent)` accepts 0 (mute) through 100. The latest level
-applies during playback or pause and survives seeking. Changing it does not
-reopen the file or restart the decoder.
+Use the [speaker output](#mp4-sound) to control volume independently of
+pause, seek and stop.
 
 A stopped player releases its resources before its promise settles. Await it
 before starting the next file on the same surface.
@@ -107,19 +106,26 @@ Omit `audio` to use the board codec. To choose a speaker explicitly, pass an
 import { createAudioOutput } from '@silicts/audio';
 import { playVideoFile } from '@silicts/video/av';
 
-const speaker = createAudioOutput();
-await playVideoFile(surface, path, { audio: speaker, volume: 30 });
+const speaker = createAudioOutput({ volume: 100 });
+await playVideoFile(surface, path, { audio: speaker });
 ```
+
+Set the initial level on `createAudioOutput` as a whole percentage from
+0 through 100. It defaults to 25%. A slider can call `speaker.setVolume(value)`
+synchronously, even during pause. Reuse the speaker across files to retain
+the requested level through seeks and track changes. Read that level with
+`speaker.getVolume()`. See [Speaker volume](audio-guide.md#speaker-volume)
+for a TSX example.
 
 For a silent build use `await playVideoFile(surface, path, { audio: false })`.
 Pause, seek and progress reporting still work. If no other call uses audio,
-the firmware omits the codec driver and AAC decoder. Setting `volume: 0`
-keeps the audio path active at zero volume.
+the firmware omits the codec driver and AAC decoder. To mute playback
+while keeping audio available, call `speaker.setVolume(0)`.
 
 `@silicts/video/av` reads the first sound track with an independent file handle,
 wraps AAC-LC packets in ADTS headers and feeds the native speaker decoder
 in batches of at most 4 KiB. Missing audio is silent. Unsupported tracks
-log `Audio skipped` and leave video playable. Volume ranges from 0 to 100.
+log `Audio skipped` and leave video playable.
 
 The first validated picture waits for audio startup. Short files signal EOF
 to start the decoder even below its prebuffer threshold. The timeline samples

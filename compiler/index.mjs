@@ -1210,6 +1210,7 @@ class BootstrapCompiler extends Compiler {
 		return ts.isIdentifier(node) && this.handles.has(this.resolveSymbol(node));
 	}
 	resourceCall(node) {
+		if (this.resourceOptions?.live.has(node)) return;
 		if (!ts.isCallExpression(node) || node.questionDotToken) return;
 		const expression = unwrap(node.expression);
 		if (expression.questionDotToken || (!ts.isIdentifier(expression) && !ts.isPropertyAccessExpression(expression))) return;
@@ -1597,15 +1598,15 @@ class BootstrapCompiler extends Compiler {
 	openResource(binding, declaration, call) {
 		this.handles.set(this.resolveSymbol(declaration.name), this.createResource(binding, call));
 	}
-	createResource(binding, call) {
+	createResource(binding, call, args = call.arguments) {
 		// Static nested declarations use the same trusted registry and are opened
 		// once per source expression, including a later reference to their const.
 		this.staticResources ??= new WeakMap();
 		if (this.staticResources.has(call)) return this.staticResources.get(call);
 		const optional = binding.optionalOptions === true;
-		if ((call.arguments.length !== 1 && !(optional && call.arguments.length === 0)) || call.typeArguments?.length)
+		if ((args.length !== 1 && !(optional && args.length === 0)) || call.typeArguments?.length)
 			this.fail(call, optional ? 'Resource setup accepts at most one static options object' : 'Resource setup requires exactly one static options object');
-		const value = call.arguments.length ? this.staticValue(call.arguments[0]) : {};
+		const value = args.length ? this.staticValue(args[0]) : {};
 		let handle;
 		try { handle = this.sdk.open(binding, value); }
 		catch (error) { this.fail(call, error.message); }

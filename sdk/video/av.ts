@@ -12,7 +12,6 @@ export { VideoControls } from './controls';
 export interface PlaybackOptions {
 	/** Build-time output selection. Omit for board audio or pass false for silent playback. */
 	audio?: AudioOutput | false;
-	volume?: int;
 	mjpegFps?: int;
 	controls?: VideoControls;
 	onProgress?(positionMs: int, durationMs: int): void;
@@ -50,14 +49,6 @@ class Timeline {
 				continue;
 			}
 			// Both a paused timeline and a blocked EOF drain wake on commands.
-			// Recheck after each await so a newer slider value wins.
-			if (audio !== null && !audio.done) {
-				const volume = control.volumeOr(audio.volume);
-				if (volume !== audio.volume) {
-					await audio.setVolume(volume);
-					continue;
-				}
-			}
 			if (control.paused) { await control.wait(0); continue; }
 			if (pausedAt >= 0) {
 				if (audio !== null) await audio.pause(false);
@@ -124,10 +115,10 @@ class Timeline {
 	}
 }
 
-type SoundtrackFactory = (path: string, volume: int, controls: VideoControls) => Soundtrack;
+type SoundtrackFactory = (path: string, output: AudioOutput | undefined, controls: VideoControls) => Soundtrack;
 
-function createSoundtrack(path: string, volume: int, controls: VideoControls): Soundtrack {
-	return new Soundtrack(path, volume, controls);
+function createSoundtrack(path: string, output: AudioOutput | undefined, controls: VideoControls): Soundtrack {
+	return new Soundtrack(path, output, controls);
 }
 
 /** Play a classic MP4 with its first AAC-LC track or raw silent MJPEG.
@@ -149,8 +140,7 @@ async function playTimeline(surface: VideoSurface, path: string, options: Playba
 	if (!mp4 && !options.controls && !options.onProgress) return await playSilent(surface, path, fps);
 	if (!mp4 && !path.toLowerCase().endsWith('.mjpeg') && !path.toLowerCase().endsWith('.mjpg'))
 		throw new Error('Expected an MP4 or MJPEG video file');
-	const volume = options.volume ?? 25;
-	if (volume < 0 || volume > 100) throw new Error('Audio volume must be within 0..100');
+	const output = options.audio;
 	const controls = options.controls ?? new VideoControls();
 	const index = mp4 ? null : new MjpegIndex();
 	let frames = 0;
@@ -158,7 +148,7 @@ async function playTimeline(surface: VideoSurface, path: string, options: Playba
 	while (!controls.stopped) {
 		const seek = controls.takeSeek();
 		const startMs = duration > 0 && seek >= duration ? duration - 1 : seek;
-		const audio = mp4 && makeSoundtrack !== null ? makeSoundtrack(path, volume, controls) : null;
+		const audio = mp4 && makeSoundtrack !== null && output !== false ? makeSoundtrack(path, output, controls) : null;
 		const timeline = new Timeline(controls, options, audio);
 		const clock = (ms: int) => { duration = ms; timeline.duration = ms; };
 		const cancelled = () => controls.interrupted();

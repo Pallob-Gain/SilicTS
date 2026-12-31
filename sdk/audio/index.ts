@@ -1,8 +1,9 @@
 // SilicTS Promise audio API. Project license not selected.
 import * as native from './native';
-import type { AudioOptions, AudioDevice, NativeAudioHandle } from './types';
+import type { AudioOptions, AudioDevice, NativeAudioHandle, AudioOutput } from './types';
 export type { AudioOptions, AudioDevice, AudioOutput, AudioInput, AudioOutputOptions, AudioInputOptions } from './types';
-export { createAudioOutput, createAudioInput } from './native';
+export { createAudioInput } from './native';
+export { createAudioOutput } from './output';
 // An implicit int parameter truncates fractions before validation. Accept
 // the caller's width, then require an exact integer before acquiring I2S.
 function volume(percent: int | undefined): int {
@@ -22,8 +23,8 @@ function chunk(bytes: int | undefined): int {
 	return bytes;
 }
 // Materialize methods only for reachable open() calls, avoiding eager linkage.
-let construct: ((handle: NativeAudioHandle, rate: u32, simulated: boolean, streaming: boolean) => AudioDevice) | undefined;
-function constructor(): (handle: NativeAudioHandle, rate: u32, simulated: boolean, streaming: boolean) => AudioDevice {
+let construct: ((handle: NativeAudioHandle, rate: u32, simulated: boolean, streaming: boolean, output: AudioOutput | undefined) => AudioDevice) | undefined;
+function constructor(): (handle: NativeAudioHandle, rate: u32, simulated: boolean, streaming: boolean, output: AudioOutput | undefined) => AudioDevice {
 	class Device implements AudioDevice {
 		readonly channels: u8 = 1;
 		private closed = false;
@@ -31,7 +32,7 @@ function constructor(): (handle: NativeAudioHandle, rate: u32, simulated: boolea
 		private busy = false;
 		private writing = false;
 		private changingVolume = false;
-		constructor(private handle: NativeAudioHandle, readonly sampleRate: u32, readonly simulated: boolean, private streaming: boolean) {}
+		constructor(private handle: NativeAudioHandle, readonly sampleRate: u32, readonly simulated: boolean, private streaming: boolean, private output: AudioOutput | undefined) {}
 		private begin(write: boolean): void {
 			if (this.closed || this.closing) throw new Error('Audio device is closed or closing');
 			if (this.busy || (this.changingVolume && (!this.streaming || !write))) throw new Error('Await the previous audio operation');
@@ -77,11 +78,12 @@ function constructor(): (handle: NativeAudioHandle, rate: u32, simulated: boolea
 			if (this.closed) return;
 			if (this.closing) throw new Error('Audio close is already pending');
 			this.closing = true;
+			if (this.output) this.output.disconnectVolume();
 			try { await native.audioClose(this.handle); this.closed = true; }
 			finally { this.closing = false; }
 		}
 	}
-	return (handle: NativeAudioHandle, rate: u32, simulated: boolean, streaming: boolean) => new Device(handle, rate, simulated, streaming);
+	return (handle: NativeAudioHandle, rate: u32, simulated: boolean, streaming: boolean, output: AudioOutput | undefined) => new Device(handle, rate, simulated, streaming, output);
 }
 // Validate the actual argument even when a caller asserts a literal type.
 function checkedChannels(value: int): u8 {
@@ -97,17 +99,25 @@ function checkedRate(rate: int): u32 {
 export async function open<V extends NativeNumeric = int>(options: AudioOptions<V> = {}): Promise<AudioDevice> {
 	const rate = checkedRate(options.sampleRate ?? 16000);
 	const mono = checkedChannels(options.channels ?? 1);
+	const output = options.output;
+	const previous = output ? output.getVolume() : 25;
 	const requested = options.volume;
-	const percent = requested === undefined ? 25 : volume(int.tryFrom(requested));
+	const percent = requested === undefined ? previous : volume(int.tryFrom(requested));
 	const create = construct ?? (construct = constructor());
-	return create(await native.audioOpen(rate, mono, percent), rate, native.isSimulated(), false);
+	const handle = await native.audioOpen(rate, mono, percent);
+	if (output) output.connectVolume((level: int) => native.audioVolume(handle, level), percent, previous);
+	return create(handle, rate, native.isSimulated(), false, output);
 }
 /** Open the same codec with bounded native PCM playback and an independent volume control. */
 export async function openStream<V extends NativeNumeric = int>(options: AudioOptions<V> = {}): Promise<AudioDevice> {
 	const rate = checkedRate(options.sampleRate ?? 16000);
 	const mono = checkedChannels(options.channels ?? 1);
+	const output = options.output;
+	const previous = output ? output.getVolume() : 25;
 	const requested = options.volume;
-	const percent = requested === undefined ? 25 : volume(int.tryFrom(requested));
+	const percent = requested === undefined ? previous : volume(int.tryFrom(requested));
 	const create = construct ?? (construct = constructor());
-	return create(await native.audioStreamOpen(rate, mono, percent), rate, native.isSimulated(), true);
+	const handle = await native.audioStreamOpen(rate, mono, percent);
+	if (output) output.connectVolume((level: int) => native.audioVolume(handle, level), percent, previous);
+	return create(handle, rate, native.isSimulated(), true, output);
 }

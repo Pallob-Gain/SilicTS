@@ -116,16 +116,26 @@ under 16 MiB for portability and refuses to overwrite files.
 
 ## Reuse the SDK
 
-The example selects the board speaker with `createAudioOutput()` and passes
-`audio: speaker` to `playVideoFile`. For a board without a built-in codec,
-provide the [external codec wiring](../../docs/audio-guide.md#external-es8311-example).
-For silent firmware, replace `audio: speaker` with `audio: false` and rebuild.
-This preserves the on-screen controls and leaves the original files intact.
+Create one speaker and reuse it across files. After rendering a `Video`
+surface and mounting the drive, pass the speaker to the player.
 
-Import `playVideoFile` from `@silicts/video/av`. After rendering a `Video`
-surface and mounting the drive, call
-`await playVideoFile(video.current!, '/sd/video/demo.mp4')`. See the
-[video guide](../../docs/video-guide.md) for file, reader and decoder APIs.
+```ts
+import { createAudioOutput } from '@silicts/audio';
+import { playVideoFile } from '@silicts/video/av';
+
+const speaker = createAudioOutput({ volume: 100 });
+await playVideoFile(video.current!, '/sd/video/demo.mp4', { audio: speaker });
+```
+
+The vertical slider calls `speaker.setVolume(value)` without waiting for
+the next frame. `speaker.getVolume()` returns the requested percentage.
+See [Speaker volume](../../docs/audio-guide.md#speaker-volume) for the
+slider code and [external codec wiring](../../docs/audio-guide.md#external-es8311-example)
+for boards without a built-in codec.
+
+For silent firmware, use `audio: false`, remove the speaker and volume
+slider, and rebuild. Playback, seeking and navigation still work.
+See the [video guide](../../docs/video-guide.md) for file, reader and decoder APIs.
 
 The desktop simulator can exercise SD reads and MP4 sample handling with a
 test sink. Native software decoding and display use the ESP32-S3 firmware. The

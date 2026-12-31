@@ -23,12 +23,16 @@ export class StaticOptions {
 	calls = new WeakMap();
 	selected = new Map();
 	defaults = new Set();
+	// Calls with a live SDK controller keep a runtime value, while their
+	// original options remain available only for static hardware validation.
+	live = new WeakMap();
 
 	constructor(compiler, root) {
 		this.compiler = compiler;
 		const { graph, sdk } = compiler;
 		if (!sdk.staticOptions.size) return;
 		const files = graph.files.filter(file => !inSdkDirectory(root, file.fileName));
+		if ([...sdk.resources.values()].some(binding => binding.runtimeOption)) this.controllers(files);
 		const removed = new Map(), uses = new Map();
 		const visit = node => {
 			if (ts.isCallExpression(node)) {
@@ -62,6 +66,45 @@ export class StaticOptions {
 		}
 	}
 
+	controllers(files) {
+		const c = this.compiler;
+		const used = new Set(), candidates = new Map();
+		const visit = node => {
+			if (ts.isCallExpression(node)) {
+				const binding = c.resourceCall(node);
+				if (binding?.runtimeOption) candidates.set(node, binding);
+				// Calling a helper with the speaker also needs a live value.
+				// Endpoint selectors live inside SDK options objects instead.
+				for (const arg of node.arguments) {
+					const setup = constant(c, unwrap(arg));
+					if (ts.isCallExpression(setup)) used.add(setup);
+				}
+			}
+			if (ts.isPropertyAccessExpression(node) || ts.isElementAccessExpression(node)) {
+				const setup = constant(c, unwrap(node.expression));
+				if (ts.isCallExpression(setup)) used.add(setup);
+			}
+			ts.forEachChild(node, visit);
+		};
+		for (const file of files) visit(file);
+		for (const [node, binding] of candidates) {
+			const options = node.arguments.length && constant(c, unwrap(node.arguments[0]));
+			const fields = options && ts.isObjectLiteralExpression(options)
+				? options.properties.filter(p => p.name?.text === binding.runtimeOption) : [];
+			if (!fields.length && !used.has(node)) continue;
+			if (node.arguments.length > 1 || node.typeArguments?.length || (options && !ts.isObjectLiteralExpression(options)))
+				c.fail(node, 'Resource setup requires a static options object');
+			// Preserve the original source nodes for type flow. The runtime
+			// factory sees only the level, never a driver, pin or bus.
+			this.live.set(node, { binding, setup: node, args: node.arguments });
+			if (fields.length) {
+				const level = ts.factory.updateObjectLiteralExpression(options, fields);
+				level.parent = node;
+				node.arguments = ts.setTextRange(ts.factory.createNodeArray([level]), node.arguments);
+			} else node.arguments = ts.setTextRange(ts.factory.createNodeArray(), node.arguments);
+		}
+	}
+
 	prepare(node, target, binding, removed, uses) {
 		const c = this.compiler;
 		this.calls.set(node, { defaults: Object.values(binding.resources) });
@@ -77,7 +120,7 @@ export class StaticOptions {
 				c.fail(argument, 'Audio endpoints require a static options object');
 			return;
 		}
-		const fields = [], selectors = [];
+		const fields = [], selectors = [], erase = [];
 		for (const prop of object.properties) {
 			if (ts.isSpreadAssignment(prop) || ts.isComputedPropertyName(prop.name))
 				c.fail(prop, 'Use named options for static SDK resources');
@@ -87,9 +130,12 @@ export class StaticOptions {
 				c.fail(prop, 'Expected a static resource handle');
 			const expr = unwrap(prop.initializer ?? prop.name);
 			fields.push(prop);
-			if (key === binding.disabled?.option && constant(c, expr).kind === ts.SyntaxKind.FalseKeyword)
+			const setup = constant(c, expr);
+			const live = this.live.get(setup);
+			if (!live) erase.push(prop);
+			if (key === binding.disabled?.option && setup.kind === ts.SyntaxKind.FalseKeyword)
 				c.graph.callTargets.set(target, binding.silent);
-			else selectors.push({ expr, kind: binding.resources[key] });
+			else selectors.push({ expr, kind: binding.resources[key], live });
 		}
 		if (!fields.length) return;
 		if (binding.required && !selectors.some(item => item.kind === binding.resources[binding.required]))
@@ -99,19 +145,21 @@ export class StaticOptions {
 			uses.get(symbol).add(argument);
 		}
 		const prior = removed.get(object);
-		if (prior && (prior.size !== fields.length || fields.some(field => !prior.has(field))))
+		if (prior && (prior.size !== erase.length || erase.some(field => !prior.has(field))))
 			c.fail(argument, 'Incompatible static SDK options');
-		removed.set(object, new Set(fields));
+		removed.set(object, new Set(erase));
 		this.calls.set(node, { selectors });
 	}
 
 	bind(node) {
 		const call = this.calls.get(node);
-		if (!call) return;
 		const c = this.compiler;
+		const controller = this.live.get(node);
+		if (controller) c.createResource(controller.binding, node, controller.args);
+		if (!call) return;
 		for (const kind of call.defaults ?? []) this.defaults.add(kind);
-		for (const { expr, kind } of call.selectors ?? []) {
-			const handle = c.staticValue(expr);
+		for (const { expr, kind, live } of call.selectors ?? []) {
+			const handle = live ? c.createResource(live.binding, live.setup, live.args) : c.staticValue(expr);
 			if (!c.sdk.resource(handle, kind)) c.fail(expr, 'Expected a static ' + kind + ' handle');
 			const config = c.sdk.record(handle);
 			if (this.selected.has(kind) && !isDeepStrictEqual(this.selected.get(kind), config))

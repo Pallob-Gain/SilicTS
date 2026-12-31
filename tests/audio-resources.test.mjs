@@ -68,6 +68,76 @@ test('duplex endpoints inherit the board wiring and preserve runtime volume eval
 	} finally { await host.stop(); }
 });
 
+test('speaker volume survives PCM, stream and decoder sessions on the selected pins', async t => {
+	const { input, audio, imports } = build(t, `
+		import { createAudioOutput, open, openStream } from '@silicts/audio';
+		import { open as aac } from '@silicts/audio/aac';
+		import { open as mp3 } from '@silicts/audio/mp3';
+		const output = createAudioOutput({ volume: 100, connection: { dataOut: 14 }, amplifier: null });
+		console.log('INITIAL', output.getVolume());
+		const device = await open({ output });
+		output.setVolume(0);
+		await device.close();
+		console.log('CLOSED', output.getVolume());
+		output.setVolume(37);
+		const stream = await openStream({ output });
+		console.log('STREAM', output.getVolume());
+		output.setVolume(20);
+		output.setVolume(45);
+		await stream.write(Buffer.alloc(32));
+		await stream.close();
+		const first = await aac({ output });
+		console.log('AAC', output.getVolume());
+		output.setVolume(52);
+		await first.close();
+		const second = await mp3({ output });
+		console.log('MP3', output.getVolume());
+		try { output.setVolume(101); } catch (error) { console.log('RANGE', error instanceof Error); }
+		try { output.setVolume(1.5); } catch (error) { console.log('FRACTION', error instanceof Error); }
+		await second.close();
+		console.log('DONE', output.getVolume());
+	`);
+	assert.deepEqual(audio, { ...boardAudio, i2s: { ...boardAudio.i2s, dataOut: 14, dataIn: null }, amplifier: null, microphoneChannels: 0 });
+	assert.ok(imports.includes('silicts.audio.volume'));
+	const host = startHost(executable('uvm-runtime'), [input], root);
+	try {
+		await host.waitLog(log => log.startsWith('DONE'));
+		assert.deepEqual(host.logs, ['INITIAL 100', 'CLOSED 0', 'STREAM 37', 'AAC 45', 'MP3 52', 'RANGE true', 'FRACTION true', 'DONE 52']);
+	} finally { await host.stop(); }
+});
+
+test('an unconfigured speaker supports live controls without explicit wiring', async t => {
+	const { input, audio } = build(t, `
+		import { createAudioOutput, open } from '@silicts/audio';
+		import type { AudioOutput } from '@silicts/audio';
+		function configure(out: AudioOutput): void {
+			console.log('DEFAULT', out.getVolume());
+			out.setVolume(63);
+		}
+		const speaker = createAudioOutput();
+		function level(out: AudioOutput): int { return out.getVolume(); }
+		configure(speaker);
+		const pcm = await open({ output: speaker });
+		console.log('OPEN', level(speaker));
+		await pcm.close();
+		console.log('DONE');
+	`);
+	assert.equal(audio.i2s.dataOut, boardAudio.i2s.dataOut);
+	const host = startHost(executable('uvm-runtime'), [input], root);
+	try {
+		await host.waitLog(log => log === 'DONE');
+		assert.deepEqual(host.logs, ['DEFAULT 25', 'OPEN 63', 'DONE']);
+	} finally { await host.stop(); }
+});
+
+test('speaker rejects an invalid initial volume at compile time', () => {
+	assert.throws(() => compile(`
+		import { createAudioOutput } from '@silicts/audio';
+		const speaker = createAudioOutput({ volume: 101 });
+		console.log(speaker.getVolume());
+	`), /volume.*0\.\.100/i);
+});
+
 test('one external ES8311 serves PCM streaming, AAC and MP3 on a board without onboard audio', t => {
 	const { audio, features, codecs, imports } = build(t, `
 		import { createAudioOutput, openStream } from '@silicts/audio';
@@ -134,7 +204,7 @@ test('silent video keeps playback controls and omits the unused speaker, codec a
 test('unused endpoint declarations do not require onboard audio or select a driver', t => {
 	const { audio, features } = build(t, `
 		import { createAudioOutput } from '@silicts/audio';
-		const unused = createAudioOutput();
+		const unused = createAudioOutput({ volume: 70 });
 		console.log('No audio');
 	`, reference);
 	assert.ok(audio == null);
