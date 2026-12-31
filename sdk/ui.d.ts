@@ -110,7 +110,7 @@ declare module '@uvm/ui' {
 	}
 	/** A finite value from 0 through 100. Invalid values cause an application panic. */
 	export function Progress(props: { value: f32; variant?: 'bar' | 'ring'; style?: ProgressStyle }): JSX.Element;
-	/** Horizontal controlled slider, 0..100. Tap/drag emits integer percentages; assign to state in onChange. */
+	/** Controlled slider, 0..100. Taller sliders increase from bottom to top. Other sliders increase left to right. Assign onChange percentages to state. */
 	export function Slider(props: { value: int; enabled?: boolean; onChange?: (value: int) => void; style?: ProgressStyle }): JSX.Element;
 }
 

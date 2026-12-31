@@ -1798,6 +1798,13 @@ fn run() -> Result<(), String> {
             }
             more |= events == 32;
         }
+        // Hand off the completed picture before polling native completions.
+        // This lets the owner start the next SD read or decode while LVGL
+        // paints the current picture. The renderer retains its frame lease.
+        #[cfg(all(feature = "gui", uvm_video))]
+        if let Some((_, scene)) = renderer.as_mut() {
+            device.borrow_mut().video.present(scene)?;
+        }
         #[cfg(feature = "touch-profiling")]
         let poll_started = unsafe { uvm_monotonic_us_i64() } as u64;
         let polled = runtime.poll_events();
@@ -1882,8 +1889,6 @@ fn run() -> Result<(), String> {
         }
         #[cfg(feature = "gui")]
         if let Some((_, scene)) = renderer.as_mut() {
-            #[cfg(uvm_video)]
-            device.borrow_mut().video.present(scene)?;
             // A native task sends rendered bands to the panel. Render the next
             // frame only after it has caught up: LVGL keeps collecting the
             // changed areas meanwhile, and the application keeps running.

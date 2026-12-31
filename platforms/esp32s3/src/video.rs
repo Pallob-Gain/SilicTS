@@ -23,6 +23,15 @@ extern "C" {
         data: *const u8,
         length: u32,
     ) -> i32;
+    #[cfg(uvm_h264)]
+    fn uvm_video_advance_h264(
+        token: u64,
+        widget: u32,
+        width: u32,
+        height: u32,
+        data: *const u8,
+        length: u32,
+    ) -> i32;
     fn uvm_video_take(
         token: *mut u64,
         widget: *mut u32,
@@ -76,6 +85,8 @@ impl Video {
                 "silicts.video.jpeg.present" => uvm_video_submit,
                 #[cfg(uvm_h264)]
                 "silicts.video.h264.present" => uvm_video_submit_h264,
+                #[cfg(uvm_h264)]
+                "silicts.video.h264.advance" => uvm_video_advance_h264,
                 _ => return Err(StartError::Rejected("EINVAL: unknown video codec".into())),
             };
         if request.version != 1 || request.arguments.len() != 2 {
@@ -96,6 +107,12 @@ impl Video {
         if h.kind != 20 || h.id == 0 || h.id > 4096 || h.generation > u32::MAX as u64 {
             return Err(StartError::Rejected(
                 "EBADF: invalid Video capability".into(),
+            ));
+        }
+        #[cfg(uvm_h264)]
+        if request.operation == "silicts.video.h264.advance" && data.is_empty() {
+            return Err(StartError::Rejected(
+                "EINVAL: missing H.264 access unit".into(),
             ));
         }
         let width = (h.generation >> 16) as u32;
@@ -195,7 +212,7 @@ impl Video {
             return Ok(());
         }
         self.ready = Some(if status == 2 {
-            // A reordered input or an exhausted stream has no picture to publish.
+            // Late, reordered and exhausted inputs have no picture to publish.
             Outcome::Resolved(OwnedValue::Null)
         } else if let Some(frame) = frame {
             match unsafe {

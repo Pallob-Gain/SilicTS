@@ -17,6 +17,8 @@ declare module '@silicts/widgets' {
 	/** Up to 8 series of 256 points each. Reactive data uses nested array literals of pure scalar expressions. */
 	export function Chart(props: { style?: WidgetStyle; variant?: 'line' | 'bar'; minimum?: f32; maximum?: f32; series: ChartSeries[]; data?: f32[][] }): JSX.Element;
 	export function Gauge(props: { style?: WidgetStyle; value: f32; minimum?: f32; maximum?: f32; label?: string }): JSX.Element;
+	/** The surface keeps its full dimensions. Children are rendered over each frame. */
+	export function Video(props: { ref: import('@silicts/video').VideoRef; width: u16; height: u16; style?: ContainerStyle; children?: Child }): JSX.Element;
 	/**
 	 * Persistent native drawing surface: attach a createCanvasRef() and draw
 	 * through ref.current.getContext("2d"). Children overlay the bitmap.
@@ -29,7 +31,6 @@ declare module '@silicts/widgets' {
 	 * Coordinates are logical pixels relative to the Canvas; `color` is
 	 * 0xRRGGBB. At most `capacity` (1..64) commands per update.
 	 */
-	export function Video(props: { ref: import('@silicts/video').VideoRef; width: u16; height: u16; style?: ContainerStyle }): JSX.Element;
 	export function Canvas(props: { style?: ContainerStyle; capacity?: int; children?: Child } & ({ ref: import('@silicts/canvas').CanvasRef; width?: u16; height?: u16; data?: never } | { ref?: never; data?: f32[][]; width?: never; height?: never })): JSX.Element;
 	export function ScrollView(props: { style?: ContainerStyle; direction?: 'vertical' | 'horizontal' | 'both'; children?: Child }): JSX.Element;
 	export function TabView(props: { style?: ContainerStyle; enabled?: boolean; selected: int; onChange?: (selected: int) => void; children?: Child }): JSX.Element;

@@ -29,7 +29,7 @@ static portMUX_TYPE mux=portMUX_INITIALIZER_UNLOCKED;
 static TaskHandle_t worker;
 typedef struct { uint8_t *pixels;size_t capacity;bool leased,busy; } frame_slot;
 static frame_slot frames[2];
-static struct {uint64_t token;uint32_t widget,width,height;uint8_t *data;size_t length;bool busy,done,cancelled,h264,no_picture;int slot;char error[128];} job;
+static struct {uint64_t token;uint32_t widget,width,height;uint8_t *data;size_t length;bool busy,done,cancelled,h264,advance,no_picture;int slot;char error[128];} job;
 static bool stopping;
 #ifdef UVM_VIDEO_H264
 /* Only the worker touches decoder state. A shutdown/cancel wake must retire
@@ -75,15 +75,26 @@ static void worker_step(void){
   reset_decoder=false;
 #endif
   bool run=job.token&&!job.busy&&!job.done&&!job.cancelled&&!stopping;int index=-1;
-  if(run){for(int i=0;i<2;i++)if(!frames[i].leased&&!frames[i].busy){index=i;break;}if(index>=0){job.busy=true;frames[index].busy=true;}}
+  /* Decode-only work touches no RGB storage, even when both slots are leased. */
+  bool advance=run&&job.advance;
+  if(advance)job.busy=true;
+  else if(run){for(int i=0;i<2;i++)if(!frames[i].leased&&!frames[i].busy){index=i;break;}if(index>=0){job.busy=true;frames[index].busy=true;}}
   bool discard=job.token&&!job.busy&&(job.cancelled||stopping);uint8_t *discarded=NULL;
   if(discard){discarded=job.data;memset(&job,0,sizeof(job));}
   portEXIT_CRITICAL(&mux);free(discarded);
 #ifdef UVM_VIDEO_H264
   if(reset)uvm_h264_close();
 #endif
-  if(!run||index<0){retire_free_frames();return;}
-  frame_slot *frame=&frames[index];size_t required=(size_t)job.width*job.height*2;char error[128]={0};
+  if(!run||(!advance&&index<0)){retire_free_frames();return;}
+  frame_slot *frame=advance?NULL:&frames[index];size_t required=(size_t)job.width*job.height*2;char error[128]={0};
+#ifdef UVM_VIDEO_H264
+  if(advance){
+   const char *message=uvm_h264_advance(job.data,job.length,job.width,job.height);
+   if(message)snprintf(error,sizeof(error),"%s",message);
+   job.no_picture=true;
+  }
+  else
+#endif
 #if defined(UVM_VIDEO_H264) && !defined(UVM_VIDEO_OPENH264)
   if(job.h264&&!job.length){uvm_h264_close();job.no_picture=true;}
   else
@@ -126,7 +137,7 @@ static void worker_step(void){
 #ifdef UVM_VIDEO_OPENH264
   if(job.h264&&error[0])uvm_h264_close();
 #endif
-  portENTER_CRITICAL(&mux);frame->busy=false;job.busy=false;job.done=true;job.slot=index;memcpy(job.error,error,sizeof(error));bool cancel=job.cancelled||stopping;discarded=NULL;
+  portENTER_CRITICAL(&mux);if(frame)frame->busy=false;job.busy=false;job.done=true;job.slot=index;memcpy(job.error,error,sizeof(error));bool cancel=job.cancelled||stopping;discarded=NULL;
   if(cancel){discarded=job.data;memset(&job,0,sizeof(job));}
   portEXIT_CRITICAL(&mux);free(discarded);retire_free_frames();
   /* The owner presents the frame and settles the decode now. */
@@ -134,8 +145,8 @@ static void worker_step(void){
 }
 static void loop(void *unused){(void)unused;for(;;){ulTaskNotifyTake(pdTRUE,portMAX_DELAY);worker_step();}}
 int uvm_video_prepare(void){if(worker)return 0;return xTaskCreate(loop,"silicts-video",VIDEO_STACK,NULL,3,&worker)==pdPASS?0:-1;}
-static int submit(uint64_t token,uint32_t widget,uint32_t width,uint32_t height,const uint8_t *data,uint32_t length,bool h264){
- if(!token||widget>=4096||!width||width>640||!height||height>480||width*height>PIXEL_LIMIT||
+static int submit(uint64_t token,uint32_t widget,uint32_t width,uint32_t height,const uint8_t *data,uint32_t length,bool h264,bool advance){
+ if((advance&&(!h264||!length))||!token||widget>=4096||!width||width>640||!height||height>480||width*height>PIXEL_LIMIT||
     (!(h264&&!length)&&(!data||length<4))||length>(h264?262144:ENCODED_LIMIT)||uvm_video_prepare())return -1;
  uint8_t *copy=NULL;
  if(length){
@@ -143,19 +154,22 @@ static int submit(uint64_t token,uint32_t widget,uint32_t width,uint32_t height,
   if(!copy)return -1;
   memcpy(copy,data,length);
  }
- portENTER_CRITICAL(&mux);bool available=!job.token; if(available){stopping=false;job.token=token;job.widget=widget;job.width=width;job.height=height;job.data=copy;job.length=length;job.h264=h264;}
+ portENTER_CRITICAL(&mux);bool available=!job.token; if(available){stopping=false;job.token=token;job.widget=widget;job.width=width;job.height=height;job.data=copy;job.length=length;job.h264=h264;job.advance=advance;}
  portEXIT_CRITICAL(&mux);if(!available){free(copy);return -1;}xTaskNotifyGive(worker);return 0;
 }
 int uvm_video_submit(uint64_t token,uint32_t widget,uint32_t width,uint32_t height,const uint8_t *jpeg,uint32_t length){
 #ifdef HAVE_JPEG
- return submit(token,widget,width,height,jpeg,length,false);
+ return submit(token,widget,width,height,jpeg,length,false,false);
 #else
  return -1;
 #endif
 }
 #ifdef UVM_VIDEO_H264
 int uvm_video_submit_h264(uint64_t token,uint32_t widget,uint32_t width,uint32_t height,const uint8_t *data,uint32_t length){
- return submit(token,widget,width,height,data,length,true);
+ return submit(token,widget,width,height,data,length,true,false);
+}
+int uvm_video_advance_h264(uint64_t token,uint32_t widget,uint32_t width,uint32_t height,const uint8_t *data,uint32_t length){
+ return submit(token,widget,width,height,data,length,true,true);
 }
 #endif
 int uvm_video_take(uint64_t *token,uint32_t *widget,uint32_t *width,uint32_t *height,const uint8_t **pixels,uint32_t *slot,char *error,size_t capacity){

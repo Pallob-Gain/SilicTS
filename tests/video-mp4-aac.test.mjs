@@ -81,6 +81,22 @@ test('AudioSpecificConfig supplies the mono layout and each awaited packet is a 
 	]);
 });
 
+test('adjacent AAC packets share one bounded read while retaining separate ADTS headers', async () => {
+	const data = movie();
+	const reads = [], packets = [];
+	await readMp4Aac({
+		async read(count, position) {
+			if (position >= 8 && position < 13) reads.push([position, count]);
+			return data.subarray(position, position + count);
+		},
+	}, data.length, {
+		configure() {},
+		async packet(frame) { packets.push(frame.subarray(7)); },
+	});
+	assert.deepEqual(reads, [[8, 5]]);
+	assert.deepEqual(packets, [first, second]);
+});
+
 test('Video-only movies leave the audio sink untouched', async () => {
 	assert.equal(await read(box('moov', video), { configure: assert.fail, packet: assert.fail }), 0);
 });

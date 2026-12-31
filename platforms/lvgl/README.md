@@ -17,7 +17,7 @@ The `external-native` feature is for ESP-IDF builds whose CMake component suppli
 
 ## Native widgets and host interface
 
-The bridge maps Views to LVGL objects, Text to labels, Buttons to buttons with labels, Images to image widgets, Progress to bars/arcs with percentage labels, and Slider to horizontal sliders. Rust computes the established uVM row/column/flex layout and supplies logical rectangles. LVGL performs all application drawing, text rasterization, compositing, and image scaling. Object identities survive reactive text/value/visibility updates. A changed tree or reset rebuilds the retained objects.
+The bridge maps Views to LVGL objects, Text to labels, Buttons to buttons with labels, Images to image widgets, Progress to bars/arcs with percentage labels, and Slider to horizontal or vertical sliders. A slider taller than its width increases from bottom to top. Rust computes the established uVM row/column/flex layout and supplies logical rectangles. LVGL performs all application drawing, text rasterization, compositing, and image scaling. Object identities survive reactive text/value/visibility updates. A changed tree or reset rebuilds the retained objects.
 
 UVM19 also maps `@silicts/widgets` controls directly to native LVGL text areas, switches, checkboxes, dropdowns, calendars, charts, arcs, scroll containers and tab views. Tab bars use a 44-pixel touch target. Text inputs can attach the native on-screen keyboard; focusing a field scrolls it above the keyboard. Reactive snapshots retain native object identity, focus and caret position. Charts and gauges normalize finite numeric ranges to native integer coordinates, including fractional ranges; gauge labels retain the original numeric values.
 

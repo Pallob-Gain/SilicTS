@@ -2,7 +2,7 @@
 
 UVM31 uses magic `UVMV`, numeric/minimum version 31, and retains the UVM30 binary section layout. Packages without Video keep their existing feature-selected version.
 
-Widget kind 17 is `Video`. Its immutable descriptor is `{ "width": 320, "height": 240 }`; width is 1..640, height 1..480, and their product is at most 153600. Only one Video is permitted per package. The widget has no data binding, children, event handler or pixel payload. The native LVGL control number is 18 (the native control numbering differs from the package numbering).
+Widget kind 17 is `Video`. Its immutable descriptor is `{ "width": 320, "height": 240 }`; width is 1..640, height 1..480, and their product is at most 153600. Only one Video is permitted per package. The widget has no data binding, event handler or pixel payload. Current packages allow ordinary widget children as overlays. Their parent IDs place them above the picture without changing the video descriptor or the decoded pixel buffer. The native LVGL control number is 18 (the native control numbering differs from the package numbering).
 
 Trusted native imports (version 1):
 

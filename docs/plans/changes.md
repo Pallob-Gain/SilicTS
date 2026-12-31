@@ -13,6 +13,32 @@ This file records every change made in the native-performance work so far and ev
 - Raw evidence that lived in the Claude scratch folder (`C:/Users/pallo/AppData/Local/Temp/claude/s/836346528116/scratchpad`) is temporary. Text copies are in [design/phase1-baseline-evidence/](design/phase1-baseline-evidence/) and [design/board-config-evidence/](design/board-config-evidence/). Anything else from the scratch folder is marked "evidence not preserved" below.
 - Historical references to `out/overnight-report.md` point to a local journal. The current checkout does not include it.
 
+## Card Video playback and partial refresh
+
+Card Video uses a full-screen video surface with transparent touch targets,
+centered transport buttons, seeking and live vertical volume starting at
+100%. The speaker and video share a media clock. Late H.264 pictures can
+advance reference state without RGB conversion. When a later sync sample
+is due, the reader can resume there without loading the preceding payloads.
+The decode worker keeps its scheduler-selected affinity. Forcing the other
+core increased the backlog on both ES3C28P test clips.
+
+SDMMC sector reads use DMA-capable internal memory. MP4 reads coalesce
+adjacent AAC packets, use cached table entries synchronously and overlap
+the next small video read with decoding. OpenH264 uses speed optimization
+and native-size I420 conversion reuses chroma across a 2-by-2 block.
+The LVGL video adapter compares both leased RGB565 frames before releasing
+the old lease. It groups changes into at most 16 bands without a third
+frame buffer. The first picture and scaled surfaces use full refreshes.
+See [video playback](../video-guide.md) for timing and format limits.
+
+On ES3C28P (COM46) both 320 × 240, 10 fps SD clips finished with zero
+reported AAC underruns. The 15 s clip decoded 137 of 150 samples and
+requested 60 display updates. The 30 s clip decoded 271 of 300 and requested
+151 updates. The largest measured decode-start delays were 723 and 735 ms.
+The viewer confirmed synchronized playback. These counters measure work
+submitted and skipped, not physical screen-to-speaker latency.
+
 ## Compile-time audio routing
 
 `createAudioOutput` and `createAudioInput` select board defaults or explicit

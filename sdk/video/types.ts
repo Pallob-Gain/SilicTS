@@ -17,6 +17,8 @@ export interface VideoSurface extends VideoElement {
  checkH264?(width: int, height: int, profile: int): void;
  /** Submit one Annex B access unit. A decoder may buffer pictures for reordering. Include SPS and PPS in the first unit. */
  presentH264(annexB: Buffer): Promise<void>;
+ /** Decode a late access unit for prediction without painting it. */
+ advanceH264?(annexB: Buffer): Promise<void>;
  /** Drain delayed pictures and release reference frames before switching files, including after a failed read. */
  closeH264(): Promise<void>;
 }

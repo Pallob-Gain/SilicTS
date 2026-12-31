@@ -24,7 +24,12 @@ int jpeg_dec_open(jpeg_dec_config_t*,jpeg_dec_handle_t*);int jpeg_dec_parse_head
 #define UVM_VIDEO_JPEG 1
 #define UVM_VIDEO_H264 1
 #include "uvm_video.c"
-static int h264_open;
+static int h264_open,advances;
+const char *uvm_h264_advance(uint8_t *data,size_t length,unsigned width,unsigned height){
+ assert(length==6&&width==32&&height==16);
+ if(data[5]!=42){uvm_h264_close();return "bad advance";}
+ advances++;h264_open=1;return NULL;
+}
 const char *uvm_h264_decode(uint8_t *data,size_t length,uint16_t *pixels,unsigned width,unsigned height){
  assert(length==6&&data[5]==42); h264_open=1; pixels[0]=0xabcd;return NULL;
 }
@@ -61,6 +66,16 @@ int main(void){
  assert(!uvm_video_submit(1,3,32,16,jpeg,sizeof(jpeg)));assert(job.data!=jpeg);jpeg[0]=0;worker_step();jpeg[0]=255;assert(owner_wakes==1);
  assert(uvm_video_take(&token,&widget,&width,&height,&pixels,&slot,error,sizeof(error))==1);assert(token==1&&widget==3&&width==32&&height==16&&pixels[0]==1);first=slot;assert(frames[first].leased);
  assert(!uvm_video_submit(2,3,32,16,jpeg,sizeof(jpeg)));worker_step();assert(uvm_video_take(&token,&widget,&width,&height,&pixels,&slot,error,sizeof(error))==1);second=slot;assert(second!=first&&pixels[0]==2);
+ /* Advancing consumes the input even when both RGB slots are leased. */
+ uint8_t late[]={0,0,0,1,0x41,42};
+ assert(uvm_video_advance_h264(20,3,32,16,NULL,0)==-1);
+ assert(!uvm_video_advance_h264(20,3,32,16,late,sizeof late));late[5]=0;worker_step();
+ assert(uvm_video_take(&token,&widget,&width,&height,&pixels,&slot,error,sizeof(error))==2);
+ assert(token==20&&!pixels&&advances==1&&h264_open&&frames[first].leased&&frames[second].leased);
+ assert(frames[first].pixels[0]==1&&frames[second].pixels[0]==2);
+ assert(!uvm_video_advance_h264(21,3,32,16,late,sizeof late));worker_step();
+ assert(uvm_video_take(&token,&widget,&width,&height,&pixels,&slot,error,sizeof(error))==-1);
+ assert(!h264_open&&!pixels&&strstr(error,"bad advance"));
  assert(!uvm_video_submit(3,3,32,16,jpeg,sizeof(jpeg)));worker_step();assert(!job.done);uvm_video_release(first);worker_step();assert(job.done);uvm_video_cancel(3);worker_step();assert(!job.token);
  fail_decode=1;assert(!uvm_video_submit(4,3,32,16,jpeg,sizeof(jpeg)));worker_step();assert(uvm_video_take(&token,&widget,&width,&height,&pixels,&slot,error,sizeof(error))==-1);assert(strstr(error,"decoding failed"));fail_decode=0;
  jpeg[11]=194;assert(!uvm_video_submit(5,3,32,16,jpeg,sizeof(jpeg)));worker_step();assert(uvm_video_take(&token,&widget,&width,&height,&pixels,&slot,error,sizeof(error))==-1);assert(strstr(error,"baseline"));jpeg[11]=192;
@@ -72,6 +87,9 @@ int main(void){
  assert(!uvm_video_submit_h264(9,3,32,16,avc,6));avc[5]=0;worker_step();
  assert(uvm_video_take(&token,&widget,&width,&height,&pixels,&slot,error,sizeof(error))==1);
  assert(h264_open&&*(const uint16_t*)pixels==0xabcd);uint32_t shown=slot;
+ avc[5]=42;assert(!uvm_video_advance_h264(22,3,32,16,avc,6));worker_step();
+ assert(uvm_video_take(&token,&widget,&width,&height,&pixels,&slot,error,sizeof(error))==2);
+ assert(advances==2&&h264_open&&!pixels&&frames[shown].leased);
  assert(!uvm_video_submit_h264(10,3,32,16,NULL,0));worker_step();
  assert(uvm_video_take(&token,&widget,&width,&height,&pixels,&slot,error,sizeof(error))==2);
  assert(!h264_open&&!pixels&&frames[shown].leased&&!frames[slot].leased);
@@ -92,7 +110,9 @@ int main(void){
  assert(uvm_video_take(&token,&widget,&width,&height,&pixels,&slot,error,sizeof(error))==2);
  assert(!pixels&&!frames[slot].leased);
 #endif
- avc[5]=42;assert(!uvm_video_submit_h264(11,3,32,16,avc,6));worker_step();assert(h264_open);
+ avc[5]=42;assert(!uvm_video_advance_h264(23,3,32,16,avc,6));worker_step();
+ assert(h264_open&&job.done);uvm_video_cancel(23);worker_step();assert(!h264_open&&!job.token);
+ assert(!uvm_video_submit_h264(11,3,32,16,avc,6));worker_step();assert(h264_open);
  uvm_video_cancel(11);worker_step();assert(!h264_open&&!job.token);
  assert(!uvm_video_submit_h264(12,3,32,16,avc,6));worker_step();assert(h264_open);
  uvm_video_release(shown);uvm_video_shutdown();worker_step();assert(!h264_open&&!job.token);return 0;

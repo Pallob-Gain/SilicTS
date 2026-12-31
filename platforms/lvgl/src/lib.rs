@@ -381,6 +381,10 @@ fn resolve_style(
         .unwrap_or(parent.map_or(Color::rgb(234, 242, 247), |n| n.color));
     let background = style.background.unwrap_or(if kind == "Button" {
         Color::rgb(40, 66, 88)
+    } else if kind == "Video" {
+        // Layout-only overlays must not inherit the opaque window behind
+        // the image and paint it over every decoded frame.
+        Color::rgba(0, 0, 0, 0)
     } else {
         parent.map_or(Color::rgb(16, 24, 32), |n| n.background)
     });
@@ -940,10 +944,19 @@ impl Renderer {
         // Match the native slider's inset knob centers, not the clipped hit area.
         let logical_width = capture.rect.width() / self.scale;
         let logical_height = capture.rect.height() / self.scale;
-        let inset = (logical_height.min(logical_width).min(20.0) / 2.0).floor() * self.scale;
-        let span = (capture.rect.width() - 2.0 * inset - self.scale).max(self.scale);
-        let value =
-            (((x - capture.rect.min.x - inset) / span).clamp(0.0, 1.0) * 100.0).round() as u8;
+        let vertical = logical_height > logical_width;
+        let mut inset = (logical_height.min(logical_width).min(20.0) / 2.0).floor() * self.scale;
+        let (length, offset) = if vertical {
+            let height = capture.rect.height();
+            if inset > 0.0 && height - 2.0 * inset < 2.0 * self.scale {
+                inset -= self.scale;
+            }
+            (height, capture.rect.max.y - self.scale - y)
+        } else {
+            (capture.rect.width(), x - capture.rect.min.x)
+        };
+        let span = (length - 2.0 * inset - self.scale).max(self.scale);
+        let value = (((offset - inset) / span).clamp(0.0, 1.0) * 100.0).round() as u8;
         if capture.last_value == Some(value) {
             return None;
         }
@@ -2347,6 +2360,59 @@ mod tests {
             None,
             "Release ends capture"
         );
+    }
+
+    fn vertical_slider_snapshot() -> Value {
+        let mut snapshot = slider_snapshot();
+        snapshot["widgets"][1]["style"] = json!(r#"{"height":120}"#);
+        snapshot["widgets"][2]["style"] =
+            json!(r##"{"width":32,"height":120,"color":"#00ff00","backgroundColor":"#ff0000"}"##);
+        snapshot
+    }
+
+    #[test]
+    fn vertical_slider_fills_upward_and_maps_only_y_for_captured_drags() {
+        let mut renderer = empty();
+        renderer.sync(&vertical_slider_snapshot()).unwrap();
+        let pixels = frame(&mut renderer, 160, 200, |_| panic!("no images"));
+        let rect = renderer.hit_rect(2).unwrap();
+        let x = rect.center().x;
+        let y = rect.center().y - 0.5;
+        assert_eq!(pixel(&pixels, 160, x as usize, y as usize), 0xffff0000);
+        assert_eq!(pixel(&pixels, 160, x as usize, y as usize + 42), 0xff00ff00);
+        let change = |value| Some(InputEvent::Change { widget: 2, value });
+        assert_eq!(renderer.pointer_down(x, y), change(50));
+        assert_eq!(renderer.pointer_move(-100.0, y), None);
+        assert_eq!(renderer.pointer_move(-100.0, rect.min.y), change(100));
+        assert_eq!(renderer.pointer_move(x, -100.0), None);
+        assert_eq!(renderer.pointer_move(1000.0, rect.max.y), change(0));
+        assert_eq!(renderer.pointer_up(x, y), change(50));
+        assert_eq!(renderer.pointer_move(x, rect.min.y), None);
+    }
+
+    #[cfg(feature = "native-controls")]
+    #[test]
+    fn vertical_slider_native_input_uses_full_width_and_both_endpoints() {
+        let mut renderer = empty();
+        let mut snapshot = vertical_slider_snapshot();
+        snapshot["widgets"][2]["style"] = json!(r#"{"width":34,"height":96}"#);
+        let mut switch = node(3, Some(0), "Switch", json!({"width":44,"height":24}));
+        switch["config"] = json!({});
+        switch["value"] = json!(false);
+        snapshot["widgets"][3] = switch;
+        renderer.sync(&snapshot).unwrap();
+        frame(&mut renderer, 160, 200, |_| panic!("no images"));
+        assert!(renderer.uses_native_input());
+        let rect = renderer.hit_rect(2).unwrap();
+        for (x, y, value) in [
+            (rect.min.x, rect.min.y, 100),
+            (rect.min.x, rect.center().y - 1.0, 50),
+            (rect.max.x - 1.0, rect.max.y - 1.0, 0),
+        ] {
+            let down = renderer.pointer_down(x, y);
+            let up = renderer.pointer_up(x, y);
+            assert_eq!(down.or(up), Some(InputEvent::Change { widget: 2, value }));
+        }
     }
 
     #[test]

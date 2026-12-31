@@ -109,6 +109,24 @@ test('MP4 AVC submits one Annex B access unit per sample with initial SPS/PPS', 
 	}
 });
 
+test('late AVC skips payload only up to an indexed, due restart and keeps the tail', async () => {
+	const config = box('avcC', Buffer.from('0142c00affe100046742c00a01000268ee', 'hex'));
+	const frames = [0, 1, 2, 3, 4].map(i => Buffer.concat([words(2), Buffer.from([i === 0 || i === 3 ? 101 : 65, i])]));
+	for (const [sync, due, want] of [
+		[[1, 4], 399, [0, 1, 2, 3, 4]],
+		[[1, 4], 400, [0, 3, 4]],
+		[null, 900, [0, 1, 2, 3, 4]],
+	]) {
+		const data = movie('avc1', config, frames, 320, 240, false, sync);
+		const got = [];
+		const count = await api.playMp4(reader(data), data.length, {
+			async h264(bytes, at) { got.push(bytes.at(-1)); if (bytes.at(-1) === 3) assert.equal(at, 400); },
+		}, {catchUpMs: () => due});
+		assert.deepEqual(got, want);
+		assert.equal(count, want.length);
+	}
+});
+
 test('MP4 delivers Main and High AVC with sink-owned geometry and packet budgets', async () => {
 	for (const profile of [77, 100]) {
 		const avc = Buffer.from('0164002affe100046764002a01000268ee', 'hex');
@@ -340,7 +358,9 @@ test('compiled MP4 controls preview a sync frame while paused, resume and releas
 		await host.waitLog(line => line === 'DONE');
 		assert.deepEqual(host.logs.filter(line => line.startsWith('TIME ')),
 			['TIME 0 700 false', 'TIME 250 700 true', 'TIME 400 700 false']);
-		assert.deepEqual(host.logs.filter(line => !line.startsWith('TIME ')), [
+		// Each reopened track reports the absence of audio independently of frame timing.
+		assert.equal(host.logs.filter(line => line === 'MP4: no audio track').length, 2);
+		assert.deepEqual(host.logs.filter(line => !line.startsWith('TIME ') && line !== 'MP4: no audio track'), [
 			'FRAME 1', 'SEEK', 'CLOSED', 'FRAME 3', 'RESUME', 'FRAME 4', 'STOP', 'CLOSED', 'DONE',
 		]);
 	} finally { await host.stop(); }
@@ -404,23 +424,42 @@ test('card-video touchscreen buttons change files, and dragging while paused kee
 		};
 		const first = await host.waitLog(line => line.startsWith('Opening '));
 		await host.waitLog(line => line.startsWith('PREVIEW '));
-		click('Pause');
-		const slider = widgets().find(w => w.kind === 'Slider');
-		assert.ok(slider);
+		const video = widgets().find(w => w.kind === 'Video');
+		assert.equal(video.style.width, 320);
+		assert.equal(video.style.height, 240);
+		const [hidden, panel] = widgets().filter(w => w.kind === 'View' && w.parent === video.id);
+		const backdrop = widgets().find(w => w.kind === 'Button' && w.style.width === 200);
+		const reveal = widgets().find(w => w.kind === 'Button' && w.parent === hidden.id);
+		assert.ok(backdrop && reveal && panel);
+		const waitUntil = async check => {
+			for (let i = 0; i < 100 && !check(); i++) await new Promise(resolve => setTimeout(resolve, 10));
+			assert.ok(check());
+		};
+		host.child.stdin.write('click ' + backdrop.id + '\n');
+		await waitUntil(() => widgets()[panel.id].visible === false);
+		host.child.stdin.write('click ' + reveal.id + '\n');
+		await waitUntil(() => widgets()[panel.id].visible !== false);
+		click('▮▮');
+		const [volume, slider] = widgets().filter(w => w.kind === 'Slider');
+		assert.equal(volume.value, 100);
+		assert.ok(volume.style.height > volume.style.width && slider.style.width > slider.style.height);
+		host.child.stdin.write('change ' + volume.id + ' 0\nchange ' + volume.id + ' 72\n');
+		await waitUntil(() => widgets()[volume.id].value === 72 && widgets().some(w => w.text === '72%'));
 		host.child.stdin.write('change ' + slider.id + ' 25\nchange ' + slider.id + ' 50\n');
 		await host.waitLog(line => line === 'PREVIEW 0:04 false');
 		const paused = host.logs.length;
 		await new Promise(resolve => setTimeout(resolve, 250));
 		assert.ok(!host.logs.slice(paused).some(l => l.startsWith('PREVIEW ')));
-		click('Play');
+		click('▶');
 		await host.waitLog(line => line.startsWith('PREVIEW ') && line.endsWith('true'), paused);
 		const next = host.logs.length;
-		click('Next');
+		click('▶▕');
 		const second = await host.waitLog(line => line.startsWith('Opening ') && !line.endsWith('/' + middle), next);
 		assert.notEqual(second, first);
+		assert.equal(widgets()[volume.id].value, 72);
 		await host.waitLog(line => line.startsWith('PREVIEW '), next);
 		const prev = host.logs.length;
-		click('Previous');
+		click('▏◀');
 		await host.waitLog(line => line === first, prev);
 		await host.waitLog(line => line.startsWith('PREVIEW '), prev);
 		assert.equal(host.logs.filter(line => line.startsWith('Skipped ') && line.includes(middle)).length, 2);

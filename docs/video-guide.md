@@ -19,7 +19,7 @@ render(App, { display: createDisplay() });
 await video.current!.presentJpeg(jpegBytes);
 ```
 
-Create the ref at module scope. `current` is null before mounting and after disposal. `width` and `height` describe decoded pixels, and each JPEG must match them exactly. Style controls the widget's layout; scaling a video adds native rendering work, so use one source pixel per screen pixel when possible. The surface accepts no TSX children or reactive pixel arrays.
+Create the ref at module scope. `current` is null before mounting and after disposal. `width` and `height` describe decoded pixels, and each JPEG must match them exactly. Style controls the widget's layout; scaling a video adds native rendering work, so use one source pixel per screen pixel when possible. The surface accepts TSX children as overlays. Use them for controls that stay above each decoded frame. See the [full-screen example](../examples/card-video/main.tsx).
 
 ## Playing video from an SD card
 
@@ -77,7 +77,7 @@ const playback = playVideoFile(surface, path, {
   },
 });
 // UI callbacks can call controls.pause(true), controls.pause(false),
-// controls.seek(12000) or controls.stop() while playback is pending.
+// controls.setVolume(60), controls.seek(12000) or controls.stop() during playback.
 await playback;
 ```
 
@@ -86,6 +86,10 @@ The next picture comes from the preceding sync sample. AAC resumes using that
 picture's timestamp. Progress reports the actual position in the file.
 For H.264, the SDK resends the parameter sets after a seek. The reader skips
 whole chunks using the MP4 index and does not decode intervening frames.
+`controls.setVolume(percent)` accepts 0 (mute) through 100. The latest level
+applies during playback or pause and survives seeking. Changing it does not
+reopen the file or restart the decoder.
+
 A stopped player releases its resources before its promise settles. Await it
 before starting the next file on the same surface.
 
@@ -118,11 +122,29 @@ in batches of at most 4 KiB. Missing audio is silent. Unsupported tracks
 log `Audio skipped` and leave video playable. Volume ranges from 0 to 100.
 
 The first validated picture waits for audio startup. Short files signal EOF
-to start the decoder even below its prebuffer threshold. Video uses sample
-timestamps and a monotonic clock. This is best-effort sync for prepared
-files. Complex edit lists and alternate tracks are unsupported, and a slow
-decoder may fall behind the speaker. The player waits for the last audio
-buffer before finishing and cancels outstanding audio on a video error.
+to start the decoder even below its prebuffer threshold. The timeline samples
+the number of PCM frames submitted to I2S and interpolates with the monotonic
+timer between samples. Without a hardware clock it uses the timer alone.
+When the display falls behind, the player can decode a late H.264 frame
+without painting it. This preserves the reference pictures needed by later
+frames. If audio has already reached the next indexed keyframe in the
+current timing run, the reader can bypass the intervening payloads and
+resume at that keyframe. It still checks the skipped sample sizes and
+offsets. With no sync index it continues decoding every reference. The
+first and final samples are kept. Complex clips can still run late. The sample count measures submission to the speaker
+driver, so it cannot account for the exact audible delay of the codec.
+
+For a video shown at native size, LVGL compares the two existing RGB565
+frames in bands and repaints only the changed spans. Identical frames
+need no video transfer. The first picture, scaled video, or movement across
+the whole screen can still require a full refresh. H.264 must still decode
+the reference pictures. A full 320 × 240 RGB565 picture is 153,600 bytes,
+which takes at least 30.72 ms to transfer at 40 MHz over single-lane SPI.
+
+The reader groups adjacent AAC samples from one MP4 chunk in reads of up to
+4 KiB. For small H.264 packets the next read overlaps the pending decode.
+The player waits for the last audio buffer on completion and cancels outstanding
+audio on a video error. Complex edit lists and alternate tracks are unsupported.
 
 ### Supported MP4 tracks
 
@@ -250,7 +272,7 @@ for converting phone videos or splitting long clips on a computer.
 
 ## Current limits and verification
 
-Progressive JPEG, H.265, fragmented MP4, synchronized A/V, frame-rate conversion and on-device video encoding are unsupported. JPEG dimensions cannot change during playback. Native firmware requires PSRAM for frame storage. The desktop simulator can mount the Video placeholder and run the MP4 reader with a custom sink. JPEG and H.264 presentation reject with `ENOTSUP`.
+Progressive JPEG, H.265, fragmented MP4, frame-exact A/V synchronization, frame-rate conversion and on-device video encoding are unsupported. JPEG dimensions cannot change during playback. Native firmware requires PSRAM for frame storage. The desktop simulator can mount the Video placeholder and run the MP4 reader with a custom sink. JPEG and H.264 presentation reject with `ENOTSUP`.
 
 Focused tests cover multipart marker boundaries at every chunk split, malformed and oversized input, stale refs, compiler contracts, double-buffer leasing, cancellation, reset and LVGL RGB565 ownership. Measure completed frame playback on the device for an end-to-end rate: a vendor decode-only benchmark excludes TS framing, flash/network reads, LVGL drawing and SPI transfers.
 

@@ -5,7 +5,7 @@ use super::{Node, native};
 use std::ffi::CString;
 
 pub(super) fn container(kind: &str) -> bool {
-    matches!(kind, "View" | "ScrollView" | "TabView" | "Tab" | "Canvas")
+    matches!(kind, "View" | "ScrollView" | "TabView" | "Tab" | "Canvas" | "Video")
 }
 pub(super) fn kind(kind: &str) -> Option<u32> {
     Some(match kind {

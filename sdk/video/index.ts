@@ -32,6 +32,13 @@ function factory(): () => VideoRef {
    if (annexB.length < 4 || annexB.length > 262144) throw new Error('H.264 unit must contain 4..262144 bytes');
    await this.submitH264(annexB);
   }
+  async advanceH264(annexB: Buffer): Promise<void> {
+   if (this.busy) throw new Error('A video frame is already in flight');
+   if (!this.__mounted()) throw new Error('Video surface is not mounted');
+   if (annexB.length < 4 || annexB.length > 262144) throw new Error('H.264 unit must contain 4..262144 bytes');
+   this.busy = true;
+   try { await native.advanceH264(this.handle, annexB); } finally { this.busy = false; }
+  }
   async closeH264(): Promise<void> { await this.submitH264(Buffer.alloc(0)); }
  }
  class Ref implements VideoRef {

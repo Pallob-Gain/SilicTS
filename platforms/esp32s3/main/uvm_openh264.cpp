@@ -2,6 +2,7 @@
  * Each call submits one Annex B access unit or drains one delayed picture.
  * Project license not selected. */
 #include "uvm_h264.h"
+#include <stdio.h>
 #include "uvm_video_yuv.h"
 #include "codec_api.h"
 #include "esp_heap_caps.h"
@@ -43,11 +44,12 @@ static int fail(const char **error, const char *message) {
     return -1;
 }
 
-extern "C" int uvm_openh264_decode(uint8_t *data, size_t length, uint16_t *pixels,
-                                  unsigned width, unsigned height, const char **error) {
+static int decode(uint8_t *data, size_t length, uint16_t *pixels, unsigned width,
+                  unsigned height, const char **error, bool advance) {
     if (error) *error = nullptr;
+    if (advance && !length) return fail(error, "EINVAL: missing H.264 access unit");
     if (!length && !decoder) return 0;
-    if (!pixels || !width || !height || width > 640 || height > 480 || width * height > 153600)
+    if ((!advance && !pixels) || !width || !height || width > 640 || height > 480 || width * height > 153600)
         return fail(error, "EINVAL: invalid H.264 output surface");
 
     SBufferInfo info = {};
@@ -80,8 +82,14 @@ extern "C" int uvm_openh264_decode(uint8_t *data, size_t length, uint16_t *pixel
     }
 
     if (status & dsOutOfMemory) return fail(error, "ENOMEM: insufficient PSRAM for H.264 reference pictures and decoding workspace");
-    if (status != dsErrorFree && status != dsFramePending)
-        return fail(error, "EIO: invalid or unsupported H.264 access unit");
+    if (status != dsErrorFree && status != dsFramePending) {
+        // Only the video worker owns the decoder. The caller copies this
+        // diagnostic before the next submission.
+        static char detail[100];
+        snprintf(detail, sizeof(detail), "EIO: invalid or unsupported H.264 access unit (status 0x%x, %u bytes)",
+                 static_cast<unsigned>(status), static_cast<unsigned>(length));
+        return fail(error, detail);
+    }
     if (!info.iBufferStatus) {
         if (draining) uvm_h264_close();
         return 0;
@@ -94,7 +102,19 @@ extern "C" int uvm_openh264_decode(uint8_t *data, size_t length, uint16_t *pixel
         w > 640 || h > 480 || yStride < w || uvStride < w / 2 ||
         yStride > 65535 || uvStride > 65535)
         return fail(error, "EINVAL: expected OpenH264 I420 video up to 640x480");
+    if (advance) return 0;
     // OpenH264 owns the padded planes until the next decoder call.
     uvm_blit_i420(planes[0], planes[1], planes[2], yStride, uvStride, w, h, pixels, width, height);
     return 1;
+}
+
+extern "C" int uvm_openh264_decode(uint8_t *data, size_t length, uint16_t *pixels,
+                                  unsigned width, unsigned height, const char **error) {
+    return decode(data, length, pixels, width, height, error, false);
+}
+
+extern "C" const char *uvm_h264_advance(uint8_t *data, size_t length, unsigned width, unsigned height) {
+    const char *error = nullptr;
+    decode(data, length, nullptr, width, height, &error, true);
+    return error;
 }

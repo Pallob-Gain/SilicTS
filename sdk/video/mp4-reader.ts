@@ -8,6 +8,8 @@ export interface Mp4ReadOptions {
 	duration?(ms: int): void;
 	/** Returning true stops index traversal or playback and returns the emitted count. */
 	cancelled?(): boolean;
+	/** Latest usable random-access time. Only timed AVC playback supplies it. */
+	catchUpMs?(): int;
 }
 
 /** Container metadata. Decode support and output limits belong to the selected sink. */
@@ -259,6 +261,29 @@ class Words {
 			this.index = 0;
 		}
 	}
+	// Only use adjacent sizes already in this table window. The next sample
+	// can span a window boundary without moving the table cursor early.
+	batchBytes(length: int, left: int, fixed: int): int {
+		let count = length;
+		let at = this.index;
+		while (left > 0 && count < 4096) {
+			if (!fixed && at >= this.data.length) break;
+			const next = fixed ? fixed : word(this.data, at);
+			if (!next || next > 4096 - count) break;
+			count += next;
+			at += 4;
+			left--;
+		}
+		return count;
+	}
+	// Table windows usually cover hundreds of samples. Stay synchronous
+	// for cached words in the packet loop and only await an actual refill.
+	cached(): boolean { return this.index < this.data.length; }
+	take(): int {
+		const n = word(this.data, this.index);
+		this.index += 4;
+		return n;
+	}
 	async next(): Promise<int> {
 		if (this.index === this.data.length) {
 			const left = this.end - this.at;
@@ -266,9 +291,7 @@ class Words {
 			this.at += this.data.length;
 			this.index = 0;
 		}
-		const n = word(this.data, this.index);
-		this.index += 4;
-		return n;
+		return this.take();
 	}
 }
 
@@ -436,18 +459,32 @@ export async function playMp4(file: Mp4Reader, size: int, sink: Mp4Sink,
 			if (!sink.h264) throw new Error('Missing MP4 H.264 decoder');
 			await sink.h264(annexB(data, config, first, limit), atMs);
 		}
-	}, config.headers.length, true, options);
+	}, config.headers.length, true, options, !av1 && !jpeg);
 }
 
 // Keep track-specific framing out of the bounded MP4 sample table reader.
 export async function walkMp4Samples(file: Mp4Reader, size: int, table: Box, clock: MediaClock, limit: int,
 	consume: (data: Buffer, atMs: int, first: boolean) => Promise<void>, initialBytes: int,
-	video: boolean, options: Mp4ReadOptions): Promise<int> {
+	video: boolean, options: Mp4ReadOptions, avc: boolean = false): Promise<int> {
 	const root = { kind: '', start: 0, end: size };
 	const sizes = await readTable(file, table, 'stsz', 4);
 	const times = await readTable(file, table, 'stts', 8);
 	const first = await locateFrame(file, table, times, sizes.count, clock, video, options);
 	if (first === sizes.count) return 0;
+	// Only bypass compressed input when an independent restart is due.
+	// Use a streaming stss cursor, never a list proportional to the clip.
+	let sync: SampleTable | null = null;
+	let syncIndex = 0;
+	let key = -1;
+	let skipTo = -1;
+	let skippedSamples = 0;
+	if (avc && options.catchUpMs) {
+		const box = await findOptional(file, table, 'stss', 0);
+		if (box) {
+			sync = await tableAt(file, box, 4);
+			if (sync.count > sizes.count) throw new Error('Invalid MP4 sync sample count');
+		}
+	}
 	const chunks = await readTable(file, table, 'stco', 4);
 	const runs = await readTable(file, table, 'stsc', 12);
 	const payload = await find(file, root, 'mdat');
@@ -478,10 +515,10 @@ export async function walkMp4Samples(file: Mp4Reader, size: int, table: Box, clo
 	}
 	for (let chunk = 1; chunk <= chunks.count; chunk++) {
 		if (chunk === nextRun) {
-			perChunk = await runs.values.next();
-			if (!perChunk || (await runs.values.next()) !== 1) throw new Error('Invalid MP4 sample mapping');
+			perChunk = runs.values.cached() ? runs.values.take() : await runs.values.next();
+			if (!perChunk || (runs.values.cached() ? runs.values.take() : await runs.values.next()) !== 1) throw new Error('Invalid MP4 sample mapping');
 			run++;
-			nextRun = run < runs.count ? await runs.values.next() : chunks.count + 1;
+			nextRun = run < runs.count ? (runs.values.cached() ? runs.values.take() : await runs.values.next()) : chunks.count + 1;
 			if (nextRun <= chunk || (run < runs.count && nextRun > chunks.count)) throw new Error('Invalid MP4 chunk order');
 			// Skip complete chunks arithmetically. Their offsets and sample sizes
 			// need never be read, even when the movie has millions of samples.
@@ -501,7 +538,7 @@ export async function walkMp4Samples(file: Mp4Reader, size: int, table: Box, clo
 		}
 		if (perChunk > sizes.count - frame) throw new Error('Too many MP4 samples');
 		if (chunks.wide && (await chunks.values.next()) !== 0) throw new Error('MP4 chunk offset too large');
-		let offset = await chunks.values.next();
+		let offset = chunks.values.cached() ? chunks.values.take() : await chunks.values.next();
 		if (offset < payload.start || offset >= payload.end) throw new Error('Invalid MP4 chunk offset');
 		const endFrame = frame + perChunk;
 		if (frame < first && sizes.fixed) {
@@ -516,8 +553,12 @@ export async function walkMp4Samples(file: Mp4Reader, size: int, table: Box, clo
 			offset += skipped;
 			frame++;
 		}
+		// A single SD read can cover several contiguous AAC packets. Never
+		// read across a chunk boundary into the interleaved video stream.
+		let batch: Buffer | null = null;
+		let cursor = 0;
 		while (frame < endFrame) {
-			if (options.cancelled && options.cancelled()) return frame - first;
+			if (options.cancelled && options.cancelled()) return frame - first - skippedSamples;
 			if (!remaining) {
 				if (timeRow >= times.count) throw new Error('Missing MP4 sample time');
 				timeRow++;
@@ -526,10 +567,41 @@ export async function walkMp4Samples(file: Mp4Reader, size: int, table: Box, clo
 				if (!remaining || !delta || remaining > sizes.count - frame) throw new Error('Invalid MP4 sample time');
 			}
 			const atMs = millis(ticks, clock.scale);
-			const length = sizes.fixed ? sizes.fixed : await sizes.values.next();
+			const length = sizes.fixed ? sizes.fixed : sizes.values.cached() ? sizes.values.take() : await sizes.values.next();
 			if (length > limit - (frame === first ? initialBytes : 0)) throw new Error('MP4 sample exceeds decoder budget');
-			const data = await bytes(file, offset, length, payload.end);
-			await consume(data, atMs, frame === first);
+			if (sync !== null && frame > first && frame > skipTo) {
+				while (key < frame && syncIndex < sync.count) {
+					if ((syncIndex & 127) === 0 && options.cancelled && options.cancelled()) return frame - first - skippedSamples;
+					const next = (await sync.values.next()) - 1;
+					if (next <= key || next >= sizes.count) throw new Error('Invalid MP4 sync sample order');
+					key = next;
+					syncIndex++;
+				}
+				// Only project timestamps inside the current timing run.
+				if (key > frame && key - frame < remaining && options.catchUpMs) {
+					const due = options.catchUpMs();
+					if (due > atMs && millis(ticks + i64(key - frame) * delta, clock.scale) <= due) skipTo = key;
+				}
+			}
+			if (!video && batch === null && frame + 1 < endFrame && length > 0) {
+				const count = sizes.values.batchBytes(length, endFrame - frame - 1, sizes.fixed);
+				if (count > length) {
+					batch = await bytes(file, offset, count, payload.end);
+					cursor = 0;
+				}
+			}
+			if (frame < skipTo) {
+				// Keep validating and advancing the table cursors without payload I/O.
+				if (!length || length > payload.end - offset) throw new Error('Invalid MP4 sample size');
+				skippedSamples++;
+			} else if (batch !== null) {
+				await consume(batch.subarray(cursor, cursor + length), atMs, frame === first);
+				cursor += length;
+				if (cursor === batch.length) batch = null;
+			} else {
+				const data = await bytes(file, offset, length, payload.end);
+				await consume(data, atMs, frame === first);
+			}
 			offset += length;
 			frame++;
 			ticks += delta;
@@ -537,5 +609,5 @@ export async function walkMp4Samples(file: Mp4Reader, size: int, table: Box, clo
 		}
 	}
 	if (frame !== sizes.count || timeRow !== times.count || remaining !== 0) throw new Error('Incomplete MP4 sample table');
-	return frame - first;
+	return frame - first - skippedSamples;
 }

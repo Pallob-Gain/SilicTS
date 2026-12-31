@@ -5,6 +5,14 @@ pub const HANDLE_KIND: u8 = 20;
 #[cfg(feature = "native-widgets")]
 #[path = "video_framing.rs"]
 mod framing;
+const H264_PRESENT: &str = "silicts.video.h264.present";
+const H264_ADVANCE: &str = "silicts.video.h264.advance";
+
+#[cfg(not(all(target_os = "espidf", feature = "fixed-no-native-async")))]
+pub(crate) fn is_h264(operation: &str) -> bool {
+    matches!(operation, H264_PRESENT | H264_ADVANCE)
+}
+
 pub const BINDINGS: &[Binding] = &[
     Binding {
         name: "silicts.video.jpeg.present",
@@ -13,7 +21,13 @@ pub const BINDINGS: &[Binding] = &[
         result: Type::Void,
     },
     Binding {
-        name: "silicts.video.h264.present",
+        name: H264_PRESENT,
+        version: 1,
+        parameters: &[Type::Handle, Type::Buffer],
+        result: Type::Void,
+    },
+    Binding {
+        name: H264_ADVANCE,
         version: 1,
         parameters: &[Type::Handle, Type::Buffer],
         result: Type::Void,

@@ -14,6 +14,7 @@ export const NATIVE_BINDINGS = Object.freeze([
  ['mounted', ['videoHandle'], 'boolean', false],
  ['present', ['videoHandle', 'buffer'], 'void', true],
  ['presentH264', ['videoHandle', 'buffer'], 'void', true],
+ ['advanceH264', ['videoHandle', 'buffer'], 'void', true],
  ['findMarker', ['buffer', 'number'], 'number', false],
  ['openFramer', [], 'jpegFramerHandle', false],
  ['nextFrame', ['jpegFramerHandle', 'buffer'], 'buffer', false],
@@ -21,4 +22,6 @@ export const NATIVE_BINDINGS = Object.freeze([
  ['finishFramer', ['jpegFramerHandle'], 'string', false],
  ['closeFramer', ['jpegFramerHandle'], 'void', false],
 ].map(([name, parameters, result, asynchronous]) => ({ source: source('./native.d.ts'), export: name,
- id: name === 'presentH264' ? 'silicts.video.h264.present' : 'silicts.video.jpeg.' + name, version: 1, parameters, result, asynchronous, handles, effect: 'video' })));
+ id: name === 'presentH264' ? 'silicts.video.h264.present'
+  : name === 'advanceH264' ? 'silicts.video.h264.advance' : 'silicts.video.jpeg.' + name,
+ version: 1, parameters, result, asynchronous, handles, effect: 'video' })));

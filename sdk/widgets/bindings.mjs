@@ -7,7 +7,7 @@ const def = (kind, defaults, properties, binding, extra = {}) => Object.freeze({
 export const WIDGET_STYLE_KEYS = Object.freeze(['width', 'height', 'flex', 'fontSize', 'fontWeight', 'fontFamily', 'color']);
 export const CONTAINER_STYLE_KEYS = Object.freeze([...WIDGET_STYLE_KEYS, 'flexDirection', 'alignItems', 'justifyContent', 'padding', 'gap', 'backgroundColor']);
 export const WIDGET_DEFINITIONS = Object.freeze({
- Video: def(17, {}, ['width', 'height'], null, { reference: 'video', size: { width: 320, height: 240 }, configure(value) {
+ Video: def(17, {}, ['width', 'height'], null, { reference: 'video', container: true, size: { width: 320, height: 240 }, configure(value) {
   check(integer(value.width, 1, 640) && integer(value.height, 1, 480) && value.width * value.height <= 153600, 'Video viewport must be at most 640x480 and 153600 pixels');
  } }),
 	TextInput: def(6, { placeholder: '', maxLength: 256, password: false, keyboard: true }, ['placeholder', 'maxLength', 'password', 'keyboard'], { name: 'value', id: 5, type: 'string' }, {

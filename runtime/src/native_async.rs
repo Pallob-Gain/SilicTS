@@ -527,9 +527,9 @@ fn request_arguments(
             .checked_add(length)
             .ok_or("async native argument size overflow")?;
         if total > MAX_PAYLOAD_BYTES {
-            // Only a registered H.264 presentation may carry a large access unit.
+            // Only registered H.264 operations may carry a large access unit.
             // This remains charged in full to the mount's pending-byte budget.
-            if !cfg!(feature = "native-widgets") || operation != "silicts.video.h264.present" {
+            if !cfg!(feature = "native-widgets") || !super::video::is_h264(operation) {
                 return Err("async native request exceeds 64 KiB".into());
             }
             if total > 256 * 1024 + HANDLE_BYTES {
@@ -563,13 +563,23 @@ fn request_arguments(
 #[test]
 fn only_h264_accepts_large_access_units() {
     let data = Value::Buffer(std::rc::Rc::from(vec![7; 256 * 1024]));
-    let input = [&data];
-    let types = [Type::Buffer];
-    let h264 = "silicts.video.h264.present";
-    assert_eq!(request_arguments(h264, &input, &types, 1).unwrap().1, 256 * 1024);
+    let oversized = Value::Buffer(std::rc::Rc::from(vec![7; 256 * 1024 + 1]));
+    let handle = Value::NativeHandle(std::rc::Rc::new(ManagedHandle {
+        mount: 1,
+        token: NativeHandle { kind: super::video::HANDLE_KIND, id: 1, generation: 1 },
+    }));
+    let input = [&handle, &data];
+    let types = [Type::Handle, Type::Buffer];
+    for name in ["silicts.video.h264.present", "silicts.video.h264.advance"] {
+        let binding = super::video::BINDINGS.iter().find(|b| b.name == name).unwrap();
+        assert_eq!(binding.version, 1);
+        assert_eq!(binding.parameters, types);
+        assert_eq!(binding.result, Type::Void);
+        assert_eq!(request_arguments(name, &input, &types, 1).unwrap().1, 256 * 1024 + HANDLE_BYTES);
+        assert!(request_arguments(name, &[&handle, &oversized], &types, 1).is_err());
+    }
     assert!(request_arguments("silicts.video.jpeg.present", &input, &types, 1).is_err());
-    let oversized = Value::Buffer(std::rc::Rc::from(vec![7; 256 * 1024 + HANDLE_BYTES + 1]));
-    assert!(request_arguments(h264, &[&oversized], &types, 1).is_err());
+    assert!(request_arguments("silicts.video.h264.other", &input, &types, 1).is_err());
 }
 
 #[cfg(test)]
@@ -679,7 +689,7 @@ pub(super) fn start(
         {
             completion
                 .complete(Outcome::Rejected(
-                    if request.operation == "silicts.video.h264.present" {
+                    if super::video::is_h264(request.operation) {
                         "ENOTSUP: H.264 decoding requires the ESP32-S3 native video provider"
                     } else {
                         "ENOTSUP: JPEG decoding requires the ESP32-S3 native video provider"

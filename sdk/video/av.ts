@@ -25,6 +25,14 @@ class Timeline {
 	private first: int = -1;
 	private size: int = 0;
 	private origin: i64 = -1;
+	private resyncAt: i64 = 0;
+	private lastShown: i64 = -1;
+	private previous: int = -1;
+	private speakerClock = false;
+	private displayUpdates = 0;
+	private peakLate: i64 = 0;
+	discard = false;
+	catchUpMs: int = -1;
 	constructor(private controls: VideoControls, private options: PlaybackOptions, private audio: Soundtrack | null) {}
 
 	private report(atMs: int): void {
@@ -34,19 +42,45 @@ class Timeline {
 	private async pace(atMs: int, draining: boolean): Promise<void> {
 		const control = this.controls;
 		const audio = this.audio;
+		let pausedAt: i64 = -1;
 		while (!control.interrupted()) {
-			if (control.paused) {
-				const from = timer.getMicroseconds();
+			if (control.paused && pausedAt < 0) {
+				pausedAt = timer.getMicroseconds();
 				if (audio !== null) await audio.pause(true);
-				while (control.paused && !control.interrupted()) await control.wait(0);
-				if (control.interrupted()) return;
+				continue;
+			}
+			// Both a paused timeline and a blocked EOF drain wake on commands.
+			// Recheck after each await so a newer slider value wins.
+			if (audio !== null && !audio.done) {
+				const volume = control.volumeOr(audio.volume);
+				if (volume !== audio.volume) {
+					await audio.setVolume(volume);
+					continue;
+				}
+			}
+			if (control.paused) { await control.wait(0); continue; }
+			if (pausedAt >= 0) {
 				if (audio !== null) await audio.pause(false);
-				if (this.origin >= 0) this.origin += timer.getMicroseconds() - from;
+				if (this.origin >= 0) this.origin += timer.getMicroseconds() - pausedAt;
+				pausedAt = -1;
+				this.resyncAt = 0;
 				continue;
 			}
 			if (this.origin < 0) {
 				if (audio !== null) await audio.start(this.size, this.first);
 				this.origin = timer.getMicroseconds();
+				continue;
+			}
+			// Sample the real speaker a few times per second. Interpolate with
+			// the monotonic timer between samples, including after the audio ends.
+			if (!draining && audio !== null && !audio.done && timer.getMicroseconds() >= this.resyncAt) {
+				const played = await audio.playedMicros();
+				const now = timer.getMicroseconds();
+				this.resyncAt = now + 250000;
+				if (played >= 0) {
+					this.origin = now - played;
+					this.speakerClock = true;
+				}
 				continue;
 			}
 			const delay = remainingMilliseconds(this.origin + i64(atMs - this.first) * 1000);
@@ -64,12 +98,27 @@ class Timeline {
 			if (this.controls.paused) { this.report(atMs); return; }
 		}
 		await this.pace(atMs, false);
+		// Skip only the display work for a late picture. Reference decoding
+		// must continue. Keep previews, the tail and a regular visible update.
+		const now = timer.getMicroseconds();
+		const late = now - this.origin - i64(atMs - this.first) * 1000;
+		this.discard = this.speakerClock && this.lastShown >= 0 && now - this.lastShown < 220000
+			&& late > 65000 && this.duration - atMs > atMs - this.previous;
+		this.catchUpMs = this.speakerClock && late > 65000
+			? int((now - this.origin) / 1000) + this.first : -1;
+		this.previous = atMs;
+		if (!this.discard) {
+			this.lastShown = now;
+			this.displayUpdates++;
+		}
+		if (late > this.peakLate) this.peakLate = late;
 		if (this.controls.interrupted()) throw new Error('Video playback interrupted');
 		this.report(atMs);
 	}
 
 	async finish(): Promise<void> {
 		if (this.first < 0) return;
+		if (this.speakerClock) console.log('Video updates', this.displayUpdates, 'peak decode start lag (us)', this.peakLate);
 		await this.pace(this.duration, true);
 		if (!this.controls.interrupted()) this.report(this.duration);
 	}
@@ -118,6 +167,8 @@ async function playTimeline(surface: VideoSurface, path: string, options: Playba
 				frames += await playMp4File(surface, path, {
 					startMs, duration: clock, cancelled,
 					beforeFrame: (ms: int, size: int) => timeline.frame(ms, size),
+					discardPicture: () => timeline.discard,
+					catchUpMs: () => controls.paused ? -1 : timeline.catchUpMs,
 				});
 			} else {
 				frames += await playMjpegTimeline(path, fps, startMs, clock, async (data: Buffer, ms: int) => {

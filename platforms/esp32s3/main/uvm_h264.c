@@ -2,6 +2,7 @@
  * The video worker owns the decoder and converts its borrowed I420 output
  * directly into the next leased RGB565 slot. Project license not selected. */
 #include "uvm_h264.h"
+#include <stdbool.h>
 #include "esp_h264_dec_sw.h"
 #include "uvm_video_yuv.h"
 
@@ -14,8 +15,8 @@ void uvm_h264_close(void) {
     decoder = NULL;
 }
 
-static const char *decode(uint8_t *data, size_t length, uint16_t *pixels, unsigned width, unsigned height) {
-    if (!data || length < 5 || length > 262144 || !pixels || !width || !height ||
+static const char *decode(uint8_t *data, size_t length, uint16_t *pixels, unsigned width, unsigned height, bool advance) {
+    if (!data || length < 5 || length > 262144 || (!advance && !pixels) || !width || !height ||
         width > 640 || height > 480 || width * height > 153600 ||
         data[0] || data[1] || (data[2] != 1 && (data[2] || data[3] != 1)))
         return "EINVAL: invalid H.264 Annex B input or surface";
@@ -54,14 +55,21 @@ static const char *decode(uint8_t *data, size_t length, uint16_t *pixels, unsign
         unsigned w = res.width, h = res.height;
         if (!w || !h || (w | h) & 1 || w > 640 || h > 480 || out.out_size != w*h*3/2)
             return "EINVAL: expected I420 video up to 640x480";
-        uvm_blit_i420(out.outbuf, out.outbuf + w*h, out.outbuf + w*h + w*h/4,
-                      w, w/2, w, h, pixels, width, height);
+        if (!advance)
+            uvm_blit_i420(out.outbuf, out.outbuf + w*h, out.outbuf + w*h + w*h/4,
+                          w, w/2, w, h, pixels, width, height);
     }
     return pictures ? NULL : "EIO: H.264 access unit did not produce a picture";
 }
 
 const char *uvm_h264_decode(uint8_t *data, size_t length, uint16_t *pixels, unsigned width, unsigned height) {
-    const char *error = decode(data, length, pixels, width, height);
+    const char *error = decode(data, length, pixels, width, height, false);
+    if (error) uvm_h264_close();
+    return error;
+}
+
+const char *uvm_h264_advance(uint8_t *data, size_t length, unsigned width, unsigned height) {
+    const char *error = decode(data, length, NULL, width, height, true);
     if (error) uvm_h264_close();
     return error;
 }

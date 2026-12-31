@@ -29,13 +29,15 @@ struct SBufferInfo {
     int iBufferStatus;
     struct {struct {int iWidth,iHeight,iStride[2],iFormat;} sSystemBuffer;} UsrData;
 };
-static int live, uninit, pending, errorCode;
+static int live, uninit, pending, errorCode, decoded;
 struct ISVCDecoder {
     int Initialize(SDecodingParam *) {return 0;}
     void Uninitialize() {uninit++;}
-    int DecodeFrameNoDelay(uint8_t*,int,unsigned char**,SBufferInfo*) {
+    int DecodeFrameNoDelay(uint8_t *packet,int,unsigned char **planes,SBufferInfo *info) {
         if(errorCode) return errorCode;
+        ++decoded;
         pending++;
+        if (packet[4] == 0x41) return FlushFrame(planes, info);
         return dsFramePending;
     }
     int SetOption(int, int*) {return 0;}
@@ -70,6 +72,12 @@ int main() {
     const char *error=nullptr;
     for(int i=0;i<2;i++) assert(uvm_openh264_decode(packet,sizeof packet,pixels,4,4,&error)==0);
     assert(live==1 && !error && pending==2);
+    packet[4]=0x41;
+    assert(!uvm_h264_advance(packet,sizeof packet,4,4));
+    assert(live==1 && !uninit && decoded==3 && pending==2 && !pixels[4]);
+    assert(uvm_openh264_decode(packet,sizeof packet,pixels,4,4,&error)==1);
+    assert(live==1 && !uninit && decoded==4 && pending==2 && pixels[4]==65535);
+    packet[4]=0x65;
     for(int i=0;i<2;i++){
         assert(uvm_openh264_decode(nullptr,0,pixels,4,4,&error)==1);
         assert(!error && live==1);
@@ -80,11 +88,20 @@ int main() {
     errorCode=dsOutOfMemory;
     assert(uvm_openh264_decode(packet,sizeof packet,pixels,4,4,&error)==-1);
     assert(error && strstr(error,"ENOMEM") && !live && uninit==2);
+    errorCode=4;
+    assert(uvm_openh264_decode(packet,sizeof packet,pixels,4,4,&error)==-1);
+    assert(error && strstr(error,"status 0x4, 5 bytes") && !live && uninit==3);
     errorCode=0;
     assert(uvm_openh264_decode(packet,sizeof packet,pixels,4,4,&error)==0);
     uvm_h264_close();
     uvm_h264_close();
-    assert(!live && uninit==3);
+    assert(!live && uninit==4);
+    assert(!uvm_h264_advance(packet,sizeof packet,4,4));
+    assert(live==1 && pending==1);
+    errorCode=dsOutOfMemory;
+    assert(strstr(uvm_h264_advance(packet,sizeof packet,4,4), "ENOMEM"));
+    assert(!live && uninit==5);
+    assert(uvm_h264_advance(nullptr,0,4,4));
 }
 `);
 	const opts = {encoding: 'utf8', windowsHide: true, timeout: 20000};

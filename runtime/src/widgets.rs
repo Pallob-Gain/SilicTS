@@ -92,7 +92,7 @@ pub(super) fn interactive(kind: u8) -> bool {
     matches!(kind, 2 | 5..=10 | 14)
 }
 pub(super) fn container(kind: u8) -> bool {
-    matches!(kind, 0 | 13..=16)
+    matches!(kind, 0 | 13..=17)
 }
 /// Whether a reactive style binding may target style property `id` on this
 /// widget kind. Mirrors the renderer's mount rules for static records.

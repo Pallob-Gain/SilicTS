@@ -4,6 +4,17 @@ import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
 import ts from 'typescript';
 
+function sdkModule(name, imports, events = []) {
+	const source = readFileSync(new URL('../sdk/video/' + name + '.ts', import.meta.url), 'utf8');
+	const {outputText} = ts.transpileModule(source, {compilerOptions: {
+		target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS,
+	}});
+	const api = {};
+	new Function('exports', 'require', 'console', 'i64', 'int', outputText)(api, name => imports[name],
+		{log: (...args) => events.push(args)}, Number, Math.trunc);
+	return api;
+}
+
 function speaker(decoder, packets) {
 	const events = [];
 	const imports = {
@@ -12,17 +23,13 @@ function speaker(decoder, packets) {
 		'./mp4-aac': {
 			async readMp4Aac(file, size, sink, options) {
 				events.push(['seek', options.startMs]);
+				if (packets === null) return 0;
 				sink.configure(32000, 1);
 				for (const packet of packets) await sink.packet(packet, 0);
 			},
 		},
 	};
-	const source = readFileSync(new URL('../sdk/video/soundtrack.ts', import.meta.url), 'utf8');
-	const {outputText} = ts.transpileModule(source, {compilerOptions: {
-		target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS,
-	}});
-	const api = {};
-	new Function('exports', 'require', 'console', outputText)(api, name => imports[name], {log: (...args) => events.push(args)});
+	const api = sdkModule('soundtrack', imports, events);
 	const controls = {interrupted: () => false, notify: () => events.push('done')};
 	return {audio: new api.Soundtrack('/sd/video/clip.mp4', 25, controls), events};
 }
@@ -68,7 +75,7 @@ test('a paused AAC drain retries after resume, without replaying any accepted by
 	assert.deepEqual(pauses, [true, false]);
 	await audio.close();
 	assert.equal(closed, 1);
-	assert.deepEqual(events, [['seek', 6000], 'file closed', ['MP4 AAC', 32000, 'Hz', 1, 'channels'], 'done']);
+	assert.deepEqual(events, [['seek', 6000], ['AAC decoder opened, volume', 25], 'file closed', ['MP4 AAC', 32000, 'Hz', 1, 'channels'], 'done']);
 });
 
 test('skipping during speaker backpressure cancels the pending write and releases the SD cursor', {timeout: 3000}, async () => {
@@ -87,6 +94,139 @@ test('skipping during speaker backpressure cancels the pending write and release
 	await new Promise(resolve => setImmediate(resolve));
 	assert.equal(writes, 2);
 	await audio.close();
-	assert.deepEqual(events, [['seek', 0], 'file closed', 'done']);
+	assert.deepEqual(events, [['seek', 0], ['AAC decoder opened, volume', 25], 'file closed', 'done']);
 	assert.equal(audio.done, true);
+});
+
+// Exercise the public controls against a deferred decoder. No display, SD
+// content, audio hardware or wall-clock deadline is needed for these checks.
+test('live volume coalesces during EOF drain and follows a paused seek', {timeout: 3000}, async () => {
+	const tick = () => new Promise(resolve => setImmediate(resolve));
+	const events = [];
+	let acknowledge, drain;
+	const controlsApi = sdkModule('controls', {});
+	const controls = new controlsApi.VideoControls();
+	const {Soundtrack} = sdkModule('soundtrack', {
+		'../fs/index': { async open() { return {async close() {}}; } },
+		'../audio/aac': {
+			async open({volume}) {
+				events.push(['open', volume]);
+				return {
+					simulated: true,
+					async write(data) { return data.length; },
+					async finish() { await new Promise(resolve => { drain = resolve; }); },
+					async setVolume(value) {
+						events.push(['volume', value]);
+						if (value === 40) await new Promise(resolve => { acknowledge = resolve; });
+					},
+					async pause(paused) { events.push(['pause', paused]); },
+					async close() { events.push(['close']); drain(); },
+				};
+			},
+		},
+		'./mp4-aac': {
+			async readMp4Aac(file, size, sink) {
+				sink.configure(32000, 1);
+				await sink.packet(Buffer.alloc(10), 0);
+			},
+		},
+	});
+	const player = sdkModule('av', {
+		'../system': {timer: {getMicroseconds: () => 1000}},
+		'../system/deadline': {remainingMilliseconds: () => 0},
+		'./file': {
+			async playMp4File(surface, path, options) {
+				options.duration(2000);
+				await options.beforeFrame(options.startMs, 12000);
+				return 1;
+			},
+		},
+		'./controls': controlsApi,
+		'./soundtrack': {Soundtrack},
+	});
+	assert.throws(() => controls.setVolume(-1), /0\.\.100/);
+	assert.throws(() => controls.setVolume(101), /0\.\.100/);
+	const playing = player.playVideoFile({}, '/sd/video/clip.mp4', { controls });
+	await tick();
+	assert.deepEqual(events, [['open', 25]]);
+	controls.setVolume(31);
+	controls.setVolume(40);
+	await tick();
+	controls.setVolume(60);
+	controls.setVolume(70);
+	await tick();
+	assert.deepEqual(events, [['open', 25], ['volume', 40]]);
+	acknowledge();
+	await tick();
+	controls.pause(true);
+	await tick();
+	controls.setVolume(0);
+	await tick();
+	assert.deepEqual(events.slice(2), [['volume', 70], ['pause', true], ['volume', 0]]);
+	controls.seek(1000);
+	await tick();
+	assert.deepEqual(events.slice(5), [['close']]);
+	controls.setVolume(85);
+	controls.pause(false);
+	await tick();
+	assert.deepEqual(events.slice(6), [['open', 85]]);
+	drain();
+	await playing;
+	assert.deepEqual(events.slice(7), [['close']]);
+});
+
+test('a file with no audio track reports why it is silent without opening a decoder', async () => {
+	const {audio, events} = speaker({}, null);
+	await audio.start(12000, 0);
+	await audio.close();
+	assert.deepEqual(events, [['seek', 0], ['MP4: no audio track'], 'file closed', 'done']);
+});
+
+test('the speaker clock suppresses late painting while decoding references and preserving the final picture', async () => {
+	let now = 1000000, audio;
+	const events = [];
+	const system = {timer: {getMicroseconds: () => now}};
+	const deadline = {remainingMilliseconds: () => 0};
+	const media = sdkModule('mp4', {
+		'../system': system,
+		'../system/deadline': deadline,
+		'./mp4-reader': {
+			async playMp4(source, size, sink, options) {
+				options.duration(500);
+				for (let i = 0; i < 5; i++) {
+					now = [1000000, 1100000, 1300000, 1400000, 1500000][i];
+					await sink.h264(Buffer.from([i]), 100 * i);
+				}
+				audio.done = true;
+				return 5;
+			},
+		},
+	});
+	const player = sdkModule('av', {
+		'../system': system,
+		'../system/deadline': deadline,
+		'./controls': sdkModule('controls', {}),
+		'./soundtrack': {Soundtrack: class {
+			constructor(path, volume) { this.volume = volume; audio = this; }
+			async start() {}
+			async playedMicros() { return now - 1000000; }
+			async close() { events.push('speaker closed'); }
+		}},
+		'./file': {playMp4File: (surface, path, options) => media.playMp4(surface, {}, 1000, options)},
+	});
+	let busy = false;
+	const submit = async (op, packet) => {
+		assert.equal(busy, false);
+		busy = true;
+		await new Promise(resolve => setImmediate(resolve));
+		events.push([op, packet[0]]);
+		busy = false;
+	};
+	await player.playVideoFile({
+		presentH264: data => submit('show', data),
+		advanceH264: data => submit('advance', data),
+		async closeH264() { assert.equal(busy, false); events.push('video closed'); },
+	}, '/sd/video/clip.mp4');
+	assert.deepEqual(events, [['show', 0], ['show', 1], ['advance', 2], ['show', 3], ['show', 4],
+		'video closed', 'speaker closed']);
 });

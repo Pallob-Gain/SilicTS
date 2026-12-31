@@ -25,6 +25,7 @@
 #endif
 #ifdef UVM_FS_SDMMC
 #include "driver/sdmmc_host.h"
+#include "esp_heap_caps.h"
 #endif
 
 #define FS_FILES 8
@@ -275,7 +276,17 @@ static void file_io(fs_job_t *j,bool writing) {
         if(pos>=0&&!f->append&&lseek(f->fd,previous,SEEK_SET)<0){fail_errno(j,"file cursor restore failed");return;}
         errno=saved;if(count<0){fail_errno(j,"file write failed");return;}j->kind=1;j->number=count;
     }else{size_t limit=(size_t)amount;size_t remaining=(size_t)(bound-effective);if(limit>remaining)limit=remaining;
-        uint8_t *bytes=malloc(limit?limit:1);if(!bytes){if(pos>=0&&lseek(f->fd,previous,SEEK_SET)<0){fail_errno(j,"file cursor restore failed");return;}fail(j,"ENOMEM","read allocation failed");return;}
+        uint8_t *bytes = NULL;
+#ifdef UVM_FS_SDMMC
+        // SDMMC reads can DMA whole sectors directly into the caller's buffer.
+        // Give the host internal DMA-capable memory, even on PSRAM builds.
+        const unsigned kind = uvm_fs_config[f->drive].kind;
+        if (limit >= 512 && (kind == 2 || kind == 4))
+            bytes = heap_caps_malloc(limit, MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+        else
+#endif
+            bytes = malloc(limit ? limit : 1);
+        if(!bytes){if(pos>=0&&lseek(f->fd,previous,SEEK_SET)<0){fail_errno(j,"file cursor restore failed");return;}fail(j,"ENOMEM","read allocation failed");return;}
         ssize_t count=read(f->fd,bytes,limit);int saved=errno;
         if(pos>=0&&lseek(f->fd,previous,SEEK_SET)<0){free(bytes);fail_errno(j,"file cursor restore failed");return;}
         errno=saved;if(count<0)fail_errno(j,"file read failed");else result(j,3,bytes,count);free(bytes);

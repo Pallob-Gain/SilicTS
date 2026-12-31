@@ -18,7 +18,7 @@ export class Soundtrack {
 	private batch = Buffer.alloc(4096);
 	private used: int = 0;
 	private ready: (() => void) | null = null;
-	constructor(private path: string, private volume: int, private controls: VideoControls) {}
+	constructor(private path: string, public volume: int, private controls: VideoControls) {}
 
 	start(size: int, startMs: int): Promise<void> {
 		return new Promise<void>(resolve => {
@@ -37,6 +37,26 @@ export class Soundtrack {
 		const resume = this.resumed;
 		this.resumed = null;
 		if (resume !== null) resume();
+	}
+
+	// The timeline serializes this with pause and close. It may overlap
+	// a pending write or finish, even when a seek has not opened the codec yet.
+	async setVolume(percent: int): Promise<void> {
+		const decoder = this.decoder;
+		this.volume = percent;
+		if (decoder === null || this.done) return;
+		try { await decoder.setVolume(percent); }
+		catch (error) { if (!this.done) throw error; }
+	}
+
+	// Position at the I2S submission boundary. The simulated sink and an
+	// unprimed decoder have no speaker clock so the timeline uses its timer.
+	async playedMicros(): Promise<i64> {
+		const decoder = this.decoder;
+		if (decoder === null || decoder.simulated || this.done || this.paused) return -1;
+		const status = await decoder.info();
+		if (status.sampleRate === 0 || status.playedFrames === 0) return -1;
+		return i64(status.playedFrames) * 1000000 / i64(status.sampleRate);
 	}
 
 	async pause(value: boolean): Promise<void> {
@@ -76,6 +96,7 @@ export class Soundtrack {
 		if (decoder === null) {
 			decoder = await open({ volume: this.volume });
 			this.decoder = decoder;
+			console.log('AAC decoder opened, volume', this.volume);
 		}
 		let at = 0;
 		while (at < this.used) {
@@ -109,7 +130,9 @@ export class Soundtrack {
 					},
 					packet: (data: Buffer, atMs: int) => this.packet(data),
 				}, { startMs, cancelled: () => this.stopped || this.controls.interrupted() });
-				if (this.controls.interrupted()) return;
+				if (this.stopped || this.controls.interrupted()) return;
+				if (rate === 0) console.log('MP4: no audio track');
+				else if (this.decoder === null && this.used === 0) console.log('MP4: no AAC packets at this position');
 				await this.flush();
 			} finally {
 				await file.close();
@@ -120,6 +143,10 @@ export class Soundtrack {
 				const drained = this.send(decoder, null);
 				this.begin();
 				await drained;
+				if (decoder.simulated === false && !this.stopped) {
+					const stats = await decoder.info();
+					console.log('Speaker frames', stats.playedFrames, 'buffer underruns', stats.underruns);
+				}
 				console.log('MP4 AAC', rate, 'Hz', channels, 'channels');
 			}
 		} catch (error) {

@@ -177,7 +177,8 @@ export async function prepareOpenH264Codec({
 		headers: names.filter(name => name.endsWith('.h')).map(local),
 		sources: names.filter(name => name.endsWith('.cpp')).map(local),
 		licenses: ['LICENSE', 'NOTICE'].map(local),
-		// Match the upstream ESP-IDF component's private compile options.
-		flags: ['-w', '-fno-strict-aliasing', '-fno-rtti', '-std=gnu++17'],
+		// Favor speed for the software decoder's inner loops only. Keep
+		// the rest of the firmware on its existing optimization profile.
+		flags: ['-O3', '-w', '-fno-strict-aliasing', '-fno-rtti', '-std=gnu++17'],
 	};
 }

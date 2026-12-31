@@ -13,6 +13,10 @@ const video = createVideoRef();
 const message = state('Opening /sd/video');
 const detail = state('Insert a FAT card before startup');
 const playing = state(true);
+const overlay = state(true);
+const volume = state(100);
+let latestMs: int = 0;
+let hideTimer = 0;
 const position = state(0);
 const elapsed = state('0:00');
 const duration = state('0:00');
@@ -38,6 +42,8 @@ function progress(ms: int, total: int): void {
 		duration.value = time(total);
 		seekable.value = total > 0;
 	}
+	latestMs = ms;
+	if (!overlay.value) return;
 	const percent = total > 0 ? int(i64(ms) * 100 / total) : 0;
 	if (percent !== position.value) position.value = percent;
 	const label = time(ms);
@@ -47,6 +53,7 @@ function progress(ms: int, total: int): void {
 // Only the playback owner opens files and changes decoder state. Touch
 // callbacks publish the latest navigation request and wake that owner.
 function select(index: int, ms: int): void {
+	cancelHide();
 	if (seekTimer) clearTimeout(seekTimer);
 	seekTimer = 0;
 	requested = index < 0 ? 0 : index;
@@ -60,10 +67,12 @@ function toggle(): void {
 	if (idle !== null) { select(current, 0); return; }
 	playing.value = !playing.value;
 	controls.pause(!playing.value);
+	showControls();
 }
 
 function seek(value: int): void {
 	if (lengthMs <= 0) return;
+	showControls();
 	position.value = value;
 	const ms = value === 100 ? lengthMs - 1 : int(i64(lengthMs) * value / 100);
 	elapsed.value = time(ms);
@@ -76,6 +85,35 @@ function seek(value: int): void {
 	}, 140);
 }
 
+function cancelHide(): void {
+	if (hideTimer) clearTimeout(hideTimer);
+	hideTimer = 0;
+}
+
+function showControls(): void {
+	cancelHide();
+	if (!overlay.value) {
+		overlay.value = true;
+		progress(latestMs, lengthMs);
+	}
+	if (playing.value) hideTimer = setTimeout(() => {
+		hideTimer = 0;
+		overlay.value = false;
+	}, 3500);
+}
+
+function toggleControls(): void {
+	if (!overlay.value) { showControls(); return; }
+	cancelHide();
+	overlay.value = false;
+}
+
+function changeVolume(value: int): void {
+	showControls();
+	volume.value = value;
+	controls.setVolume(value);
+}
+
 function App() {
 	return (
 		<View style={{ width: 320, height: 240, backgroundColor: '#080e17' }}>
@@ -84,24 +122,50 @@ function App() {
 				<Text style={{ fontSize: 20, color: '#ffffff' }}>{message.value}</Text>
 				<Text style={{ fontSize: 14, color: '#bbcbdb' }}>{detail.value}</Text>
 			</View>
-			<View visible={message.value === ''} style={{ width: 320, height: 240, alignItems: 'center' }}>
-				<View style={{ width: 320, height: 180, alignItems: 'center', backgroundColor: '#000000' }}>
-					<Video ref={video} width={320} height={240} style={{ width: 240, height: 180 }} />
-				</View>
-				<View style={{ width: 320, height: 26, flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 8 }}>
-					<Text style={{ width: 48, fontSize: 12, textAlign: 'center', color: '#e8f4ff' }}>{elapsed.value}</Text>
-					<Slider value={position.value} enabled={seekable.value} onChange={value => seek(value)}
-						style={{ width: 200, height: 18, color: '#52d6ff', backgroundColor: '#35455a' }} />
-					<Text style={{ width: 48, fontSize: 12, textAlign: 'center', color: '#b8cadf' }}>{duration.value}</Text>
-				</View>
-				<View style={{ width: 320, height: 34, flexDirection: 'row', justifyContent: 'center', gap: 8 }}>
-					<Button onClick={() => select(current - 1, 0)}
-						style={{ width: 96, height: 30, padding: 0, borderRadius: 8, fontSize: 14, color: '#edf6ff', backgroundColor: '#1b3047' }}>Previous</Button>
-					<Button onClick={() => toggle()}
-						style={{ width: 96, height: 30, padding: 0, borderRadius: 8, fontSize: 14, color: '#061526', backgroundColor: '#52d6ff' }}>{playing.value ? 'Pause' : 'Play'}</Button>
-					<Button onClick={() => select(current + 1, 0)}
-						style={{ width: 96, height: 30, padding: 0, borderRadius: 8, fontSize: 14, color: '#edf6ff', backgroundColor: '#1b3047' }}>Next</Button>
-				</View>
+			<View visible={message.value === ''} style={{ width: 320, height: 240 }}>
+				<Video ref={video} width={320} height={240}>
+					{/* Hidden controls leave one full-screen touch target. */}
+					<View visible={!overlay.value} style={{ width: 320, height: 240, backgroundColor: 'transparent' }}>
+						<Button onClick={() => toggleControls()}
+							style={{ width: 320, height: 240, padding: 0, borderRadius: 0, backgroundColor: 'transparent' }} />
+					</View>
+					<View visible={overlay.value} style={{ width: 320, height: 240, backgroundColor: 'transparent' }}>
+						<View style={{ width: 320, height: 200, flexDirection: 'row' }}>
+							<Button onClick={() => toggleControls()}
+								style={{ width: 60, height: 200, padding: 0, borderRadius: 0, backgroundColor: 'transparent' }} />
+							<View style={{ width: 200, height: 200 }}>
+								<Button onClick={() => toggleControls()}
+									style={{ width: 200, height: 98, padding: 0, borderRadius: 0, backgroundColor: 'transparent' }} />
+								<View style={{ width: 200, height: 44, flexDirection: 'row', justifyContent: 'center', alignItems: 'center', gap: 16 }}>
+									<Button onClick={() => select(current - 1, 0)}
+										style={{ width: 38, height: 38, padding: 0, borderRadius: 19, fontSize: 12, color: '#f6fbff', backgroundColor: '#081423cf' }}>▏◀</Button>
+									<Button onClick={() => toggle()}
+										style={{ width: 44, height: 44, padding: 0, borderRadius: 22, fontSize: 15, color: '#071725', backgroundColor: '#62dcffef' }}>{playing.value ? '▮▮' : '▶'}</Button>
+									<Button onClick={() => select(current + 1, 0)}
+										style={{ width: 38, height: 38, padding: 0, borderRadius: 19, fontSize: 12, color: '#f6fbff', backgroundColor: '#081423cf' }}>▶▕</Button>
+								</View>
+								<Button onClick={() => toggleControls()}
+									style={{ width: 200, height: 58, padding: 0, borderRadius: 0, backgroundColor: 'transparent' }} />
+							</View>
+							<View style={{ width: 60, height: 200, justifyContent: 'center', alignItems: 'center' }}>
+								<View style={{ width: 44, height: 146, padding: 5, gap: 2, alignItems: 'center', justifyContent: 'center', borderRadius: 20, backgroundColor: '#081423d9' }}>
+									<Text style={{ fontSize: 10, color: '#c5d6e4', backgroundColor: 'transparent' }}>VOL</Text>
+									<Slider value={volume.value} onChange={value => changeVolume(value)}
+										style={{ width: 34, height: 96, color: '#7aebce', backgroundColor: '#42586c' }} />
+									<Text style={{ fontSize: 12, color: '#7aebce', backgroundColor: 'transparent' }}>{volume.value}%</Text>
+								</View>
+							</View>
+						</View>
+						<View style={{ width: 320, height: 40, alignItems: 'center' }}>
+							<View style={{ width: 304, height: 32, flexDirection: 'row', justifyContent: 'center', alignItems: 'center', gap: 6, borderRadius: 16, backgroundColor: '#081423df' }}>
+								<Text style={{ width: 42, fontSize: 12, textAlign: 'center', color: '#edf6ff', backgroundColor: 'transparent' }}>{elapsed.value}</Text>
+								<Slider value={position.value} enabled={seekable.value} onChange={value => seek(value)}
+									style={{ width: 192, height: 26, color: '#62dcff', backgroundColor: '#42586c' }} />
+								<Text style={{ width: 42, fontSize: 12, textAlign: 'center', color: '#c5d6e4', backgroundColor: 'transparent' }}>{duration.value}</Text>
+							</View>
+						</View>
+					</View>
+				</Video>
 			</View>
 		</View>
 	);
@@ -136,8 +200,9 @@ async function run(surface: VideoSurface): Promise<void> {
 			playing.value = true;
 			progress(0, 0);
 			message.value = '';
+			showControls();
 			try {
-				const frames = await playVideoFile(surface, path, { audio: speaker, controls, onProgress: progress });
+				const frames = await playVideoFile(surface, path, { audio: speaker, volume: volume.value, controls, onProgress: progress });
 				if (controls.stopped) break;
 				if (frames === 0) throw new Error('Empty video');
 				console.log('Played', frames, 'frames from', path);
@@ -154,6 +219,7 @@ async function run(surface: VideoSurface): Promise<void> {
 					return;
 				}
 			} finally {
+				cancelHide();
 				if (seekTimer) clearTimeout(seekTimer);
 				seekTimer = 0;
 			}
@@ -181,6 +247,7 @@ async function player(surface: VideoSurface): Promise<void> {
 		if (requested >= 0) continue;
 		if (message.value !== '') return;
 		playing.value = false;
+		showControls();
 		await new Promise<void>(resolve => { idle = () => { idle = null; resolve(); }; });
 	}
 }

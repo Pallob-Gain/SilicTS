@@ -6,7 +6,8 @@ import { OPENH264_VERSION, OPENH264_SHA256, OPENH264_TREE_SHA256 } from './openh
 export function firmwareVideoDecoder(description, decoder = 'esp-h264') {
 	if (!['esp-h264', 'openh264'].includes(decoder)) throw new Error('--h264-decoder must be esp-h264 or openh264');
 	const jpeg = (description.nativeImports ?? []).some(binding => binding.name === 'silicts.video.jpeg.present');
-	const h264 = (description.nativeImports ?? []).some(binding => binding.name === 'silicts.video.h264.present');
+	const h264 = (description.nativeImports ?? []).some(binding =>
+		binding.name === 'silicts.video.h264.present' || binding.name === 'silicts.video.h264.advance');
 	return { version: 1, jpeg, backend: jpeg ? 'esp_new_jpeg-software' : null, ...(h264 ? { h264: true } : {}), ...(h264 && decoder === 'openh264' ? { openh264: true } : {}) };
 }
 export function validateVideoDecoderSelection(selection) {

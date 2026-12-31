@@ -374,13 +374,27 @@ int uvm_lvgl_upsert(uvm_lvgl *ctx,const uvm_lvgl_widget *v) {
         /* Keep the knob inside the logical hit rectangle, including endpoints. */
         int32_t knob=v->height<v->width?v->height:v->width;
         if(knob>20) knob=20;
-        int32_t inset=knob/2, track=v->width-2*inset;
+        /* LVGL infers the drag axis from the child dimensions, so even
+         * a nearly square vertical slider needs a taller than wide track. */
+        int vertical=v->height>v->width;
+        int32_t length=vertical?v->height:v->width, inset=knob/2;
+        if(vertical && inset>0 && length-2*inset<2) inset--;
+        int32_t track=length-2*inset;
         if(track<1) track=1;
         int32_t thickness=knob/3;
+        if(thickness>=track) thickness=track-vertical;
         if(thickness<1) thickness=1;
-        if(thickness>track) thickness=track;
-        lv_obj_set_pos(slot->child,inset,(v->height-thickness)/2);
-        lv_obj_set_size(slot->child,track,thickness);
+        if(vertical) {
+            lv_obj_set_pos(slot->child,(v->width-thickness)/2,inset);
+            lv_obj_set_size(slot->child,thickness,track);
+            /* The thin painted track must accept the full volume hit area. */
+            int32_t pad=(v->width-thickness+1)/2;
+            lv_obj_set_ext_click_area(slot->child,pad>inset?pad:inset);
+        } else {
+            lv_obj_set_pos(slot->child,inset,(v->height-thickness)/2);
+            lv_obj_set_size(slot->child,track,thickness);
+            lv_obj_set_ext_click_area(slot->child,LV_DPX(8));
+        }
         colors(slot->child,v->background,LV_PART_MAIN,0);
         colors(slot->child,v->foreground,LV_PART_INDICATOR,0);
         colors(slot->child,v->foreground,LV_PART_KNOB,0);
@@ -550,12 +564,65 @@ int uvm_lvgl_transfer_canvases(uvm_lvgl *source,uvm_lvgl *target) {
     return 1;
 }
 
+#if LV_USE_IMAGE
+/* Both leases are live until set_video returns. Compare RGB565 directly,
+ * without keeping a third copy or trusting a hash. For each band only look
+ * outside the dirty span found so far. Motion across the full width ends
+ * the search early. At most 16 areas per picture, fewer for matching spans. */
+static void video_damage(lv_obj_t *obj,const uint8_t *old,const uint8_t *pixels,int32_t w,int32_t h) {
+    lv_area_t bounds, pending={0};
+    lv_obj_get_coords(obj,&bounds);
+    int32_t rows=h>256?(h+15)/16:16;
+    bool active=false;
+    for(int32_t y=0;y<h;y+=rows) {
+        int32_t end=LV_MIN(y+rows,h),left=w,right=0;
+        for(int32_t row=y;row<end && (left || right<w);row++) {
+            const uint8_t *a=old+row*w*2,*b=pixels+row*w*2;
+            int32_t x=0;
+            while(x<left) {
+                int32_t next=LV_MIN(x+16,left);
+                if(memcmp(a+x*2,b+x*2,(next-x)*2)) {left=x;break;}
+                x=next;
+            }
+            if(left==w)continue;
+            x=w;
+            while(x>right && x>left) {
+                int32_t prev=LV_MAX(LV_MAX(x-16,right),left);
+                if(memcmp(a+prev*2,b+prev*2,(x-prev)*2)) {right=x;break;}
+                x=prev;
+            }
+        }
+        if(left>=right)continue;
+        lv_area_t area={bounds.x1+left,bounds.y1+y,bounds.x1+right-1,bounds.y1+end-1};
+        if(active && pending.x1==area.x1 && pending.x2==area.x2 && pending.y2+1==area.y1) {
+            pending.y2=area.y2;
+        } else {
+            if(active)lv_obj_invalidate_area(obj,&pending);
+            pending=area;
+            active=true;
+        }
+    }
+    if(active)lv_obj_invalidate_area(obj,&pending);
+}
+#endif
+
 int uvm_lvgl_set_video(uvm_lvgl *ctx,uint32_t id,uint32_t width,uint32_t height,const uint8_t *pixels) {
 #if LV_USE_IMAGE
     if(!ctx||id>=ctx->count||!pixels||!width||!height||width>640||height>480||width*height>153600)return 0;
     widget_slot *slot=&ctx->widgets[id];if(slot->kind!=18||!slot->obj)return 0;
     lv_display_set_default(ctx->display);
     lv_image_cache_drop(&slot->image);
+    if(slot->image.data && lv_image_get_src(slot->obj)==&slot->image &&
+       slot->image.header.w==width && slot->image.header.h==height &&
+       lv_obj_get_width(slot->obj)==(int32_t)width && lv_obj_get_height(slot->obj)==(int32_t)height &&
+       lv_image_get_scale_x(slot->obj)==LV_SCALE_NONE && lv_image_get_scale_y(slot->obj)==LV_SCALE_NONE) {
+        const uint8_t *old=slot->image.data;
+        /* The descriptor remains installed. set_src would invalidate the
+         * entire image and erase the benefit of the region comparison. */
+        slot->image.data=pixels;
+        video_damage(slot->obj,old,pixels,(int32_t)width,(int32_t)height);
+        return 1;
+    }
     memset(&slot->image,0,sizeof(slot->image));
     slot->image.header.magic=LV_IMAGE_HEADER_MAGIC;
     slot->image.header.cf=LV_COLOR_FORMAT_RGB565;

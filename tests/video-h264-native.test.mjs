@@ -96,10 +96,37 @@ static uint8_t first[] = {
 };
 static uint8_t predicted[] = {0,0,0,1,0x41,0x9a,0x20,0x02,0x80};
 
+// Compare against the per-pixel BT.601 conversion, including saturated
+// channels and negative intermediates. Strides are independent in OpenH264.
+static unsigned channel(int value) {
+    return value <= 0 ? 0 : value >= 255 * 256 ? 255 : (unsigned)value / 256;
+}
+static void check_native_size(unsigned ys, unsigned cs) {
+    static uint8_t y[(W + 7) * SCREEN_H], u[(W / 2 + 5) * (SCREEN_H / 2)], v[sizeof u];
+    for (unsigned i = 0; i < sizeof y; ++i) y[i] = (uint8_t)(73 * i + i / W);
+    for (unsigned i = 0; i < sizeof u; ++i) {
+        u[i] = (uint8_t)(37 * i + 19);
+        v[i] = (uint8_t)(i / 3 + 127);
+    }
+    uvm_blit_i420(y, u, v, ys, cs, W, SCREEN_H, screen, W, SCREEN_H);
+    for (unsigned row = 0; row < SCREEN_H; ++row) {
+        for (unsigned col = 0; col < W; ++col) {
+            unsigned c = (row / 2) * cs + col / 2;
+            int l = 298 * (y[row * ys + col] - 16) + 128, d = u[c] - 128, e = v[c] - 128;
+            unsigned r = channel(l + 409 * e), g = channel(l - 100 * d - 208 * e), b = channel(l + 516 * d);
+            assert(screen[row * W + col] == ((r / 8 << 11) | (g / 4 << 5) | (b / 8)));
+        }
+    }
+}
+
 int main(void) {
+    check_native_size(W, W / 2);
+    check_native_size(W + 7, W / 2 + 5);
     assert(uvm_h264_decode(first, sizeof first, screen, 0, SCREEN_H));
     assert(uvm_h264_decode(first, 262145, screen, W, SCREEN_H));
     assert(uvm_h264_decode(first + 3, sizeof first - 3, screen, W, SCREEN_H));
+    assert(uvm_h264_decode(first, sizeof first, NULL, W, SCREEN_H));
+    assert(uvm_h264_advance(NULL, 0, W, SCREEN_H));
     assert(creates == 0);
     fault = NO_MEMORY;
     assert(uvm_h264_decode(first, sizeof first, screen, W, SCREEN_H));
@@ -112,8 +139,10 @@ int main(void) {
         const uint16_t expected = y < TOP || y >= TOP + H ? 0 : 0xffff;
         assert(screen[y * W] == expected && screen[(y + 1) * W - 1] == expected);
     }
+    assert(!uvm_h264_advance(predicted, sizeof predicted, W, SCREEN_H));
+    assert(pictures == 2 && screen[(TOP + 1) * W + 8] == 0xffff);
     assert(!uvm_h264_decode(predicted, sizeof predicted, screen, W, SCREEN_H));
-    assert(pictures == 2 && creates == 1 && opens == 1 && closes == 0);
+    assert(pictures == 3 && creates == 1 && opens == 1 && closes == 0);
     assert(!screen[(TOP + 1) * W + 8]);
     uvm_h264_close();
     uvm_h264_close();
@@ -129,12 +158,17 @@ int main(void) {
         fault = error;
         assert(uvm_h264_decode(predicted, sizeof predicted, screen, W, SCREEN_H));
         assert(creates == deletes && opens == closes);
+        fault = OK;
+        assert(!uvm_h264_decode(first, sizeof first, screen, W, SCREEN_H));
+        fault = error;
+        assert(uvm_h264_advance(predicted, sizeof predicted, W, SCREEN_H));
+        assert(creates == deletes && opens == closes);
     }
     return 0;
 }
 `;
 
-test('H.264 wrapper consumes separate NALs, letterboxes I420 and retires failed streams', () => {
+test('H.264 wrapper consumes separate NALs, converts packed and padded I420, letterboxes and retires failed streams', () => {
 	const out = join(root, 'out');
 	mkdirSync(out, {recursive: true});
 	const dir = mkdtempSync(join(out, 'h264-native-'));

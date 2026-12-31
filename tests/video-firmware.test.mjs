@@ -1,4 +1,4 @@
-// SilicTS selective JPEG decoder build checks. Project license not selected.
+// SilicTS selective video decoder build checks. Project license not selected.
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { firmwareVideoDecoder, validateVideoDecoderManifest, validateVideoDecoderSymbols } from '../tools/firmware-video.mjs';
@@ -53,6 +53,17 @@ test('H.264 requires an explicit import, a pinned decoder and matching symbols',
 	assert.equal(validateVideoDecoderSymbols('42000000 T esp_h264_dec_process', h264), true);
 	assert.throws(() => validateVideoDecoderSymbols('', h264), /esp_h264_dec_process/);
 	assert.throws(() => validateVideoDecoderSymbols('42000000 T esp_h264_dec_process', firmwareVideoDecoder({})), /esp_h264_dec_process/);
+});
+
+test('Decode-only H.264 selects the same single decoder without pulling in JPEG', () => {
+	const present = 'silicts.video.h264.present';
+	const advance = 'silicts.video.h264.advance';
+	for (const decoder of ['esp-h264', 'openh264']) {
+		const expected = firmwareVideoDecoder(source([present]), decoder);
+		assert.deepEqual(firmwareVideoDecoder(source([advance]), decoder), expected);
+		assert.deepEqual(firmwareVideoDecoder(source([advance, present]), decoder), expected);
+		assert.deepEqual(firmwareVideoDecoder(source(['silicts.video.h264.other']), decoder), firmwareVideoDecoder({}));
+	}
 });
 
 test('OpenH264 requires a reachable AVC operation and replaces the compact decoder', () => {

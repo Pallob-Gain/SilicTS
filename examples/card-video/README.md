@@ -3,8 +3,8 @@
 This example plays supported videos and their AAC-LC soundtracks in `/video` on
 the ES3C28P microSD card. It uses the same native 320×240 `Video` surface
 as the [flash example](../video/README.md). It reads files from the card
-in directory order. It displays the picture at 240×180 to keep the controls
-visible below it. Connect a speaker to hear the soundtrack. Playback works offline.
+in directory order. The picture fills the 320×240 display, with controls over the
+picture. Connect a speaker to hear the soundtrack. Playback works offline.
 
 ## Try it
 
@@ -24,14 +24,18 @@ npm run upload:card-video
 
 ## Touch controls
 
-Playback starts automatically and advances in SD directory order.
+Playback starts automatically and advances in SD directory order. Tap the
+picture outside the controls to show or hide them. The panel hides after 3.5
+seconds of inactivity during playback and stays open when you pause.
 
 - **Pause** freezes the picture and pauses the speaker. **Play** resumes
   both. After the final clip, tap **Play** to replay it.
 - **Previous** goes back one file or restarts the first. **Next** advances
   one file and wraps to the first after the last. Switching files starts playback.
   If a file fails to open, navigation continues in the requested direction.
-- Drag the slider between **elapsed time** and **duration**. The thumb moves
+- Drag the vertical **VOL** slider on the right to change speaker volume.
+  It starts at 100%. Drag down to mute and up for louder sound. The level carries across seeks and files.
+- Drag the blue slider between **elapsed time** and **duration**. The thumb moves
   immediately. After the last movement, the player waits 140 ms to combine
   drag events into one seek. A paused seek shows a still preview and stays quiet.
 
@@ -56,7 +60,14 @@ No codec download or network connection is needed on the board.
 Read-only files can be up to 2,147,483,647 bytes. Each H.264 access unit
 including initial headers must fit in 256 KiB. Each JPEG must fit in 60 KiB.
 The decoder fits H.264 pictures to the screen with black bars as needed.
-The sample clock controls pacing. High frame rates may play more slowly.
+The speaker clock controls pacing when AAC is playing. On demanding clips
+the decoder can process late frames without displaying them to reduce lag.
+The serial monitor reports the submitted audio frames and buffer underruns.
+The video frame count includes frames decoded only for prediction.
+If a later keyframe is already due, playback can skip intervening samples
+and resume there. These skipped samples do not count as decoded frames.
+At native size, the display refreshes only changed spans of each frame.
+Paused video can still update the controls without repainting the picture.
 
 ### Why a clip might be skipped
 
