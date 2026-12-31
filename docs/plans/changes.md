@@ -2,6 +2,10 @@
 
 # Change log: native-performance work
 
+## Application settings in the starter and editor
+
+New apps list the schema defaults under `build`, leaving the instruction cache size to the selected performance profile. The Build Flags picker also edits `assets` and `warningsAsErrors` at the project level. The desktop target has a labeled Build Flags button. Checked Touch Counter with both modes. Embedded packaged the fonts in the app. External produced two separate font files.
+
 ## Widgets in the project README
 
 The opening gallery links each screen of the SilicTS TSX port to its component. Captured the Profile, Analytics and Shop tabs with the native LVGL widget probe at 320 × 320 on a virtual display. The example keeps its board defaults. The introduction explains how reactive state and touch events connect to the controls.

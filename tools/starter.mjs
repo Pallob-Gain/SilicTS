@@ -124,6 +124,12 @@ export async function createStarter(directoryPath, {
 	const app = template === 'touch-counter' && await fs.readFile(path.join(source, 'app.tsx'));
 	await directory(root);
 	if ((await fs.readdir(root)).length) throw new Error('Choose a new or empty directory. Found files in ' + root);
+	// Keep new applications self-documenting without pinning the cache size,
+	// which follows the selected performance profile unless explicitly set.
+	const schema = JSON.parse(await fs.readFile(path.join(engineRoot, 'docs/spec/silicts.schema.json'), 'utf8'));
+	const build = Object.fromEntries(Object.entries(schema.$defs.build.properties)
+		.filter(([, field]) => Object.hasOwn(field, 'default'))
+		.map(([key, field]) => [key, field.default]));
 	const manifest = path.join(root, 'silicts.json');
 	await fs.mkdir(path.join(root, 'src'));
 	await fs.mkdir(path.join(root, 'assets'));
@@ -133,7 +139,7 @@ export async function createStarter(directoryPath, {
 	await fs.writeFile(path.join(root, '.gitignore'), '/.silicts/\n/out/\n*.simulator.json\n', { flag: 'wx' });
 	await fs.writeFile(manifest, json({
 		$schema: './.silicts/silicts.schema.json', schemaVersion: 1, kind: 'app', name,
-		entries: ['src/main.ts'], target, assets: 'embedded', warningsAsErrors: false, dependencies: {},
+		entries: ['src/main.ts'], target, assets: 'embedded', warningsAsErrors: false, build, dependencies: {},
 	}), { flag: 'wx' });
 	await prepareEditor(root, { engineRoot });
 	return manifest;

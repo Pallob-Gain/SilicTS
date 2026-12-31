@@ -34,7 +34,13 @@ The local installer checks every copied file and refuses to replace an existing 
 
 Open a trusted local **application folder** containing `silicts.json`. In a parent folder or multi-root workspace, focus a source file in the app. The closest saved manifest determines which app owns the buttons. A broken manifest or a non-app project hides them. Saving a corrected app manifest restores them.
 
-For a hardware board, the buttons after the port are **Build**, **Upload**, **Simulate** and **Monitor**. Use the down arrow beside **Build** or run **SilicTS: Configure Build Flags** to review the defaults, change several settings and choose **Save**. This edits the app’s `build` section in `silicts.json`. Escape or **Cancel** discards pending choices. Save your source edits and click **Build** first. After the build succeeds, click **Upload** and confirm the board and port. **Simulate** opens the desktop simulator. **Monitor** opens the selected serial port. Stop the monitor task before uploading again. A desktop target shows **Simulate** alongside the chip and board selectors.
+For a hardware board, the buttons after the port are **Build**, **Upload**, **Simulate** and **Monitor**. Open **Build Flags** with the arrow beside **Build** or run **SilicTS: Configure Build Flags**. Desktop projects show **Build Flags** and **Simulate** next to the target selectors.
+
+Choose **Assets → Embedded** to include images, fonts and public resources in the application package. Choose **Assets → External** to build separate files for those resources. The simulator loads them alongside the package. For hardware, the firmware builder packs the resources into `assets.bin`. Rebuild after changing the setting.
+
+**Save** writes `assets` and `warningsAsErrors` at the top level of `silicts.json`. Firmware options such as `console` and `cpuFrequency` go inside `build`. **Reset all to defaults** removes the overrides when you save. **Cancel** or Escape discards pending changes.
+
+Save your source files and click **Build** first. After the build succeeds, click **Upload** and confirm the board and port. **Simulate** opens the desktop simulator. **Monitor** opens the selected serial port. Stop the monitor task before uploading again.
 
 During a build or upload, its button becomes **Cancel Build** or **Cancel Upload**. The command only stops the current app’s task. Confirm before interrupting an upload. If the device cannot boot after an interrupted flash, upload the complete image again.
 

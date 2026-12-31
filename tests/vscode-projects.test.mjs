@@ -226,7 +226,7 @@ test('a completed upload cannot cancel a subsequent one through a stale confirma
 });
 
 test('status bar follows manifest validity, trust and board changes without launching the CLI', async t => {
-	const { file, bar, listeners, workspace, events, tasks } = await fixture(t, 'panel-a');
+	const { file, bar, listeners, workspace, items, events, tasks } = await fixture(t, 'panel-a');
 	assert.deepEqual(bar(), ['setup', ...deviceBar]);
 	for (const invalid of ['{', 'null', '{"kind":"app"}', manifest(' '), manifest('desktop').replace('"app"', '"workspace"')]) {
 		await fs.writeFile(file, invalid);
@@ -235,13 +235,15 @@ test('status bar follows manifest validity, trust and board changes without laun
 	}
 	await fs.writeFile(file, '\uFEFF' + manifest('desktop'));
 	await listeners.change();
-	assert.deepEqual(bar(), ['setup', 'selectChip', 'selectBoard', 'sim']);
+	assert.deepEqual(bar(), ['setup', 'selectChip', 'selectBoard', 'buildFlags', 'sim']);
+	assert.match(items['silicts.buildFlags'].text, /Build Flags/);
 	await fs.unlink(file);
 	await listeners.delete();
 	assert.deepEqual(bar(), []);
 	await fs.writeFile(file, manifest('basic-b'));
 	await listeners.create();
 	assert.deepEqual(bar(), ['setup', ...deviceBar]);
+	assert.equal(items['silicts.buildFlags'].text, '$(chevron-down)');
 	workspace.isTrusted = false;
 	await listeners.editor();
 	assert.deepEqual(bar(), []);

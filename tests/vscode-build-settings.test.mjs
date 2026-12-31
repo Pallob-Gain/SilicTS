@@ -61,9 +61,10 @@ test('the actual Build Flags command edits the selected app without running a to
 	Object.assign(vscode.window, { createStatusBarItem: () => ({ show: noop, hide: noop }), onDidChangeActiveTextEditor: noop,
 		showErrorMessage: msg => assert.fail(msg) });
 	await extension.register(vscode, { subscriptions: [], globalState: new Map(), workspaceState: new Map() }, {});
-	picks.push('opt', 0, 'cpuFrequency', 160, 'usbDfuOnBoot', false, 'save');
+	picks.push('assets', 'external', 'warningsAsErrors', true, 'opt', 0, 'cpuFrequency', 160, 'usbDfuOnBoot', false, 'save');
 	const expected = JSON.parse(doc.text);
 	await commands['silicts.buildFlags']();
+	Object.assign(expected, { assets: 'external', warningsAsErrors: true });
 	Object.assign(expected.build, { opt: 0, cpuFrequency: 160, usbDfuOnBoot: false });
 	assert.deepEqual(JSON.parse(doc.disk), expected);
 	assert.equal(doc.saves, 1);
@@ -72,10 +73,12 @@ test('the actual Build Flags command edits the selected app without running a to
 
 test('picker choices and defaults match the firmware schema, including profile-dependent cache', async () => {
 	const { run, picks, doc } = editor();
-	const schema = JSON.parse(readFileSync(new URL('../docs/spec/silicts.schema.json', import.meta.url))).$defs.build;
-	for (const [key, field] of Object.entries(schema.properties)) {
+	const schema = JSON.parse(readFileSync(new URL('../docs/spec/silicts.schema.json', import.meta.url)));
+	const { assets, warningsAsErrors } = schema.oneOf.find(item => item.properties.kind.const === 'app').properties;
+	const fields = { assets, warningsAsErrors, ...schema.$defs.build.properties };
+	for (const [key, field] of Object.entries(fields)) {
 		picks.push(items => {
-			assert.deepEqual(items.filter(i => i.key).map(i => i.key).sort(), Object.keys(schema.properties).sort());
+			assert.deepEqual(items.filter(i => i.key).map(i => i.key).sort(), Object.keys(fields).sort());
 			const item = items.find(i => i.key === key);
 			assert.match(item.description, /default/);
 			return item;
@@ -106,6 +109,50 @@ test('append, change and reset preserve unrelated JSON, escapes, BOM and CRLF', 
 	picks.push('reset', 'save');
 	await run();
 	assert.equal(doc.disk, before);
+});
+
+test('asset packaging and warnings live at app level and preserve unrelated text on desktop', async () => {
+	const before = '\uFEFF{\r\n  "entries": ["src/main.ts", "src/a,b.ts"],\r\n  "name": "Panel",\r\n' +
+		'  "kind": "app", "schemaVersion": 1, "target": "desktop",\r\n' +
+		'  "dependencies": {"assets":"\\u0031", "build":"{ , }"},\r\n  "build": { "console" : "usb" }\r\n}\r\n';
+	const { run, doc, picks } = editor(before);
+	picks.push('assets', items => {
+		assert.match(items.find(item => item.value === 'embedded').detail, /\.uvm/);
+		const external = items.find(item => item.value === 'external');
+		assert.match(external.detail, /partition/);
+		return external;
+	}, 'warningsAsErrors', true, 'save');
+	await run();
+	assert.equal(doc.disk, before.replace('\r\n}\r\n', ',\r\n  "assets": "external",\r\n  "warningsAsErrors": true\r\n}\r\n'));
+	picks.push(items => {
+		const assets = items.find(i => i.key === 'assets');
+		assert.equal(assets.label, 'Assets');
+		assert.equal(assets.description, 'External');
+		return assets;
+	}, 'embedded', 'warningsAsErrors', false, 'save');
+	await run();
+	assert.equal(doc.disk, before.replace('\r\n}\r\n', ',\r\n  "assets": "embedded",\r\n  "warningsAsErrors": false\r\n}\r\n'));
+	picks.push('assets', undefined, 'warningsAsErrors', undefined, 'save');
+	await run();
+	assert.equal(doc.disk, before);
+});
+
+test('reset removes only the configured flags even at the beginning and middle of a manifest', async () => {
+	const { run, doc, picks } = editor('{"assets":"external","warningsAsErrors":true,"build":{"cpuFrequency":80},' + JSON.stringify(app).slice(1));
+	picks.push('reset', 'save');
+	await run();
+	assert.deepEqual(JSON.parse(doc.disk), app);
+	assert.equal(doc.edits, 1);
+});
+
+test('invalid top-level flags and misplaced firmware settings cannot be overwritten', async () => {
+	for (const part of ['"assets":false', '"warningsAsErrors":"false"', '"assets":"other"',
+		'"assets":"embedded","assets":"external"', '"build":{"assets":"external"}', '"build":{"warningsAsErrors":false}']) {
+		const { run, doc, picks } = editor(JSON.stringify(app).slice(0, -1) + ',' + part + '}');
+		picks.push('reset', 'save');
+		await assert.rejects(run(), /build|duplicate|assets|warningsAsErrors/);
+		assert.equal(doc.edits, 0);
+	}
 });
 
 test('incompatible selections stay in the picker until corrected', async () => {

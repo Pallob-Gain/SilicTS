@@ -25,6 +25,14 @@ test('Touch Counter compiles from a standalone project with desktop, rectangular
 		assert.equal(project.configFile, file);
 		assert.equal(project.name, path.basename(app));
 		assert.equal(project.target, target);
+		const manifest = JSON.parse(fs.readFileSync(file, 'utf8'));
+		assert.equal(manifest.assets, 'embedded');
+		assert.equal(manifest.warningsAsErrors, false);
+		assert.deepEqual(manifest.build, {
+			console: 'uart', coreDebugLevel: 'info', cpuFrequency: 'highest', usbDfuOnBoot: false,
+			performanceProfile: 'baseline', opt: 2, mode: 'aot', panicSites: 'device', h264Decoder: 'esp-h264',
+		});
+		assert.deepEqual(project.build, manifest.build);
 		assert.deepEqual(project.entries, [path.join(app, 'src/main.ts')]);
 		const artifact = compileFileArtifact(project.entries[0], { projectRoot: app, libraryRoot: app, target: project.target });
 		assert.deepEqual(artifact.warnings, []);

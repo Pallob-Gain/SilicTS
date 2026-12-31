@@ -2,7 +2,11 @@
 'use strict';
 
 // Keep the standalone extension in sync with the build schema (checked in tests).
-const fields = {
+const projectFields = {
+	assets: ['Assets', 'embedded', ['embedded', 'external']],
+	warningsAsErrors: ['Warnings as errors', false, [false, true]],
+};
+const firmwareFields = {
 	console: ['Console', 'uart', ['uart', 'usb', 'none']],
 	coreDebugLevel: ['Core log level', 'info', ['none', 'error', 'warn', 'info', 'debug', 'verbose']],
 	cpuFrequency: ['CPU frequency', 'highest', [80, 160, 240, 'highest']],
@@ -15,14 +19,21 @@ const fields = {
 	h264Decoder: ['H.264 decoder', 'esp-h264', ['esp-h264', 'openh264']],
 };
 
+const fields = { ...projectFields, ...firmwareFields };
+const assetDetails = {
+	embedded: 'Include resources in the .uvm package.',
+	external: 'Store resources beside the .uvm package and in the device asset partition.',
+};
+
 function display(key, value) {
 	if (key === 'cpuFrequency' && typeof value === 'number') return value + ' MHz';
-	return ({ uart: 'UART', usb: 'USB', true: 'Enabled', false: 'Disabled', highest: 'Highest supported',
+	return ({ embedded: 'Embedded', external: 'External', uart: 'UART', usb: 'USB', true: 'Enabled', false: 'Disabled', highest: 'Highest supported',
 		aot: 'Native (AOT)', vm: 'Interpreter (VM)', '16k': '16 KiB', '32k': '32 KiB' })[value] ?? String(value);
 }
 
 async function pick(window, app) {
 	let build = { ...app.build };
+	for (const key of Object.keys(projectFields)) if (Object.hasOwn(app, key)) build[key] = app[key];
 	for (;;) {
 		const fallback = key => fields[key][1] ?? (build.performanceProfile === 'speed' ? '32k' : '16k');
 		const options = Object.entries(fields).map(([key, [label]]) => ({
@@ -50,41 +61,50 @@ async function pick(window, app) {
 		const values = [undefined, ...fields[key][2]].map(value => ({
 			value, label: value === undefined ? 'Use default (' + display(key, fallback(key)) + ')' : display(key, value),
 			description: value === build[key] ? 'Current' : '',
+			detail: key === 'assets' ? assetDetails[value ?? fallback(key)] : undefined,
 		}));
-		const selected = await window.showQuickPick(values, { title: label + ' · build.' + key });
+		const property = Object.hasOwn(projectFields, key) ? key : 'build.' + key;
+		const selected = await window.showQuickPick(values, { title: label + ' · ' + property });
 		if (selected?.value !== undefined) build[key] = selected.value;
 		else if (selected) delete build[key];
 	}
 }
 
-// JSON.parse has validated the syntax. Locate the top-level object so editing it
-// leaves all other values, whitespace and escapes byte-for-byte intact.
-function replacement(text, build) {
-	let depth = 0, field, start, end;
+// JSON.parse already checked the syntax. Locate the top-level member without
+// normalizing unrelated fields, large numbers, whitespace or escaped strings.
+function replaceSetting(text, key, setting) {
+	let depth = 0, member, field, start, end;
 	const seen = new Set();
-	for (const { 0: token, index } of text.matchAll(/"(?:\\.|[^"\\])*"(?:\s*:)?|[{}]/g)) {
-		if (token === '{') {
-			if (depth === 1 && field !== undefined && start === undefined) start = index;
-			depth++;
-		} else if (token === '}') {
-			if (--depth === 1 && start !== undefined && end === undefined) end = index + 1;
-		} else if (token.endsWith(':') && (depth === 1 || depth === 2 && start !== undefined && end === undefined)) {
+	for (const { 0: token, index } of text.matchAll(/"(?:\\.|[^"\\])*"(?:\s*:)?|[{}\[\],]/g)) {
+		if (depth === 1 && member === key && (token === ',' || token === '}'))
+			end = text.slice(0, index).trimEnd().length;
+		if (token === '{' || token === '[') depth++;
+		else if (token === '}' || token === ']') depth--;
+		else if (token.endsWith(':') && (depth === 1 || depth === 2 && member === 'build')) {
 			const name = JSON.parse(token.slice(0, -1));
 			if (seen.has(depth + name)) throw new Error('Remove the duplicate key ' + name + ' in silicts.json first.');
 			seen.add(depth + name);
-			if (depth === 1 && name === 'build') field = index;
+			if (depth === 1) {
+				member = name;
+				if (member === key) {
+					field = index;
+					start = index + token.length;
+					while (/\s/.test(text[start])) start++;
+				}
+			}
 		}
 	}
-	if (!Object.keys(build).length) {
+	if (setting === undefined) {
 		const next = text.slice(end).match(/^\s*,\s*/);
-		return next ? [field, end + next[0].length, ''] : [text.lastIndexOf(',', field), end, ''];
+		if (next) return text.slice(0, field) + text.slice(end + next[0].length);
+		return text.slice(0, text.lastIndexOf(',', field)) + text.slice(end);
 	}
 	const indent = text.match(/\n([ \t]+)"/)?.[1] ?? '';
 	const newline = text.includes('\r\n') ? '\r\n' : '\n';
-	const value = JSON.stringify(build, null, indent).replaceAll('\n', newline + indent);
-	if (start !== undefined) return [start, end, value];
+	const value = JSON.stringify(setting, null, indent).replaceAll('\n', newline + indent);
+	if (start !== undefined) return text.slice(0, start) + value + text.slice(end);
 	const at = text.slice(0, text.lastIndexOf('}')).trimEnd().length;
-	return [at, at, ',' + (indent ? newline + indent : ' ') + '"build": ' + value];
+	return text.slice(0, at) + ',' + (indent ? newline + indent : ' ') + '"' + key + '": ' + value + text.slice(at);
 }
 
 async function configureBuild(vscode, uri) {
@@ -99,18 +119,29 @@ async function configureBuild(vscode, uri) {
 	if ('build' in app && (!app.build || typeof app.build !== 'object' || Array.isArray(app.build)))
 		throw new Error('Set build to an object in silicts.json.');
 	for (const [key, value] of Object.entries(app.build ?? {})) {
-		if (!Object.hasOwn(fields, key) || !fields[key][2].includes(value))
+		if (!Object.hasOwn(firmwareFields, key) || !firmwareFields[key][2].includes(value))
 			throw new Error('Check build.' + key + ' in silicts.json before changing build flags.');
 	}
-	const build = await pick(window, app);
-	if (!build || JSON.stringify(build) === JSON.stringify(app.build ?? {})) return;
-	const [from, to, value] = replacement(text, build);
+	for (const [key, field] of Object.entries(projectFields)) {
+		if (Object.hasOwn(app, key) && !field[2].includes(app[key]))
+			throw new Error('Check ' + key + ' in silicts.json before changing build flags.');
+	}
+	const flags = await pick(window, app);
+	if (!flags) return;
+	const { assets, warningsAsErrors, ...build } = flags;
+	let updated = text;
+	for (const [key, value] of Object.entries({ assets, warningsAsErrors })) {
+		if (app[key] !== value) updated = replaceSetting(updated, key, value);
+	}
+	if (JSON.stringify(build) !== JSON.stringify(app.build ?? {}))
+		updated = replaceSetting(updated, 'build', Object.keys(build).length ? build : undefined);
+	if (updated === text) return;
 	const disk = Buffer.from(await workspace.fs.readFile(file)).toString('utf8');
 	if (doc.isClosed || doc.isDirty || doc.version !== version || disk.replace(/^\uFEFF/, '') !== text.replace(/^\uFEFF/, ''))
 		throw new Error('silicts.json changed. Open Build Flags again.');
 	const edit = new vscode.WorkspaceEdit();
-	edit.replace(file, new vscode.Range(doc.positionAt(from), doc.positionAt(to)), value);
-	if (!await workspace.applyEdit(edit) || doc.isClosed || doc.getText() !== text.slice(0, from) + value + text.slice(to))
+	edit.replace(file, new vscode.Range(doc.positionAt(0), doc.positionAt(text.length)), updated);
+	if (!await workspace.applyEdit(edit) || doc.isClosed || doc.getText() !== updated)
 		throw new Error('Could not apply the build flags. Check silicts.json before saving.');
 	if (!await doc.save()) throw new Error('Could not save silicts.json. Review the pending changes in the editor.');
 }

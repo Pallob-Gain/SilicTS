@@ -150,7 +150,7 @@
 					"description": "Board ID, local board reference or desktop."
 				},
 				"assets": {
-					"description": "Storage for images, fonts and resources in the app’s public/ directory. For example, public/styles.css is packaged at /styles.css.",
+					"description": "Package assets inside the application (embedded) or as separate files (external). Applies to imported images, fonts and public/ resources.",
 					"enum": [
 						"embedded",
 						"external"
@@ -190,6 +190,7 @@
 					"$ref": "#/$defs/numericWarnings"
 				},
 				"warningsAsErrors": {
+					"description": "Treat numeric warnings as build errors.",
 					"type": "boolean",
 					"default": false
 				}

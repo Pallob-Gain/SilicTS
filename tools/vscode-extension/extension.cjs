@@ -159,7 +159,9 @@ function register(vscode, context, cli = host) {
 		items.sim.show();
 		deviceButton('build', 'Build', current, desktop);
 		deviceButton('upload', 'Upload', current, desktop);
-		for (const item of [items.port, items.buildFlags, items.monitor]) {
+		items.buildFlags.text = desktop ? '$(settings-gear) Build Flags' : '$(chevron-down)';
+		items.buildFlags.show();
+		for (const item of [items.port, items.monitor]) {
 			if (desktop) item.hide();
 			else item.show();
 		}

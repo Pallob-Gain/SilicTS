@@ -10,7 +10,7 @@ Build a device UI in TSX, change boards and test your application on the desktop
 
 ## Change hardware
 
-Open a trusted local folder containing an app’s `silicts.json`. The status bar shows **Build**, **Upload**, **Simulate** and **Monitor** after the chip, board and port selectors. For a desktop target, only **Simulate** and the chip and board selectors apply. When apps are nested, open a source file inside the app to select it.
+Open a trusted local folder containing an app’s `silicts.json`. The status bar shows **Build**, **Upload**, **Simulate** and **Monitor** after the chip, board and port selectors. For a desktop target, **Build Flags** and **Simulate** follow the chip and board selectors. When apps are nested, open a source file inside the app to select it.
 
 The status bar lets you change the target. Selecting a chip filters the boards. Only a confirmed board selection updates `silicts.json` and `silicts.lock.json`. The board definition identifies the chip. Keep explicit wiring and your application's hardware requirements in sync when switching.
 
@@ -18,7 +18,11 @@ The status bar lets you change the target. Selecting a chip filters the boards. 
 
 ## Build flags and cancellation
 
-Use the arrow beside **Build** to edit firmware options. Select a setting, choose a value, and repeat for any other flags. **Save** writes your choices to `silicts.json`. **Reset all to defaults** clears overrides when you save. **Cancel** closes the menu without saving.
+Use the arrow beside **Build** or select **Build Flags** for a desktop project. Choose one or more settings, then save.
+
+Choose **Assets → Embedded** to include images, fonts and public resources in the application package. Choose **Assets → External** to build separate files for those resources. The simulator loads them alongside the package. For hardware, the firmware builder packs the resources into `assets.bin`. Rebuild after changing the setting.
+
+**Save** writes `assets` and `warningsAsErrors` at the top level of `silicts.json`. Firmware options such as `console` and `cpuFrequency` go inside `build`. **Reset all to defaults** removes the overrides when you save. **Cancel** or Escape discards pending changes.
 
 While a build or upload is running, click **Cancel Build** or **Cancel Upload** to stop that app’s task. An interrupted upload may leave the board unable to boot. Confirm only if you are ready to upload again.
 
