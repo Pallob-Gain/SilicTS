@@ -5,7 +5,7 @@ import { mkdtempSync, mkdirSync, readFileSync, writeFileSync, rmSync } from 'nod
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { spawnSync } from 'node:child_process';
-import { packageHash, validateSourceMap, sourceLocation, annotateLlvm, readSourceMap } from '../tools/aot-debug.mjs';
+import { packageHash, validateSourceMap, sourceLocation, annotateLlvm, firmwareDebugMap, restoreFirmwareSources, readSourceMap } from '../tools/aot-debug.mjs';
 import { findClang } from '../tools/aot.mjs';
 import { debugFirmware } from '../tools/debug-firmware.mjs';
 import { parseFirmware } from '../tools/firmware.mjs';
@@ -17,6 +17,20 @@ const source = 'function sum() {\n return 42;\n}\n';
 const sourceMap = () => ({ format: 'silicts-source-map-v1', packageSha256: packageHash(binary),
 	files: [{ path: resolve('out', 'quoted "file.ts'), sha256: packageHash(source) }],
 	functions: [{ id: 0, name: 'sum', positions: [{ pc: 2, file: 0, line: 2, column: 2 }] }] });
+
+test('firmware DWARF is independent of the app folder and resolves duplicate source names', () => {
+	const a = sourceMap();
+	a.files.push({ ...a.files[0], path: resolve('out', 'nested', 'quoted "file.ts') });
+	const b = { ...a, files: a.files.map(f => ({ ...f, path: f.path.replace('out', 'different-root') })) };
+	const stable = firmwareDebugMap(a);
+	assert.deepEqual(stable, firmwareDebugMap(b));
+	assert.notEqual(stable.files[0].path, stable.files[1].path);
+	for (const [i, file] of stable.files.entries()) {
+		assert.equal(restoreFirmwareSources(file.path + ':8', a), a.files[i].path + ':8');
+		assert.equal(restoreFirmwareSources(file.path.replaceAll('/', '\\') + ':8', b), b.files[i].path + ':8');
+	}
+	assert.equal(restoreFirmwareSources('silicts-ts/9/main.ts:3', a), 'silicts-ts/9/main.ts:3');
+});
 
 test('source locations preserve native alias scopes and branch weights without reusing their IDs', () => {
 	const native = [

@@ -42,7 +42,7 @@ import { resolveBoardMemory } from '../hardware/board-packages.mjs';
 import { projectLibraryIds } from '../compiler/libraries.mjs';
 import { validateFirmwarePathPrefixes } from './firmware-paths.mjs';
 import { integerLoopArgs, validateFirmwareIntegerLoops } from './aot-integer-loops.mjs';
-import { annotateLlvm, readSourceMap } from './aot-debug.mjs';
+import { annotateLlvm, firmwareDebugMap, readSourceMap } from './aot-debug.mjs';
 const root=resolve(dirname(fileURLToPath(import.meta.url)),'..');
 
 function run(file,args,env) {
@@ -183,7 +183,7 @@ export async function verifyIntegerLoops(directory,manifest,description,symbols)
 			report:await readFile(await assertFirmwareOutputPath(directory,join(directory,'application.loops.json')),'utf8'),
 			llvm:await readFile(await assertFirmwareOutputPath(directory,join(directory,'application.ll')),'utf8'),
 			control:await readFile(join(scratch,'control.ll'),'utf8'),
-			emitted:{llvm:map?annotateLlvm(emitted,map):emitted,report:await readFile(join(scratch,'build.json'),'utf8')},
+			emitted:{llvm:map?annotateLlvm(emitted,firmwareDebugMap(map)):emitted,report:await readFile(join(scratch,'build.json'),'utf8')},
 		});
 	} finally {await rm(scratch,{recursive:true,force:true});}
 }

@@ -9,7 +9,7 @@ const out = fileURLToPath(new URL('../out/', import.meta.url));
 const manifest = JSON.parse(readFileSync(join(source, 'package.json'), 'utf8'));
 // The checkout-only language server plugin imports the compiler by relative
 // path. Installed apps already have the SDK declarations and CLI checker.
-manifest.files = ['extension.cjs', 'host.cjs', 'preview.cjs'];
+manifest.files = ['extension.cjs', 'build-settings.cjs', 'host.cjs', 'preview.cjs'];
 delete manifest.dependencies;
 delete manifest.contributes.typescriptServerPlugins;
 if (!process.env.npm_execpath) throw new Error('Use npm run build:editor to package the local extension.');
@@ -17,7 +17,7 @@ mkdirSync(out, { recursive: true });
 const temp = mkdtempSync(join(out, 'vsix-'));
 try {
 	writeFileSync(join(temp, 'package.json'), JSON.stringify(manifest, null, '\t'));
-	for (const name of ['extension.cjs', 'host.cjs', 'preview.cjs', 'README.md'])
+	for (const name of [...manifest.files, 'README.md'])
 		copyFileSync(join(source, name), join(temp, name));
 	const output = join(out, 'silicts-local-' + manifest.version + '.vsix');
 	const result = spawnSync(process.execPath, [process.env.npm_execpath, 'exec', '--yes', '--ignore-scripts',

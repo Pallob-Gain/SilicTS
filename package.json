@@ -11,7 +11,7 @@
 		"build:preview": "node tools/development-cargo.mjs build --locked --release -p silicts-cli -p uvm-runtime -p uvm-simulator -p uvm-aot && node tools/package-preview.mjs",
 		"test:preview": "node tools/test-preview.mjs",
 		"build:editor": "node tools/package-editor.mjs",
-		"test:editor": "node --test --test-concurrency=2 tests/starter.test.mjs tests/managed-targets.test.mjs tests/project-build-options.test.mjs tests/vscode-projects.test.mjs tests/preview-install.test.mjs",
+		"test:editor": "node --test --test-concurrency=2 tests/starter.test.mjs tests/managed-targets.test.mjs tests/project-build-options.test.mjs tests/vscode-projects.test.mjs tests/vscode-build-settings.test.mjs tests/preview-install.test.mjs",
 		"test:device": "node --test --test-concurrency=2 tests/managed-core.test.mjs tests/managed-build.test.mjs tests/managed-device-io.test.mjs tests/managed-toolchain.test.mjs tests/setup-esp.test.mjs tests/upload-firmware.test.mjs tests/board-kit.test.mjs",
 		"test:managed-libraries": "node --test --test-concurrency=2 tests/managed-libraries.test.mjs tests/native-snapshot.test.mjs tests/arduino-sources.test.mjs tests/example-projects.test.mjs",
 		"toolchain": "node tools/manage-esp.mjs",

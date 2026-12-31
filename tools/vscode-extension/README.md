@@ -10,9 +10,17 @@ Build a device UI in TSX, change boards and test your application on the desktop
 
 ## Change hardware
 
-The status bar has chip, board and upload port selectors. Selecting a chip filters the boards. Only a confirmed board selection updates `silicts.json` and `silicts.lock.json`. The board definition identifies the chip. Keep explicit wiring and your application's hardware requirements in sync when switching.
+Open a trusted local folder containing an app’s `silicts.json`. The status bar shows **Build**, **Upload**, **Simulate** and **Monitor** after the chip, board and port selectors. For a desktop target, only **Simulate** and the chip and board selectors apply. When apps are nested, open a source file inside the app to select it.
+
+The status bar lets you change the target. Selecting a chip filters the boards. Only a confirmed board selection updates `silicts.json` and `silicts.lock.json`. The board definition identifies the chip. Keep explicit wiring and your application's hardware requirements in sync when switching.
 
 **SilicTS: Select Upload Port** lists serial devices without opening them. Rescan after connecting a board. The selected port stays in local workspace storage. A custom VS Code task can use `${command:silicts.uploadPort}` as the value after `--port`. It asks again if the port disappeared.
+
+## Build flags and cancellation
+
+Use the arrow beside **Build** to edit firmware options. Select a setting, choose a value, and repeat for any other flags. **Save** writes your choices to `silicts.json`. **Reset all to defaults** clears overrides when you save. **Cancel** closes the menu without saving.
+
+While a build or upload is running, click **Cancel Build** or **Cancel Upload** to stop that app’s task. An interrupted upload may leave the board unable to boot. Confirm only if you are ready to upload again.
 
 ## Run on a device
 

@@ -8,10 +8,10 @@ async function run() {
 	await extension.activate();
 	const installed = await vscode.commands.getCommands(true);
 	for (const key of ['setup', 'newProject', 'selectChip', 'selectBoard', 'selectPort', 'uploadPort', 'check', 'sim',
-		'installCore', 'build', 'upload', 'monitor']) {
+		'installCore', 'build', 'buildFlags', 'cancelBuild', 'upload', 'cancelUpload', 'monitor']) {
 		assert.ok(installed.includes('silicts.' + key), 'Missing command ' + key);
 	}
-	console.log('Activated SilicTS in VS Code with all twelve commands. ' + extension.extensionPath);
+	console.log('Activated SilicTS in VS Code with all fifteen commands. ' + extension.extensionPath);
 }
 
 module.exports = { run };

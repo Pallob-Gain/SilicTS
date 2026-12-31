@@ -2,6 +2,18 @@
 
 # Change log: native-performance work
 
+## Reproducible device builds
+
+The previous Windows preview added 1,936 bytes to ES3C28P Touch Counter despite an identical application object. Path-dependent Cargo identities changed the linked Rust code. The firmware builder now stages the local Rust dependencies inside one locked workspace and normalizes debug paths and ESP-IDF metadata. The project retains full source paths for debugging locally.
+
+Built the same Touch Counter from different project directories on Windows using the checkout and a freshly packaged preview with the same toolchain. Both produced 1,594,048 application bytes and 91,771 bytes of static internal RAM. The ELF, application image and merged image matched byte for byte. The comparison command passed for the new pair and rejected the older pair. These checks did not flash a board.
+
+## VS Code device actions
+
+Added Build, Upload, Simulate and Monitor beside the selected hardware port. Desktop projects expose Simulate. The extension reads the closest saved app manifest on startup and editor or manifest changes. Discovery runs no tools and opens no ports. The existing commands still check the selected core, build and port, and ask before flashing. Verified the four buttons in the ES3C28P development window and exercised the action routing in the editor tests.
+
+The arrow beside Build opens the project’s firmware flags. Save writes the selected overrides to `silicts.json`. A running Build or Upload becomes a cancel button for that exact task. Upload cancellation requires confirmation. An isolated Windows VS Code host saved settings to a temporary project and stopped two stand-in processes, including a check that declining upload cancellation kept the process running.
+
 ## M2 device builds from the Windows preview
 
 The CLI and VS Code share the ESP32-S3 core. They reuse the checkout builder, AOT emitter and firmware checks. The package contains the matching host emitter and target sources. IDF, cross compilers and vendor dependencies stay in the shared installation. Builds leave serial devices alone. An explicit upload checks the board, current package and flash segments under the build lock. Installation identity, project location, target, entry, options and native locks separate build directories. The monitor, uploader and board kit also share a serial port lock.

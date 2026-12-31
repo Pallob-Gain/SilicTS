@@ -11,6 +11,7 @@
 	"main": "./extension.cjs",
 	"activationEvents": [
 		"workspaceContains:silicts.json",
+		"workspaceContains:**/silicts.json",
 		"onCommand:silicts.uploadPort"
 	],
 	"capabilities": {
@@ -70,6 +71,21 @@
 				"command": "silicts.build",
 				"category": "SilicTS",
 				"title": "Build Firmware"
+			},
+			{
+				"command": "silicts.buildFlags",
+				"category": "SilicTS",
+				"title": "Configure Build Flags"
+			},
+			{
+				"command": "silicts.cancelBuild",
+				"category": "SilicTS",
+				"title": "Cancel Build"
+			},
+			{
+				"command": "silicts.cancelUpload",
+				"category": "SilicTS",
+				"title": "Cancel Upload"
 			},
 			{
 				"command": "silicts.upload",

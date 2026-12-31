@@ -118,6 +118,27 @@ export function annotateLlvm(llvm, map) {
 	return result.join('\n') + `\n!llvm.dbg.cu = !{!${unit}}\n!llvm.module.flags = !{!${debugVersion}, !${dwarfVersion}}\n` + metadata.join('\n') + '\n';
 }
 
+// The app descriptor hashes the ELF including DWARF. Name each firmware
+// source by its stable map index and basename, keeping full paths in the
+// local sidecar for symbolication. Equal basenames remain distinguishable.
+export function firmwareDebugMap(map) {
+	if (!map) return map;
+	return { ...map, files: map.files.map((file, i) => ({
+		...file, path: 'silicts-ts/' + i + '/' + basename(file.path),
+	})) };
+}
+
+export function restoreFirmwareSources(text, map) {
+	if (!map) return text;
+	return text.replace(/\bsilicts-ts[\\/](\d+)[\\/]/g, (prefix, id, offset) => {
+		const path = map.files[id]?.path;
+		if (!path) return prefix;
+		const name = basename(path);
+		if (!text.startsWith(name, offset + prefix.length)) return prefix;
+		return path.slice(0, -name.length);
+	});
+}
+
 export async function annotateLlvmFile(path, map) {
 	if (map) await writeFile(path, annotateLlvm(await readFile(path, 'utf8'), map));
 }

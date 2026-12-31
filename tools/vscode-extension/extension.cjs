@@ -7,9 +7,20 @@ const host = require('./host.cjs');
 const preview = require('./preview.cjs');
 
 const chipLabel = id => ({ desktop: 'Desktop simulator', esp32s3: 'ESP32-S3' })[id] ?? id;
-const manifest = folder => path.join(folder.uri.fsPath, 'silicts.json');
 const portKey = folder => 'uploadPort:' + folder.uri.toString();
 const local = folder => folder?.uri.scheme === 'file';
+
+// Recognize an app using its saved manifest only. The CLI checks the full
+// configuration, dependencies and selected hardware when an action runs.
+async function readApp(uri) {
+	const text = await fs.readFile(path.join(uri.fsPath, 'silicts.json'), 'utf8');
+	const app = JSON.parse(text.replace(/^\uFEFF/, ''));
+	const present = value => typeof value === 'string' && value.trim().length > 0;
+	if (app?.kind !== 'app' || app.schemaVersion !== 1 || !present(app.name) || !present(app.target)
+		|| !Array.isArray(app.entries) || !app.entries.length || !app.entries.every(present))
+		throw new Error('Open a SilicTS app with a valid name, target and entries in silicts.json.');
+	return app;
+}
 
 function validateName(name) {
 	if (!name || name !== name.trim() || /[<>:"/\\|?*\x00-\x1f]|\.$/.test(name)
@@ -23,16 +34,25 @@ function register(vscode, context, cli = host) {
 	const selected = () => context.globalState.get('manager');
 	const offline = () => workspace.getConfiguration('silicts').get('offline', false);
 	const items = {};
-	for (const [key, command, tooltip] of [
-		['setup', 'setup', 'Set up a local SilicTS installation'],
+	const idle = {};
+	const running = new Set(vscode.tasks.taskExecutions.filter(isDeviceTask));
+	for (const [key, command, tooltip, icon, label] of [
+		['setup', 'setup', 'Set up a local SilicTS installation', 'tools', 'Set Up SilicTS'],
 		['chip', 'selectChip', 'Choose a chip and compatible board'],
 		['board', 'selectBoard', 'Change this project’s board'],
 		['port', 'selectPort', 'Choose the upload port on this computer'],
+		['build', 'build', 'Build and verify firmware for the selected board', 'tools', 'Build'],
+		['buildFlags', 'buildFlags', 'Configure build flags in silicts.json', 'chevron-down', 'Build Flags'],
+		['upload', 'upload', 'Upload the last verified firmware to the selected port', 'arrow-up', 'Upload'],
+		['sim', 'sim', 'Run the desktop simulator', 'play', 'Simulate'],
+		['monitor', 'monitor', 'Open the serial monitor on the selected port', 'terminal', 'Monitor'],
 	]) {
 		const item = items[key] = window.createStatusBarItem('silicts.' + key, vscode.StatusBarAlignment.Left, 44 - Object.keys(items).length);
-		item.name = 'SilicTS ' + key;
+		item.name = 'SilicTS ' + (label || key);
+		if (icon) item.text = '$(' + icon + ')' + (key === 'buildFlags' ? '' : ' ' + label);
 		item.command = 'silicts.' + command;
 		item.tooltip = tooltip;
+		if (key === 'build' || key === 'upload') idle[key] = { command: item.command, text: item.text, tooltip };
 		context.subscriptions.push(item);
 	}
 
@@ -42,38 +62,107 @@ function register(vscode, context, cli = host) {
 		return (active && workspace.getWorkspaceFolder(active)) || (folders.length === 1 ? folders[0] : undefined);
 	}
 
+	// Stop at the closest manifest, even when it is invalid or belongs to a
+	// different project kind. Never send a nested app's actions to its parent.
+	async function application(scope) {
+		const active = window.activeTextEditor?.document.uri;
+		const root = scope.uri.fsPath;
+		let dir = active?.scheme === 'file' && workspace.getWorkspaceFolder(active)?.uri.fsPath === root
+			? path.dirname(active.fsPath) : root;
+		for (;;) {
+			const nested = path.relative(root, dir) !== '';
+			const uri = nested ? vscode.Uri.file(dir) : scope.uri;
+			try {
+				const app = await readApp(uri);
+				return { scope, uri, name: nested ? path.basename(dir) : scope.name, target: app.target };
+			} catch (error) {
+				if (!nested || error.code !== 'ENOENT' || path.dirname(dir) === dir) throw error;
+				dir = path.dirname(dir);
+			}
+		}
+	}
+
 	async function project() {
-		const current = folder() || await window.showWorkspaceFolderPick({ placeHolder: 'Choose a SilicTS application' });
-		if (!current && workspace.workspaceFolders?.length) return;
-		if (!local(current)) throw new Error('Open the local folder containing the application’s silicts.json.');
-		const file = manifest(current);
-		const text = await fs.readFile(file, 'utf8');
-		const app = JSON.parse(text);
-		if (app.kind !== 'app') throw new Error('Open an application folder, such as examples/display.');
-		return current;
+		const scope = folder() || await window.showWorkspaceFolderPick({ placeHolder: 'Choose a SilicTS application' });
+		if (!scope && workspace.workspaceFolders?.length) return;
+		if (!local(scope)) throw new Error('Open the local folder containing the application’s silicts.json.');
+		return application(scope);
+	}
+
+	// Track the exact VS Code execution. Several apps can build at once and
+	// the active editor can change while a device task is running.
+	function isDeviceTask(execution) {
+		const def = execution.task.definition;
+		return def.type === 'silicts' && (def.action === 'build' || def.action === 'upload') && !!def.project;
+	}
+
+	function activeTask(action, current) {
+		for (const execution of running) {
+			const def = execution.task.definition;
+			if (def.action === action && def.project === current.uri.toString()) return execution;
+		}
+	}
+
+	function deviceButton(action, label, current, desktop) {
+		const item = items[action];
+		const busy = activeTask(action, current);
+		Object.assign(item, busy ? {
+			text: '$(debug-stop) Cancel ' + label, command: 'silicts.cancel' + label,
+			tooltip: 'Cancel ' + action + ' for ' + current.name,
+		} : idle[action]);
+		if (busy || !desktop) item.show();
+		else item.hide();
+	}
+
+	async function cancel(action) {
+		const current = await project();
+		if (!current) return;
+		const execution = activeTask(action, current);
+		if (!execution) return;
+		if (action === 'upload') {
+			const yes = await window.showWarningMessage('Cancel the upload for ' + current.name + '?', {
+				modal: true, detail: 'Interrupting a flash may leave the board unable to boot. Upload the firmware again to recover.',
+			}, 'Cancel Upload');
+			if (yes !== 'Cancel Upload') return;
+		}
+		if (running.has(execution)) execution.terminate();
+	}
+
+	async function buildFlags() {
+		const current = await project();
+		if (current) await require('./build-settings.cjs').configureBuild(vscode, current.uri);
 	}
 
 	let generation = 0;
 	const chips = new Map(context.globalState.get('boardChips') || []);
 	async function refresh() {
 		const turn = ++generation;
-		const current = folder();
-		for (const item of Object.values(items)) item.hide();
-		if (!local(current) || !workspace.isTrusted || vscode.env.remoteName) return;
-		let app;
-		try { app = JSON.parse(await fs.readFile(manifest(current), 'utf8')); } catch { return; }
-		if (turn !== generation || app.kind !== 'app') return;
-		if (!selected()) {
-			items.setup.text = '$(tools) Set Up SilicTS';
-			items.setup.show();
+		const scope = folder();
+		let current;
+		if (local(scope) && workspace.isTrusted && !vscode.env.remoteName)
+			current = await application(scope).catch(() => undefined);
+		if (turn !== generation) return;
+		if (!current) {
+			for (const item of Object.values(items)) item.hide();
+			return;
 		}
-		const chip = chips.get(app.target);
+
+		const chip = chips.get(current.target);
+		const desktop = chip === 'desktop' || current.target === 'desktop';
 		items.chip.text = '$(circuit-board) ' + (chip ? chipLabel(chip) : 'Chip');
-		items.board.text = '$(device-desktop) ' + (app.target || 'Board');
+		items.board.text = '$(device-desktop) ' + current.target;
 		items.port.text = '$(plug) ' + (state.get(portKey(current)) || 'Upload port');
+		if (selected()) items.setup.hide();
+		else items.setup.show();
 		items.chip.show();
 		items.board.show();
-		items.port.show();
+		items.sim.show();
+		deviceButton('build', 'Build', current, desktop);
+		deviceButton('upload', 'Upload', current, desktop);
+		for (const item of [items.port, items.buildFlags, items.monitor]) {
+			if (desktop) item.hide();
+			else item.show();
+		}
 	}
 
 	async function catalog(exe) {
@@ -193,7 +282,7 @@ function register(vscode, context, cli = host) {
 		if (!current) return;
 		const exe = await manager();
 		if (!exe) return;
-		const before = JSON.parse(await fs.readFile(manifest(current), 'utf8')).target;
+		const before = current.target;
 		const board = await pickBoard(exe, chooseChip, before);
 		if (!board || board.id === before) return refresh();
 		const yes = await window.showInformationMessage('Change ' + current.name + ' from ' + before + ' to ' + board.id + '?',
@@ -229,7 +318,8 @@ function register(vscode, context, cli = host) {
 	function runTask(exe, action, args, current) {
 		if (offline() && ['installCore', 'build', 'check', 'sim'].includes(action)) args = [...args, '--offline'];
 		const execution = new vscode.ProcessExecution(exe, args, { cwd: current?.uri.fsPath ?? path.dirname(exe) });
-		const task = new vscode.Task({ type: 'silicts', action }, current ?? vscode.TaskScope.Global, action, 'SilicTS', execution);
+		const definition = { type: 'silicts', action, project: current?.uri.toString() };
+		const task = new vscode.Task(definition, current?.scope ?? vscode.TaskScope.Global, action, 'SilicTS', execution);
 		return vscode.tasks.executeTask(task);
 	}
 
@@ -270,7 +360,7 @@ function register(vscode, context, cli = host) {
 		const names = ['silicts.json', 'silicts.lock.json'].map(file => path.join(current.uri.fsPath, file));
 		if (workspace.textDocuments.some(doc => doc.isDirty && names.includes(doc.uri.fsPath)))
 			throw new Error('Save the project and lock files first.');
-		return JSON.parse(await fs.readFile(names[0], 'utf8')).target;
+		return (await readApp(current.uri)).target;
 	}
 
 	async function task(action) {
@@ -284,6 +374,7 @@ function register(vscode, context, cli = host) {
 			return;
 		}
 
+		if (activeTask(action, current)) throw new Error('This ' + action + ' is already running for ' + current.name + '.');
 		const target = await savedTarget(current);
 		const board = (await catalog(exe)).find(item => item.id === target);
 		if (!board || board.chip === 'desktop') throw new Error('Select a hardware board with SilicTS: Select Board.');
@@ -314,7 +405,8 @@ function register(vscode, context, cli = host) {
 	for (const [id, handler] of Object.entries({
 		setup, newProject, selectChip: () => changeBoard(true), selectBoard: () => changeBoard(false),
 		selectPort: () => port(true), uploadPort: () => port(false), check: () => task('check'), sim: () => task('sim'),
-		installCore, build: () => task('build'), upload: () => task('upload'), monitor: () => task('monitor'),
+		installCore, buildFlags, build: () => task('build'), upload: () => task('upload'), monitor: () => task('monitor'),
+		cancelBuild: () => cancel('build'), cancelUpload: () => cancel('upload'),
 	})) {
 		context.subscriptions.push(commands.registerCommand('silicts.' + id, async () => {
 			try {
@@ -325,6 +417,13 @@ function register(vscode, context, cli = host) {
 			}
 		}));
 	}
+	context.subscriptions.push(vscode.tasks.onDidStartTask(({ execution }) => {
+		if (!isDeviceTask(execution)) return;
+		running.add(execution);
+		return refresh();
+	}), vscode.tasks.onDidEndTask(({ execution }) => {
+		if (running.delete(execution)) return refresh();
+	}));
 	const watch = workspace.createFileSystemWatcher('**/silicts.json');
 	context.subscriptions.push(watch, watch.onDidCreate(refresh), watch.onDidChange(refresh), watch.onDidDelete(refresh),
 		window.onDidChangeActiveTextEditor(refresh), workspace.onDidChangeWorkspaceFolders(refresh));

@@ -13,11 +13,15 @@ const boards = [
 	{ id: 'basic-b', name: 'Basic', chip: 'chip-b', display: false, touch: false },
 ];
 
-async function fixture(t) {
+const manifest = target => JSON.stringify({
+	schemaVersion: 1, kind: 'app', name: 'Example', target, entries: ['src/main.ts'],
+});
+
+async function fixture(t, target = 'desktop') {
 	const root = await fs.mkdtemp(path.join(os.tmpdir(), 'SilicTS editor '));
 	t.after(() => fs.rm(root, { recursive: true, force: true }));
 	const file = path.join(root, 'silicts.json');
-	await fs.writeFile(file, JSON.stringify({ kind: 'app', target: 'desktop' }));
+	await fs.writeFile(file, manifest(target));
 	const exe = path.join(root, host.launcher);
 	await fs.writeFile(exe, '');
 	const folder = { name: 'Example', uri: { scheme: 'file', fsPath: root, toString: () => root } };
@@ -27,13 +31,20 @@ async function fixture(t) {
 		return { get: id => data.get(id), update: (id, value) => data.set(id, value) };
 	};
 	const context = { subscriptions: [], globalState: state(), workspaceState: state() };
-	const noop = () => {};
+	const items = {}, listeners = {};
+	const listen = key => callback => { listeners[key] = callback; };
 	const workspace = { isTrusted: true, workspaceFolders: [folder], textDocuments: [],
 		getConfiguration: () => ({ get: (_name, fallback) => fallback }),
-		createFileSystemWatcher: () => ({ onDidCreate: noop, onDidChange: noop, onDidDelete: noop }),
-		onDidChangeWorkspaceFolders: noop };
+		getWorkspaceFolder: uri => workspace.workspaceFolders.find(f => uri.fsPath.startsWith(f.uri.fsPath + path.sep)),
+		createFileSystemWatcher: () => ({
+			onDidCreate: listen('create'), onDidChange: listen('change'), onDidDelete: listen('delete'),
+		}),
+		onDidChangeWorkspaceFolders: listen('folders') };
 	const window = {
-		createStatusBarItem: () => ({ show: noop, hide: noop }), onDidChangeActiveTextEditor: noop,
+		createStatusBarItem(id, alignment, priority) {
+			return items[id] = { alignment, priority, show() { this.visible = true; }, hide() { this.visible = false; } };
+		},
+		onDidChangeActiveTextEditor: listen('editor'),
 		showQuickPick(items) {
 			const choice = picks.shift();
 			if (typeof choice === 'function') return choice(items);
@@ -49,7 +60,7 @@ async function fixture(t) {
 			assert.equal(program, exe);
 			events.push(args);
 			if (args[0] === 'core' && args[1] === 'list') return { cores: cli.cores };
-			if (args[0] === 'target') await fs.writeFile(file, JSON.stringify({ kind: 'app', target: args[1] }));
+			if (args[0] === 'target') await fs.writeFile(file, manifest(args[1]));
 			return { targets: boards, mode: 'preview', engine: { version: '0.1.0' } };
 		},
 		serialPorts: async () => ['COM8', 'COM46'] };
@@ -58,13 +69,22 @@ async function fixture(t) {
 			registerCommand: (name, fn) => { handlers[name] = fn; },
 			executeCommand: (command, file) => events.push([command, file]),
 		},
-		ProcessExecution: class { constructor(program, args) { Object.assign(this, { program, args }); } },
-		Task: class { constructor(def, scope, label, source, execution) { this.execution = execution; } },
-		tasks: { executeTask: task => tasks.push(task.execution) } };
+		ProcessExecution: class { constructor(program, args, options) { Object.assign(this, { program, args, options }); } },
+		Task: class { constructor(definition, scope, name, source, execution) {
+			Object.assign(this, { definition, scope, name, source, execution });
+			this.execution.scope = scope;
+		} },
+		tasks: {
+			taskExecutions: [], onDidStartTask: listen('start'), onDidEndTask: listen('end'),
+			executeTask: task => { tasks.push(task.execution); return { task }; },
+		} };
 	await extension.register(vscode, context, cli);
 	const command = id => handlers['silicts.' + id]();
 	assert.equal(events.length, 0, 'activation never runs the CLI');
-	return { exe, command, context, cli, workspace, window, events, picks, tasks, errors, file, root };
+	const bar = () => Object.values(items).filter(item => item.visible)
+		.sort((a, b) => b.priority - a.priority).map(item => item.command.slice('silicts.'.length));
+	return { exe, command, context, cli, workspace, window, events, picks, tasks, errors, file, root,
+		items, bar, listeners, vscode, click: key => handlers[items['silicts.' + key].command]() };
 }
 
 test('setup, chip-filtered board selection and opening a new project use separate process arguments', async t => {
@@ -124,11 +144,140 @@ test('a cancelled setup, untrusted workspace or unsaved project prevents changes
 });
 
 async function hardware(t) {
-	const app = await fixture(t);
+	const app = await fixture(t, 'panel-a');
 	app.context.globalState.update('manager', app.exe);
-	await fs.writeFile(app.file, JSON.stringify({ kind: 'app', target: 'panel-a' }));
+	await app.listeners.change();
 	return app;
 }
+
+const deviceBar = ['selectChip', 'selectBoard', 'selectPort', 'build', 'buildFlags', 'upload', 'sim', 'monitor'];
+
+test('a saved application shows the four status bar actions beside its selected port', async t => {
+	const { items, bar, picks, tasks, window, click, root, errors } = await hardware(t);
+	assert.deepEqual(bar(), deviceBar);
+	picks.push('COM46');
+	await click('port');
+	assert.match(items['silicts.port'].text, /COM46/);
+	let confirmed = false;
+	window.showWarningMessage = (message, options, yes) => {
+		assert.match(message, /panel-a.*COM46/);
+		assert.equal(options.modal, true);
+		confirmed = true;
+		return yes;
+	};
+	for (const [key, title] of [['build', 'Build'], ['upload', 'Upload'], ['sim', 'Simulate'], ['monitor', 'Monitor']]) {
+		const item = items['silicts.' + key];
+		assert.ok(item.visible && item.text.endsWith(' ' + title) && item.tooltip);
+		assert.equal(item.alignment, items['silicts.port'].alignment);
+		await click(key);
+		const port = ['upload', 'monitor'].includes(key) ? ['--port', 'COM46'] : [];
+		assert.deepEqual(tasks.at(-1).args, [key, '--project', root, ...port]);
+	}
+	assert.ok(confirmed);
+	assert.deepEqual(errors, []);
+});
+
+test('cancel targets the running project execution and respects upload confirmation', async t => {
+	const { workspace, items, root, listeners, click, window, bar } = await hardware(t);
+	const job = (action, project) => ({
+		task: { definition: { type: 'silicts', action, project } },
+		stopped: false, terminate() { this.stopped = true; },
+	});
+	const other = job('build', root + '-other');
+	await listeners.start({ execution: other });
+	assert.deepEqual(bar(), deviceBar);
+	const execution = job('build', root);
+	await listeners.start({ execution });
+	assert.match(items['silicts.build'].text, /Cancel Build/);
+	await click('build');
+	assert.equal(execution.stopped, true);
+	assert.equal(other.stopped, false);
+	await listeners.end({ execution });
+	assert.deepEqual(bar(), deviceBar);
+	const upload = job('upload', workspace.workspaceFolders[0].uri.toString());
+	await listeners.start({ execution: upload });
+	assert.match(items['silicts.upload'].text, /Cancel Upload/);
+	window.showWarningMessage = () => undefined;
+	await click('upload');
+	assert.equal(upload.stopped, false);
+	window.showWarningMessage = (_, opts, yes) => {
+		assert.equal(opts.modal, true);
+		assert.match(opts.detail, /boot/);
+		return yes;
+	};
+	await click('upload');
+	assert.equal(upload.stopped, true);
+	await listeners.end({ execution: upload });
+	assert.deepEqual(bar(), deviceBar);
+});
+
+test('a completed upload cannot cancel a subsequent one through a stale confirmation', async t => {
+	const { root, listeners, click, window } = await hardware(t);
+	const job = () => ({ task: { definition: { type: 'silicts', action: 'upload', project: root } },
+		terminate() { assert.fail('wrong execution terminated'); } });
+	const execution = job();
+	await listeners.start({ execution });
+	window.showWarningMessage = async (_, opts, yes) => {
+		await listeners.end({ execution });
+		await listeners.start({ execution: job() });
+		return yes;
+	};
+	await click('upload');
+});
+
+test('status bar follows manifest validity, trust and board changes without launching the CLI', async t => {
+	const { file, bar, listeners, workspace, events, tasks } = await fixture(t, 'panel-a');
+	assert.deepEqual(bar(), ['setup', ...deviceBar]);
+	for (const invalid of ['{', 'null', '{"kind":"app"}', manifest(' '), manifest('desktop').replace('"app"', '"workspace"')]) {
+		await fs.writeFile(file, invalid);
+		await listeners.change();
+		assert.deepEqual(bar(), []);
+	}
+	await fs.writeFile(file, '\uFEFF' + manifest('desktop'));
+	await listeners.change();
+	assert.deepEqual(bar(), ['setup', 'selectChip', 'selectBoard', 'sim']);
+	await fs.unlink(file);
+	await listeners.delete();
+	assert.deepEqual(bar(), []);
+	await fs.writeFile(file, manifest('basic-b'));
+	await listeners.create();
+	assert.deepEqual(bar(), ['setup', ...deviceBar]);
+	workspace.isTrusted = false;
+	await listeners.editor();
+	assert.deepEqual(bar(), []);
+	assert.deepEqual(events, []);
+	assert.deepEqual(tasks, []);
+});
+
+test('the closest application owns its buttons, task directory and port in a multi-root workspace', async t => {
+	const { root, listeners, workspace, window, bar, tasks, picks, click, items, vscode } = await hardware(t);
+	const nested = path.join(root, 'counter');
+	const file = path.join(nested, 'silicts.json');
+	await fs.mkdir(path.join(nested, 'src'), { recursive: true });
+	await fs.writeFile(file, manifest('basic-b'));
+	const uri = fsPath => ({ scheme: 'file', fsPath, toString: () => fsPath });
+	vscode.Uri.file = uri;
+	workspace.workspaceFolders.push({ name: 'Other', uri: uri(root + '-other') });
+	await listeners.folders();
+	assert.deepEqual(bar(), []);
+	window.activeTextEditor = { document: { uri: uri(path.join(nested, 'src', 'app.tsx')) } };
+	await listeners.editor();
+	assert.deepEqual(bar(), deviceBar);
+	assert.match(items['silicts.board'].text, /basic-b/);
+	picks.push('COM46');
+	await click('port');
+	await click('build');
+	assert.deepEqual(tasks.at(-1).args, ['build', '--project', nested]);
+	assert.equal(tasks.at(-1).options.cwd, nested);
+	assert.equal(tasks.at(-1).scope, workspace.workspaceFolders[0]);
+	await fs.writeFile(file, '{}');
+	await listeners.change();
+	assert.deepEqual(bar(), [], 'an invalid nested app must not fall through to its parent');
+	window.activeTextEditor.document.uri = uri(path.join(root, 'app.tsx'));
+	await listeners.editor();
+	assert.match(items['silicts.board'].text, /panel-a/);
+	assert.doesNotMatch(items['silicts.port'].text, /COM46/);
+});
 
 test('installing a core is explicit, works before opening a project and never starts a build', async t => {
 	const { command, cli, events, picks, tasks, workspace, window, errors, exe } = await hardware(t);
@@ -201,7 +350,7 @@ test('unplugging the device or changing the project during confirmation cancels 
 	assert.match(errors.pop(), /port changed/);
 	picks.push('COM46');
 	window.showWarningMessage = async (msg, opts, yes) => {
-		await fs.writeFile(file, JSON.stringify({ kind: 'app', target: 'basic-b' }));
+		await fs.writeFile(file, manifest('basic-b'));
 		return yes;
 	};
 	await command('upload');

@@ -21,7 +21,7 @@ async function compare(left, right) {
 			equal(m.format, 'uvm-firmware-v1');
 			equal(m.mode, 'aot');
 			equal(m.packageSha256, sha(bytes('application.uvm')));
-			// Source locations depend on the directory containing the project.
+			// Keep the application code comparison separate from the final link.
 			const file = join(tmp, name + '.o');
 			execFileSync(objcopy, ['--strip-debug', join(dir, 'application.o'), file], { env, windowsHide: true });
 			const inputs = {
@@ -40,9 +40,11 @@ async function compare(left, right) {
 		const { inputs, ...before } = source;
 		const { inputs: other, ...after } = installed;
 		console.log(JSON.stringify({ source: before, installed: after,
-			byteIdentical: before.merged === after.merged, flashDeltaBytes: after.flashBytes - before.flashBytes }, null, 2));
+			byteIdentical: before.application === after.application && before.merged === after.merged, flashDeltaBytes: after.flashBytes - before.flashBytes }, null, 2));
 		deepStrictEqual(other, inputs, 'Different native application code or target configuration');
-		console.log('Matching native application object, package, assets, drivers, configuration and static RAM for', inputs.target);
+		equal(after.application, before.application, 'Different firmware.bin despite matching application code and target configuration');
+		equal(after.merged, before.merged, 'Different firmware-merged.bin despite matching application firmware');
+		console.log('Matching native application object, package, assets, drivers, configuration, static RAM and final images for', inputs.target);
 	} finally {
 		rmSync(tmp, { recursive: true, force: true });
 	}

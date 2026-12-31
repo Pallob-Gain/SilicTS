@@ -4,7 +4,7 @@ import { readFile, stat } from 'node:fs/promises';
 import { resolve, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { spawnSync } from 'node:child_process';
-import { readSourceMap, sourceLocation, packageHash } from './aot-debug.mjs';
+import { readSourceMap, sourceLocation, packageHash, restoreFirmwareSources } from './aot-debug.mjs';
 import { firmwarePathLocations, localPathPrefixes, mapFirmwarePaths } from './firmware-paths.mjs';
 
 // host-v1 is emitted only for fatal typed and execution traps (runtime/src/typed/panic.rs).
@@ -150,7 +150,7 @@ export async function debugFirmware(args) {
 		}
 		const run = spawnSync(decoder, ['-a', '-f', '-C', '-i', '-e', elf, ...addresses], { windowsHide: true, encoding: 'utf8', timeout: 30000, maxBuffer: 8 * 1024 * 1024 });
 		if (run.error || run.status !== 0) throw new Error(run.error?.message ?? run.stderr);
-		results.push(await localPaths(run.stdout.trim()));
+		results.push(restoreFirmwareSources(await localPaths(run.stdout.trim()), map));
 	}
 	if (!results.length) throw new Error('Usage: node tools/debug-firmware.mjs DIRECTORY --function ID_OR_NAME --pc PC | --trace SERIAL_LOG | 0xADDRESS ...');
 	return results.join('\n\n');

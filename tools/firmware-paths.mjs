@@ -37,7 +37,7 @@ export function firmwarePathPrefixRecord(prefixes) {
 }
 
 // IDF's own project (`.`) and IDF (`/IDF`) maps come later and win.
-export function firmwareMacroPrefixCmake(prefixes, managed) {
+export function firmwareMacroPrefixCmake(prefixes, managed, { directory, projectRoot } = {}) {
 	const repository = prefixes.find(prefix => prefix.kind === 'repository');
 	if (!repository) return '';
 	const maps = [repository];
@@ -46,8 +46,11 @@ export function firmwareMacroPrefixCmake(prefixes, managed) {
 		maps.push({ path: managed.vendorRoot, virtual: repository.virtual + '/.cache' });
 		maps.push({ path: path.join(managed.packages, 'arduino-esp32'), virtual: repository.virtual + '/.cache/esp/arduino-esp32' });
 	}
+	// The app descriptor hashes the entire ELF, including debug paths.
+	if (projectRoot && path.resolve(projectRoot) !== repository.path) maps.push({ path: projectRoot, virtual: 'silicts-app' });
+	if (directory) maps.push({ path: directory, virtual: 'silicts-build' });
 	return maps.map(({ path: directory, virtual }) => {
-		const option = JSON.stringify(`-fmacro-prefix-map=${directory.replaceAll('\\', '/')}=${virtual}`);
+		const option = JSON.stringify(`-ffile-prefix-map=${directory.replaceAll('\\', '/')}=${virtual}`);
 		return `idf_build_set_property(COMPILE_OPTIONS ${option} APPEND)\n`;
 	}).join('');
 }

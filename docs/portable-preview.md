@@ -124,7 +124,9 @@ silicts --from-source 'E:\Work\SilicTS' sim
 silicts --from-source 'E:\Work\SilicTS' build --offline
 ```
 
-To compare two verified AOT builds from the checkout, run `node tools/compare-device-builds.mjs <source-directory> <preview-directory>`. Pass the directories containing `firmware.json`. The tool compares application objects without debug information, package bytes, assets, device configuration and static RAM. It reports both final hashes and the flash size difference separately. Timestamps, linked Rust code and build paths can affect the final image. See the [device comparison](plans/changes.md#m2-device-builds-from-the-windows-preview).
+To compare two verified AOT builds from the checkout, run `node tools/compare-device-builds.mjs <source-directory> <preview-directory>`. Pass the directories containing `firmware.json`. The tool compares application objects without debug information, package bytes, assets, device configuration and static RAM. It prints the SHA-256 hashes and size difference, and fails if either `firmware.bin` or `firmware-merged.bin` differs.
+
+For a reproducible comparison, keep the SilicTS revision, chip core, toolchain, project sources, dependencies, assets and flags identical. Use the same `SOURCE_DATE_EPOCH` (the default is zero). A custom native library can still embed its own paths or timestamps. See the [Touch Counter comparison](plans/changes.md#reproducible-device-builds).
 
 ### Build the local preview from source
 

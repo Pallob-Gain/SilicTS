@@ -214,7 +214,12 @@ Firmware strings carry virtual roots instead of build-machine directories:
 `silicts` (repository), `cargo` (Cargo registry sources), `cargo-home` and
 `rust` (standard library sources) for Rust, and `silicts` for SilicTS C files.
 The Rust runtime is compiled with `--remap-path-prefix` for each root, and the
-generated ESP-IDF project adds `-fmacro-prefix-map` before IDF's own `/IDF` map.
+generated ESP-IDF project uses `-ffile-prefix-map` for C/C++ macros and debug information.
+The builder stages Rust sources in a cached workspace so Cargo identifies dependencies
+by the same relative paths across installations. ESP-IDF uses reproducible build
+metadata and a fixed project version of `1`. Firmware debug information names TypeScript
+files by stable index and basename under `silicts-ts`. The local source map retains the
+original filenames for `silicts debug`.
 `firmware.json` `debug.pathPrefixes` lists the roots; `verify-firmware` rejects an
 image containing the repository, `CARGO_HOME`, Rust sysroot, `IDF_PATH` or
 compiler directory and requires the `silicts` root as a positive control.

@@ -32,7 +32,13 @@ The local installer checks every copied file and refuses to replace an existing 
 
 ## Select a chip, board or port
 
-Open an **application folder** containing `silicts.json` in a trusted local window. The three status bar items also have Command Palette commands.
+Open a trusted local **application folder** containing `silicts.json`. In a parent folder or multi-root workspace, focus a source file in the app. The closest saved manifest determines which app owns the buttons. A broken manifest or a non-app project hides them. Saving a corrected app manifest restores them.
+
+For a hardware board, the buttons after the port are **Build**, **Upload**, **Simulate** and **Monitor**. Use the down arrow beside **Build** or run **SilicTS: Configure Build Flags** to review the defaults, change several settings and choose **Save**. This edits the app’s `build` section in `silicts.json`. Escape or **Cancel** discards pending choices. Save your source edits and click **Build** first. After the build succeeds, click **Upload** and confirm the board and port. **Simulate** opens the desktop simulator. **Monitor** opens the selected serial port. Stop the monitor task before uploading again. A desktop target shows **Simulate** alongside the chip and board selectors.
+
+During a build or upload, its button becomes **Cancel Build** or **Cancel Upload**. The command only stops the current app’s task. Confirm before interrupting an upload. If the device cannot boot after an interrupted flash, upload the complete image again.
+
+You can also use the Command Palette to change the chip, board and port.
 
 | Command | Result |
 | --- | --- |

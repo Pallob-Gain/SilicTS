@@ -1,5 +1,9 @@
 # uVM custom ESP32-S3-WROOM-1-N8R8 reference configuration.
 CONFIG_IDF_TARGET="esp32s3"
+# Keep installation paths, wall-clock time and the surrounding Git checkout out of images.
+CONFIG_APP_REPRODUCIBLE_BUILD=y
+CONFIG_APP_PROJECT_VER_FROM_CONFIG=y
+CONFIG_APP_PROJECT_VER="1"
 CONFIG_ESPTOOLPY_FLASHSIZE_8MB=y
 CONFIG_ESPTOOLPY_FLASHMODE_QIO=y
 CONFIG_ESPTOOLPY_FLASHFREQ_80M=y
