@@ -6,7 +6,7 @@
 
 Ship prebuilt SilicTS bundles by default. Keep compiling SilicTS from source as an explicit fallback for contributors, unsupported hosts and people auditing a build. Never install Rust in the background. A failed download, signature or checksum check stops installation. It cannot trigger a source build.
 
-The [Windows preview](../../portable-preview.md) currently runs from a local folder. Its developer build uses `npm run build:preview` on a configured source machine. The [library workflow](../../../.github/workflows/managed-libraries.yml) runs read-only checks on GitHub. Public releases, a signed installer and the community catalog remain planned. The commands below for downloading community libraries are design examples.
+The [Windows preview](../../portable-preview.md) currently runs from a local folder. Its developer build uses `npm run build:preview` on a configured source machine. The [library workflow](../../../.github/workflows/managed-libraries.yml) runs read-only checks on GitHub. The [Windows workflow](#verify-a-windows-candidate-with-sigstore) attests development candidates on `release`. Public releases, an Authenticode-signed installer and the community catalog remain planned. The commands below for downloading community libraries are design examples.
 
 ## Verify a local release candidate
 
@@ -31,7 +31,7 @@ python -B tools/archive-preview.py --check $zip[0].FullName --output out/recheck
 - `SHA256SUMS` records the archive digest. Compare it with the original build report.
 - `release-candidate.json` records the host, engine, package and ABI versions, inventory digest, size, expanded bytes and entry count. These reports always set `signed` and `publishable` to `false`. They cover the ZIP alone. The separate VSIX needs its own release review.
 - The verifier checks names, file types, byte counts, required components and per-file hashes against the embedded inventory. These checks detect corruption. Authenticating the publisher requires a trusted signature.
-- The [CI workflow](../../../.github/workflows/managed-libraries.yml) exercises synthetic archives, installation and editor flows. Local builds still need clean-machine validation, license review and release signing. No push or pull request uploads the local files.
+- The [CI workflow](../../../.github/workflows/managed-libraries.yml) exercises synthetic archives, installation and editor flows. Local builds still need clean-machine validation, license review and release signing. Local files stay on the development machine.
 
 ## Rehearse the Windows installer
 
@@ -47,6 +47,34 @@ The [packager](../../../tools/installer/package.py) creates `silicts-init.exe`, 
 For a release, the installer fetches that exact ZIP from the GitHub release tagged `vX.Y.Z`. It verifies the archive, extracts it to staging and runs `silicts --version --json` and `silicts doctor --json` before moving it into `%LOCALAPPDATA%\Programs\SilicTS\releases\X.Y.Z`. Existing versions stay in place. By default the installer adds the new version’s `bin` directory to the user PATH for new terminals. Use `--no-modify-path` to skip that step or `--dry-run` to inspect the URL, sizes and destination without installing.
 
 **Keep rehearsal artifacts local.** Before publication, approve redistribution and the signing identity, sign the installer with its final manifest embedded, publish the matching signed metadata and verify the expected publisher in the terminal instructions. Check a fresh installation and an update on clean Windows systems. The rehearsal does not exercise the live download, persistent PATH changes or rollback.
+
+## Verify a Windows candidate with Sigstore
+
+The [release workflow](../../../.github/workflows/windows-release.yml) runs on the `release` branch of `Pallob-Gain/SilicTS`. A GitHub-hosted Windows runner builds the CLI, tests the installer with its actual ZIP and runs Touch Counter. A separate job with no checkout signs [GitHub build provenance](https://docs.github.com/en/actions/concepts/security/artifact-attestations) using Sigstore. Only that job can request a signing identity. The workflow has no permission to publish a GitHub Release.
+
+One attestation covers the ZIP, `release.json`, `silicts-init.exe` and five files read directly from the ZIP. Those files are `silicts.exe`, `uvm-runtime.exe`, `uvm-simulator.exe`, `uvm-aot.exe` and `silicts-native.dll`. Upstream Node and GTK files are covered by the ZIP digest. They retain their original publisher identities. Sigstore leaves the Windows files unchanged. PowerShell's Authenticode check remains a separate requirement for the signed installer instructions.
+
+For a candidate you have received, put the ZIP, installer and `release.json` together in a fresh directory. Get the full commit SHA independently from the [reviewed workflow run](https://github.com/Pallob-Gain/SilicTS/actions/workflows/windows-release.yml). In a trusted checkout with Python 3.10+ and a current, authenticated GitHub CLI, run the following before starting any program in the download.
+
+```powershell
+$commit = Read-Host 'Reviewed release commit (40 hexadecimal characters)'
+python -B tools/installer/verify.py .\out\candidate --commit $commit
+```
+
+The verifier asks [GitHub CLI](https://cli.github.com/manual/gh_attestation_verify) to check the signature, repository, exact workflow, hosted runner, source branch and commit. It compares all eight file hashes with one verified statement. A successful run prints the commit and each verified file. Stop if the command fails. To check a saved attestation, add `--bundle .\out\candidate\provenance.sigstore.json`. Keep the attestation and the exact files together. A local rebuild can have different bytes.
+
+### Transfer a development candidate
+
+By default, GitHub stores the checksums and detached Sigstore bundle as `windows-provenance`. The runner discards the development binaries. To retain a private review copy, set the repository Actions variable `SILICTS_PREVIEW_RECIPIENT` to a tester's **public** PEM encryption certificate before the run. Use a dedicated RSA certificate for this transfer. Keep the corresponding private key on the tester's machine. This certificate only controls who can decrypt the copy. Sigstore signs the build independently.
+
+With that variable set, the Windows job encrypts a TAR archive with OpenSSL CMS and uploads only `candidate.cms` as `windows-test-copy` with one-day retention. Remove the variable after the test. Download both artifacts from the same successful run. With the tester's certificate and private key in a secure directory, decrypt to a new file with OpenSSL 3 and extract into an empty directory. Verify the resulting candidate as above before running it.
+
+```powershell
+openssl cms -decrypt -binary -inform DER -in candidate.cms -recip recipient.pem -inkey private.pem -out candidate.tar
+if ($LASTEXITCODE -eq 0) { tar.exe -xf candidate.tar -C .\out\candidate }
+```
+
+A successful attestation records build origin. Licensing, redistribution review and approval to publish are still required. Any later change to the binaries, including Authenticode signing, requires regenerating the affected inventory, ZIP, installer and attestations.
 
 ## VS Code and the terminal
 
@@ -91,6 +119,7 @@ silicts restore --locked --offline
 | Event | Checks and output | Access |
 | --- | --- | --- |
 | Current managed library changes | Windows CLI tests, local and global dependency checks, offline Arduino fixtures and header snapshots | Read-only CI |
+| Windows candidate on `release` | Build, stage, test and sign the Windows preview with Sigstore | Build has read access only. The isolated signing job can write attestations. |
 | Proposed release candidate | Build each supported host, create an inventory and archive, verify offline relocation, restore, simulation and native examples on clean machines | Isolated builds without release secrets |
 | Proposed device release | Compare firmware built with installed and source tools. Exercise an explicitly assigned board and verify memory reports, upload and monitor | Trusted device lab |
 | Proposed promotion | Confirm licenses, notices, signing authority, version and approvals. Sign and promote the tested bytes once. Verify a fresh install, update and rollback | Protected release environment |

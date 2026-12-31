@@ -85,9 +85,9 @@ The C++ programs use `std::string`, `std::unordered_map` and a handwritten JSON 
 
 ### Install SilicTS from GitHub Releases
 
-**Windows x64 · First signed release pending.** The command below will work once the [first release](https://github.com/Pallob-Gain/SilicTS/releases) is published. Prefer a portable copy? [Download the ZIP from the terminal](docs/portable-preview.md#download-the-portable-zip-from-github-releases) using GitHub CLI or PowerShell.
+**Windows x64 · Public installer pending.** The command below will work once the [first release](https://github.com/Pallob-Gain/SilicTS/releases) is published. Prefer a portable copy? [Download the ZIP from the terminal](docs/portable-preview.md#download-the-portable-zip-from-github-releases) using GitHub CLI or PowerShell.
 
-In PowerShell, download and run the Windows installer. Review the version, download size and destination before confirming.
+The following PowerShell command requires a Windows Authenticode signature. For development builds from the `release` branch, [verify the Sigstore attestation](docs/plans/managed/github-delivery.md#verify-a-windows-candidate-with-sigstore) before use.
 
 ```powershell
 $url = 'https://github.com/Pallob-Gain/SilicTS/releases/latest/download/silicts-init.exe'

@@ -9,10 +9,14 @@ import sys
 import tempfile
 import unittest
 import zipfile
+from unittest import mock
 
 
 SCRIPT = Path(__file__).resolve().parents[1] / 'tools' / 'archive-preview.py'
 preview = runpy.run_path(str(SCRIPT))
+sys.path.insert(0, str(SCRIPT.parent / 'installer'))
+import subjects as signing
+import verify
 
 
 class ArchiveTests(unittest.TestCase):
@@ -43,6 +47,66 @@ class ArchiveTests(unittest.TestCase):
                 output.writestr(item, data)
             output.writestr('engine/preview.json', json.dumps(info))
         return path
+
+    def candidate(self):
+        # Include the third-party runtime in the ZIP, never as a separate
+        # first-party attestation subject.
+        for name in signing.BINARIES:
+            self.files[name] = ('file ' + name).encode()
+        path = self.pack(self.manifest())
+        name = 'SilicTS-0.1.0-win32-x64.zip'
+        data = path.read_bytes()
+        release = dict(version='0.1.0', host='win32-x64', archive=name, bytes=len(data),
+                       sha256=hashlib.sha256(data).hexdigest())
+        path.rename(self.root / name)
+        (self.root / 'release.json').write_text(json.dumps(release))
+        (self.root / 'silicts-init.exe').write_bytes(b'installer')
+        return self.root / name
+
+    def test_signing_subjects_come_from_the_checked_download(self):
+        archive = self.candidate()
+        result = signing.subjects(self.root)
+        expected = {**{key: self.files[key] for key in signing.BINARIES},
+                    **{p.name: p.read_bytes() for p in self.root.iterdir()}}
+        self.assertEqual(len(expected), 8)
+        self.assertNotIn('engine/node.exe', result)
+        self.assertEqual(sorted(result.splitlines()), sorted(
+            hashlib.sha256(data).hexdigest() + '  ' + name for name, data in expected.items()))
+        archive.write_bytes(archive.read_bytes() + b'changed')
+        with self.assertRaisesRegex(ValueError, 'ZIP differs'):
+            signing.subjects(self.root)
+
+    def test_require_one_verified_statement_for_the_exact_release(self):
+        self.candidate()
+        commit = 'a' * 40
+        files = []
+        for line in signing.subjects(self.root).splitlines():
+            digest, name = line.split('  ')
+            files.append(dict(name=name, digest={'sha256': digest}))
+
+        def response(*groups):
+            return json.dumps([{'verificationResult': {'statement': {'subject': group}}}
+                               for group in groups])
+
+        with mock.patch('subprocess.check_output') as gh:
+            gh.return_value = response(files[::-1])
+            self.assertEqual(verify.verify(self.root, commit), signing.subjects(self.root))
+            cmd = gh.call_args.args[0]
+            for flag, expected in [('--repo', 'Pallob-Gain/SilicTS'),
+                                   ('--signer-workflow', 'Pallob-Gain/SilicTS/.github/workflows/windows-release.yml'),
+                                   ('--source-ref', 'refs/heads/release'), ('--source-digest', commit)]:
+                self.assertEqual(cmd[cmd.index(flag) + 1], expected)
+            self.assertIn('--deny-self-hosted-runners', cmd)
+            gh.return_value = response(files[:4], files[4:])
+            with self.assertRaisesRegex(ValueError, 'one signed build'):
+                verify.verify(self.root, commit)
+            gh.return_value = response(files)
+            (self.root / 'silicts-init.exe').write_bytes(b'changed')
+            with self.assertRaisesRegex(ValueError, 'one signed build'):
+                verify.verify(self.root, commit)
+            gh.side_effect = subprocess.CalledProcessError(1, cmd)
+            with self.assertRaises(subprocess.CalledProcessError):
+                verify.verify(self.root, commit)
 
     def test_build_then_check_without_build_tree(self):
         folder = self.root / 'preview-win32-x64'

@@ -2,6 +2,10 @@
 
 # Change log: native-performance work
 
+## Sigstore provenance on the release branch
+
+The [Windows release workflow](managed/github-delivery.md#verify-a-windows-candidate-with-sigstore) builds and tests the installer and package, then sends only their hashes and the hashes of the five first-party binaries plus release metadata to the signing job. The local verifier checks the commit and all eight subjects together. A tester can request an encrypted copy. Public binary distribution remains separate.
+
 ## Local installation from Git
 
 The quick start links directly to the Windows source build. The guide covers cloning the repository, preparing dependencies, building the local ZIP and checking the installed CLI. Contributor tests are separate.
