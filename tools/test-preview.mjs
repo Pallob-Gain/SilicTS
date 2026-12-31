@@ -117,6 +117,13 @@ try {
 	assert.equal(read(lockFile), '{}');
 	fs.unlinkSync(lockFile);
 	assert.equal(run(app, ['restore', '--locked'], { fails: true }).diagnostics[0].code, 'SIL1102');
+	const previousManifest = read(file('silicts.json'));
+	const invalid = JSON.parse(previousManifest);
+	invalid.dependencies = { missing: { provider: 'global', version: '1.0.0' } };
+	fs.writeFileSync(file('silicts.json'), JSON.stringify(invalid));
+	assert.equal(run(app, ['restore'], { fails: true }).status, 'error');
+	assert.equal(fs.existsSync(lockFile), false, 'a failed library restore must not publish a partial lock');
+	fs.writeFileSync(file('silicts.json'), previousManifest);
 	assert.equal(run(app, ['restore']).lock, 'created');
 	assert.equal(read(lockFile), lock);
 

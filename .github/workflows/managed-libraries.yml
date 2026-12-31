@@ -1,0 +1,69 @@
+# SilicTS Windows manager and library lifecycle. Project license not selected.
+name: Managed libraries
+
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/managed-libraries.yml'
+      - 'cli/**'
+      - 'compiler/**'
+      - 'tools/**'
+      - 'tests/**'
+      - 'native/**'
+      - 'package*.json'
+  push:
+    branches: [managed_dev, dev, main]
+    paths:
+      - '.github/workflows/managed-libraries.yml'
+      - 'cli/**'
+      - 'compiler/**'
+      - 'tools/**'
+      - 'tests/**'
+      - 'native/**'
+      - 'package*.json'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: managed-libraries-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  windows:
+    runs-on: windows-2025
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: '22'
+          package-manager-cache: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: '3.12'
+      - name: Prepare pinned Clang for FFI discovery
+        shell: pwsh
+        run: |
+          $llvm = Join-Path $env:RUNNER_TEMP 'llvm-20'
+          $archive = Join-Path $env:RUNNER_TEMP 'LLVM-20.1.8-win64.exe'
+          $url = 'https://github.com/llvm/llvm-project/releases/download/llvmorg-20.1.8/LLVM-20.1.8-win64.exe'
+          curl.exe --fail --location --retry 3 --output $archive $url
+          if ($LASTEXITCODE) { throw 'LLVM download failed' }
+          if ((Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash -ne '3197846a2b19063687dd56e93e34cd941e3548d907f23a6131571321bdf9fe7b') {
+            throw 'LLVM archive checksum mismatch'
+          }
+          7z x $archive "-o$llvm" -y | Out-Null
+          if ($LASTEXITCODE) { throw 'LLVM extraction failed' }
+          $clang = Join-Path $llvm 'bin\clang.exe'
+          & $clang --version
+          if ($LASTEXITCODE) { throw 'Clang is required for this job' }
+          "UVM_CLANG=$clang" | Out-File -FilePath $env:GITHUB_ENV -Append
+      - run: npm ci --ignore-scripts --no-audit
+      - run: npm run test:managed-libraries
+        env:
+          UVM_REQUIRE_LLVM: '1'
+      - run: cargo test --locked -p silicts-cli

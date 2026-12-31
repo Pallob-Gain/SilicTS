@@ -4,6 +4,8 @@
 
 **Current status.** M1a provides the [shared ESP toolchain](../../shared-toolchain.md) and [workspace manifests](../../../silicts.json). M1b has a [local Windows x64 preview](../../portable-preview.md) with a standalone launcher and simulator. An isolated VS Code session passed on the development PC. Clean-machine acceptance, the installer and registry are pending. Firmware uses the [source checkout](../../../readme.md#quick-start).
 
+**Installation and automation.** Prefer verified prebuilt bundles, with an explicit source-build fallback. The [GitHub delivery plan](github-delivery.md) covers release automation, contributor repositories and the community catalog. Native library scope and locking are available in the [local preview](../../native-libraries-guide.md#manage-libraries-in-a-standalone-app).
+
 **Proposed headline — Build devices in TypeScript.**
 
 Design a touchscreen in TSX, try it on your computer, then compile the same source to native firmware. Explain the supported TypeScript subset up front. Show the LLVM path and [measured comparisons](../../../readme.md#performance-on-the-esp32-s3) with their workloads and hardware. Avoid a blanket promise of C++ speed.

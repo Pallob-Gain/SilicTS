@@ -108,8 +108,23 @@
 						"pattern": "\\S"
 					},
 					"additionalProperties": {
-						"type": "string",
-						"pattern": "\\S"
+						"oneOf": [
+							{ "type": "string", "pattern": "\\S" },
+							{
+								"type": "object",
+								"required": ["provider", "version"],
+								"properties": {
+									"provider": { "enum": ["local", "global", "arduino"] },
+									"version": { "type": "string", "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+(-[a-zA-Z0-9.-]+)?$" },
+									"name": { "type": "string" },
+									"header": { "type": "string" },
+									"sources": { "type": "array", "items": { "type": "string" } },
+									"includeDirectories": { "type": "array", "items": { "type": "string" } },
+									"recipe": { "type": "string" },
+									"targets": { "type": "array", "items": { "enum": ["host", "esp32s3"] } }
+								}
+							}
+						]
 					}
 				},
 				"numericWarnings": {

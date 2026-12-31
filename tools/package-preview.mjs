@@ -75,7 +75,12 @@ async function stage(stageDir, options) {
 	for (const file of ['package.json', 'docs/spec/silicts.schema.json', 'templates/touch-counter/src/main.ts',
 		'templates/touch-counter/src/app.tsx', 'tools/starter.mjs', 'tools/managed.mjs', 'tools/managed-sim.mjs',
 		'tools/managed-artifacts.mjs', 'tools/managed-project.mjs', 'tools/toolchain-paths.mjs', 'tools/aot-debug.mjs', 'tools/aot-lowering.mjs',
-		'tools/protocol.mjs']) engine(file);
+		'tools/protocol.mjs', 'tools/libraries.mjs', 'tools/native-host.mjs', 'tools/native-numerics.mjs',
+		'tools/native-snapshot.mjs', 'tools/arduino-sources.mjs', 'tools/bindgen.mjs', 'tools/clang.mjs',
+		'native/tools/extract_zip.py', 'native/include/uvm_native.h']) engine(file);
+	walk(join(root, 'native/recipes'), name => {
+		if (/\.(json|hpp|h)$/.test(name)) engine('native/recipes/' + name);
+	});
 	for (const file of readdirSync(join(root, 'tools'))) {
 		if (/^managed-[\w-]+\.mjs$/.test(file) && !files.has('engine/tools/' + file)) engine('tools/' + file);
 	}

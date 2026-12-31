@@ -2,7 +2,7 @@
 
 # Native-performance roadmap
 
-The [SilicTS product plan](managed/README.md) tracks host tooling separately from native firmware. M1a provides [shared Windows tools](../shared-toolchain.md) and project identity in the source checkout. M1b has a [portable Windows simulator preview](../portable-preview.md). VS Code task and hover checks passed. [Standalone examples](managed/projects.md#standalone-examples) have replaced the flat layouts. Validate the preview on a clean PC and add managed native dependencies in the package stage. Keep hardware delivery separate in M2.
+The [SilicTS product plan](managed/README.md) tracks host tooling separately from native firmware. M1a provides [shared Windows tools](../shared-toolchain.md) and project identity in the source checkout. M1b has a [portable Windows simulator preview](../portable-preview.md). VS Code task and hover checks passed. [Standalone examples](managed/projects.md#standalone-examples) have replaced the flat layouts. The preview supports [project and shared native dependencies](../native-libraries-guide.md#manage-libraries-in-a-standalone-app). Validate it on a clean PC before [GitHub delivery](managed/github-delivery.md). Keep hardware delivery separate in M2.
 
 ### Firmware selection across driver families
 

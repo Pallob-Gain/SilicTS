@@ -2,7 +2,7 @@
 
 # Run a SilicTS project on Windows x64
 
-The local preview runs a TSX touchscreen application on your computer. It includes the compiler, SDK, a private Node.js runtime and the GTK simulator. You can use the unpacked folder without installing development tools or connecting a board. Keep the whole folder together. The standalone device build and upload commands come in a later stage.
+The local preview runs a TSX touchscreen application on your computer. It includes the compiler, SDK, a private Node.js runtime and the GTK simulator. The starter and bundled SDK work without installing development tools or connecting a board. Keep the whole folder together. The standalone device build and upload commands come in a later stage.
 
 This is an unsigned development preview. Keep it local while the project license, third-party notices and distribution review are open.
 
@@ -27,7 +27,22 @@ To start in an existing empty folder, use `silicts init --template touch-counter
 
 ## Try an existing example
 
-The [example projects](../examples/README.md) have the same structure as a new app. Export one from the repository and run `silicts restore --offline` inside it. Public resources in the app's `public/` folder are bundled automatically. The preview includes the built-in WebSocket client library. Custom C++ examples still need native bindings generated with the source tools.
+The [example projects](../examples/README.md) have the same structure as a new app. Export one from the repository and run `silicts restore --offline` inside it. Public resources in the app's `public/` folder are bundled automatically. The preview includes the built-in WebSocket client library. For a C++ or Arduino example, [prepare its bindings](../examples/README.md#check-a-copied-native-app) before running `silicts check`.
+
+## Add a native library
+
+Use `silicts bind` for a local C/C++ header or `silicts add arduino` for an Arduino library. Both install into the selected app by default. To share one version across apps, install it once with `--global` (`-g`). Then select it in each app. For example, in a fresh copy of [TFT_eSPI](../examples/tft-espi/) run the following commands.
+
+```powershell
+silicts restore --offline
+silicts add arduino TFT_eSPI --global --version 2.5.43
+silicts library list -g
+silicts library use tft-espi --version 2.5.43
+silicts library list
+silicts check
+```
+
+Arduino extraction needs Python 3. The first install downloads the index and archives unless already cached. Pass `--offline` to use only cached downloads. TFT_eSPI requires a physical device for drawing. C/C++ header discovery and host builds need LLVM Clang 20 and suitable system headers and build tools. See [native library setup, sharing and removal](native-libraries-guide.md#manage-libraries-in-a-standalone-app).
 
 ## Open the project in an editor
 
@@ -36,23 +51,23 @@ Open the application folder. VS Code needs the preview's `bin` directory on its 
 ```text
 my-counter/
   silicts.json          project name, target, entry files and build options
-  silicts.lock.json     exact local engine identity and selected board
+  silicts.lock.json     exact engine, target and native library identities
   tsconfig.json         shared TypeScript settings
   .vscode/tasks.json    editor commands using the same CLI as the terminal
   src/main.ts           board setup and entry point
   src/app.tsx           interface and state
   assets/               project-owned files
-  .silicts/             generated editor paths and local schema, ignored
+  .silicts/             generated editor paths, schema and local bindings, ignored
   out/                  verified packages and simulator state, ignored
 ```
 
-Commit the two SilicTS files, source, assets, shared settings and `.gitignore`. The generated folders contain machine-specific paths or build results. A teammate with the same unpacked preview runs `silicts restore --locked --offline` to recreate the missing editor files. Run it again after moving the preview. Existing shared settings and tasks are preserved.
+Commit the two SilicTS files, source, assets, shared settings and `.gitignore`. The generated folders contain machine-specific paths or build results. A teammate with the same unpacked preview runs `silicts restore --locked --offline` to recreate editor files and missing bindings from local inputs. Install any pinned global libraries on that machine first. Run it again after moving the preview. Existing shared settings and tasks are preserved.
 
 ## Select and verify an app
 
 - Commands use the nearest `silicts.json`. From a workspace, pass `--project <folder>` or `--project <path-to-silicts.json>`. An app with multiple entries defaults to the one declared `src/main.ts` or `src/main.tsx`. Use `--entry` to select another declared file. The entry must be listed in the manifest.
 - `silicts doctor` checks the inventory and the current project, when present. From a workspace it lists declared members. It never installs components. A digest checks local consistency. Release signing is separate.
-- `silicts restore` can create the first lock for an existing v1 app. `--locked` requires that the lock already matches. A different target in the manifest or a different preview build requires an explicit decision. To change the pin, keep a backup of the old lock outside the app, remove the working copy, run `silicts restore` and review the new lock. Local previews do not fetch other releases or external libraries.
+- `silicts restore` can create the first lock for an existing v1 app. `--locked` requires that the lock already matches. A different target in the manifest or a different preview build requires an explicit decision. To change the pin, keep a backup of the old lock outside the app, remove the working copy, run `silicts restore` and review the new lock. The preview does not fetch other engine releases. Restore can fetch Arduino sources unless you pass `--offline`.
 - `silicts check` compiles the selected entry and verifies the resulting package. `sim` recompiles before launching. A failed check leaves any previous successful build in place. Fix the reported source location and retry.
 - `silicts sim --headless --click 4 --json` reports the initial and updated states of Touch Counter. `silicts sim --smoke` opens a GTK window, tests a button and reset, then closes it. Use plain `sim` for interactive work.
 - `--json` returns a single versioned result with a request ID, status, diagnostics and any generated artifacts. Source ranges use zero-based UTF-16 positions. Process exit zero means success. The Windows launcher supervises owned processes so closing it also closes the simulator.
@@ -69,12 +84,18 @@ silicts --from-source 'E:\Work\SilicTS' sim
 
 ### Build the local preview from source
 
-On a configured Windows x64 MSVC development machine, install the checkout dependencies and prepare the pinned LVGL sources and native simulator first. Packaging uses the local GTK MSVC kit, Visual C++ redistributable directory cached Cargo metadata and LLVM Clang 20 for the desktop SDK library. See [desktop setup](../platforms/desktop-rust/README.md).
+On a configured Windows x64 MSVC development machine, install the checkout dependencies and prepare the pinned LVGL sources and native simulator first. Packaging uses the local GTK MSVC kit, Visual C++ redistributable directory, cached Cargo metadata and LLVM Clang 20 for the desktop SDK library. See [desktop setup](../platforms/desktop-rust/README.md).
 
 ```powershell
 npm run build:preview
 npm run test:preview
+npm run test:managed-libraries
+node tools/test-example-projects.mjs --native-only
+node tools/test-example-projects.mjs --simulate-callback
+python tools/archive-preview.py
 ```
+
+The last three commands need the native development tools and local inputs listed in the [example checks](../examples/README.md#develop-in-the-checkout). The callback check runs trusted C++ code on this PC. The archive command checks the preview inventory and verifies the ZIP in `out/`. It does not sign or publish anything.
 
 The build writes `out/preview-win32-x64/`. It checks the launcher before replacing an earlier generated preview and refuses to overwrite modified or additional files. Keep applications elsewhere. For custom kit locations pass `-- --gtk <prefix> --crt <x64-CRT-directory>` to the build script.
 

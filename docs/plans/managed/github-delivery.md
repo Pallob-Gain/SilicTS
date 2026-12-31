@@ -1,0 +1,53 @@
+<!-- SilicTS delivery plan. Project license not selected. -->
+
+# GitHub delivery and contributor libraries
+
+## Status and decision
+
+Ship prebuilt SilicTS bundles by default. Keep compiling SilicTS from source as an explicit fallback for contributors, unsupported hosts and people auditing a build. Never install Rust in the background. A failed download, signature or checksum check stops installation. It cannot trigger a source build.
+
+The [Windows preview](../../portable-preview.md) currently runs from a local folder. Its developer build uses `npm run build:preview` on a configured source machine. The [library workflow](../../../.github/workflows/managed-libraries.yml) runs read-only checks on GitHub. Public releases, an installer, signing infrastructure and the community catalog remain planned. The commands below for downloading community libraries are design examples.
+
+## A first installation
+
+1. Publish the installer, the release manifest, its signature and the versioned host packages as assets of a GitHub Release. Use a public repository with anonymous downloads. If the development repository stays private, use a separate public distribution repository. Keep project sources and local configuration out of the distribution.
+2. Link the download page to one stable installer filename per supported host. A Windows user may run the installer from a terminal or open it from Downloads. Linux and macOS get a terminal bootstrap when their bundles exist. The bootstrap verifies the selected installer before launching it. No npm, system Node.js or Rust setup for the starter.
+3. The trusted installer verifies the signed manifest, selects the user's OS and CPU, shows download and installed sizes and fetches the exact versioned assets. Use [GitHub's latest release link](https://docs.github.com/en/repositories/releasing-projects-on-github/linking-to-releases) for discovery only. Installation and locked restore use the version-specific release. Keep each file below [GitHub's per-asset limit](https://docs.github.com/en/repositories/releasing-projects-on-github/about-releases). Split large cores into independently verified components.
+4. Install the CLI, SDK and simulator first. Fetch a chip core on request. The SDK, native development tools and Arduino archives are separate components. Honor upstream redistribution terms. Store accepted versions and verified downloads in the [per-user locations](distribution.md#where-files-live). Preserve the last working installation until the new one passes a version and startup check.
+
+### Opt-in source build
+
+Offer source instructions if a compatible prebuilt host is unavailable. Also make them discoverable independently of an install failure. Require an explicit choice, an exact trusted revision, a supported build recipe and an inventory of the host prerequisites. Show the installation footprint and obtain consent before installing any missing tools. Reuse compatible installed tools. A build may require Rust and Cargo, a native linker, Node.js, LLVM, LVGL and GTK. Building just the Rust launcher does not produce the distribution.
+
+Run the build in a separate directory with pinned dependencies. [Cargo build scripts](https://doc.rust-lang.org/cargo/reference/build-scripts.html) can execute code. Never treat a local build as a substitute for verifying its source. Record the revision and tool versions and identify the result as locally built in `doctor`. Keep it separate from official releases and project locks. Require the same simulator and native checks. A local build does not grant redistribution rights or an official signature.
+
+## A community library
+
+Contributors keep ownership of their GitHub repositories. Each publishes a versioned release containing a library manifest, sources, API declarations, documentation, examples, license and tests. A release for native code also declares its supported hosts, chips, build inputs and ABI. Library names include a publisher to prevent name collisions.
+
+1. A maintainer tags a release in the library repository. Its CI validates the package and its sample app, produces a deterministic archive with an inventory, and attaches it to the versioned release.
+2. The maintainer proposes a catalog entry by pull request in a separate index repository. The entry records publisher, package, version, exact commit, release asset URL and digest, platform requirements and dependency versions. Check ownership and license before accepting it. Community libraries never need write access to the SilicTS engine.
+3. Validate pull requests with read-only permissions and no publishing credentials. Treat native builds and tests as untrusted. Use disposable runners. Keep publishing in a separate protected job that signs only the reviewed catalog and validated artifacts. Never run a contributor's scripts with registry credentials.
+4. After approval, publish an immutable index snapshot and signed catalog metadata. An IDE or CLI can cache it for search and completion. A package installed by name must resolve against a trusted index. Direct, unreviewed GitHub imports need an explicit trust decision and an immutable revision.
+5. Resolve dependencies once and check every archive before extraction. Record the commit, content digest and complete dependency graph in `silicts.lock.json`. Prefer explicitly uploaded release assets. GitHub's [generated source archives](https://docs.github.com/en/repositories/working-with-files/using-files/downloading-source-code-archives#stability-of-source-code-archives) may be recompressed. Never treat a mutable branch or tag as a lock.
+6. Apply the same scopes as [native libraries](../../native-libraries-guide.md#manage-libraries-in-a-standalone-app). Install locally unless `--global` is explicit. Select shared versions per application. Keep machine paths out of project locks. An offline restore must identify missing packages without making a network request.
+
+Proposed developer experience, pending the registry stage:
+
+```text
+silicts library search environment
+silicts add @maker/environment --version 1.2.0
+silicts restore --locked --offline
+```
+
+## Release automation gates
+
+| Event | Checks and output | Access |
+| --- | --- | --- |
+| Current managed library changes | Windows CLI tests, local and global dependency checks, offline Arduino fixtures and header snapshots | Read-only CI |
+| Proposed release candidate | Build each supported host, create an inventory and archive, verify offline relocation, restore, simulation and native examples on clean machines | Isolated builds without release secrets |
+| Proposed device release | Compare firmware built with installed and source tools. Exercise an explicitly assigned board and verify memory reports, upload and monitor | Trusted device lab |
+| Proposed promotion | Confirm licenses, notices, signing authority, version and approvals. Sign and promote the tested bytes once. Verify a fresh install, update and rollback | Protected release environment |
+| Proposed library submission | Validate metadata and examples in isolated CI, review publisher and code, then sign and publish the approved catalog snapshot | Separate untrusted checks and protected publishing |
+
+Do not expose release signing on pull requests. A normal development push must never publish binaries, change the stable channel or flash a board.

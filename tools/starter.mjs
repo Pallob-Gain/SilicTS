@@ -2,6 +2,7 @@
 import { randomUUID } from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
+import { exists, jsonFile, libraryPaths } from '../compiler/library-store.mjs';
 import { fileURLToPath } from 'node:url';
 import { selectSdk } from '../compiler/sdk-selection.mjs';
 
@@ -66,6 +67,15 @@ export async function prepareEditor(directoryPath, {
 	const sdk = selectSdk('machine', path.join(engineRoot, 'sdk'));
 	const widgets = path.join(sdk.root, 'widgets/index.d.ts');
 	const modules = { ...sdk.sourceModules, '@silicts/widgets': widgets, '@uvm/widgets': widgets };
+	const manifest = path.join(root, 'silicts.json');
+	if (exists(manifest)) {
+		for (const [id, spec] of Object.entries(jsonFile(manifest).dependencies ?? {})) {
+			if (!spec || typeof spec !== 'object') continue;
+			const { directory } = libraryPaths(root, id, spec.provider, spec.version);
+			const file = path.join(directory, 'index.d.ts');
+			modules['@silicts-libs/' + id] = modules['@uvm-libs/' + id] = file;
+		}
+	}
 	const paths = Object.fromEntries(Object.entries(modules).map(([name, file]) => [name, [portable(file)]]));
 	// Load the same ambient declarations as the compiler, without Node or DOM globals.
 	const files = (await fs.readdir(sdk.root)).filter(file => file.endsWith('.d.ts')).sort();

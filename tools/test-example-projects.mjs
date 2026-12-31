@@ -1,10 +1,11 @@
 // SilicTS offline example checks. Project license not selected.
-// This compiles exported projects. It never starts an application or uploads firmware.
+// Compile only by default. --simulate-callback also runs the trusted Native Callback example.
 import { execFileSync } from 'node:child_process';
 import { strict as assert } from 'node:assert';
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
+import { findClang } from './clang.mjs';
 import { listWorkspaceMembers, readProject } from '../compiler/numeric-config.mjs';
 import { appBuildInputs } from '../compiler/project-identity.mjs';
 
@@ -18,14 +19,17 @@ const native = new Map([
 	['tft-espi', ['add', 'arduino', 'TFT_eSPI', '--version', '2.5.43']],
 ]);
 
-function check(app, source) {
+function check(app, bindings) {
 	const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'SilicTS export '));
 	try {
 		const folder = path.join(temp, app.name);
-		const execute = (command, args) => execFileSync(command, args, {
+		const home = path.join(temp, 'home');
+		const env = { ...process.env, SILICTS_HOME: home };
+		if (bindings && app.name !== 'tft-espi') env.UVM_CLANG = findClang();
+		const execute = args => execFileSync(cli, args, { env,
 			cwd: folder, encoding: 'utf8', windowsHide: true, timeout: 180000, stdio: ['ignore', 'pipe', 'pipe'],
 		});
-		const run = args => JSON.parse(execute(cli, [...args, '--offline', '--json']));
+		const run = args => JSON.parse(execute([...args, '--offline', '--json']));
 		// Use app inputs only. No private settings, generated editor state or sibling sources.
 		fs.mkdirSync(folder);
 		for (const item of ['src', 'public', 'assets', 'library.cpp', 'library.h', 'silicts.json',
@@ -36,21 +40,40 @@ function check(app, source) {
 		if (fs.existsSync(path.join(folder, 'config.example.ts')))
 			fs.copyFileSync(path.join(folder, 'config.example.ts'), path.join(folder, 'config.ts'));
 		// An enclosing checkout's native settings must never affect a portable app.
-		if (!source) fs.writeFileSync(path.join(temp, 'uvm.lock.json'), 'invalid parent settings');
+		fs.writeFileSync(path.join(temp, 'uvm.lock.json'), 'invalid parent settings');
 		assert.equal(run(['restore']).lock, 'created');
-		if (source) {
-			// Native bindings currently require the source tools. Use only local inputs.
+		if (bindings) {
+			// Seed only verified public downloads in a disposable library home.
 			if (app.name === 'tft-espi') {
 				for (const name of ['library_index.json.gz', 'arduino/tft-espi/2.5.43/source.zip']) {
 					const from = path.join(root, '.cache/libraries', name);
-					const to = path.join(folder, '.cache/libraries', name);
+					const to = path.join(home, 'cache/downloads/libraries', name);
 					fs.mkdirSync(path.dirname(to), { recursive: true });
 					fs.copyFileSync(from, to);
 				}
 			}
-			execute(process.execPath, ['--import', 'data:text/javascript,globalThis.fetch=undefined', path.join(root, 'tools/silicts.mjs'), ...native.get(app.name)]);
+			const command = native.get(app.name);
+			assert.equal(run(command).native.scope, 'project');
+			const local = run(['check']);
+			const library = local.artifacts.imports[0].split('.')[1];
+			fs.rmSync(path.join(folder, '.silicts'), { recursive: true });
+			run(['restore', '--locked']);
+			assert.deepEqual(run(['check']).artifacts.imports, local.artifacts.imports);
+			// Global installation cannot mutate the local selection.
+			const global = run([...command, '-g']).native;
+			assert.equal(global.libraries[0].id, library);
+			assert.equal(run(['library', 'list']).native.scope, 'project');
+			run(['remove', library]);
+			run(['library', 'use', library]);
+			assert.deepEqual(run(['check']).artifacts.imports, local.artifacts.imports);
 		}
-		const result = run([...(source ? ['--from-source', root] : []), 'check']);
+		if (simulateCallback) {
+			const simulation = run(['sim', '--headless']).simulation;
+			const lines = simulation.snapshots.flatMap(frame => frame.logs);
+			assert.ok(lines.includes('Result: 16') && lines.includes('Sample total: 5'), JSON.stringify(lines));
+			console.log('Global callback simulation verified', lines);
+		}
+		const result = run(['check']);
 		assert.equal(result.artifacts.target, app.target);
 		assert.equal(result.entry, path.relative(app.root, appBuildInputs(app).entry).replaceAll('\\', '/'));
 		assert.ok(result.artifacts.bytes > 0);
@@ -60,17 +83,21 @@ function check(app, source) {
 	}
 }
 
-const withNative = process.argv.includes('--native');
+const simulateCallback = process.argv.includes('--simulate-callback');
+const onlyNative = process.argv.includes('--native-only') || simulateCallback;
+const withNative = onlyNative || process.argv.includes('--native');
 const files = listWorkspaceMembers(readProject(root, { explicit: true }));
 const failures = [];
 for (const file of files) {
 	const app = readProject(file);
-	const source = native.has(app.name);
-	if (source && !withNative) {
+	const bindings = native.has(app.name);
+	if (simulateCallback && app.name !== 'native-callback') continue;
+	if (onlyNative && !bindings) continue;
+	if (bindings && !withNative) {
 		console.log(app.name, 'requires native bindings (use --native with development prerequisites)');
 		continue;
 	}
-	try { check(app, source); }
+	try { check(app, bindings); }
 	catch (error) {
 		console.error(app.name, String(error.stdout || error.message).slice(-2000));
 		failures.push(app.name);

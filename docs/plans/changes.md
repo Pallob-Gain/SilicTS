@@ -2,6 +2,14 @@
 
 # Change log: native-performance work
 
+## Project and shared native libraries
+
+The [standalone manager](../native-libraries-guide.md#manage-libraries-in-a-standalone-app) installs FFI and Arduino libraries locally by default. Shared versions require `--global` or `-g` and an explicit project selection. The app lock records exact inputs, binding identities and Arduino dependencies. The compiler, native host and firmware build read the same selected bindings. Managed projects use generated editor paths without installing npm packages. Existing source workspace commands retain their native library format.
+
+The final focused run passed 40 JavaScript tests and three launcher tests. The Windows preview passed offline relocation, UI and failed-restore checks. Fresh copies of Native Callback, Native Numbers, Native Library and TFT_eSPI passed local installation, locked regeneration and global selection. A global Native Callback run produced 16 and 5. A local archive verified all 1,529 entries. No physical upload, clean-machine acceptance, full suite or public release was part of this check.
+
+Added a read-only GitHub Actions workflow for the library lifecycle. [GitHub delivery](managed/github-delivery.md) records the proposed release and contributor pipelines. A user can choose a source build as a fallback. Release signing and publishing remain separate work.
+
 ## Standalone example projects
 
 All 44 [examples](../../examples/README.md) now use the starter layout with an app manifest, local TypeScript configuration and a src directory. The checkout prepares editor paths on npm install. Exported apps can restore the preview offline. The default entry is the main program even when alternatives are declared. Each app owns its assets and settings. UDP now needs its own config.ts. The portable Windows preview includes the SDK host bindings. Project-specific C++ bindings still use the development toolchain.

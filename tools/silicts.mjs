@@ -27,9 +27,13 @@ function help() {
                          [--core-debug-level none|error|warn|info|debug|verbose]
                          [--h264-decoder esp-h264|openh264]
                          [--cpu-frequency highest|80|160|240] [--usb-dfu-on-boot enable|disable]
-  node tools/silicts.mjs add arduino TFT_eSPI
+  node tools/silicts.mjs add arduino TFT_eSPI [--global|-g]
+  node tools/silicts.mjs library list [--global|-g]
+  node tools/silicts.mjs library use NAME [--version VERSION]
+  node tools/silicts.mjs remove NAME [--global|-g] [--version VERSION]
+  node tools/silicts.mjs restore [--locked] [--offline]
   node tools/silicts.mjs add driver PATH_TO_DRIVER_DIRECTORY
-  node tools/silicts.mjs bind HEADER.h --name NAME --source IMPLEMENTATION.cpp [--target host|esp32s3 ...] [--abi 1|2] [--sync-callback NAME ...] [--sdk]
+  node tools/silicts.mjs bind HEADER.h --name NAME --source IMPLEMENTATION.cpp [--target host|esp32s3 ...] [--abi 1|2] [--sync-callback NAME ...] [--sdk | --global | -g] [--version VERSION]
   node tools/silicts.mjs inspect PACKAGE.uvm [--runtime EXECUTABLE]
   node tools/silicts.mjs debug FIRMWARE_DIRECTORY --trace SERIAL_LOG
                          [--function ID_OR_NAME --pc PC] [0xADDRESS ...]
@@ -113,7 +117,7 @@ function parse(argv) {
 	const [command, ...rest] = argv;
 	if (!command || command === "--help" || command === "-h") return { command: "help" };
 	if (command === "aot") return parseAot(rest);
-	if (["firmware", "add", "bind", "debug"].includes(command)) return { command, args: rest };
+	if (["firmware", "add", "bind", "library", "remove", "restore", "debug"].includes(command)) return { command, args: rest };
 	if (command === "targets") {
 		if (rest.length) throw new Error("targets does not accept arguments");
 		return { command };
@@ -323,7 +327,7 @@ async function main() {
 		const { parseFirmware, buildFirmware } = await import("./firmware.mjs");
 		return buildFirmware(parseFirmware(options.args));
 	}
-	if (["add", "bind"].includes(options.command)) {
+	if (["add", "bind", "library", "remove", "restore"].includes(options.command)) {
 		if (options.command === "add" && options.args[0] === "driver") {
 			if (options.args.length !== 2) throw new Error('Usage: silicts add driver PATH_TO_DRIVER_DIRECTORY');
 			const { installDriverPackage } = await import('../hardware/drivers.mjs');
@@ -331,6 +335,8 @@ async function main() {
 			console.log(`Installed native driver: ${installed.id ?? options.args[1]}`);
 			return;
 		}
+		const { checkoutLibraryCommand } = await import('./managed-libraries.mjs');
+		if (await checkoutLibraryCommand([options.command, ...options.args])) return;
 		const { libraryCommand } = await import("./libraries.mjs");
 		return libraryCommand([options.command, ...options.args], process.cwd());
 	}

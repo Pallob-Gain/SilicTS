@@ -7,7 +7,8 @@ import { readSourceMap, annotateLlvmFile } from './aot-debug.mjs';
 import { buildPrelude, layoutHeader } from './aot-layout.mjs';
 import { readAotLowering, requireCurrentPackage } from './aot-lowering.mjs';
 import { formatLoopReport, integerLoopArgs, integerLoopsEnabled, integerLoopSummary, readLlvmHeader, readLoopReport } from './aot-integer-loops.mjs';
-import { spawnSync } from 'node:child_process';
+import { findClang, inspectClang, LLVM_MAJOR, runTool as run } from './clang.mjs';
+export { findClang, inspectClang, LLVM_MAJOR, LLVM_VERSION } from './clang.mjs';
 import { createHash, randomUUID } from 'node:crypto';
 import { dirname, basename, resolve, join, extname } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -15,40 +16,7 @@ import { crc32 } from '../compiler/bytecode.mjs';
 import { nativeRegistryForProject, prepareNativeBuild } from './libraries.mjs';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
-export const LLVM_MAJOR = 20;
-export const LLVM_VERSION = '20.1.8';
 const executableSuffix = process.platform === 'win32' ? '.exe' : '';
-
-function run(command, args, options = {}) {
-	const result = spawnSync(command, args, { cwd: root, encoding: 'utf8', windowsHide: true,
-		timeout: 180000, maxBuffer: 8 * 1024 * 1024, ...options });
-	if (result.error) throw new Error(`Could not run ${command}: ${result.error.message}`);
-	if (result.status !== 0) throw new Error(`${basename(command)} failed (${result.status ?? result.signal}):\n${result.stderr || result.stdout || ''}`);
-	if (/ignoring invalid debug info/.test(result.stderr ?? '')) throw new Error(`LLVM rejected source locations:\n${result.stderr}`);
-	return result.stdout;
-}
-
-export function inspectClang(path) {
-	const version = run(path, ['--version'], { timeout: 10000 }).trim().split(/\r?\n/)[0];
-	const match = /clang version (\d+)\.(\d+)\.(\d+)/i.exec(version);
-	if (!match) throw new Error(`Could not identify LLVM Clang: ${version}`);
-	return { path, version, major: Number(match[1]), target: run(path, ['-dumpmachine'], { timeout: 10000 }).trim() };
-}
-
-export function findClang(explicit) {
-	const requested = explicit ?? process.env.UVM_CLANG;
-	if (requested) { inspectClang(requested); return requested; }
-	const candidates = [
-		process.env.UVM_LLVM_DIR && join(process.env.UVM_LLVM_DIR, 'bin', `clang${executableSuffix}`),
-		join(root, '.cache', 'llvm', LLVM_VERSION, 'bin', `clang${executableSuffix}`),
-		'clang',
-		...(process.platform === 'win32' ? ['C:/Program Files/LLVM/bin/clang.exe'] : []),
-	].filter(Boolean);
-	for (const candidate of candidates) {
-		try { if (inspectClang(candidate).major === LLVM_MAJOR) return candidate; } catch {}
-	}
-	throw new Error(`LLVM ${LLVM_MAJOR} is required for AOT (tested with ${LLVM_VERSION}). Install LLVM or set UVM_CLANG to clang's executable path. See docs/aot-guide.md.`);
-}
 
 export function parseAot(args) {
 	const result = { command: 'aot', opt: '2' };

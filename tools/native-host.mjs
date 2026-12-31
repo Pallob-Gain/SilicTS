@@ -12,7 +12,7 @@ import { disposeSymbol } from './bindgen.mjs';
 import { callbackResult, validCallbackBinding } from '../compiler/native-signatures.mjs';
 import { primitiveNames } from './native-numerics.mjs';
 import { hostCompileArguments, nativeBuildInputs, selectNativeLibraries } from './libraries.mjs';
-import { findClang } from './aot.mjs';
+import { findClang } from './clang.mjs';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 export const HOST_REGISTRY_FORMAT = 'uvm-host-natives-v1';

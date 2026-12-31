@@ -1,6 +1,7 @@
 // uVM installed native-library descriptors. Project license not yet selected.
 // Only bounded JSON metadata is consumed; no application or package JS executes.
 import fs from 'node:fs';
+import { loadBinding, managedPins } from './library-store.mjs';
 import path from 'node:path';
 import { callbackResult, declarations, validCallbackBinding } from './native-signatures.mjs';
 import { NATIVE_LIBRARIES } from '../sdk/catalog.mjs';
@@ -85,6 +86,10 @@ export function projectDirectory(fileName = process.cwd(), boundary) {
 	}
 	while (true) {
 		if (directory === root || fs.existsSync(path.join(directory, 'uvm.lock.json'))) return directory;
+		// Empty example locks must not shadow the source workspace's npm bindings.
+		const manifest = path.join(directory, 'silicts.json');
+		if (fs.existsSync(path.join(directory, 'silicts.lock.json')) && fs.existsSync(manifest)
+			&& Object.keys(json(manifest).dependencies ?? {}).length) return directory;
 		const parent = path.dirname(directory);
 		if (parent === directory) return process.cwd();
 		directory = parent;
@@ -111,6 +116,18 @@ function checkExports(binding) {
 }
 
 export function installedLibraries(directory) {
+	const pins = managedPins(directory);
+	if (pins) {
+		if (Object.keys(pins).length > 64) throw new Error('Too many native libraries');
+		return Object.entries(pins).map(([id, { spec, integrity }]) => {
+			const binding = loadBinding(directory, id, spec, integrity);
+			if (binding.format !== 'uvm-native-binding-v1' || !Array.isArray(binding.exports) ||
+				!binding.exports.length || binding.exports.length > 64) throw new Error('Invalid native binding manifest');
+			checkExports(binding);
+			checkPlatformNeeds(binding.platformNeeds, 'Native library ' + id);
+			return binding;
+		});
+	}
 	const lockPath = path.join(directory, 'uvm.lock.json');
 	if (!fs.existsSync(lockPath)) return [];
 	const lock = json(lockPath);

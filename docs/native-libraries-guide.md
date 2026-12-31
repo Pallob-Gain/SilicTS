@@ -1,10 +1,65 @@
 # Native C and C++ libraries
 
-SilicTS can resolve installed native library modules, compile their TypeScript calls into UVM9 imports, and link the actual C/C++ implementations into an LLVM AOT executable or firmware build. The compiler uses the same descriptor registry for every library. It has no TFT_eSPI-specific call handling.
+SilicTS can resolve installed native library modules, compile their TypeScript calls into native imports in a `.uvm` package, and link the actual C/C++ implementations into an LLVM AOT executable or firmware build. The compiler uses the same descriptor registry for every library. It has no TFT_eSPI-specific call handling.
 
 Start with [How SilicTS binds native C and C++ code](native-binding-walkthrough.md) for the local ESP32-S3 example: source files, generated declarations/wrappers, a firmware build diagram, the `add(17, 25)` call path, and expected application output.
 
+## Manage libraries in a standalone app
+
+Use the [Windows preview](portable-preview.md) in a folder with a `silicts.json` application manifest. Run `silicts restore` first for an existing app, or start with `silicts new`. The preview binds libraries, verifies packages and can run host-compatible bindings. Firmware builds still use the development checkout.
+
+### Install for one app
+
+`bind` keeps your own C/C++ files in place. Run this in a copy of [Native Library](../examples/native-library/) with `library.h` and `library.cpp` beside the manifest.
+
+```powershell
+silicts restore --offline
+silicts bind library.h --name native-example --source library.cpp --target host --target esp32s3
+silicts library list
+silicts check
+silicts sim --headless
+```
+
+Paths are relative to the application root. Keep the header, source and include directories inside the app. Repeat `--source` and `--include` as needed. SilicTS tracks literal includes recursively, including local headers used by conditional branches. Supply external system headers through the toolchain. Keep your source files and any custom recipes in version control.
+
+Header discovery needs LLVM Clang 20. Host builds also need the system C/C++ headers and linker, such as the Visual Studio C++ tools and Windows SDK. Put Clang on PATH or set `UVM_CLANG` to its absolute executable path. For a single bind you can pass `--clang` with an absolute path. This option does not configure subsequent simulation or restore commands.
+
+For an Arduino library, run `silicts add arduino TFT_eSPI --version 2.5.43` in the [TFT_eSPI app](../examples/tft-espi/) and then `silicts check`. Extraction requires Python 3 on PATH or an absolute `UVM_PYTHON` executable path. The bundled [recipe](../native/recipes/tft-espi.json) supplies the signatures. Other libraries may require Clang discovery or a custom `--recipe`.
+
+### Share a version across projects
+
+Run a global install from the directory containing the sources. It also works outside an app. The following two commands illustrate different libraries.
+
+```powershell
+silicts bind library.h --name native-example --source library.cpp --target host --target esp32s3 --version 1.0.0 --global
+silicts add arduino TFT_eSPI --version 2.5.43 -g
+silicts library list --global
+```
+
+`--global` and `-g` install a per-user copy without changing the current app. A global FFI install copies the specified inputs and referenced local headers. Use a new version for changed sources or settings. `bind` defaults to version `1.0.0`. Installed versions can coexist.
+
+Select a shared version explicitly in each app, for example `silicts library use native-example --version 1.0.0`. The import stays `@silicts-libs/native-example`. If the app already owns a local binding with that ID, first remove it with `silicts remove native-example`. That command also detaches a global selection while keeping the shared copy. Your original source files stay in place.
+
+`silicts remove native-example -g --version 1.0.0` deletes the shared version itself. Apps pinned to that version will need it reinstalled. For `library use` and global removal, you can omit `--version` only when one version is installed.
+
+### Files and restore
+
+| Location | Contents |
+| --- | --- |
+| `silicts.json` | Project dependencies and binding options |
+| `silicts.lock.json` | Engine, board, exact library versions, content identities and Arduino archive pins |
+| `.silicts/bindings/<id>/` | Local `binding.json`, `index.d.ts` and `wrapper.cpp` |
+| `.silicts/libraries/<id>/` | Project-local Arduino sources and recipe |
+| `%LOCALAPPDATA%/SilicTS/data/libraries/<id>/<version>/` | Global source snapshot and generated files on Windows |
+| `%LOCALAPPDATA%/SilicTS/cache/downloads/libraries/` | Arduino index and verified archives shared by both scopes |
+
+Set `SILICTS_HOME` to an absolute folder to relocate the per-user `data` and `cache` directories. Commit both project JSON files and keep `.silicts/` and `out/` ignored. The editor reads native declarations through generated paths in `.silicts/tsconfig.json`.
+
+On another machine, install the same preview and any pinned global versions first. Run `silicts restore --locked` to regenerate missing local bindings without changing dependency selections. Add `--offline` to prevent downloads. Restoring missing Arduino sources offline requires the cached index and all selected archives. If local inputs change, rerun the original `bind` or `add` command and review the new lock. A locked restore rejects changed content.
+
 ## Bind a local library for ESP32-S3
+
+The remaining `node tools/silicts.mjs` examples run from the development checkout root. They use the [checkout library layout](#generated-files-and-reproducibility).
 
 LLVM/Clang 20 must be available for header discovery as described in the [AOT guide](aot-guide.md). Firmware also needs the [ESP32-S3 toolchain](firmware-guide.md#build); `--setup` permits its initial installation and dependency downloads.
 
@@ -152,6 +207,8 @@ Standard headers such as `<string>` and `<vector>` make Clang's JSON AST large (
 
 ## Install an Arduino library
 
+The following commands build firmware from the checkout root. For a copied app, use [the standalone commands](#install-for-one-app).
+
 ```sh
 node tools/silicts.mjs add arduino TFT_eSPI
 node tools/silicts.mjs build examples/tft-espi/src/main.ts --target uvm-esp32s3-reference -o out/tft-espi.uvm
@@ -222,6 +279,10 @@ discover arbitrary calls inside external C++ code.
 
 ## Generated files and reproducibility
 
+The checkout CLI uses the [managed files](#files-and-restore) when run inside a schema v1 app. A source-only lock needs one unlocked `silicts restore` with the portable launcher to attach its engine identity. `silicts --from-source` is for comparison and leaves the app lock unchanged.
+
+At the repository workspace root or outside a managed app, the development `bind` and `add arduino` commands retain the legacy layout below. Keep those locks separate. To switch a legacy project to the portable launcher, start in a fresh app with the original source files and repeat the binding commands there.
+
 - `uvm.lock.json`: project dependency selections; retain this with the application.
 - `.cache/libraries/`: checksum-verified upstream archives and extracted source; generated and ignored.
 - `.uvm/libraries/NAME/`: binding manifest, TypeScript declarations, and C++ wrappers; generated and ignored.
@@ -244,6 +305,10 @@ The TFT_eSPI adapter turns off the display, ends the library's actual SPI instan
 ## SDK native libraries and the simulator
 
 ### Running native libraries in the simulator
+
+With the portable launcher, use `silicts sim` or `silicts sim --headless`. The preview builds imported host libraries under the selected project's output folder. `silicts check` only inspects binding metadata during verification. Native code runs with your account's permissions, so simulate only trusted libraries.
+
+The following details cover the development checkout commands.
 
 `silicts run` executes native libraries in the headless runtime and the GTK simulator the same way the firmware builder links them into firmware. When a package imports a binding of an SDK or project native library, `run` compiles the same generated `wrapper.cpp` and library sources a host AOT build compiles, with the same LLVM Clang 20 flags, and links them into one shared library for this computer: `silicts-native.dll` on Windows, `libsilicts-native.so` on Linux and `libsilicts-native.dylib` on macOS. The runtime or simulator loads it at startup through a registry file passed as `--native-registry PATH`. A package that imports no native library launches exactly as before, without that option or a native build.
 

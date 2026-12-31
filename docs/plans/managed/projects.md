@@ -6,13 +6,13 @@
 
 **Available now.** [The workspace](../../../silicts.json), [Display](../../../examples/display/silicts.json) and [Buffer](../../../examples/buffer/silicts.json) use the [v1 schema](../../spec/silicts.schema.json). The editor uses the nearest manifest for entries, numeric warnings and board-specific diagnostics. A workspace lists members with a literal relative path or a single-directory wildcard. Package roles can point to a local manifest. Discovery reads metadata only. Earlier settings-only files still work.
 
-**Local preview.** The [Windows x64 CLI](../../portable-preview.md) supports `new`, `init`, `doctor`, `version`, `check`, `sim` and local `restore` for apps using the bundled SDK. The lock pins one exact preview and target. Registry dependencies, core installation, release switching and device commands are planned. The checkout CLI still uses explicit source and build flags.
+**Local preview.** The [Windows x64 CLI](../../portable-preview.md) supports `new`, `init`, `doctor`, `version`, `check`, `sim` and `restore`. Applications can `bind`, `add arduino`, `library list`, `library use` and `remove`. The lock pins one exact preview, target and selected library identities. Registry dependencies, core installation, release switching and device commands are planned. The checkout CLI still uses explicit source and build flags.
 
 ### Standalone examples
 
 The [examples](../../../examples/README.md) are separate applications in one development workspace. Keep imports inside each app. Put source under `src/` and optional assets, public resources and configuration templates at the application root. Each app declares its own target and entries. The installed CLI and checkout tools use the same TypeScript settings and prepare local SDK paths separately. A checked-in app never points to a specific developer's preview build.
 
-Use `silicts restore` to pin a copy to its first local preview. Native C++ and Arduino dependencies still use the source workflow. A future published example can pin a reproducible release.
+Use `silicts restore` to pin a copy to its first local preview. Native C++ and Arduino projects can [prepare their bindings](../../../examples/README.md#check-a-copied-native-app) directly with the preview and the required native tools. A future published example can pin a reproducible release.
 
 ## Shareable project
 
@@ -98,7 +98,7 @@ Extend [the existing settings](../../../compiler/numeric-config.mjs) for entries
 
 **One source of dependency versions.** The proposed managed lock records the engine, package format, native ABI, logical target, board and driver revisions, core, dependencies including transitive libraries, and trusted manifest digests. Pin host-specific archives through the immutable release manifest. Switching computers changes the selected host archive without changing the logical project. Do not commit local ports, global installation paths, credentials or caches.
 
-**Migration.** The current [native library reader](../../../compiler/libraries.mjs) expects `uvm.lock.json`, and [the binding generator](../../../tools/libraries.mjs) writes wrappers under `.uvm/libraries` and declarations under `node_modules`. Preserve the existing reader in checkout mode. For managed projects, factor out the native registry reader so it can consume the validated lock section and regenerated artifacts. Keep ABI, signature and path checks. Provide an explicit import with a dry run, backup and binding comparison. Refuse conflicting lock sources. Never create two editable locks or overwrite user source during a build.
+**Native libraries.** The [manager](../../../tools/managed-libraries.mjs) writes application dependency declarations to `silicts.json`. The [compiler reader](../../../compiler/library-store.mjs) checks the pins in `silicts.lock.json` and resolves generated sources and declarations for the requested version. Project bindings live under `.silicts/bindings`. A shared library remains inactive until explicitly selected. The source workspace keeps its `uvm.lock.json` path for repository scripts. Conflicting native declarations are rejected. An automatic legacy project importer is still pending.
 
 ## One project resolution
 

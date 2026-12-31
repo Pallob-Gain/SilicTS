@@ -6,6 +6,8 @@
 
 **Proposal.** Ship one native Rust manager per supported host. The standalone installer owns the executable. An optional npm launcher and VS Code can locate it or offer to install the same verified distribution. Each invocation reports its actual manager path, engine version, project root and target through `silicts doctor`. If installations conflict, show the paths and a remedy.
 
+The [GitHub delivery plan](github-delivery.md) covers CI, release assets and contributor packages. Offer prebuilt releases by default. Building SilicTS itself is an opt-in fallback with separate prerequisites and trust checks.
+
 ## Where files live
 
 Keep installation files read-only during ordinary use. Resolve platform folders through host APIs. The following locations are proposed defaults.
@@ -31,6 +33,7 @@ Honor XDG defaults when variables are absent. For portable or CI use, an absolut
 %LOCALAPPDATA%\SilicTS\
   config\                        preferences, channel and trusted registries
   data\
+    libraries/<id>/<version>/     explicitly installed shared native libraries
     installed.json               installed versions and local paths
     packages\<key>\              one immutable tool, core or engine per key
     environments\<key>\          local environments tied to an exact tool set

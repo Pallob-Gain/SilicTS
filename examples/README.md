@@ -22,7 +22,7 @@ silicts check
 silicts sim
 ```
 
-For Buffer, run `silicts sim --headless` to see its logs. A simulation runs application code. Read the example first, especially when it can open sockets, access audio devices or write files. Use `silicts check` when you only want to compile and verify the package.
+If you export a [native app](#check-a-copied-native-app), stop after `restore` to set up its library before checking it. For Buffer, run `silicts sim --headless` to see its logs. A simulation runs application code. Read the example first, especially when it can open sockets, access audio devices or write files. Use `silicts check` when you only want to compile and verify the package.
 
 `restore` creates a release lock, local SDK paths, a schema and editor tasks. Keep the lock for your own app. When sharing the project, omit `.silicts/`, `out/` and private settings. After moving the preview use `silicts restore --locked --offline`.
 
@@ -64,21 +64,30 @@ if (!(Test-Path -LiteralPath .\config.ts)) {
 
 UDP no longer imports Wi-Fi Server settings. Existing users should set their UDP network details in `udp/config.ts`. Credentials can appear in compiled packages and device images.
 
-**Native bindings.** Native Callback, Native Library, Native Numbers and TFT_eSPI need the source toolchain and generated native declarations. The optional benchmark heap probe has the same requirement. The portable simulator alone cannot run arbitrary C++ code. See [native libraries](../docs/native-libraries-guide.md) and the example instructions. A local C++ project keeps its header and implementation beside its manifest. Firmware compilation and uploading still use the development checkout.
-
 ### Check a copied native app
 
-Use a trusted checkout with the native development tools installed. Run these commands from a fresh copy of [Native Callback](native-callback/), replacing the checkout path with your own. The portable manager uses the development compiler and native tools for this invocation only.
+Use the standalone Windows preview from the root of the copied app. The three C++ examples need LLVM Clang 20 and system headers. Running a native library on Windows also needs the MSVC C++ tools and Windows SDK. Only simulate trusted code. Firmware compilation and uploading still use the development checkout.
+
+In a copy of [Native Callback](native-callback/), bind the two callback functions explicitly.
 
 ```powershell
-$checkout = 'E:\Work\SilicTS'
 silicts restore --offline
-node "$checkout\tools\silicts.mjs" bind library.h --name native-callback --source library.cpp --target esp32s3 --target host --sync-callback twice --sync-callback visitSamples --platform-needs none
-silicts --from-source $checkout check
-silicts --from-source $checkout sim --headless
+silicts bind library.h --name native-callback --source library.cpp --target esp32s3 --target host --sync-callback twice --sync-callback visitSamples --platform-needs none
+silicts check
+silicts sim --headless
 ```
 
-The other C++ examples use their own binding names and options. For [TFT_eSPI](tft-espi/), use `node "$checkout\tools\silicts.mjs" add arduino TFT_eSPI --version 2.5.43` before the source check. That library needs its Arduino archive and a physical display for drawing.
+Look for `Result: 16` and `Sample total: 5` in the logs. For the other examples, run `silicts restore --offline`, choose the corresponding command below, then run `silicts check`.
+
+| Example | Project-local setup | Desktop simulation |
+| --- | --- | --- |
+| [Native Library](native-library/) | `silicts bind library.h --name native-example --source library.cpp --target esp32s3` | Add `--target host` when binding to run on the desktop |
+| [Native Numbers](native-numbers/) | `silicts bind library.h --name native-numbers --source library.cpp --target esp32s3 --target host` | `silicts sim --headless` |
+| [TFT_eSPI](tft-espi/) | `silicts add arduino TFT_eSPI --version 2.5.43` | Physical display only |
+
+TFT_eSPI needs Python 3 for extraction. Add `--offline` to its install command if the shared download cache already has the Arduino index and archive. The optional benchmark heap probe uses the checkout workflow.
+
+To share a library instead, add `-g` to its setup command in the source folder, then run `silicts library use ID` in each app. If you already installed it locally, run `silicts remove ID` first. Use `silicts library list -g` to find the ID and exact version. See [native library management](../docs/native-libraries-guide.md#manage-libraries-in-a-standalone-app).
 
 ## Develop in the checkout
 
@@ -86,4 +95,4 @@ Run `npm ci` at the repository root. `npm run prepare` refreshes ignored SDK and
 
 When adding an example, keep the app self-contained. Put all imported source files under `src/`, keep public resources and imported assets separate, and declare every runnable entry. Reuse the starter configuration. Keep optional developer tools and native library sources outside `src/`.
 
-After building the preview, run `node tools/test-example-projects.mjs` to compile fresh copies with template settings. Add `--native` on a configured development machine with Clang and the cached TFT_eSPI 2.5.43 archive and Arduino index to test the four native projects. This verification performs no application runs or uploads.
+After building the preview, run `node tools/test-example-projects.mjs` to compile fresh copies with template settings. Add `--native` to include the four native projects or `--native-only` to check just those four. These tests use Clang, Python 3 and copies of the Arduino index and TFT_eSPI 2.5.43 archive from the checkout's `.cache/libraries/`. They verify project-local installs, locked restore and global selection in temporary folders. These checks do not run applications or upload firmware. Use `node tools/test-example-projects.mjs --simulate-callback` to also run the trusted Native Callback example headlessly after removing its local binding and selecting the global one.

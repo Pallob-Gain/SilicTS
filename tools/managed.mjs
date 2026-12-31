@@ -15,6 +15,9 @@ const result = { protocolVersion: 1, requestId, status: 'ok', command: 'launcher
 function options() {
 	const rest = args.filter(a => a !== '--json' && a !== '--offline');
 	const command = result.command = rest[0] === '--version' ? 'version' : rest[0] ?? 'help';
+	if (['bind', 'add', 'library', 'remove'].includes(command)) {
+		return { libraries: rest, shared: rest.includes('--global') || rest.includes('-g') };
+	}
 	const allowed = {
 		new: ['template', 'target'], init: ['template', 'target'], doctor: [], version: [],
 		restore: ['locked'], check: ['target', 'entry'], sim: ['target', 'entry', 'smoke', 'headless', 'click'],
@@ -76,6 +79,19 @@ async function run() {
 	const { command } = result;
 	const engine = result.engine = selectEngine(request);
 	if (command === 'version') return;
+	async function libraries(root, args) {
+		const { manageLibraries, librarySummary } = await import('./managed-libraries.mjs');
+		const report = await manageLibraries(args, root, { offline: request.args.includes('--offline'), engine: command === 'restore' ? engine : undefined });
+		if (command === 'restore' && !report.libraries.length) return;
+		result.native = report;
+		if (!json) console.log(librarySummary(report));
+	}
+	if (flags.libraries && mode === 'source')
+		fail('SIL1005', 'Source comparisons never change library settings.', 'Use the standalone launcher or the checkout library commands.');
+	if (flags.shared) {
+		const directory = request.explicit && request.project ? path.dirname(request.project) : cwd;
+		return libraries(directory, flags.libraries);
+	}
 	if (mode === 'source' && ['new', 'init', 'restore'].includes(command))
 		fail('SIL1005', 'Source comparisons never change the project lock.', 'Use the portable preview to create or restore an app.');
 	if (command === 'doctor' && mode === 'preview') result.installation = await inspectBundle();
@@ -103,12 +119,20 @@ async function run() {
 		fail('SIL1108', 'Choose a workspace member.', 'Use --project with one of ' + result.members.join(', '));
 	}
 	if (project.kind !== 'app') fail('SIL1108', 'Expected a schema v1 application in silicts.json.');
-	if (Object.keys(project.dependencies).length) fail('SIL1109', 'The offline preview supports only the bundled SDK.');
+	const native = Object.keys(project.dependencies).length > 0;
+	if (Object.values(project.dependencies).some(spec => typeof spec === 'string'))
+		fail('SIL1109', 'This preview supports native library specifications only.');
 	result.target = await validateTarget(project.target);
-	if (mode === 'preview') result.lock = checkLock(project, engine, command === 'restore' && !flags.locked);
+	if (mode === 'preview') result.lock = checkLock(project, engine, command === 'restore' && !flags.locked, command === 'restore');
 	else result.lock = 'source-override';
 	if (command === 'doctor') return;
-	if (command === 'restore') {
+	if (flags.libraries || command === 'restore') {
+		if (flags.libraries) {
+			await libraries(root, flags.libraries);
+			if (result.native.action === 'list') return;
+		} else {
+			await libraries(root, flags.locked ? ['restore', '--locked'] : ['restore']);
+		}
 		const { prepareEditor } = await import('./starter.mjs');
 		await prepareEditor(root, { engineRoot, entries: project.entries });
 		return;
@@ -136,19 +160,22 @@ async function run() {
 	await publishArtifact(packageFile, artifact);
 	const host = { ...hosts, projectRoot: root, engineRoot, packageFile, outputDir, signal, json };
 	const libraryRoot = projectDirectory(entry, mode === 'preview' ? root : undefined);
-	if (mode === 'preview') host.signatures = path.join(engineRoot, 'bin/sdk-signatures.tsv');
+	if (mode === 'preview' && !native) host.signatures = path.join(engineRoot, 'bin/sdk-signatures.tsv');
 	else {
 		const { writeNativeMetadata } = await import('./native-host.mjs');
-		host.signatures = writeNativeMetadata(libraryRoot).registry;
+		const metadata = writeNativeMetadata(libraryRoot, path.join(outputDir, 'metadata'));
+		if (native && metadata.projectError) throw metadata.projectError;
+		host.signatures = metadata.registry;
 	}
 	const verified = await verifyPackage(host);
 	if (verified.target !== target) fail('SIL1201', 'The verified package targets a different board.');
 	result.artifacts = { packageFile, bytes: artifact.binary.length, ...verified };
 	if (command !== 'sim') return;
 	if (!verified.imports) result.simulation = await runSimulation({ ...host, ...flags });
-	else if (mode === 'source') {
+	else if (mode === 'source' || verified.imports.some(name => !name.startsWith('native.silicts-'))) {
 		const { buildHostNatives } = await import('./native-host.mjs');
-		const compiled = await buildHostNatives(libraryRoot, { usedImports: verified.imports, quiet: true });
+		const compiled = await buildHostNatives(libraryRoot, { usedImports: verified.imports, quiet: true,
+			cacheRoot: path.join(outputDir, 'native-host') });
 		result.simulation = await runSimulation({ ...host, ...flags, registry: compiled.registry });
 	} else {
 		const { withBundledRegistry } = await import('./managed-registry.mjs');

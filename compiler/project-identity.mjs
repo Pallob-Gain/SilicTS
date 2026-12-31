@@ -73,8 +73,9 @@ export function projectIdentity(settings, directory, positions, report) {
 		if ('assets' in settings && !['embedded', 'external'].includes(settings.assets))
 			error('assets', 'assets must be embedded or external');
 		if ('dependencies' in settings && (!settings.dependencies || typeof settings.dependencies !== 'object' ||
-			Array.isArray(settings.dependencies) || !Object.entries(settings.dependencies).every(([id, version]) => nonempty(id) && nonempty(version))))
-			error('dependencies', 'dependencies must map package names to version strings');
+			Array.isArray(settings.dependencies) || !Object.entries(settings.dependencies).every(([id, version]) => nonempty(id) &&
+				(nonempty(version) || version && ['local', 'global', 'arduino'].includes(version.provider) && nonempty(version.version)))))
+			error('dependencies', 'dependencies must map names to versions or native library specifications');
 		project.assets = settings.assets ?? 'embedded';
 		project.dependencies = settings.dependencies ?? {};
 	} else if (!validPath(directory, settings.manifest)) error('manifest', 'manifest must be a relative path inside this project');

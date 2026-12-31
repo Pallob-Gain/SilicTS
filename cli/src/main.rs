@@ -18,14 +18,24 @@ SilicTS   TypeScript and TSX for embedded devices
   silicts sim                    Run the interactive simulator
   silicts sim --headless [--click ID]   Inspect the app without a window
   silicts sim --smoke            Exercise a control and close the window
-  silicts restore [--locked]     Prepare editor files from the local engine
+  silicts restore [--locked]     Restore bindings and prepare editor files
   silicts --version              Display the manager and engine versions
+
+Native libraries
+  silicts bind <header> --name <id> --source <file> [--version <version>] [--global]
+      [--target host|esp32s3] [--include <dir>] [--sync-callback <name>]
+  silicts add arduino <name> [--version <version>] [--global]
+  silicts library list [--global]
+  silicts library use <id> [--version <version>]
+  silicts remove <id> [--global [--version <version>]]
+  -g, --global                   Use the shared store instead of this app
+  --clang <path>                 Select Clang for binding a native library
 
 Global options
   --project <folder|silicts.json>   Select an app explicitly
   --entry <path>                    Choose a declared entry relative to the app
   --from-source <checkout>          Use a trusted local development checkout
-  --offline                         Require local components (default)
+  --offline                         Use only installed components and cached downloads
   --json                            Emit one machine-readable result";
 
 fn main() -> ExitCode {
@@ -105,6 +115,48 @@ fn locate(cwd: &Path, project: Option<String>) -> Option<PathBuf> {
         })
 }
 
+// Never put the caller's PATH on the private runtime or simulator. Native
+// builds need only the selected tool executables, resolved before isolation.
+// Ignore relative entries so starting in a project cannot select its tools.
+fn path_tool(paths: &std::ffi::OsStr, executable: &std::ffi::OsStr) -> Option<PathBuf> {
+    env::split_paths(paths)
+        .filter(|p| p.is_absolute())
+        .map(|p| p.join(executable))
+        .find(|p| p.is_file())
+}
+
+fn native_environment(cmd: &mut Command, engine: &Path, args: &[String]) {
+    cmd.env_remove("SILICTS_PATH_CLANG");
+    let Some(command) = args.iter().find(|s| !s.starts_with('-')) else {
+        return;
+    };
+    if !matches!(command.as_str(), "bind" | "add" | "sim" | "restore") {
+        return;
+    }
+    let paths = env::var_os("PATH").unwrap_or_default();
+    let absolute = |name: &str| {
+        env::var_os(name)
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+    };
+    if let Some(clang) = absolute("UVM_CLANG") {
+        cmd.env("UVM_CLANG", clang);
+    } else {
+        if let Some(llvm) = absolute("UVM_LLVM_DIR") {
+            cmd.env("UVM_LLVM_DIR", llvm);
+        }
+        if let Some(clang) = path_tool(&paths, "clang.exe".as_ref()) {
+            cmd.env("SILICTS_PATH_CLANG", clang);
+        }
+    }
+    if matches!(command.as_str(), "add" | "restore") {
+        let python = absolute("UVM_PYTHON")
+            .or_else(|| path_tool(&paths, "python.exe".as_ref()))
+            .unwrap_or_else(|| engine.join("bin/python.exe"));
+        cmd.env("UVM_PYTHON", python);
+    }
+}
+
 fn launch(mut args: Vec<String>, request_id: &str) -> Result<u8, String> {
     let exe = env::current_exe().map_err(|e| e.to_string())?;
     let cwd = env::current_dir().map_err(|e| e.to_string())?;
@@ -178,6 +230,7 @@ fn launch(mut args: Vec<String>, request_id: &str) -> Result<u8, String> {
         let system = env::var_os("SystemRoot")
             .map(PathBuf::from)
             .ok_or("Windows SystemRoot is unavailable")?;
+        native_environment(&mut cmd, &engine, &args);
         let paths = [engine.join("bin"), system.join("System32"), system];
         cmd.env("PATH", env::join_paths(paths).map_err(|e| e.to_string())?);
     }
@@ -257,6 +310,30 @@ fn supervise(_child: &Child) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn library_flags_are_preserved_for_the_engine() {
+        let forwarded = "add arduino TFT_eSPI --global --version 2.5.43 --offline";
+        let mut args: Vec<_> = forwarded
+            .split_ascii_whitespace()
+            .map(String::from)
+            .collect();
+        args.extend(["--project".into(), "my project".into()]);
+        assert_eq!(
+            option(&mut args, "--project").unwrap().as_deref(),
+            Some("my project")
+        );
+        assert_eq!(args.join(" "), forwarded);
+    }
+
+    #[test]
+    fn native_tools_must_resolve_from_absolute_path_entries() {
+        let exe = env::current_exe().unwrap();
+        let name = exe.file_name().unwrap();
+        let paths = env::join_paths([Path::new("."), exe.parent().unwrap()]).unwrap();
+        assert_eq!(path_tool(&paths, name).as_ref(), Some(&exe));
+        assert_eq!(path_tool(".".as_ref(), name), None);
+    }
+
     #[test]
     fn overrides_are_explicit_and_unique() {
         let mut args = vec!["sim".into(), "--project".into(), "my project".into()];

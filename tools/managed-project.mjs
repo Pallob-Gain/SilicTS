@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import { createHash } from 'node:crypto';
 import path from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
+import { pinsMatch } from '../compiler/library-store.mjs';
 import { fileURLToPath } from 'node:url';
 import { spawn, spawnSync } from 'node:child_process';
 import { CURRENT_PACKAGE_VERSION } from '../compiler/opcodes.mjs';
@@ -79,11 +80,12 @@ export function projectFolder(folder, mode) {
 	return real;
 }
 
-export function checkLock(project, engine, create) {
+export function checkLock(project, engine, create, defer = false) {
 	const file = path.join(project.root, 'silicts.lock.json');
 	const expected = { schemaVersion: 1, target: project.target, engine, dependencies: {} };
 	const info = fs.lstatSync(file, { throwIfNoEntry: false });
 	if (!info && create) {
+		if (defer) return 'created';
 		fs.writeFileSync(file, JSON.stringify(expected, null, '\t') + '\n', { flag: 'wx' });
 		return 'created';
 	}
@@ -91,9 +93,17 @@ export function checkLock(project, engine, create) {
 	if (!info.isFile()) fail('SIL1103', 'Expected a regular silicts.lock.json file.');
 	let actual;
 	try { actual = read(file); } catch { fail('SIL1103', 'Cannot read silicts.lock.json.', 'Restore the project lock from version control.'); }
-	if (!isDeepStrictEqual(expected, actual))
+	// Checkout-native commands can create a source-only lock first. Only an
+	// explicit, unlocked restore may then attach the portable engine identity.
+	const pins = actual?.dependencies;
+	const compatible = actual?.schemaVersion === 1 && actual.target === project.target &&
+		pins && typeof pins === 'object' && !Array.isArray(pins);
+	if (compatible && create && defer && !Object.hasOwn(actual, 'engine')) return 'created';
+	if (!compatible || !isDeepStrictEqual({ ...expected, dependencies: pins }, actual))
 		fail('SIL1104', 'Project lock does not match the selected target or local preview.',
 			'Use the matching preview and project target. To deliberately re-pin, back up and remove the lock, then run silicts restore.');
+	if (!create && !pinsMatch(project.dependencies ?? {}, pins))
+		fail('SIL1109', 'Dependency selections differ from the project lock.', 'Run silicts restore and review the updated lock.');
 	return 'matched';
 }
 
