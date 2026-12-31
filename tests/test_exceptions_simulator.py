@@ -28,7 +28,7 @@ class ExceptionSimulatorTests(unittest.TestCase):
         cls.temporary = tempfile.TemporaryDirectory(prefix="exceptions-gui-", dir=ROOT / "out")
         cls.addClassCleanup(cls.temporary.cleanup)
         cls.package = Path(cls.temporary.name) / "demo.uvm"
-        cls.compile(ROOT / "examples" / "exceptions" / "main.tsx", cls.package, "desktop")
+        cls.compile(ROOT / "examples" / "exceptions" / "src" / "main.tsx", cls.package, "desktop")
         source = Path(cls.temporary.name) / "startup.ts"
         source.write_text("""import { gpio, uart } from '@uvm/hardware';
 const input = gpio.input({ pin: 6 });

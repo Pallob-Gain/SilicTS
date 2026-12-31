@@ -84,7 +84,7 @@ Select a profile at build time:
 
 ```sh
 node tools/silicts.mjs targets
-node tools/silicts.mjs build examples/counter/main.ts --target uvm-esp32s3-reference -o out/counter.uvm
+node tools/silicts.mjs build examples/counter/src/main.ts --target uvm-esp32s3-reference -o out/counter.uvm
 node tools/silicts.mjs inspect out/counter.uvm
 ```
 
@@ -95,7 +95,7 @@ handle is true and `!handle` is false; this is not a physical-device presence te
 Unsupported pins or configuration fail the build and cannot be caught with runtime
 `try/catch`. Resource setup must remain outside runtime control-flow blocks.
 
-The SPI API accepts `port: 'SPI2' | 'SPI3'` and `pins: { sck, mosi, miso? }`. The I2C API accepts `port: 'I2C0' | 'I2C1'`, `pins: { sda, scl }`, and optional `frequencyHz` (default 400000). Bus controllers are opened once; devices refer to that shared handle. Bounded raw SPI/I2C transfers are implemented; see the [bus driver example](../examples/bus-driver/main.ts).
+The SPI API accepts `port: 'SPI2' | 'SPI3'` and `pins: { sck, mosi, miso? }`. The I2C API accepts `port: 'I2C0' | 'I2C1'`, `pins: { sda, scl }`, and optional `frequencyHz` (default 400000). Bus controllers are opened once; devices refer to that shared handle. Bounded raw SPI/I2C transfers are implemented; see the [bus driver example](../examples/bus-driver/src/main.ts).
 
 An I2C display can be configured with a compatible driver:
 
@@ -150,9 +150,9 @@ The desktop GPIO panel shows a colored square and text for each pin: green `1`/H
 
 Use `node tools/silicts.mjs run out/headless.uvm --gui` to open the inspector for a built display-free package. The Runtime/GPIO/Peripherals/Wiring/Serial tabs sit above an always-visible, resizable Console pane for `console.log(...)` output. This adds no application display and does not rerun startup when GPIO inputs change. GPIO callbacks run when explicitly registered with onChange; timers can perform application polling. The [GPIO workbench](../docs/gpios-guide.md) demonstrates these alongside ADC, PWM, PCNT, MCPWM and RMT.
 
-The [peripheral example](../examples/peripherals/main.tsx) demonstrates the full interaction: toggle GPIO6's input square, then click the application's button to read it, write GPIO7, update its output square and reactive text, and log the result. Its Wiring tab lists the SPI display and I2C bus as read-only declarations. ADC input, PWM state, PCNT pulse injection and RMT loopback are available in the Peripherals tab for packages declaring those resources. See the [walkthrough](../docs/application-guide.md#interact-with-peripherals) for commands and reset behavior.
+The [peripheral example](../examples/peripherals/src/main.tsx) demonstrates the full interaction: toggle GPIO6's input square, then click the application's button to read it, write GPIO7, update its output square and reactive text, and log the result. Its Wiring tab lists the SPI display and I2C bus as read-only declarations. ADC input, PWM state, PCNT pulse injection and RMT loopback are available in the Peripherals tab for packages declaring those resources. See the [walkthrough](../docs/application-guide.md#interact-with-peripherals) for commands and reset behavior.
 
-GPIO also has executable SDK helpers: `import { read, write, toggle, type GpioOutput } from '@silicts/hardware'`. The same functions are available as `gpio.read`, `gpio.write`, and `gpio.toggle`. Their [TypeScript implementation](../sdk/hardware/src/gpio.ts) compiles into the package and uses trusted native read/write bindings. Ordinary helpers may accept or return opaque GPIO handles, but creation remains static at entry top level and handles cannot be forged or stored in scalar state. Run `npm run sim:modules` for the [local-helper example](../examples/modules/main.tsx). See the [modules guide](../docs/modules-guide.md) for UVM9 calls and limits. Existing direct static handle reads/writes retain their earlier package encoding. SPI/I2C/UART/display setup now uses per-module SDK definitions for options and defaults, while the hardware catalog checks target capabilities and wiring conflicts. UART method and callback descriptors retain their existing bytecode and event semantics.
+GPIO also has executable SDK helpers: `import { read, write, toggle, type GpioOutput } from '@silicts/hardware'`. The same functions are available as `gpio.read`, `gpio.write`, and `gpio.toggle`. Their [TypeScript implementation](../sdk/hardware/src/gpio.ts) compiles into the package and uses trusted native read/write bindings. Ordinary helpers may accept or return opaque GPIO handles, but creation remains static at entry top level and handles cannot be forged or stored in scalar state. Run `npm run sim:modules` for the [local-helper example](../examples/modules/src/main.tsx). See the [modules guide](../docs/modules-guide.md) for UVM9 calls and limits. Existing direct static handle reads/writes retain their earlier package encoding. SPI/I2C/UART/display setup now uses per-module SDK definitions for options and defaults, while the hardware catalog checks target capabilities and wiring conflicts. UART method and callback descriptors retain their existing bytecode and event semantics.
 
 ## UART configuration and desktop endpoints
 

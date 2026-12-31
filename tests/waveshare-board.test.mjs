@@ -61,7 +61,7 @@ test('SKU 25098 exposes verified wiring and selects quad PSRAM with UART console
 });
 
 test('round display package freezes only its selected native drivers and memory', () => {
-	const binary = compileFile(path.join(root, 'examples/round-display/main.ts'), { target });
+	const binary = compileFile(path.join(root, 'examples/round-display/src/main.ts'), { target });
 	const description = execute(binary, ['--inspect'])[0];
 	assert.deepEqual(description.application.boardPolicy.psram, { sizeMiB: 2, interface: 'quad' });
 	assert.deepEqual(description.application.boardPolicy.drivers.map(driver => driver.id).sort(), ['cst816s', 'gc9a01']);

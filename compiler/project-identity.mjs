@@ -82,6 +82,22 @@ export function projectIdentity(settings, directory, positions, report) {
 	return project;
 }
 
+// Resolve only the selected app, after manifest validation. Discovery and
+// editor checks don't choose an entry or walk the public resource tree.
+export function appBuildInputs({ root, entries }, requested) {
+	if (requested !== undefined) {
+		const file = path.resolve(root, requested);
+		entries = entries.filter(entry => entry === file);
+	} else if (entries.length > 1) {
+		entries = entries.filter(entry => entry === path.join(root, 'src/main.ts') || entry === path.join(root, 'src/main.tsx'));
+	}
+	if (entries.length !== 1) return;
+	const directory = path.join(root, 'public');
+	// Include dangling links in the compiler's normal publicResources checks.
+	const publicDir = fs.lstatSync(directory, { throwIfNoEntry: false }) ? directory : undefined;
+	return { entry: entries[0], publicDir };
+}
+
 // Return only manifest paths. Listing a workspace neither reads child source
 // nor installs packages, picks a default app, or executes workspace code.
 export function listWorkspaceMembers(project) {

@@ -20,19 +20,19 @@ the firmware console to native USB. The upload script selects COM46; for another
 npm run upload:binary -- --directory out/widgets-device --port COM45
 ```
 
-`display.ts` owns display setup. `layout.ts` reads its logical size. At small sizes,
+`src/display.ts` owns display setup. `src/layout.ts` reads its logical size. At small sizes,
 cards stack and each tab scrolls vertically; at 720 pixels and wider, cards share rows.
 Drag within a page to scroll. Select a text field to open the native keyboard and
 use its confirmation/close key to dismiss it. State survives tab changes and resets
 with the application. Disabled controls do not deliver events.
 
-`app.tsx` assembles the tabs and selects the inherited font family. Each page lives
+`src/app.tsx` assembles the tabs and selects the inherited font family. Each page lives
 in `screens/`. The TSX source runs as compiled SilicTS application code; LVGL
 implements the actual controls. See the [widget SDK guide](../../docs/widgets-guide.md)
 for properties and limits, and [third-party notices](THIRD_PARTY_NOTICES.md) for
 artwork and font attribution.
 
-The font files are imported directly in `app.tsx`:
+The font files are imported directly in `src/app.tsx`:
 
 ```tsx
 import regularFont from './assets/fonts/DejaVuSans.ttf';

@@ -134,7 +134,7 @@ test('a reference with another case set is refused', () => {
 
 test('planned references are uninstrumented candidate images and need their SilicTS counterpart', () => {
 	const commit = 'a'.repeat(40);
-	const suite = name => ({ name, source: 'examples/benchmark/' + name + '.ts', rounds: [2, 26], final: 'BENCH 27 round-ms', timeoutSec: 300 });
+	const suite = name => ({ name, source: 'examples/benchmark/src/' + name + '.ts', rounds: [2, 26], final: 'BENCH 27 round-ms', timeoutSec: 300 });
 	const config = { wave: 10, freeze: 'references', board: { profile: 'ES3C28P', port: 'COM46' },
 		commits: { control: 'b'.repeat(40), candidate: commit }, suites: [suite('main')], references: ['main'] };
 	const { images, probes } = plan(config);
@@ -171,8 +171,8 @@ function session(t, references, extra, suites = []) {
 	t.after(() => rmSync(dir, { recursive: true, force: true }));
 	const config = { wave: 10, freeze: 'references', board: { profile: 'ES3C28P', port: 'COM46' }, references,
 		commits: { control: 'b'.repeat(40), candidate: 'a'.repeat(40) }, controls: ['dispatch'],
-		workloads: [{ name: 'timers', source: 'examples/timers/main.ts', durationSec: 30, profileIntervalMs: 1000 }],
-		suites: [{ name: 'async', source: 'examples/benchmark/async.ts', rounds: [2, 26],
+		workloads: [{ name: 'timers', source: 'examples/timers/src/main.ts', durationSec: 30, profileIntervalMs: 1000 }],
+		suites: [{ name: 'async', source: 'examples/benchmark/src/async.ts', rounds: [2, 26],
 			final: 'BENCH 27 async-steady-us', timeoutSec: 300 }, ...suites], ...extra };
 	const { images, batches, probes, workloads: [work] } = plan(config);
 	const seal = { config: sha256(JSON.stringify(config)), restored: true, images: {},
@@ -240,7 +240,7 @@ test('a session fills suite and control columns from its own references', t => {
 });
 
 test('a column never mixes these references with configured values', t => {
-	const extended = { name: 'extended', source: 'examples/benchmark/extended.ts', rounds: [2, 26],
+	const extended = { name: 'extended', source: 'examples/benchmark/src/extended.ts', rounds: [2, 26],
 		final: 'BENCH 27 async-for-await', timeoutSec: 300 };
 	const floors = { c: { 'extended:map-set-8': 100 }, cppTyped: { 'extended:map-set-8': 96 }, cppInt: {} };
 	const { config, dir } = session(t, [], { floors }, [extended]), folder = join(dir, 'captures');

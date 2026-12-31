@@ -7,7 +7,7 @@ import test from 'node:test';
 import ts from 'typescript';
 import { compileFileArtifact } from '../compiler/index.mjs';
 import { readProject } from '../compiler/numeric-config.mjs';
-import { createStarter, prepareEditor } from '../tools/starter.mjs';
+import { createStarter, prepareEditor, projectTsconfig } from '../tools/starter.mjs';
 
 function fixture(t) {
 	const root = fs.mkdtempSync(path.join(os.tmpdir(), 'silicts-starter-'));
@@ -35,6 +35,7 @@ test('Touch Counter compiles from a standalone project with either set of displa
 test('the starter resolves SDK hover text, local schema and VS Code commands without installing dependencies', async t => {
 	const root = fixture(t);
 	const file = await createStarter(root);
+	assert.deepEqual(JSON.parse(fs.readFileSync(path.join(root, 'tsconfig.json'), 'utf8')), projectTsconfig());
 	const schema = JSON.parse(fs.readFileSync(file, 'utf8')).$schema;
 	assert.equal(fs.readFileSync(path.join(root, schema), 'utf8'), fs.readFileSync('docs/spec/silicts.schema.json', 'utf8'));
 	const tasks = JSON.parse(fs.readFileSync(path.join(root, '.vscode/tasks.json'), 'utf8')).tasks;
@@ -62,6 +63,55 @@ test('the starter resolves SDK hover text, local schema and VS Code commands wit
 	const hover = service.getQuickInfoAtPosition(main, fs.readFileSync(main, 'utf8').indexOf('createDisplay('));
 	assert.match(ts.displayPartsToString(hover.displayParts), /createDisplay\(options\?: DisplayOptions\): Display/);
 	assert.match(ts.displayPartsToString(hover.documentation), /display defaults/);
+});
+
+test('examples share the starter settings and only load the selected SDK after copying', async t => {
+	const root = fixture(t);
+	const source = path.join(root, 'checkout/examples/counter');
+	const copy = path.join(root, 'separate app');
+	const config = JSON.stringify(projectTsconfig(), null, '\t') + '\n';
+	fs.mkdirSync(path.join(source, 'src'), { recursive: true });
+	fs.writeFileSync(path.join(source, 'tsconfig.json'), config);
+	fs.writeFileSync(path.join(source, 'src/main.ts'), "import { createDisplay } from '@silicts/display'; createDisplay();");
+	fs.writeFileSync(path.join(source, 'config.example.ts'), "export const title = 'Counter';");
+	await prepareEditor(source, { tasks: false, checkout: true });
+	assert.equal(fs.existsSync(path.join(source, '.vscode')), false);
+
+	// Copy the tracked files, as a user would. A neighboring Node project
+	// must not supply any of the globals that the selected SDK provides.
+	fs.cpSync(source, copy, { recursive: true, filter: file => path.basename(file) !== '.silicts' });
+	const foreign = path.join(root, 'node_modules/@types/foreign');
+	fs.mkdirSync(foreign, { recursive: true });
+	fs.writeFileSync(path.join(foreign, 'index.d.ts'), 'declare const console: string;');
+	const engineRoot = path.join(root, 'portable engine');
+	for (const name of ['sdk', 'docs/spec/silicts.schema.json'])
+		fs.cpSync(path.resolve(name), path.join(engineRoot, name), {
+			recursive: true, filter: file => fs.statSync(file).isDirectory() || /\.(ts|json)$/.test(file),
+		});
+	await prepareEditor(copy, { engineRoot });
+	for (const app of [source, copy]) {
+		const file = path.join(app, 'tsconfig.json');
+		assert.equal(fs.readFileSync(file, 'utf8'), config);
+		const parsed = ts.getParsedCommandLineOfConfigFile(file, {}, ts.sys);
+		assert.deepEqual(parsed.errors, []);
+		assert.deepEqual(parsed.options.plugins ?? [], app === source ? [{ name: '@silicts/typescript-plugin' }] : []);
+		const program = ts.createProgram(parsed.fileNames, parsed.options);
+		assert.ok(program.getSourceFile(path.join(app, 'config.example.ts')));
+		assert.ok(program.getSourceFile(path.resolve(app === source ? '.' : engineRoot, 'sdk/display/index.ts')));
+		assert.ok(!program.getSourceFile(path.join(foreign, 'index.d.ts')));
+		assert.deepEqual(ts.getPreEmitDiagnostics(program).map(d => d.messageText), []);
+	}
+});
+
+test('restore includes declared flat entries alongside src without storing absolute app paths', async t => {
+	const root = fixture(t);
+	const entry = path.join(root, 'main.tsx');
+	fs.writeFileSync(entry, 'export const flat = true;');
+	await prepareEditor(root, { entries: [entry], tasks: false });
+	const file = path.join(root, 'tsconfig.json');
+	assert.ok(JSON.parse(fs.readFileSync(file, 'utf8')).include.includes('main.tsx'));
+	const parsed = ts.getParsedCommandLineOfConfigFile(file, {}, ts.sys);
+	assert.ok(parsed.fileNames.some(file => path.resolve(file) === entry));
 });
 
 test('init refuses nonempty folders and regenerating local editor metadata preserves user files', async t => {

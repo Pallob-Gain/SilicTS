@@ -6,7 +6,7 @@ This example compiles a TypeScript application and five C++ functions into ESP32
 | --- | --- |
 | [library.h](library.h) | Function declarations examined by Clang |
 | [library.cpp](library.cpp) | Native implementations, including `loopTest` |
-| [main.ts](main.ts) | Imports the generated module and measures elapsed microseconds |
+| [main.ts](src/main.ts) | Imports the generated module and measures elapsed microseconds |
 | [Root tsconfig.json](../../tsconfig.json) | Supplies SDK module mappings and global numeric declarations |
 
 The [binding walkthrough](../../docs/native-binding-walkthrough.md) explains the generated declarations, wrappers, registry, and runtime call path.
@@ -41,7 +41,7 @@ This runs three steps in order:
 
 ```powershell
 node tools/silicts.mjs bind examples/native-library/library.h --name native-example --source examples/native-library/library.cpp --target esp32s3
-node tools/silicts.mjs build examples/native-library/main.ts --target hosyond-esp32s3-2.8cap -o out/native-library.uvm
+node tools/silicts.mjs build examples/native-library/src/main.ts --target hosyond-esp32s3-2.8cap -o out/native-library.uvm
 node tools/silicts.mjs firmware out/native-library.uvm -o out/native-library-device --console usb
 ```
 
@@ -101,7 +101,7 @@ Run `npm.cmd run bind:nlib` to create `@silicts-libs/native-example` declaration
 npm.cmd run typecheck
 ```
 
-The root TypeScript project includes this example and supplies the shared SDK settings, including `@silicts/system`. There is no separate example config. Repository-wide type checking requires generated bindings for every imported native example, including TFT_eSPI; build this example with `npm.cmd run build:nlib:package` to check its own reachable source graph.
+The root TypeScript project includes this example and supplies the shared SDK settings, including `@silicts/system`. The portable example config resolves the SDK after editor setup. The native imports also require the generated C++ declarations. Repository-wide type checking requires generated bindings for every imported native example, including TFT_eSPI; build this example with `npm.cmd run build:nlib:package` to check its own reachable source graph.
 
 If firmware reports **has no esp32s3 native implementation; supported targets: host**, rerun `npm.cmd run build:nlib` with the updated scripts. That rebinds the library for ESP32-S3 before building the package and firmware.
 

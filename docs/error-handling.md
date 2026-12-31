@@ -9,7 +9,7 @@ npm run build:exceptions
 node tools/silicts.mjs run out/exceptions.uvm
 ```
 
-The [exceptions entry](../examples/exceptions/main.tsx) uses a virtual display:
+The [exceptions entry](../examples/exceptions/src/main.tsx) uses a virtual display:
 
 1. Click **Catch an error**. Its handler throws and catches an Error, updates the state text, and writes a red `console.error` message. Its `finally` block logs `Caught-error cleanup complete`, and the application remains usable.
 2. Click **Throw uncaught error**. The application panics. Console shows a red panic diagnostic, and the status says **Application panicked · Reset application to restart**.

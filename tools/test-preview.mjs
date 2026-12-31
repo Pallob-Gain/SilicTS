@@ -93,17 +93,17 @@ try {
 	assert.deepEqual(smoke.simulation.logicalDisplay, [320, 240]);
 	console.log('Passed portable compilation, editor setup, diagnostics, edit, click and GTK reset.');
 
-	// Existing examples declare flat entries. Copy only app inputs, with no
-	// checkout tsconfig, neighboring examples or build artifacts.
+	// Export only the public project inputs. Never take local SDK paths or outputs.
 	for (const [name, target] of [['buffer', 'uvm-esp32s3-reference'], ['display', 'ES3C28P']]) {
 		const from = path.join(root, 'examples', name);
 		const folder = path.join(temp, name);
 		fs.mkdirSync(folder);
-		for (const name of fs.readdirSync(from)) {
-			if (name === 'silicts.json' || /\.tsx?$/.test(name)) fs.copyFileSync(path.join(from, name), path.join(folder, name));
+		for (const item of ['silicts.json', 'tsconfig.json', 'src']) {
+			fs.cpSync(path.join(from, item), path.join(folder, item), { recursive: true });
 		}
+		const settings = read(path.join(folder, 'tsconfig.json'));
 		assert.equal(run(folder, ['restore']).target, target);
-		assert.ok(JSON.parse(read(path.join(folder, 'tsconfig.json'))).include.includes('main.ts'));
+		assert.equal(read(path.join(folder, 'tsconfig.json')), settings);
 		assert.equal(run(folder, ['sim', '--headless']).artifacts.target, target);
 	}
 	console.log('Passed standalone copies of Display and Buffer.');
@@ -127,6 +127,21 @@ try {
 	assert.equal(run(src, ['restore', '--locked'], moved).lock, 'matched');
 	assert.ok(read(file('.silicts/tsconfig.json')).includes(relocated.replaceAll('\\', '/')));
 	assert.equal(run(app, ['sim', '--smoke'], moved).simulation.gtkSignalsVerified, true);
+	// Exercise the native SDK through an in-memory stream after relocating.
+	// No socket, user credentials, external API or microphone is involved.
+	fs.writeFileSync(file('src/main.ts'), `import { open } from '@silicts/websocket/client';
+const stream = {
+	read: async (maxBytes?: int, timeoutMs?: int) => Buffer.alloc(0),
+	write: async <T extends NativeNumeric = int>(data: string | Buffer, wait?: T): Promise<void> => {
+		if (typeof data === 'string' && data.startsWith('GET / HTTP/1.1')) console.log('native handshake');
+		throw new Error('stop here');
+	},
+	close: async () => {},
+};
+try { await open(stream, 'localhost'); } catch { console.log('offline'); }
+`);
+	const ws = run(app, ['sim', '--headless'], moved);
+	assert.ok(ws.simulation.snapshots.some(frame => frame.logs.includes('native handshake')));
 	assert.deepEqual(snapshot(relocated), movedBefore);
 	run(relocated, ['new', 'nested'], { ...moved, fails: true });
 	assert.equal(read(lockFile), lock);

@@ -65,13 +65,13 @@ separately. The log line at hang-up shows the seconds OpenAI billed.
    knows the date and skips this.
 2. **Connect.** `connect` from `@silicts/websocket/client` opens a verified TLS
    connection to `api.openai.com` (trusting the two Google Trust Services roots
-   in [openai-ca.ts](openai-ca.ts)) and upgrades it to a WebSocket.
-3. **Start.** [live.ts](live.ts) sends `session.start` with the model, the
+   in [openai-ca.ts](src/openai-ca.ts)) and upgrades it to a WebSocket.
+3. **Start.** [live.ts](src/live.ts) sends `session.start` with the model, the
    instructions, the voice and 16 kHz PCM audio in both directions, then waits
    for `session.started`. The default instructions ask the model not to make
    backchannel sounds ("mm-hm") while you talk, since each one would mute the
    microphone.
-4. **Listen.** [voice.ts](voice.ts) reads 128 ms microphone blocks (4096 bytes)
+4. **Listen.** [voice.ts](src/voice.ts) reads 128 ms microphone blocks (4096 bytes)
    and sends each as a `session.input_audio.append` event as soon as it is
    recorded. 16 kHz is the codec's own rate, so no sample is converted. The
    model listens all the time and decides by itself when you have finished.
@@ -183,10 +183,10 @@ example uses native Buffer operations for bulk transfers.
 
 | File | Role |
 | --- | --- |
-| [main.tsx](main.tsx) | Screen layout; starts the face and the voice loop |
-| [voice.ts](voice.ts) | Tap to call, listening, playback, echo handling, hang-up |
-| [live.ts](live.ts) | GPT-Live events, audio delta decoding, the playback ring |
-| [sound.ts](sound.ts) | Audio constants and loudness estimates |
-| [face.ts](face.ts), [layout.ts](layout.ts), [display.ts](display.ts) | The echo bot's face, with a two-line status |
-| [openai-ca.ts](openai-ca.ts) | Trust roots for `api.openai.com` |
+| [main.tsx](src/main.tsx) | Screen layout; starts the face and the voice loop |
+| [voice.ts](src/voice.ts) | Tap to call, listening, playback, echo handling, hang-up |
+| [live.ts](src/live.ts) | GPT-Live events, audio delta decoding, the playback ring |
+| [sound.ts](src/sound.ts) | Audio constants and loudness estimates |
+| [face.ts](src/face.ts), [layout.ts](src/layout.ts), [display.ts](src/display.ts) | The echo bot's face, with a two-line status |
+| [openai-ca.ts](src/openai-ca.ts) | Trust roots for `api.openai.com` |
 | [config.example.ts](config.example.ts), [config.d.ts](config.d.ts) | Settings template and its type |

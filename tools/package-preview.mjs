@@ -12,6 +12,8 @@ import { resolveDriver } from '../hardware/drivers.mjs';
 import { TYPED_AOT_ABI_VERSION } from './aot-lowering.mjs';
 import { previewNotices } from './preview-notices.mjs';
 import { dependencies, windowsHost } from './preview-windows.mjs';
+import { sdkLibraries } from '../compiler/libraries.mjs';
+import { buildHostNatives, hostLibraryName, hostRegistryText } from './native-host.mjs';
 import { toolchainPaths } from './toolchain-paths.mjs';
 
 const root = resolve(import.meta.dirname, '..');
@@ -30,7 +32,7 @@ function walk(base, visit, dir = '') {
 	}
 }
 
-function stage(stageDir, options) {
+async function stage(stageDir, options) {
 	const files = new Map(), componentBytes = {};
 	function write(path, contents, component = 'notices') {
 		if (files.has(path)) throw new Error('Duplicate preview entry ' + path);
@@ -108,6 +110,17 @@ function stage(stageDir, options) {
 		if (files.get(path).sha256 !== digest) throw new Error('Expected the pinned LVGL font at ' + join(fonts, name));
 	}
 
+	// Resolve against the empty staging root, never the developer's own
+	// uvm.lock.json. Only SDK libraries built for the desktop can be bundled.
+	const sdk = sdkLibraries();
+	const usedImports = sdk.filter(lib => lib.targets.includes('host')).flatMap(lib => lib.exports.map(e => e.id));
+	const nativeSdk = await buildHostNatives(stageDir, { usedImports, quiet: true });
+	write('engine/bin/sdk-signatures.tsv', hostRegistryText(sdk), 'sdk');
+	if (nativeSdk) {
+		copy(nativeSdk.library, 'engine/bin/' + hostLibraryName(), 'sdk');
+		write('engine/bin/sdk-host.tsv', hostRegistryText(sdk.filter(lib => lib.targets.includes('host'))), 'sdk');
+	}
+
 	const windows = windowsHost(options);
 	const { gtk } = windows;
 	const pixbuf = 'lib/gdk-pixbuf-2.0/2.10.0';
@@ -122,7 +135,7 @@ function stage(stageDir, options) {
 	write('engine/' + cache, data + '\n\n', 'gtk');
 	copy(join(gtk, loader), 'engine/' + loader, 'gtk');
 	for (const [dir, inputs] of [['bin/', [manager]], ['engine/', [process.execPath]],
-		['engine/bin/', [runtime, simulator, join(gtk, loader)]]]) {
+		['engine/bin/', [runtime, simulator, join(gtk, loader), ...(nativeSdk ? [nativeSdk.library] : [])]]]) {
 		const dlls = dependencies(inputs, windows);
 		if (dir === 'engine/bin/' && !dlls.has('gtk-4-1.dll')) throw new Error('Expected a GTK 4 MSVC simulator build');
 		for (const [name, source] of dlls) copy(source, dir + name, dirname(source) === windows.crt ? 'visualCpp' : 'gtk');
@@ -183,7 +196,7 @@ function moveDirectory(from, to) {
 	}
 }
 
-function main() {
+async function main() {
 	const { values } = parseArgs({ options: {
 		output: { type: 'string', default: join(out, 'preview-' + host) },
 		gtk: { type: 'string' }, crt: { type: 'string' }, help: { type: 'boolean' },
@@ -199,7 +212,7 @@ function main() {
 	const temporary = mkdtempSync(join(out, '.preview-'));
 	const next = join(temporary, 'bundle'), previous = join(temporary, 'previous');
 	try {
-		const manifest = stage(next, values);
+		const manifest = await stage(next, values);
 		checkVersion(next);
 		if (existsSync(output)) {
 			checkExisting(output);
@@ -222,7 +235,7 @@ function main() {
 }
 
 try {
-	main();
+	await main();
 } catch (error) {
 	console.error('Cannot stage the SilicTS preview:', error.message);
 	process.exitCode = 1;

@@ -1,11 +1,11 @@
 # Collections, control flow, and request parsing
 
-The interpreter and LLVM AOT support these collection and control-flow features. See [examples/collections](../examples/collections/main.ts) for a complete program.
+The interpreter and LLVM AOT support these collection and control-flow features. See [examples/collections](../examples/collections/src/main.ts) for a complete program.
 
 ## Run the example
 
 ```powershell
-node tools/silicts.mjs build examples/collections/main.ts --target desktop -o out/collections.uvm
+node tools/silicts.mjs build examples/collections/src/main.ts --target desktop -o out/collections.uvm
 node tools/silicts.mjs run out/collections.uvm
 node tools/silicts.mjs aot out/collections.uvm -o out/collections.exe
 ```

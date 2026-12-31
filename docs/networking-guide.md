@@ -122,7 +122,7 @@ app.post('/samples', async (request, response) => {
 });
 ```
 
-Omit the type argument to receive `JsonValue`. Undeclared fields are stripped for concrete objects unless the literal option above rejects them. Call the SDK method directly. A wrapper can supply a concrete schema. For a custom error response use `decode<T>(await request.bytes(), options)` with literal options, as in the [dashboard](../examples/wifi-server/routes.ts).
+Omit the type argument to receive `JsonValue`. Undeclared fields are stripped for concrete objects unless the literal option above rejects them. Call the SDK method directly. A wrapper can supply a concrete schema. For a custom error response use `decode<T>(await request.bytes(), options)` with literal options, as in the [dashboard](../examples/wifi-server/src/routes.ts).
 
 For a lower-level server, use `@silicts/http.listen(options)` and `await server.serve(handler)`. The web application's `listen()` starts serving in the background and returns the server. `await server.close()` stops accepting and closes its connections. Asynchronous failures from an unhandled serving loop follow the normal application panic policy.
 

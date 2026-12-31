@@ -22,7 +22,7 @@ exactly representable runtime-selected `f32` step 100,000 times. The result is
 Build for the connected Hosyond board:
 
 ```sh
-node tools/silicts.mjs build examples/primitives/main.ts --target hosyond-esp32s3-2.8cap -o out/primitives.uvm
+node tools/silicts.mjs build examples/primitives/src/main.ts --target hosyond-esp32s3-2.8cap -o out/primitives.uvm
 node tools/silicts.mjs firmware out/primitives.uvm -o out/primitives-device --console usb
 npm run upload:binary -- --directory out/primitives-device --port COM46
 ```

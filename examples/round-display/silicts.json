@@ -1,0 +1,13 @@
+{
+	"$schema": "./.silicts/silicts.schema.json",
+	"schemaVersion": 1,
+	"kind": "app",
+	"name": "round-display",
+	"entries": [
+		"src/main.ts"
+	],
+	"target": "waveshare-esp32-s3-touch-lcd-1.28",
+	"assets": "embedded",
+	"warningsAsErrors": false,
+	"dependencies": {}
+}

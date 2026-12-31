@@ -71,7 +71,7 @@ These are proposed acceptance tests. A milestone stays open until its evidence e
 
 ### First implementation boundary
 
-M1b needs a **local portable bundle** and a tiny manager that implements version reporting, environment checks, project creation, checking and simulation. Use [Display](../../../examples/display/main.ts) as the basis for the TSX starter. Use its board-default wiring and replace model-specific messages. Keep [Counter](../../../examples/counter/main.ts) as the custom-wiring tutorial.
+M1b needs a **local portable bundle** and a tiny manager that implements version reporting, environment checks, project creation, checking and simulation. Use [Display](../../../examples/display/src/main.ts) as the basis for the TSX starter. Use its board-default wiring and replace model-specific messages. Keep [Counter](../../../examples/counter/src/main.ts) as the custom-wiring tutorial.
 
 Do not build a registry service, graphical installer or new compiler to prove this path. Collect a repeatable clean-machine transcript, component sizes, an editor screenshot and a list of any external programs invoked. A successful run on the development workstation alone cannot close M1.
 

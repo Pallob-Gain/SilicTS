@@ -17,7 +17,7 @@ const directory = mkdtempSync(join(tmpdir(), 'silicts-controls-'));
 test.after(() => rmSync(directory, { recursive: true, force: true }));
 
 function run(name) {
-	const source = 'examples/benchmark/' + name + '.ts', file = join(directory, name + '.uvm');
+	const source = 'examples/benchmark/src/' + name + '.ts', file = join(directory, name + '.uvm');
 	validateSource(source);
 	writeFileSync(file, compileFile(resolve(source), { target: 'ES3C28P' }));
 	// The limit only stops a hang. The unoptimized interpreter needs half a minute.
@@ -39,9 +39,9 @@ for (const name of ['json-rows', 'records', 'typed-memory', 'json-stringify', 'f
 		// A changed, missing or repeated result refuses the whole capture.
 		const last = cases.at(-1), row = new RegExp('CHECK 26 ' + last + ' (\\d+)');
 		const value = Number(row.exec(capture)[1]);
-		const suite = { source: 'examples/benchmark/' + name + '.ts', name: 'paired', final: 'BENCH 27 ' + last };
+		const suite = { source: 'examples/benchmark/src/' + name + '.ts', name: 'paired', final: 'BENCH 27 ' + last };
 		assert.equal(captureEnd(suite), 'ROUNDEND 27');
-		assert.equal(captureEnd({ ...suite, source: 'examples/benchmark/main.ts' }), suite.final);
+		assert.equal(captureEnd({ ...suite, source: 'examples/benchmark/src/main.ts' }), suite.final);
 		assert.deepEqual(Object.keys(analyzePairCapture(capture, suite).cases), cases);
 		assert.throws(() => analyzePairCapture(capture.split('CHECK 27 ' + last)[0], suite), /Inconsistent/);
 		assert.throws(() => analyzePairCapture(capture.replace(row, 'CHECK 26 ' + last + ' ' + (value + 1)), suite), /Inconsistent/);

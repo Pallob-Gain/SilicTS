@@ -11,7 +11,7 @@ import { plan } from '../tools/board-kit.mjs';
 import { FrameReader } from '../tools/protocol.mjs';
 import { runtime } from './thread-fixtures.mjs';
 
-const fileName = resolve('examples/music/silent.tsx');
+const fileName = resolve('examples/music/src/silent.tsx');
 
 test('the silent fixture shares the real player modules without settings, codec, drive or network', async t => {
 	const directory = mkdtempSync(join(tmpdir(), 'silicts-silent-'));
@@ -25,7 +25,7 @@ test('the silent fixture shares the real player modules without settings, codec,
 	const { binary, sourceMap } = compileSourceArtifact(source, { fileName, target: 'ES3C28P', publicDir: resolve('examples/music/public') });
 	const files = sourceMap.files.map(file => file.path.replaceAll('\\', '/'));
 	for (const name of ['app.tsx', 'player.tsx', 'playlist.tsx', 'canvas.ts', 'sources.ts', 'playback.ts', 'control-wake.ts'])
-		assert.ok(files.some(file => file.includes('/examples/music/') && basename(file) === name), name);
+		assert.ok(files.some(file => file.includes('/examples/music/src/') && basename(file) === name), name);
 	assert.equal(files.some(file => /config|\/sdk\/(?:audio|fs|net|wifi|http|tls)\//.test(file)), false, files.join('\n'));
 
 	const file = join(directory, 'silent.uvm');
@@ -48,16 +48,16 @@ test('the silent fixture shares the real player modules without settings, codec,
 });
 
 test('board workloads accept the isolated entries and still refuse the applications', () => {
-	for (const source of ['examples/music/silent.tsx', 'examples/buffer/main.ts']) validateSource(source);
-	for (const source of ['examples/music/main.tsx', 'examples/music/app.tsx', 'examples/wifi-server/main.ts', 'examples/audio/main.ts'])
+	for (const source of ['examples/music/src/silent.tsx', 'examples/buffer/src/main.ts']) validateSource(source);
+	for (const source of ['examples/music/src/main.tsx', 'examples/music/src/app.tsx', 'examples/wifi-server/src/main.ts', 'examples/audio/src/main.ts'])
 		assert.throws(() => validateSource(source), /isolated/);
 	assert.throws(() => validateSource('examples/music/config.ts'), /Forbidden|isolated/);
 	const setup = JSON.parse(readFileSync('tools/board-kit.example.json', 'utf8'));
 	const work = source => ({ name: 'probe', source, durationSec: 30, profileIntervalMs: 5000 });
-	for (const source of ['examples/music/silent.tsx', 'examples/buffer/main.ts']) {
+	for (const source of ['examples/music/src/silent.tsx', 'examples/buffer/src/main.ts']) {
 		const { images, workloads } = plan({ ...setup, workloads: [work(source)] });
 		assert.deepEqual(workloads[0].images.map(name => images.get(name).source), [source, source]);
 		assert.ok(images.get('work-probe-candidate').profile);
 	}
-	assert.throws(() => plan({ ...setup, workloads: [work('examples/music/main.tsx')] }), /Invalid workload/);
+	assert.throws(() => plan({ ...setup, workloads: [work('examples/music/src/main.tsx')] }), /Invalid workload/);
 });

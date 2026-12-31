@@ -470,7 +470,7 @@ export function analyzeControl(bytes, entry) {
 // A paired suite may have a custom name. The source determines which
 // independent result calculation applies, even for the control image.
 function pairedEntry(suite) {
-	const entry = /^examples\/benchmark\/([\w-]+)\.ts$/.exec(suite.source)?.[1];
+	const entry = /^examples\/benchmark\/src\/([\w-]+)\.ts$/.exec(suite.source)?.[1];
 	return Object.hasOwn(checks, entry) ? entry : undefined;
 }
 

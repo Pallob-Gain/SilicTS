@@ -10,7 +10,7 @@ import { execute, runtime } from './thread-fixtures.mjs';
 
 // Compile the real silence pump without importing the app, its settings or a socket.
 async function helpers() {
-	const source = await readFile(new URL('../examples/voice-assistant/live.ts', import.meta.url), 'utf8');
+	const source = await readFile(new URL('../examples/voice-assistant/src/live.ts', import.meta.url), 'utf8');
 	const file = ts.createSourceFile('live.ts', source, ts.ScriptTarget.ES2022, true);
 	const names = new Set([
 		'appendBytes', 'createSignal', 'createFrame', 'fillFrame', 'createCall', 'connected',

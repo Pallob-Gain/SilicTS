@@ -1,14 +1,14 @@
 # ESP32-S3 Wi-Fi web server
 
-This example renders the initial HTML on the ESP32, then uses a small browser script to receive pushed WebSocket status and send acknowledged GPIO commands without reloading the page. Status uses HTTP when the WebSocket is disconnected. `app.jsx` compiles through `.uvm` and LLVM AOT along with the server and SDK modules. `public/dashboard.js` runs in the browser and updates the existing DOM; it requires no framework. Without JavaScript, the ordinary GPIO form still works through a POST and redirect.
+This example renders the initial HTML on the ESP32, then uses a small browser script to receive pushed WebSocket status and send acknowledged GPIO commands without reloading the page. Status uses HTTP when the WebSocket is disconnected. `src/app.jsx` compiles through `.uvm` and LLVM AOT along with the server and SDK modules. `public/dashboard.js` runs in the browser and updates the existing DOM; it requires no framework. Without JavaScript, the ordinary GPIO form still works through a POST and redirect.
 
 | File | Purpose |
 | --- | --- |
-| [main.ts](main.ts) | Wi-Fi startup, GPIO setup, and server startup |
-| [routes.ts](routes.ts) | Middleware, request handlers, and current device data |
-| [live.ts](live.ts) | Serialized WebSocket pushes/acknowledgements with Origin/Host checks and connection cleanup |
-| [app.jsx](app.jsx) | HTML document and dashboard layout |
-| [components/metric.jsx](components/metric.jsx) | Reusable HTML component |
+| [main.ts](src/main.ts) | Wi-Fi startup, GPIO setup, and server startup |
+| [routes.ts](src/routes.ts) | Middleware, request handlers, and current device data |
+| [live.ts](src/live.ts) | Serialized WebSocket pushes/acknowledgements with Origin/Host checks and connection cleanup |
+| [app.jsx](src/app.jsx) | HTML document and dashboard layout |
+| [components/metric.jsx](src/components/metric.jsx) | Reusable HTML component |
 | [config.example.ts](config.example.ts) | Template for ignored local `config.ts` AP/station settings |
 | [public/dashboard.js](public/dashboard.js) | Browser state, WebSocket/HTTP status, GPIO requests, pending/error display, and polling |
 | [public/](public/) | Original JavaScript, CSS, and SVG bytes packaged for streaming |
@@ -23,7 +23,7 @@ npm run sim:wifi-server
 
 Open **http://127.0.0.1:8080/**. Desktop Wi-Fi is explicitly simulated; HTTP and WebSockets use real host sockets. The LED is a simulated GPIO output. Clicking its button sends an explicit desired state and command ID over `/ws`, then updates the lamp and button after the matching acknowledgement. A disconnected channel uses `/api/led` instead. Initial and periodic status arrive over WebSocket; manual refresh sends `status`, or uses `/api/status` while disconnected. None of these actions downloads the whole page again. Turn JavaScript off to try the original form-and-redirect fallback. Ctrl+C stops the host.
 
-The script builds for `desktop`, packages the public files externally, and runs the Rust headless host. The headless protocol prints application console output in its snapshots. A port-in-use error means another process already owns 8080; stop that process or change the desktop port in `main.ts`.
+The script builds for `desktop`, packages the public files externally, and runs the Rust headless host. The headless protocol prints application console output in its snapshots. A port-in-use error means another process already owns 8080; stop that process or change the desktop port in `src/main.ts`.
 
 ## Build ESP32-S3 firmware
 
@@ -57,7 +57,7 @@ npm run upload:binary -- --directory out/wifi-server-hosyond-device --port YOUR_
 
 Do not append a second `--port` to an upload script that already supplies one. The directory-based uploader reads the flash manifest and includes the external resource partition; uploading only the application image would omit those files.
 
-The station connection in `main.ts` selects `powerSave: 'none'` to avoid modem-sleep wake delays for interactive HTTP requests. This uses more energy than the SDK default, `'minimum'`; choose that default for applications that favor power savings. It does not remove SSR computation time or other network delays. AP behavior is unchanged, and desktop simulation does not modify the computer's Wi-Fi settings.
+The station connection in `src/main.ts` selects `powerSave: 'none'` to avoid modem-sleep wake delays for interactive HTTP requests. This uses more energy than the SDK default, `'minimum'`; choose that default for applications that favor power savings. It does not remove SSR computation time or other network delays. AP behavior is unchanged, and desktop simulation does not modify the computer's Wi-Fi settings.
 
 The example selects **GPIO2 on Hosyond** and **GPIO7 on the reference/desktop profiles**. Connect an external LED with a suitable series resistor to the selected output; neither choice implies an onboard LED. The console prints the selected pin. Desktop results and a successful firmware link do not establish physical radio or GPIO behavior.
 
@@ -66,7 +66,7 @@ The example selects **GPIO2 on Hosyond** and **GPIO7 on the reference/desktop pr
 Default example commands use external raw resources:
 
 ```powershell
-node tools/silicts.mjs build examples/wifi-server/main.ts --target uvm-esp32s3-reference --public-dir examples/wifi-server/public --assets external -o out/wifi-server.uvm
+node tools/silicts.mjs build examples/wifi-server/src/main.ts --target uvm-esp32s3-reference --public-dir examples/wifi-server/public --assets external -o out/wifi-server.uvm
 ```
 
 Use `--assets embedded` for a single package containing the same original bytes. External files are generated under `out/assets/`, content-addressed and integrity checked. Firmware builds pack the declared files into the assets partition; desktop AOT builds copy them beside the native executable. Runtime reads are bounded, and a response awaits each chunk's network write. The whole resource set is not loaded into RAM.

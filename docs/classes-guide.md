@@ -1,6 +1,6 @@
 # Classes and modern decorators
 
-SilicTS compiles user-defined classes to functions, objects, prototypes and private slots. For some classes the compiler can remove the prototype or the entire instance allocation. The simulator and LLVM AOT use the same package and preserve constructor, member and decorator behavior. See [examples/classes](../examples/classes/main.ts).
+SilicTS compiles user-defined classes to functions, objects, prototypes and private slots. For some classes the compiler can remove the prototype or the entire instance allocation. The simulator and LLVM AOT use the same package and preserve constructor, member and decorator behavior. See [examples/classes](../examples/classes/src/main.ts).
 
 ## Classes
 
@@ -247,7 +247,7 @@ function weighted() {
 
 The [arrow analysis](../compiler/local-arrows.mjs) limits this expansion to two call sites and a budget of two arithmetic or assignment operations. Captured locals must start with ordinary numeric literals in the same block. Arguments run once before the captured reads, and another closure sharing the variable still observes its updates. Unproven numeric arguments keep a checked boundary. Aliases, deferred calls and wider signatures keep ordinary closure handling.
 
-In [the benchmark](../examples/benchmark/main.ts), `methodCall` lowers the tiny method to multiplication and `closureCall` updates the local accumulator without creating or invoking a closure. The [dispatch tests](../tests/typed-heap.test.mjs) and [arrow tests](../tests/local-arrows.test.mjs) check generated operations, evaluation order, lexical shadowing and escaped callbacks.
+In [the benchmark](../examples/benchmark/src/main.ts), `methodCall` lowers the tiny method to multiplication and `closureCall` updates the local accumulator without creating or invoking a closure. The [dispatch tests](../tests/typed-heap.test.mjs) and [arrow tests](../tests/local-arrows.test.mjs) check generated operations, evaluation order, lexical shadowing and escaped callbacks.
 
 ## Decorators
 
@@ -267,7 +267,7 @@ Decorators support classes, methods, fields, getters, setters, and public/privat
 
 Decorator expressions evaluate in source order; stacked decorators apply inner-to-outer. Field transformations and extra initializers follow modern ordering. Method initializers run before instance fields; class decorators apply before static initialization, and class initializers run after it. A returned subclass can replace a decorated class.
 
-Auto-accessors use hidden backing slots. Wrappers retain original accessor functions without replacement mutating that retained descriptor. The [example decorator module](../examples/classes/decorators.ts) demonstrates logging and non-negative accessor values.
+Auto-accessors use hidden backing slots. Wrappers retain original accessor functions without replacement mutating that retained descriptor. The [example decorator module](../examples/classes/src/decorators.ts) demonstrates logging and non-negative accessor values.
 
 ## Unused classes and members
 

@@ -1,0 +1,13 @@
+{
+	"$schema": "./.silicts/silicts.schema.json",
+	"schemaVersion": 1,
+	"kind": "app",
+	"name": "widgets",
+	"entries": [
+		"src/main.ts"
+	],
+	"target": "ES3C28P",
+	"assets": "external",
+	"warningsAsErrors": false,
+	"dependencies": {}
+}

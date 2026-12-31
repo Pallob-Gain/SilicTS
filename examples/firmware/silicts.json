@@ -1,0 +1,13 @@
+{
+	"$schema": "./.silicts/silicts.schema.json",
+	"schemaVersion": 1,
+	"kind": "app",
+	"name": "firmware",
+	"entries": [
+		"src/main.tsx"
+	],
+	"target": "uvm-esp32s3-reference",
+	"assets": "external",
+	"warningsAsErrors": false,
+	"dependencies": {}
+}

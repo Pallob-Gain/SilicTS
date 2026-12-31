@@ -7,13 +7,13 @@ SilicTS compiles reusable TypeScript and supported JavaScript source into the sa
 ```sh
 npm run build:libraries
 node tools/silicts.mjs run out/libraries.uvm --headless
-node tools/silicts.mjs build examples/classes/main.ts --target desktop -o out/classes.uvm
+node tools/silicts.mjs build examples/classes/src/main.ts --target desktop -o out/classes.uvm
 node tools/silicts.mjs run out/classes.uvm --headless
 ```
 
-The [source-library example](../examples/libraries/main.ts) uses a [generic event emitter](../examples/libraries/event-emitter.ts) and a [binary packet codec](../examples/libraries/protocol.ts). The codec checks CRC-16/CCITT-FALSE against the `123456789` test vector, validates frames, and returns independent payload arrays. Subscriptions return an idempotent unsubscribe function, and dispatch handles listeners being added or removed.
+The [source-library example](../examples/libraries/src/main.ts) uses a [generic event emitter](../examples/libraries/src/event-emitter.ts) and a [binary packet codec](../examples/libraries/src/protocol.ts). The codec checks CRC-16/CCITT-FALSE against the `123456789` test vector, validates frames, and returns independent payload arrays. Subscriptions return an idempotent unsubscribe function, and dispatch handles listeners being added or removed.
 
-The [class example](../examples/classes/main.ts) covers independent instances, inheritance, private fields, getters/setters, auto-accessors, modern decorators, and captured receivers. See the [class guide](classes-guide.md).
+The [class example](../examples/classes/src/main.ts) covers independent instances, inheritance, private fields, getters/setters, auto-accessors, modern decorators, and captured receivers. See the [class guide](classes-guide.md).
 
 For a hardware library, configure resources in the entry and pass an opaque handle to an imported function. The [bus-library guide](bus-libraries-guide.md) demonstrates a TMP102 driver with I2C repeated-START transfers. Opening resources and registering hardware callbacks remain entry-level operations; protocol logic can live in reusable functions and instances.
 

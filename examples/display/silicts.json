@@ -1,8 +1,13 @@
 {
-	"$schema": "../../docs/spec/silicts.schema.json",
+	"$schema": "./.silicts/silicts.schema.json",
 	"schemaVersion": 1,
 	"kind": "app",
 	"name": "display",
-	"entries": ["main.ts"],
-	"target": "ES3C28P"
+	"entries": [
+		"src/main.ts"
+	],
+	"target": "ES3C28P",
+	"assets": "embedded",
+	"warningsAsErrors": false,
+	"dependencies": {}
 }

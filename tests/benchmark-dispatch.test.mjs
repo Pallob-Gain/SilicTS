@@ -14,7 +14,7 @@ test('typed JSON keeps the same dispatch result across if and switch with rotate
 	const directory = mkdtempSync(join(tmpdir(), 'silicts-dispatch-'));
 	t.after(() => rmSync(directory, { recursive: true, force: true }));
 	const binary = join(directory, 'dispatch.uvm');
-	writeFileSync(binary, compileFile(join(root, 'examples/benchmark/dispatch.ts'), { target: 'ES3C28P' }));
+	writeFileSync(binary, compileFile(join(root, 'examples/benchmark/src/dispatch.ts'), { target: 'ES3C28P' }));
 	const result = spawnSync(runtime, [binary], {
 		input: '', encoding: 'latin1', windowsHide: true, timeout: 30000,
 	});

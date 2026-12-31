@@ -34,7 +34,7 @@ Install ordinary project dependencies first (`npm install`; Rust stable, Git,
 Python 3.10+, and the Windows C++ build tools must be available). Then:
 
 ```sh
-node tools/silicts.mjs build examples/firmware/main.tsx --target uvm-esp32s3-reference --assets external -o out/reference.uvm
+node tools/silicts.mjs build examples/firmware/src/main.tsx --target uvm-esp32s3-reference --assets external -o out/reference.uvm
 node tools/silicts.mjs firmware out/reference.uvm -o out/reference-firmware --setup
 ```
 
@@ -471,7 +471,7 @@ Application code is not translated to C and AOT does not dispatch bytecode.
 For a display-free interpreter build:
 
 ```sh
-node tools/silicts.mjs build examples/headless/main.ts --target uvm-esp32s3-reference -o out/headless.uvm
+node tools/silicts.mjs build examples/headless/src/main.ts --target uvm-esp32s3-reference -o out/headless.uvm
 node tools/silicts.mjs firmware out/headless.uvm --mode vm -o out/headless-firmware
 ```
 
@@ -704,7 +704,7 @@ The verified TFT_eSPI integration uses Arduino-ESP32 3.3.0 and TFT_eSPI 2.5.43:
 
 ```sh
 node tools/silicts.mjs add arduino TFT_eSPI
-node tools/silicts.mjs build examples/tft-espi/main.ts --target uvm-esp32s3-reference -o out/tft.uvm
+node tools/silicts.mjs build examples/tft-espi/src/main.ts --target uvm-esp32s3-reference -o out/tft.uvm
 node tools/silicts.mjs firmware out/tft.uvm --setup -o out/tft-firmware
 ```
 
@@ -735,7 +735,7 @@ completion or a watchdog timeout. Boot/interrupt watchdog configuration remains
 separate.
 
 ```sh
-node tools/silicts.mjs build examples/system/main.ts --target uvm-esp32s3-reference -o out/system.uvm
+node tools/silicts.mjs build examples/system/src/main.ts --target uvm-esp32s3-reference -o out/system.uvm
 node tools/silicts.mjs firmware out/system.uvm -o out/system-device
 ```
 
@@ -779,7 +779,7 @@ disposal, and panic cancel pending application work.
 `Date.now()` reads ESP-IDF's calendar clock through `gettimeofday()`; firmware
 does not automatically synchronize that clock. `timer.getMicroseconds()` from
 `@silicts/system` reads `esp_timer_get_time()` for monotonic elapsed time since boot.
-Neither API feeds the watchdog. Build `examples/timers/main.ts` to exercise
+Neither API feeds the watchdog. Build `examples/timers/src/main.ts` to exercise
 async functions, timeout/interval cancellation, clocks, and async finalizers;
 see the [async guide](async-guide.md) for commands and implemented API limits.
 

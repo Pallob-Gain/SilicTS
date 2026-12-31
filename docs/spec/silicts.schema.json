@@ -81,6 +81,7 @@
 					"const": "app"
 				},
 				"entries": {
+					"description": "Declare one entry or use --entry to choose among several. With several entries the CLI defaults to src/main.ts or src/main.tsx if exactly one is declared.",
 					"type": "array",
 					"minItems": 1,
 					"items": {
@@ -93,6 +94,7 @@
 					"description": "Board ID, local board reference or desktop."
 				},
 				"assets": {
+					"description": "Storage for images, fonts and resources in the app’s public/ directory. For example, public/styles.css is packaged at /styles.css.",
 					"enum": [
 						"embedded",
 						"external"

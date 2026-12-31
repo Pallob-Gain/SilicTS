@@ -2,11 +2,12 @@
 
 The example receives one bounded IPv4 datagram and sends the same bytes back to
 its sender, including empty datagrams. Oversized datagrams are discarded. It uses
-the Wi-Fi configuration from `examples/wifi-server/config.ts`; desktop Wi-Fi is
-simulated while UDP uses real loopback sockets.
+its own Wi-Fi configuration in `config.ts`. Desktop Wi-Fi is simulated while UDP
+uses real loopback sockets. If you used the previous shared Wi-Fi Server settings,
+set your network details in the UDP project before deploying to a board.
 
-For a fresh checkout, copy `examples/wifi-server/config.example.ts` to
-`examples/wifi-server/config.ts` and choose station or access-point settings before
+For a fresh checkout, copy `examples/udp/config.example.ts` to
+`examples/udp/config.ts` and choose station or access-point settings before
 building. The local configuration is ignored by Git; keep Wi-Fi credentials there.
 
 ```powershell

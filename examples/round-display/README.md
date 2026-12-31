@@ -8,7 +8,7 @@ check touch coordinates; the slider checks continuous contact, release and
 backlight PWM. Zero brightness turns the backlight off; reboot restores startup brightness.
 
 ```powershell
-node tools/silicts.mjs build examples/round-display/main.ts --target waveshare-esp32-s3-touch-lcd-1.28 --assets external -o out/round-display.uvm
+node tools/silicts.mjs build examples/round-display/src/main.ts --target waveshare-esp32-s3-touch-lcd-1.28 --assets external -o out/round-display.uvm
 node tools/silicts.mjs firmware out/round-display.uvm -o out/round-display-device
 node tools/silicts.mjs run out/round-display.uvm --gui
 ```

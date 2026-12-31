@@ -11,7 +11,7 @@ import { validateSource } from '../tools/board-kit-images.mjs';
 import { decodeOutput } from '../tools/protocol.mjs';
 import { root, runtime } from './thread-fixtures.mjs';
 
-const source = name => readFileSync(join(root, 'examples/benchmark', name), 'utf8');
+const source = name => readFileSync(join(root, 'examples/benchmark/src', name), 'utf8');
 
 /** Two rounds with small tables. The debug runtime checks every total at each step. */
 function run(t, name, edit = text => text) {
@@ -71,7 +71,7 @@ function heapProbeLargest(external: boolean): u32 { return external ? u32(1) : u
 
 test('growth captures need every case and total', () => {
 	for (const entry of ['growth', 'growth-memory']) {
-		validateSource('examples/benchmark/' + entry + '.ts');
+		validateSource('examples/benchmark/src/' + entry + '.ts');
 		const text = capture(entry, checks[entry]);
 		assert.deepEqual(analyzeControl(text, entry).rounds, [2, 26]);
 		assert.throws(() => analyzeControl(text.replace('CHECK 26 ', 'CHECK 27 '), entry), /Inconsistent/);

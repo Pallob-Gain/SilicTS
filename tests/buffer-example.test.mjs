@@ -15,7 +15,7 @@ const runtime = join(process.env.CARGO_TARGET_DIR ? resolve(root, process.env.CA
 	'debug', process.platform === 'win32' ? 'uvm-runtime.exe' : 'uvm-runtime');
 
 test('complete buffer example produces the same results as Node', () => {
-	const sourcePath = join(root, 'examples/buffer/main.ts');
+	const sourcePath = join(root, 'examples/buffer/src/main.ts');
 	const source = readFileSync(sourcePath, 'utf8').replace(/from ['"]@(?:silicts|uvm)\/buffer['"]/, "from 'node:buffer'");
 	// Node's typed arrays provide an independent wrapping conversion.
 	const prelude = `

@@ -1811,8 +1811,8 @@ machine. The key numbers are copied above.
 | Proposal B | `proposal-b.md` |
 | Real-application weighting | `final/weights.py` → `final/weights.md`; `final/case-table.md` |
 
-Benchmark sources are [main.ts](../../examples/benchmark/main.ts),
-[extended.ts](../../examples/benchmark/extended.ts) and
-[async.ts](../../examples/benchmark/async.ts). Build and run commands are in the
+Benchmark sources are [main.ts](../../examples/benchmark/src/main.ts),
+[extended.ts](../../examples/benchmark/src/extended.ts) and
+[async.ts](../../examples/benchmark/src/async.ts). Build and run commands are in the
 [benchmark README](../../examples/benchmark/README.md). Earlier board history is in
 [es3c28p-typed-checks.md](es3c28p-typed-checks.md).

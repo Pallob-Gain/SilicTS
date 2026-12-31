@@ -28,7 +28,7 @@ class SmartHubTests(unittest.TestCase):
         cls.addClassCleanup(cls.temporary.cleanup)
         cls.package = Path(cls.temporary.name) / "smart-hub.uvm"
         result = subprocess.run(
-            ["node", "tools/uvm.mjs", "build", "examples/smart-hub/main.ts", "--target", "desktop", "-o", str(cls.package)],
+            ["node", "tools/uvm.mjs", "build", "examples/smart-hub/src/main.ts", "--target", "desktop", "-o", str(cls.package)],
             cwd=ROOT, capture_output=True, text=True, timeout=15,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )

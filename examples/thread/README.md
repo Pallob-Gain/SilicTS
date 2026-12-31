@@ -4,7 +4,7 @@ This example runs real FreeRTOS tasks through `@silicts/thread`. The main
 application and each worker retain independent async schedulers. No display,
 Wi-Fi or filesystem is required.
 
-`main.ts` demonstrates:
+`src/main.ts` demonstrates:
 
 - A producer and consumer on cores 0 and 1 using a bounded queue.
 - `Shared<T>.value`, `read()` and atomic `update()`, plus a mutex transaction.

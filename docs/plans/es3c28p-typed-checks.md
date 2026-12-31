@@ -6,7 +6,7 @@ For UVM40, see the [paired ES3C28P measurements](native-integration-results.md#n
 and [Music command latency](native-integration-results.md#music-command-latency).
 The measurements below use earlier firmware.
 
-Measured on 2026-12-11 on the ESP32-S3 ES3C28P with 8 MiB octal PSRAM, USB console, 240 MHz and application LLVM optimization level 2. All three production benchmark images use [the benchmark example](../../examples/benchmark/main.ts). Each cell gives the median of rounds 2 through 26 in microseconds per operation. Round 1 warms the board. The empty loop is raw. The other cases subtract loop cost.
+Measured on 2026-12-11 on the ESP32-S3 ES3C28P with 8 MiB octal PSRAM, USB console, 240 MHz and application LLVM optimization level 2. All three production benchmark images use [the benchmark example](../../examples/benchmark/src/main.ts). Each cell gives the median of rounds 2 through 26 in microseconds per operation. Round 1 warms the board. The empty loop is raw. The other cases subtract loop cost.
 
 ## What changed
 
@@ -740,7 +740,7 @@ same workload. These measurements do not establish C++ parity.
 
 ### Async iteration
 
-The new [async entry](../../examples/benchmark/async.ts) separates the
+The new [async entry](../../examples/benchmark/src/async.ts) separates the
 first suspension from warmed throughput. Its earlier image, `async-ready1`,
 already included initial private iterator and scheduler changes. Comparing
 it with `async-final` isolates later work. The first row times an empty
@@ -970,7 +970,7 @@ The large improvement is specific to a previously unspecialized case.
 | Static internal RAM bytes | 76,271 | 76,271 |
 
 The three factory and three next functions disappeared. The generated
-LLVM still has the await sites. The control with [externally observed counters](../../examples/benchmark/async.ts)
+LLVM still has the await sites. The control with [externally observed counters](../../examples/benchmark/src/async.ts)
 compiled to the same package as before and measured 107 versus 106 µs,
 5.125 versus 5.125 µs and 2.742 versus 2.742 µs, respectively. Pending
 I/O or user-defined iterator cleanup can take additional time.
@@ -1266,7 +1266,7 @@ also reported `RECORDS_OK 2 F 10` on the board.
 
 ### General control
 
-The [main benchmark](../../examples/benchmark/main.ts) reports a median
+The [main benchmark](../../examples/benchmark/src/main.ts) reports a median
 over 25 rounds after one warm-up. The earlier speed-profile run predates
 several compiler changes. Its comparison with this run describes the
 whole build, not the isolated effect of argument projection.
@@ -1792,7 +1792,7 @@ and checked both buttons and the brightness control by console snapshot.
 
 ## Extended workloads and owner jobs
 
-We ran [extended.ts](../../examples/benchmark/extended.ts) offline on the
+We ran [extended.ts](../../examples/benchmark/src/extended.ts) offline on the
 same ES3C28P using the [extended benchmark commands](../../examples/benchmark/README.md).
 Each build used 240 MHz, the speed profile, 32 KiB instruction cache,
 Rust optimization level 2 and the USB console. Profiling and test mode
@@ -1896,7 +1896,7 @@ still uses internal memory for the task stack.
 | Offline ES3C28P check | Planned bytes per worker | Registered / linked bodies | Application bytes | Static internal bytes |
 | --- | ---: | ---: | ---: | ---: |
 | Extended integrated program | 103,680 | 58 / 70 | 1,135,584 | 77,179 |
-| [Thread example](../../examples/thread/main.ts) | 90,880 | 49 / 54 | 853,072 | 77,179 |
+| [Thread example](../../examples/thread/src/main.ts) | 90,880 | 49 / 54 | 853,072 | 77,179 |
 
 These are planned allocations and linked sizes. They are not stack
 high-water measurements. The first link map contained the record index.

@@ -61,7 +61,7 @@ endian flag defaults to false (big endian). These APIs preserve the full
 64 bits. Buffer writes return the next byte offset as an `int`. DataView
 setters return `void`.
 
-See [the example](../examples/packed-memory/main.ts),
+See [the example](../examples/packed-memory/src/main.ts),
 [conformance tests](../tests/packed-memory.test.mjs), and
 [package v39](spec/package-v40.md). Exact C/C++ calls use
 [native-library ABI2](spec/native-library-abi-v2.md).

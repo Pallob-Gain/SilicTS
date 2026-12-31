@@ -75,18 +75,22 @@ async function runHost(request, executable, args, { input, timeout } = {}) {
 	});
 }
 
-/** Verify the complete package without starting the app or loading a native registry. */
+/** Verify the package using signatures only. Inspection never loads a shared library. */
 export async function verifyPackage(request) {
-	const { output } = await runHost(request, request.runtime, ['--inspect'], { timeout: 10000 });
-	const { type, application } = JSON.parse(output);
+	const args = ['--inspect'];
+	if (request.signatures) args.push('--native-registry', request.signatures);
+	const { output } = await runHost(request, request.runtime, args, { timeout: 10000 });
+	const { type, application, nativeImports = [] } = JSON.parse(output);
 	if (type !== 'package') throw new Error('Runtime returned an invalid package description');
+	const imports = nativeImports.map(binding => binding.name).filter(name => name.startsWith('native.'));
 	const { target = null, chip = null, display } = application ?? {};
-	return { target, chip, display: display ? { width: display.width, height: display.height } : null };
+	return { target, chip, ...(imports.length ? { imports } : {}), display: display ? { width: display.width, height: display.height } : null };
 }
 
 /** Run only the explicitly selected prebuilt host. The caller owns all CLI output. */
 export async function runSimulation(request) {
 	const { headless, smoke, click, runtime, simulator } = request;
+	const registry = request.registry ? ['--native-registry', request.registry] : [];
 	if (headless && smoke) throw new Error('Choose either the headless runtime or the GTK smoke test');
 	if (click !== undefined && (!headless || !Number.isInteger(click) || click < 0 || click > 4095))
 		throw new Error('A click requires headless mode and a widget ID from 0 to 4095');
@@ -94,7 +98,7 @@ export async function runSimulation(request) {
 		// EOF drains timers indefinitely. An ordered quit still lets startup and
 		// the requested event run, even if the application installs an interval.
 		const input = click === undefined ? 'quit\n' : `click ${click}\nquit\n`;
-		const { output, code } = await runHost(request, runtime, [], { input, timeout: 30000 });
+		const { output, code } = await runHost(request, runtime, registry, { input, timeout: 30000 });
 		const frames = decodeOutput(output);
 		const failure = frames.find(frame => frame.type === 'error' || frame.faulted);
 		if (failure) throw new Error(failure.message ?? failure.failure?.message ?? 'Application faulted');
@@ -106,12 +110,12 @@ export async function runSimulation(request) {
 		return { mode: 'headless', snapshots };
 	}
 	if (smoke) {
-		const { output } = await runHost(request, simulator, ['--gui', '--smoke-test'], { timeout: 30000 });
+		const { output } = await runHost(request, simulator, ['--gui', '--smoke-test', ...registry], { timeout: 30000 });
 		const report = JSON.parse(output);
 		if (!report.ok || !report.gtkSignalsVerified || !report.resetVerified)
 			throw new Error('The GTK simulator did not verify interaction and reset');
 		return { mode: 'smoke', ...report };
 	}
-	await runHost(request, simulator, ['--gui']);
+	await runHost(request, simulator, ['--gui', ...registry]);
 	return { mode: 'interactive' };
 }

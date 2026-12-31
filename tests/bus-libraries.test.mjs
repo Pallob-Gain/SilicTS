@@ -101,8 +101,8 @@ test('invalid transfer bounds remain fatal and release resources', () => {
 });
 
 test('TMP102 source driver handles signed 12-bit samples and NACK', () => {
-	const main=readFileSync(join(root,'examples/bus-driver/main.ts'),'utf8');
-	const driver=readFileSync(join(root,'examples/bus-driver/tmp102.ts'),'utf8');
+	const main=readFileSync(join(root,'examples/bus-driver/src/main.ts'),'utf8');
+	const driver=readFileSync(join(root,'examples/bus-driver/src/tmp102.ts'),'utf8');
 	const result=execute(compile(main,{'tmp102.ts':driver}),['i2c 0 72 1900','gpio 6 0','gpio 6 1','i2c 0 72 f580','gpio 6 0','gpio 6 1','gpio 6 0']);
 	assert.equal(result.status,0,result.stderr);
 	assert.deepEqual(result.replies[2].logs,['Temperature: 25 C']);

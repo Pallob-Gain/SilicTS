@@ -59,7 +59,7 @@ const fields = code => code.filter(i => i.op === OP.FIELD_GET || i.op === OP.FIE
 const definitions = names => names.filter(name => name.startsWith('Object_definition')).length;
 
 test('UVM40 benchmark uses closed class and mixed literal fields through local aliases', () => {
-	const { flags, body, names } = inspect(compileFileArtifact('examples/benchmark/main.ts', { packageVersion: 40 }));
+	const { flags, body, names } = inspect(compileFileArtifact('examples/benchmark/src/main.ts', { packageVersion: 40 }));
 	assert.ok(!names.includes('Point_constructor'));
 	const closure = body('closureCall');
 	const loop = closure.slice(closure.findIndex(i => i.op === OP.POLL), closure.findIndex(i => i.op === OP.JUMP));
@@ -1101,7 +1101,7 @@ test('compact number storage requires a closed set of array uses, including ever
 		'const a: f64[] = [1, 2]; console.log(a[Symbol.iterator]().next().value);',
 		"const a: f64[] = [1, 2]; const key: 0 | 'length' = a.length > 1 ? 0 : 'length'; console.log(a[key]);"
 	]) assert.equal(lists(source), 0, source);
-	const { body, all } = inspect(compileFileArtifact('examples/benchmark/main.ts', { packageVersion: 40 }));
+	const { body, all } = inspect(compileFileArtifact('examples/benchmark/src/main.ts', { packageVersion: 40 }));
 	// Each int list includes a type exemplar. The measured map also supplies the output length.
 	assert.deepEqual(all.filter(i => i.op === OP.VALUE_OP && i.b === VALUE.PRIMITIVE_LIST).map(i => i.c >>> 16).sort(), [1, 1, 1, 2]);
 	const loop = body('arrayForOf');

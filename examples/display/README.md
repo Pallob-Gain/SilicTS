@@ -5,7 +5,7 @@ This example targets the user-specified **Hosyond ESP32-S3 2.8-inch capacitive d
 Build from the repository root after [installing the ESP32 toolchain](../../docs/firmware-guide.md):
 
 ```powershell
-node tools/silicts.mjs build examples/display/main.ts --target hosyond-esp32s3-2.8cap -o out/display.uvm
+node tools/silicts.mjs build examples/display/src/main.ts --target hosyond-esp32s3-2.8cap -o out/display.uvm
 node tools/silicts.mjs firmware out/display.uvm --console usb -o out/display-device
 ```
 
@@ -21,11 +21,11 @@ The display uses LVGL with partial RGB565 transfers. The example fills a 320×24
 
 | File | Responsibility |
 | --- | --- |
-| [display.ts](display.ts) | Creates and exports the touch controller and display once |
-| [main.ts](main.ts) | Imports the display and `App`, then calls `render` |
-| [app.tsx](app.tsx) | Defines the UI, brightness handler, and compiled display information |
+| [display.ts](src/display.ts) | Creates and exports the touch controller and display once |
+| [main.ts](src/main.ts) | Imports the display and `App`, then calls `render` |
+| [app.tsx](src/app.tsx) | Defines the UI, brightness handler, and compiled display information |
 
-Display and touch select their board defaults in `display.ts`:
+Display and touch select their board defaults in `src/display.ts`:
 
 ```ts
 import { createDisplay } from '@silicts/display';
@@ -35,7 +35,7 @@ export const touch = createTouch();
 export const display = createDisplay({ touch });
 ```
 
-`main.ts` imports the same handle:
+`src/main.ts` imports the same handle:
 
 ```ts
 import { render } from '@silicts/ui';
@@ -45,7 +45,7 @@ import { display } from './display';
 render(App, { display });
 ```
 
-The selected board supplies `width: 320`, `height: 240`, and `rotation: 90`, as well as the drivers and wiring. Options in `display.ts` override these defaults individually. `createTouch()` accepts omitted options, and `createDisplay()` selects the board display without attaching touch.
+The selected board supplies `width: 320`, `height: 240`, and `rotation: 90`, as well as the drivers and wiring. Options in `src/display.ts` override these defaults individually. `createTouch()` accepts omitted options, and `createDisplay()` selects the board display without attaching touch.
 
 `App` also imports `display` from `./display`. Its footer reads
 `display.getWidth()`, `display.getHeight()`, and `display.getRotation()`, while the
@@ -56,7 +56,7 @@ resolved. They also work through an imported alias, for example
 They are compile-time metadata reads, not mutable runtime display objects or
 measurements of the simulator window. Preview resizing does not alter the values.
 
-Width/height are the final logical dimensions: 240×320 for `rotation: 0` or `180`, and 320×240 for `90` or `270`. The build does not silently exchange dimensions when rotation changes. For portrait, change the declarations in `display.ts` to:
+Width/height are the final logical dimensions: 240×320 for `rotation: 0` or `180`, and 320×240 for `90` or `270`. The build does not silently exchange dimensions when rotation changes. For portrait, change the declarations in `src/display.ts` to:
 
 ```ts
 export const touch = createTouch();

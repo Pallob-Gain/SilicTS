@@ -8,8 +8,8 @@ import { compileSource } from '../compiler/index.mjs';
 import { startHost } from './network-fixtures.mjs';
 
 test('Widgets tab changes preserve queued peers and input values across a real suspension', { timeout: 60000 }, async t => {
-	const fileName = resolve('examples/widgets/main.ts');
-	const app = await readFile(resolve('examples/widgets/app.tsx'), 'utf8');
+	const fileName = resolve('examples/widgets/src/main.ts');
+	const app = await readFile(resolve('examples/widgets/src/app.tsx'), 'utf8');
 	// The shipping handler changes tabs synchronously. Exercise the same
 	// screen, assets and native event binding with an asynchronous handler.
 	const probe = app.replace('onChange={value => tab.value = value}', `onChange={async value => {

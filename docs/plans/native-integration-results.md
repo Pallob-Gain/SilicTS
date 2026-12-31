@@ -514,7 +514,7 @@ shorter, but its average across cases regressed. In particular,
 Across the four runs, the per-run medians for this case were 2.641,
 2.844, 2.859 and 2.641 µs. The difference is about 51 cycles per insert.
 Its two central ranges (p10 to p90) were 2.508–2.774 and 2.805–2.969 µs.
-The [timed loop](../../examples/benchmark/extended.ts#L29) includes table
+The [timed loop](../../examples/benchmark/src/extended.ts#L29) includes table
 growth and initial index construction. Both images call the same
 `uvm_aot_set_add_i32` helper. Its 301 instructions and the instruction
 sequences in `extend_charge` and `collect_cycles_when_due` matched after
@@ -893,7 +893,7 @@ audible continuity from a muted track or the compressed decoder counter.
 
 Session 64 measured `a159edd9a` and `aef51aaa1` on COM46 at
 240 MHz. The candidate includes small pure helper inlining and scalar
-await type propagation together. The [call probe](../../examples/benchmark/async-calls.ts)
+await type propagation together. The [call probe](../../examples/benchmark/src/async-calls.ts)
 carries the same changing integer through 256 dependent steps and checks
 all four results. Timing starts after entering the owner turn. These are
 inclusive times for the whole step, including its arithmetic. They
@@ -1351,7 +1351,7 @@ checking the NG4/NG8 scheduler.
 
 ### Changing inputs
 
-All 27 rounds of [vary.ts](../../examples/benchmark/vary.ts) passed
+All 27 rounds of [vary.ts](../../examples/benchmark/src/vary.ts) passed
 their checksums. The standalone measurements include the loop and
 have no corresponding NG1 control. They miss the first three
 [wave 2 changing-input targets](design/wave2-plan.md#gates-inclusive-cycles-unless-stated).

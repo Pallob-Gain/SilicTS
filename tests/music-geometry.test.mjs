@@ -10,7 +10,7 @@ import {compileSource} from '../compiler/index.mjs';
 import { decodeOutput } from '../tools/protocol.mjs';
 
 const root=resolve(import.meta.dirname,'..');
-const source=await readFile(join(root,'examples/music/canvas.ts'),'utf8');
+const source=await readFile(join(root,'examples/music/src/canvas.ts'),'utf8');
 const geometryFunctions=['directions','createTaper','initialize','createData','createMotion','prepareGeometry','advance','addBand','accumulate','assign','updateGeometry','updateSide'];
 function geometrySource(text){
 	const ast=ts.createSourceFile('canvas.ts',text,ts.ScriptTarget.Latest,true,ts.ScriptKind.TS);

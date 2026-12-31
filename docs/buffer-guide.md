@@ -4,7 +4,7 @@ SilicTS supports fixed-size `ArrayBuffer` storage, numeric typed arrays, `DataVi
 
 ## Run the example
 
-[`examples/buffer/main.ts`](../examples/buffer/main.ts) demonstrates allocation, text encodings, copying and shared views, numeric conversion, overlapping array edits, and binary packet fields. It needs no display or physical peripherals.
+[`examples/buffer/src/main.ts`](../examples/buffer/src/main.ts) demonstrates allocation, text encodings, copying and shared views, numeric conversion, overlapping array edits, and binary packet fields. It needs no display or physical peripherals.
 
 ```powershell
 npm.cmd run build:buffer:package

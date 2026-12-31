@@ -53,7 +53,7 @@ class SerialSimulatorTests(unittest.TestCase):
         cls.temporary = tempfile.TemporaryDirectory(prefix="serial-gui-", dir=ROOT / "out")
         cls.addClassCleanup(cls.temporary.cleanup)
         cls.package = Path(cls.temporary.name) / "echo.uvm"
-        cls.compile(ROOT / "examples" / "serial" / "main.ts", cls.package)
+        cls.compile(ROOT / "examples" / "serial" / "src" / "main.ts", cls.package)
 
     @classmethod
     def compile(cls, source, output):

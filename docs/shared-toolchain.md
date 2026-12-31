@@ -60,8 +60,8 @@ Import checks Git commits and nested submodules, rejects modified source trees, 
 ```powershell
 $mode = $env:SILICTS_TOOLCHAIN
 $env:CARGO_NET_OFFLINE = 'true'
-node tools/silicts.mjs build examples/buffer/main.ts --target uvm-esp32s3-reference -o out/$mode-buffer.uvm
-node tools/silicts.mjs build examples/display/main.ts --target ES3C28P -o out/$mode-display.uvm
+node tools/silicts.mjs build examples/buffer/src/main.ts --target uvm-esp32s3-reference -o out/$mode-buffer.uvm
+node tools/silicts.mjs build examples/display/src/main.ts --target ES3C28P -o out/$mode-display.uvm
 node tools/silicts.mjs firmware out/$mode-buffer.uvm -o out/$mode-buffer --console usb
 node tools/silicts.mjs firmware out/$mode-display.uvm -o out/$mode-display --console usb
 node tools/verify-firmware.mjs out/$mode-buffer out/$mode-display

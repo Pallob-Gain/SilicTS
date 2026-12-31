@@ -45,7 +45,7 @@ The GTK4/LVGL simulator smoke test passed at 320 × 240, including GTK signals a
 
 These sizes exclude profiling instrumentation. The initial migration added binary policy data and general validation while retaining older package support. The following fixed AOT optimization removes the general validator from the MCU image.
 
-A separate headless `examples/primitives/main.ts` firmware was built for the same display-equipped board and verified without flashing. Its application image was 911,776 bytes. Artifact and symbol checks confirmed GUI/LVGL, display/touch drivers, networking, filesystem, threading, and optional peripheral drivers were omitted. Board defaults alone do not enable their subsystems. Shared platform GPIO support remains linked.
+A separate headless `examples/primitives/src/main.ts` firmware was built for the same display-equipped board and verified without flashing. Its application image was 911,776 bytes. Artifact and symbol checks confirmed GUI/LVGL, display/touch drivers, networking, filesystem, threading, and optional peripheral drivers were omitted. Board defaults alone do not enable their subsystems. Shared platform GPIO support remains linked.
 
 ## Software validation
 
@@ -109,7 +109,7 @@ Do not globally enable newlib nano formatting merely to save space: the installe
 Build and explicitly upload a profiling firmware:
 
 ```powershell
-node tools/silicts.mjs build examples/widgets/main.ts --target hosyond-esp32s3-2.8cap --assets external -o out/widgets.uvm
+node tools/silicts.mjs build examples/widgets/src/main.ts --target hosyond-esp32s3-2.8cap --assets external -o out/widgets.uvm
 node tools/silicts.mjs firmware out/widgets.uvm --console usb --profile -o out/widgets-device
 node tools/upload-firmware.mjs --directory out/widgets-device --port COM46
 python tools/benchmark-display.py --port COM46 --samples 9 --iterations 100 --output out/display-benchmark.json

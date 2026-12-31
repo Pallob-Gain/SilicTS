@@ -1,0 +1,23 @@
+{
+	"extends": "./.silicts/tsconfig.json",
+	"compilerOptions": {
+		"strict": true,
+		"noImplicitOverride": true,
+		"noImplicitReturns": true,
+		"exactOptionalPropertyTypes": true,
+		"noEmit": true,
+		"allowJs": true,
+		"checkJs": true,
+		"target": "ES2022",
+		"module": "ESNext",
+		"moduleResolution": "Bundler",
+		"moduleDetection": "force",
+		"jsx": "preserve",
+		"types": [],
+		"noLib": true
+	},
+	"include": [
+		"src",
+		"config*.ts"
+	]
+}

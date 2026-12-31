@@ -27,7 +27,7 @@ Downloaded tools, emitted IR, objects, executables, and benchmark output belong 
 ## Build a native application
 
 ```sh
-node tools/silicts.mjs build examples/aot/main.ts --target desktop -o out/aot.uvm
+node tools/silicts.mjs build examples/aot/src/main.ts --target desktop -o out/aot.uvm
 node tools/silicts.mjs aot out/aot.uvm -o out/aot.exe --opt 2 --emit-ir out/aot.ll
 ```
 

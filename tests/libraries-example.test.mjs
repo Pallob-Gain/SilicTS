@@ -13,8 +13,8 @@ import { decodeOutput } from '../tools/protocol.mjs';
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const output = join(root, 'out');
 const runtime = join(process.env.CARGO_TARGET_DIR ? resolve(root, process.env.CARGO_TARGET_DIR) : join(root, 'target'), 'debug', `uvm-runtime${process.platform === 'win32' ? '.exe' : ''}`);
-const files = Object.fromEntries(['event-emitter.ts', 'protocol.ts'].map(name => [name, readFileSync(join(root, 'examples/libraries', name), 'utf8')]));
-const main = readFileSync(join(root, 'examples/libraries/main.ts'), 'utf8');
+const files = Object.fromEntries(['event-emitter.ts', 'protocol.ts'].map(name => [name, readFileSync(join(root, 'examples/libraries/src', name), 'utf8')]));
+const main = readFileSync(join(root, 'examples/libraries/src/main.ts'), 'utf8');
 const expected = [
 	'CRC-16/CCITT-FALSE: 10673',
 	'encoded: 165,7,42,3,10,20,30,171,104',

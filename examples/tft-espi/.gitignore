@@ -1,0 +1,6 @@
+/.silicts/
+/out/
+*.simulator.json
+/.uvm/
+/node_modules/
+/.cache/

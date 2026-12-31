@@ -26,7 +26,7 @@ function execute(file, commands = [], args = []) {
 function cli(args, env = {}) { return spawnSync(process.execPath, ['tools/silicts.mjs', ...args, '--runtime', runtime], { cwd: root, encoding: 'utf8', timeout: 10000, env: { ...process.env, ...env } }); }
 
 test('main.ts counter carries reference wiring and executes imported UI bytecode', () => {
-	const path = save(compileFile(join(root, 'examples/counter/main.ts'), { target }));
+	const path = save(compileFile(join(root, 'examples/counter/src/main.ts'), { target }));
 	const result = execute(path, ['click 3', 'reset']);
 	assert.equal(result.status, 0, result.stderr);
 	assert.deepEqual(result.replies.map(reply => reply.states[0].value), [0, 1, 0]);
@@ -39,7 +39,7 @@ test('main.ts counter carries reference wiring and executes imported UI bytecode
 });
 
 test('display-free package initializes GPIO, supports input injection, disposes and resets', () => {
-	const file = save(compileFile(join(root, 'examples/headless/main.ts'), { target }));
+	const file = save(compileFile(join(root, 'examples/headless/src/main.ts'), { target }));
 	const { status, stderr, replies } = execute(file, ['gpio 6 0', 'gpio 7 0', 'dispose', 'snapshot', 'reset']);
 	assert.equal(status, 0, stderr);
 	assert.deepEqual(replies[0].logs, ['Display-free application started', 'true', 'true']);
@@ -90,7 +90,7 @@ test('runtime needs no application source and CLI rejects target rebinding', () 
 	const invalid = cli(['run', file, '--target', target]);
 	assert.equal(invalid.status, 1);
 	assert.match(invalid.stderr, /only supported by build/);
-	const counter = save(compileFile(join(root, 'examples/counter/main.ts'), { target }));
+	const counter = save(compileFile(join(root, 'examples/counter/src/main.ts'), { target }));
 	const wrongHardware = cli(['run', counter, '--hardware', 'desktop']);
 	assert.equal(wrongHardware.status, 1);
 	assert.match(wrongHardware.stderr, /cannot change its compiled target/);
@@ -148,7 +148,7 @@ test('console.log remains bounded for empty entries and joined output', () => {
 });
 
 test('peripheral input changes reach compiled handlers and drive outputs without resetting resources', () => {
-	const file = save(compileFile(join(root, 'examples/peripherals/main.tsx'), { target }));
+	const file = save(compileFile(join(root, 'examples/peripherals/src/main.tsx'), { target }));
 	const { status, stderr, replies } = execute(file, ['gpio 6 0', 'click 4', 'gpio 6 1', 'click 4', 'reset']);
 	assert.equal(status, 0, stderr);
 	assert.deepEqual(replies[0].application.buses.map(bus => bus.kind), ['spi', 'i2c']);
@@ -169,7 +169,7 @@ test('peripheral input changes reach compiled handlers and drive outputs without
 });
 
 test('--gui opts display-free packages into the hardware inspector without inventing a display', () => {
-	const file = save(compileFile(join(root, 'examples/headless/main.ts'), { target }));
+	const file = save(compileFile(join(root, 'examples/headless/src/main.ts'), { target }));
 	const simulator = nativeSimulatorStub(temporary);
 	const forced = cli(['run', file, '--gui'], { UVM_PYTHON: join(temporary, 'python-does-not-exist'), UVM_SIMULATOR: simulator });
 	assert.equal(forced.status, 0, forced.stderr);

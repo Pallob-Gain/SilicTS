@@ -1,0 +1,14 @@
+{
+	"$schema": "./.silicts/silicts.schema.json",
+	"schemaVersion": 1,
+	"kind": "app",
+	"name": "music",
+	"entries": [
+		"src/main.tsx",
+		"src/silent.tsx"
+	],
+	"target": "ES3C28P",
+	"assets": "external",
+	"warningsAsErrors": false,
+	"dependencies": {}
+}

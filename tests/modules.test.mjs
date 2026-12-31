@@ -348,7 +348,7 @@ test('bootstrap entry styles carry board policy while direct App.tsx entries are
 });
 
 test('module example runs SDK GPIO helpers from a UI event and restores state on reset', () => {
-	const result = execute(compileFile(join(root, 'examples/modules/main.tsx')), ['click 3', 'click 3', 'reset']);
+	const result = execute(compileFile(join(root, 'examples/modules/src/main.tsx')), ['click 3', 'click 3', 'reset']);
 	healthy(result);
 	assert.deepEqual(result.replies.map(reply => reply.gpio[0].value), [false, true, false, false]);
 	assert.deepEqual(result.replies.map(reply => reply.widgets[2].text), ['Changes: 0', 'Changes: 1', 'Changes: 2', 'Changes: 0']);

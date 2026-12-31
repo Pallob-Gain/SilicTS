@@ -1,0 +1,13 @@
+{
+	"$schema": "./.silicts/silicts.schema.json",
+	"schemaVersion": 1,
+	"kind": "app",
+	"name": "exceptions",
+	"entries": [
+		"src/main.tsx"
+	],
+	"target": "desktop",
+	"assets": "embedded",
+	"warningsAsErrors": false,
+	"dependencies": {}
+}

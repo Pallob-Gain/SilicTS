@@ -10,7 +10,7 @@ LLVM/Clang 20 must be available for header discovery as described in the [AOT gu
 
 ```sh
 node tools/silicts.mjs bind examples/native-library/library.h --name native-example --source examples/native-library/library.cpp --target esp32s3
-node tools/silicts.mjs build examples/native-library/main.ts --target hosyond-esp32s3-2.8cap -o out/native-library.uvm
+node tools/silicts.mjs build examples/native-library/src/main.ts --target hosyond-esp32s3-2.8cap -o out/native-library.uvm
 node tools/silicts.mjs firmware out/native-library.uvm -o out/native-library-device --console usb --setup
 ```
 
@@ -28,7 +28,7 @@ Binding the same name again replaces its prior target list. To use this portable
 
 ```sh
 node tools/silicts.mjs bind examples/native-library/library.h --name native-example --source examples/native-library/library.cpp --target host --target esp32s3
-node tools/silicts.mjs build examples/native-library/main.ts --target desktop -o out/native-library-host.uvm
+node tools/silicts.mjs build examples/native-library/src/main.ts --target desktop -o out/native-library-host.uvm
 node tools/silicts.mjs aot out/native-library-host.uvm
 ```
 
@@ -154,7 +154,7 @@ Standard headers such as `<string>` and `<vector>` make Clang's JSON AST large (
 
 ```sh
 node tools/silicts.mjs add arduino TFT_eSPI
-node tools/silicts.mjs build examples/tft-espi/main.ts --target uvm-esp32s3-reference -o out/tft-espi.uvm
+node tools/silicts.mjs build examples/tft-espi/src/main.ts --target uvm-esp32s3-reference -o out/tft-espi.uvm
 node tools/silicts.mjs firmware out/tft-espi.uvm --setup
 ```
 
@@ -231,7 +231,7 @@ The SilicTS rename preserves `uvm.lock.json`, `.uvm/libraries/`, and native bind
 
 Repeat the original `add` or `bind` command to restore generated files after checkout, after moving or renaming the project directory, or after `npm install` removes extraneous generated package entries. Preserve the intended `--target` values when rebinding; omission resets local availability to `host`. Regeneration repairs absolute native header paths and recreates both editor aliases. For example, if `@silicts-libs/tft-espi` cannot be found after the SilicTS rename, rerun `node tools/silicts.mjs add arduino TFT_eSPI`; verified cached downloads are reused. A recipe pins its verified library version; `--version` on a recipe-backed install must match that recipe. Local library sources remain ordinary project source files and must be retained with the application.
 
-The current root `tsconfig.json` includes the native-library, native-numbers, native-callback and TFT_eSPI examples and supplies their SDK mappings and global declarations. They have no separate example config. `npm run typecheck` therefore needs all imported native bindings generated first. Each `silicts build` checks its reachable source graph; `npm run build:nlib:package` regenerates the local example's binding and checks that application without requiring unrelated examples to be built.
+The current root `tsconfig.json` includes the native-library, native-numbers, native-callback and TFT_eSPI examples and supplies their SDK mappings and global declarations. Each example also has a portable `tsconfig.json`. Use `npm run prepare` in the checkout to regenerate editor mappings after moving it. `npm run typecheck` therefore needs all imported native bindings generated first. Each `silicts build` checks its reachable source graph; `npm run build:nlib:package` regenerates the local example's binding and checks that application without requiring unrelated examples to be built.
 
 Only imported libraries are linked. Merely installing an Arduino-only library does not prevent unrelated desktop applications from building. Native imports include a generated signature/revision identity, so an executable cannot silently substitute a different installed revision for a compiled package. After changing a header, source, or adapter, rerun `bind`, rebuild the `.uvm`, and relink the firmware or host executable. The example's `build:nlib:package` and `build:nlib` scripts do this regeneration automatically. If a new function such as `loopTest` is missing from editor types, rebuild that way and restart the TypeScript server if needed; editing generated `.d.ts` files alone leaves the wrapper and registry stale.
 
@@ -249,7 +249,7 @@ The TFT_eSPI adapter turns off the display, ends the library's actual SPI instan
 
 ```sh
 node tools/silicts.mjs bind examples/native-library/library.h --name native-example --source examples/native-library/library.cpp --target host --target esp32s3
-node tools/silicts.mjs build examples/native-library/main.ts --target desktop -o out/native-library-host.uvm
+node tools/silicts.mjs build examples/native-library/src/main.ts --target desktop -o out/native-library-host.uvm
 node tools/silicts.mjs run out/native-library-host.uvm --headless
 ```
 

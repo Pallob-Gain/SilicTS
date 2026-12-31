@@ -113,31 +113,48 @@ async function run() {
 		await prepareEditor(root, { engineRoot, entries: project.entries });
 		return;
 	}
-	const entry = flags.entry ? path.resolve(root, flags.entry) : project.entries.length === 1 ? project.entries[0] : null;
-	if (!entry || !project.entries.includes(entry))
+	const { appBuildInputs } = await import('../compiler/project-identity.mjs');
+	const { entry, publicDir } = appBuildInputs(project, flags.entry) ?? {};
+	if (!entry)
 		fail('SIL1110', 'Select a declared entry.', 'Use --entry with one of ' + project.entries.map(relative).join(', '));
 	result.entry = relative(entry);
 	if (flags.target) result.target = await validateTarget(flags.target);
 	const { target } = result;
 	process.chdir(root);
 	const { projectDirectory } = await import('../compiler/libraries.mjs');
-	if (mode === 'preview' && fs.existsSync(path.join(projectDirectory(entry), 'uvm.lock.json')))
+	if (mode === 'preview' && fs.existsSync(path.join(projectDirectory(entry, root), 'uvm.lock.json')))
 		fail('SIL1109', 'This preview cannot resolve a legacy uvm.lock.json.', 'Use the checkout CLI for native libraries.');
 	const { compileFileArtifact } = await import('../compiler/index.mjs');
 	const { publishArtifact } = await import('./managed-artifacts.mjs');
 	const { verifyPackage, runSimulation } = await import('./managed-sim.mjs');
-	const artifact = compileFileArtifact(entry, { target, assets: project.assets, projectRoot: root,
-		sdkDirectory: path.join(engineRoot, 'sdk') });
+	const artifact = compileFileArtifact(entry, { target, assets: project.assets, publicDir, projectRoot: root,
+		libraryRoot: mode === 'preview' ? root : undefined, sdkDirectory: path.join(engineRoot, 'sdk') });
 	result.diagnostics.push(...artifact.warnings.map(d => diagnostic(d, 'warning')));
 	const hosts = await hostPrograms(mode, command === 'sim' && !flags.headless, signal);
 	const outputDir = outputFolder(project, engine, target, result.entry);
 	const packageFile = path.join(outputDir, 'app.uvm');
 	await publishArtifact(packageFile, artifact);
 	const host = { ...hosts, projectRoot: root, engineRoot, packageFile, outputDir, signal, json };
+	const libraryRoot = projectDirectory(entry, mode === 'preview' ? root : undefined);
+	if (mode === 'preview') host.signatures = path.join(engineRoot, 'bin/sdk-signatures.tsv');
+	else {
+		const { writeNativeMetadata } = await import('./native-host.mjs');
+		host.signatures = writeNativeMetadata(libraryRoot).registry;
+	}
 	const verified = await verifyPackage(host);
 	if (verified.target !== target) fail('SIL1201', 'The verified package targets a different board.');
 	result.artifacts = { packageFile, bytes: artifact.binary.length, ...verified };
-	if (command === 'sim') result.simulation = await runSimulation({ ...host, ...flags });
+	if (command !== 'sim') return;
+	if (!verified.imports) result.simulation = await runSimulation({ ...host, ...flags });
+	else if (mode === 'source') {
+		const { buildHostNatives } = await import('./native-host.mjs');
+		const compiled = await buildHostNatives(libraryRoot, { usedImports: verified.imports, quiet: true });
+		result.simulation = await runSimulation({ ...host, ...flags, registry: compiled.registry });
+	} else {
+		const { withBundledRegistry } = await import('./managed-registry.mjs');
+		result.simulation = await withBundledRegistry(engineRoot, outputDir, verified.imports,
+			registry => runSimulation({ ...host, ...flags, registry }));
+	}
 }
 
 function print() {

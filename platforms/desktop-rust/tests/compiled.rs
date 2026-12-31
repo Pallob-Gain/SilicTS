@@ -72,7 +72,7 @@ impl Fixture {
             import path from 'node:path';
             import { compileFileArtifact } from './compiler/index.mjs';
             const [width, height, assets, output] = process.argv.slice(1);
-            const artifact = compileFileArtifact('examples/smart-hub/main.ts', {
+            const artifact = compileFileArtifact('examples/smart-hub/src/main.ts', {
                 target: 'desktop', assets,
                 files: { 'display.ts': `
                     import { createDisplay } from '@silicts/display';
@@ -189,7 +189,7 @@ fn paint(renderer: &mut Renderer, session: &Session, size: (u32, u32)) {
 
 #[test]
 fn hosyond_slider_drags_update_brightness_without_clipping_controls() {
-    let fixture = Fixture::compile("examples/display/main.ts", "hosyond-esp32s3-2.8cap");
+    let fixture = Fixture::compile("examples/display/src/main.ts", "hosyond-esp32s3-2.8cap");
     let mut session = fixture.session();
     let mut renderer = new_renderer(&session);
     paint(&mut renderer, &session, (320, 240));
@@ -301,7 +301,7 @@ fn click(session: &mut Session, renderer: &mut Renderer, text: &str) {
 
 #[test]
 fn counter_and_gpio_execute_inside_native_session() {
-    let fixture = Fixture::compile("examples/counter/main.ts", "uvm-esp32s3-reference");
+    let fixture = Fixture::compile("examples/counter/src/main.ts", "uvm-esp32s3-reference");
     let mut session = fixture.session();
     let mut renderer = new_renderer(&session);
     let button = button_hit(&session, &mut renderer, "Increase");
@@ -343,7 +343,7 @@ fn counter_and_gpio_execute_inside_native_session() {
         }
     }
 
-    let fixture = Fixture::compile("examples/peripherals/main.tsx", "uvm-esp32s3-reference");
+    let fixture = Fixture::compile("examples/peripherals/src/main.tsx", "uvm-esp32s3-reference");
     let mut session = fixture.session();
     let mut renderer = new_renderer(&session);
     session.command("gpio 6 0").unwrap();
@@ -360,7 +360,7 @@ fn counter_and_gpio_execute_inside_native_session() {
 
 #[test]
 fn native_session_keeps_console_panic_and_reset_behavior() {
-    let fixture = Fixture::compile("examples/exceptions/main.tsx", "desktop");
+    let fixture = Fixture::compile("examples/exceptions/src/main.tsx", "desktop");
     let mut session = fixture.session();
     let mut renderer = new_renderer(&session);
     click(&mut session, &mut renderer, "Catch an error");
@@ -405,7 +405,7 @@ fn native_session_keeps_console_panic_and_reset_behavior() {
 
 #[test]
 fn native_serial_session_delivers_binary_buffers_and_consumes_output_once() {
-    let fixture = Fixture::compile("examples/serial/main.ts", "uvm-esp32s3-reference");
+    let fixture = Fixture::compile("examples/serial/src/main.ts", "uvm-esp32s3-reference");
     let mut session = fixture.session();
     assert_eq!(
         session.take_serial_tx(),

@@ -4,7 +4,7 @@ This TSX example follows the player/track-list organization and visual style of 
 [LVGL music demo](https://github.com/lvgl/lvgl/tree/71d59e8d9727f7e0e1d45d0f6b382f80dec440d6/demos/music)
 (`lv_demo_music`), which is also the demo shown by the referenced
 [vindar/ILI9341_T4 lvgl_music_demo](https://github.com/vindar/ILI9341_T4/tree/main/examples/lvgl_music_demo)
-example. The spectrum ring in [canvas.ts](canvas.ts) adapts the demo's spectrum
+example. The spectrum ring in [canvas.ts](src/canvas.ts) adapts the demo's spectrum
 drawing from `lv_demo_music_main.c` into TypeScript. That includes its bar
 layout, band spreading, rotation rules, shuffle-table values and colour ramp.
 No other LVGL demo source code is included. The rest of the SilicTS

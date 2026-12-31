@@ -73,7 +73,7 @@ metadata is fixed at compile time, so simulator window resizing does not recompu
 it. Values that depend on application state compile to typed reactive style
 bindings instead (see the [application guide](application-guide.md)).
 
-The [display example](../examples/display/app.tsx) imports the shared handle to
+The [display example](../examples/display/src/app.tsx) imports the shared handle to
 describe the compiled display and uses the selected target's chip identifier:
 
 ```tsx
@@ -220,9 +220,9 @@ driver and connection. Explicit driver choices remain supported, including the
 The [counter](../examples/counter/README.md) demonstrates explicit SPI2 wiring for
 an ST7789 display and I2C0 wiring for external FT6336G touch, at 320×240 and 90 degrees.
 Its touch reset/interrupt pins are GPIO15/GPIO16; the reference board's default
-touch remains inactive. The [display example](../examples/display/main.ts)
+touch remains inactive. The [display example](../examples/display/src/main.ts)
 demonstrates board-default display/touch wiring and geometry at 320×240 and 90 degrees, and the
-[Smart Hub](../examples/smart-hub/main.ts) derives its compact or larger layout from
+[Smart Hub](../examples/smart-hub/src/main.ts) derives its compact or larger layout from
 the compiled display dimensions; see its [layout guide](smart-hub-guide.md).
 
 To disable physical touch explicitly, use:

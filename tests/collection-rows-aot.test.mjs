@@ -490,7 +490,7 @@ test('the benchmark traverses its Map and its Set without an iterator', t => {
 	const directory = mkdtempSync(join(tmpdir(), 'silicts-rows-'));
 	t.after(() => rmSync(directory, { recursive: true, force: true }));
 	const input = join(directory, 'extended.uvm'), llvm = join(directory, 'extended.ll');
-	writeFileSync(input, compileFile(join(root, 'examples/benchmark/extended.ts'), { target: 'ES3C28P' }));
+	writeFileSync(input, compileFile(join(root, 'examples/benchmark/src/extended.ts'), { target: 'ES3C28P' }));
 	const result = spawnSync(emitter, [input, '--fixed-shape', '--emit-llvm', llvm], { encoding: 'utf8', windowsHide: true, timeout: 120000 });
 	assert.ifError(result.error);
 	assert.equal(result.status, 0, result.stderr);

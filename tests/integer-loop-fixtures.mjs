@@ -379,7 +379,7 @@ function steppedSum(samples: f64, start: f64, step: f64): string {
 	for (let i: f64 = 0; i < samples; i += step) sum += pcm.readInt16LE(start + i * 2);
 	return show(sum);
 }
-// The loudness estimate of examples/voice-assistant/sound.ts.
+// The loudness estimate of examples/voice-assistant/src/sound.ts.
 function level(data: Buffer, start: f64, size: f64): f64 {
 	const samples: int = Math.floor(size / 2);
 	if (samples < 1) return 0;

@@ -11,7 +11,7 @@ import { execute, runtime } from './thread-fixtures.mjs';
 // Compile the actual loops and ring helpers in the VM. Supply only a synthetic
 // clock, speaker and call state. No application imports or settings are loaded.
 async function helpers(name, functions) {
-	const source = await readFile(new URL('../examples/voice-assistant/' + name, import.meta.url), 'utf8');
+	const source = await readFile(new URL('../examples/voice-assistant/src/' + name, import.meta.url), 'utf8');
 	const file = ts.createSourceFile(name, source, ts.ScriptTarget.ES2022, true);
 	return file.statements.filter(node =>
 		ts.isInterfaceDeclaration(node) || ts.isTypeAliasDeclaration(node) ||

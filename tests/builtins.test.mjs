@@ -90,7 +90,7 @@ test('descriptor source contents are verified for declarations and handle type i
 test('exact descriptor source checks also apply to installed external bindings', () => {
 	// Use an existing non-SDK source to exercise the descriptor boundary without
 	// creating a package or mutating disk. A manufactured host source is rejected.
-	const file = path.resolve('examples/counter/main.ts');
+	const file = path.resolve('examples/counter/src/main.ts');
 	const { program } = create('', new Map([[file, 'export function nativeRead(): number { return 0; }']]));
 	assert.throws(() => bind(program, [{ source: file, export: 'nativeRead', parameters: [], result: 'number' }]),
 		/Native binding source contents were replaced/);

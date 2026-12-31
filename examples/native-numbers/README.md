@@ -7,7 +7,7 @@ From the repository root:
 
 ```powershell
 node tools/silicts.mjs bind examples/native-numbers/library.h --name native-numbers --source examples/native-numbers/library.cpp --target esp32s3
-node tools/silicts.mjs build examples/native-numbers/main.ts --target hosyond-esp32s3-2.8cap -o out/native-numbers.uvm
+node tools/silicts.mjs build examples/native-numbers/src/main.ts --target hosyond-esp32s3-2.8cap -o out/native-numbers.uvm
 node tools/silicts.mjs firmware out/native-numbers.uvm -o out/native-numbers-device --console usb
 npm run upload:binary -- --directory out/native-numbers-device --port COM46
 ```

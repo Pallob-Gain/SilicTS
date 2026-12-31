@@ -53,7 +53,7 @@ for (const name of Object.keys(referenceControls)) for (const variant of referen
 
 test('reference case lists match the pinned SilicTS sources', () => {
 	const sources = Object.fromEntries(Object.keys(referenceSuites)
-		.map(name => [name, readFileSync(resolve('examples/benchmark/' + name + '.ts'), 'utf8')]));
+		.map(name => [name, readFileSync(resolve('examples/benchmark/src/' + name + '.ts'), 'utf8')]));
 	const reported = source => [...source.matchAll(/\breport\('([\w-]+)'( \+ suffix)?/g)].map(match => match[1] + (match[2] ? '*' : ''));
 	const unique = list => [...new Set(list)];
 	const stem = key => key.replace(/-\d+B?$/, '*');

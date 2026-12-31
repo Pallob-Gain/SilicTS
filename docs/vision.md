@@ -86,7 +86,7 @@ const display = createDisplay({ driver: "st7789", width: 320, height: 240 });
 render(App, { display });
 ```
 
-An explicit `connection` can reference a bus opened with `spi.open(...)` or `i2c.open(...)` and specify controller pins and display control pins/address. Connections must match the selected driver. The same static bus declarations support [general transfer APIs and reusable source drivers](bus-libraries-guide.md). The [counter entry](../examples/counter/main.ts) demonstrates explicit SPI wiring through `target.pins` aliases. A virtual desktop display is demonstrated by [the desktop entry](../examples/desktop/main.ts).
+An explicit `connection` can reference a bus opened with `spi.open(...)` or `i2c.open(...)` and specify controller pins and display control pins/address. Connections must match the selected driver. The same static bus declarations support [general transfer APIs and reusable source drivers](bus-libraries-guide.md). The [counter entry](../examples/counter/src/main.ts) demonstrates explicit SPI wiring through `target.pins` aliases. A virtual desktop display is demonstrated by [the desktop entry](../examples/desktop/src/main.ts).
 
 The imported `app.tsx` uses the implemented signal API:
 
@@ -133,7 +133,7 @@ console.log(led.read());
 
 This example uses the reference target's alias and emits no display or widgets. By default, the CLI runs its package without a GUI; `run --gui` opens a native host inspector without adding an application display. Global `console.log(...values)` and `console.error(...values)` require no import and record bounded diagnostics for supported values in the `logs` array with aligned severity metadata. UVM13 includes object/array summaries; it does not add recursive object inspection. Resource setup is static entry-level configuration: the compiler emits declarations, the platform host configures simulated or physical resources before startup, and reset/dispose manage their lifetime. Dynamic resource creation is not supported.
 
-The [peripheral example](../examples/peripherals/main.tsx) keeps a local component beside its entry-level GPIO handles. The simulator can change an input's virtual level, then an application button executes bytecode to read it, drive an output, update text, and log the result. That example has no GPIO edge subscription. Applications can register onChange explicitly; the [GPIO workbench](gpios-guide.md) demonstrates interrupts, ADC, LEDC/PWM, MCPWM, PCNT and RMT. Applications can explicitly schedule polling with the implemented [timer APIs](async-guide.md). The Wiring tab shows compiled SPI/I2C/display declarations. General bus simulations consume explicitly queued replies through the [headless protocol or Rust injection APIs](bus-libraries-guide.md); there is no GTK bus-response editor yet.
+The [peripheral example](../examples/peripherals/src/main.tsx) keeps a local component beside its entry-level GPIO handles. The simulator can change an input's virtual level, then an application button executes bytecode to read it, drive an output, update text, and log the result. That example has no GPIO edge subscription. Applications can register onChange explicitly; the [GPIO workbench](gpios-guide.md) demonstrates interrupts, ADC, LEDC/PWM, MCPWM, PCNT and RMT. Applications can explicitly schedule polling with the implemented [timer APIs](async-guide.md). The Wiring tab shows compiled SPI/I2C/display declarations. General bus simulations consume explicitly queued replies through the [headless protocol or Rust injection APIs](bus-libraries-guide.md); there is no GTK bus-response editor yet.
 
 UART is an implemented byte-oriented event source: `uart.open` declares a controller and pins, `onData(buffer => { ... })` delivers each received byte chunk directly, and `write(...)` sends a received buffer, byte, or UTF-8 string. Immutable buffers support length, numeric indexing, and UTF-8/hex conversion. Legacy `onReadable`/`read()` FIFO behavior remains supported. The [serial guide](serial-guide.md) explains native Linux/POSIX PTYs, Windows COM pairs, and optional explicit TCP connections. These transports do not provide embedded UART drivers or reproduce electrical timing.
 
@@ -269,11 +269,11 @@ Implemented desktop workflow, from the repository root:
 
 ```bash
 node tools/silicts.mjs targets
-node tools/silicts.mjs build examples/counter/main.ts --target uvm-esp32s3-reference -o out/counter.uvm
+node tools/silicts.mjs build examples/counter/src/main.ts --target uvm-esp32s3-reference -o out/counter.uvm
 node tools/silicts.mjs inspect out/counter.uvm
 node tools/silicts.mjs run out/counter.uvm
 
-node tools/silicts.mjs build examples/headless/main.ts --target uvm-esp32s3-reference -o out/headless.uvm
+node tools/silicts.mjs build examples/headless/src/main.ts --target uvm-esp32s3-reference -o out/headless.uvm
 node tools/silicts.mjs run out/headless.uvm
 node tools/silicts.mjs run out/headless.uvm --gui
 

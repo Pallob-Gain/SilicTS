@@ -117,7 +117,7 @@ export async function auditFingerprint() {
 	const inputs = [
 		'Cargo.toml', 'Cargo.lock', 'aot/Cargo.toml', 'runtime/Cargo.toml', 'package-lock.json',
 		'tools/check-ownership-asan.mjs', 'tools/ownership-audit.mjs', 'tools/verify-firmware.mjs', 'tools/protocol.mjs',
-		'examples/benchmark/ownership.ts', ...firmwareSources(),
+		'examples/benchmark/src/ownership.ts', ...firmwareSources(),
 		...['compiler', 'aot/src', 'aot/prelude', 'runtime/src'].flatMap(sources),
 	].sort().map(name => [name, sha(readFileSync(join(root, name)))]);
 	const runtime = join(run(clang, '-print-resource-dir'), 'lib', 'windows');

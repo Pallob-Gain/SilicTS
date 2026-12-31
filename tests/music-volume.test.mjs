@@ -12,7 +12,7 @@ import {startHost} from './network-fixtures.mjs';
 
 const music = resolve(import.meta.dirname, '../examples/music');
 const turn = () => new Promise(resolve => setImmediate(resolve));
-const source = name => readFileSync(resolve(music, name), 'utf8');
+const source = name => readFileSync(resolve(music, 'src', name), 'utf8');
 
 // Keep the real PCM, decoder, animation and notification loops. Fake devices
 // and a manually advanced clock make the ordering independent of host speed.
@@ -176,8 +176,8 @@ test('Music cancels drawing on navigation and sleeps until the player is shown a
 test('compiled Music playlist uses the full mixer height and preserves the slider across navigation', {timeout: 60000}, async () => {
 	// Resolve a synthetic config without loading local credentials.
 	// Browsing the mixer must not start audio or contact a radio station.
-	const fileName = resolve(music, 'main.tsx');
-	const entry = source('main.tsx').replace("from './config'", "from './offline-test'");
+	const fileName = resolve(music, 'src/main.tsx');
+	const entry = source('main.tsx').replace("from '../config'", "from './offline-test'");
 	assert.ok(entry.includes("from './offline-test'"));
 	const settings = "export const settings = {drive: 'flash', wifi: {ssid: '', password: ''}, station: {host: 'localhost', path: '/', port: 8000, title: 'Test', artist: 'Test'}};";
 	const binary = compileSource(entry, {fileName, target: 'ES3C28P', files: {'offline-test.ts': settings}});
@@ -213,10 +213,10 @@ test('compiled Music playlist uses the full mixer height and preserves the slide
 
 test('Music scans a bounded directory window and reuses it across page and playback requests', {timeout: 90000}, async t => {
 	const root = resolve(music, '../..');
-	const fileName = resolve(music, 'main.tsx');
+	const fileName = resolve(music, 'src/main.tsx');
 	// Open the real simulated SD volume. Keep empty placeholders away from
 	// the decoder and use a log to synchronize with each async page turn.
-	const entry = source('main.tsx').replace("from './config'", "from './offline-test'")
+	const entry = source('main.tsx').replace("from '../config'", "from './offline-test'")
 		.replace('reading = null; pageRequest.value = 0;', "reading = null; pageRequest.value = 0; console.log('Page', page.value);")
 		.replace('await playbackLoop();', `
 			await selectTrack();

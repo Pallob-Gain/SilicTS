@@ -46,5 +46,5 @@ test('checked JSON domain fields lower through ordinary record access', () => {
 });
 
 test('benchmark compiles with its parsed numeric result checked outside the timed loop', () => {
-	assert.ok(compileFile(resolve('examples/benchmark/main.ts'), { target: 'ES3C28P' }).length > 0);
+	assert.ok(compileFile(resolve('examples/benchmark/src/main.ts'), { target: 'ES3C28P' }).length > 0);
 });

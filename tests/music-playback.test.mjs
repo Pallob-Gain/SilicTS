@@ -10,7 +10,7 @@ const root=resolve('.');
 // Host mocks use in-range values. The i32 alias also truncates JS division in the PCM deadline calculation.
 const numericCasts='const u8=v=>v&255,u16=v=>v&65535,u32=v=>v>>>0,usize=v=>v,i32=v=>v|0,int=i32,i64=v=>v,u64=v=>v,f32=Math.fround; ';
 async function helper(name){
-	const source=await readFile(join(root,'examples/music',name+'.ts'),'utf8');
+	const source=await readFile(join(root,'examples/music/src',name+'.ts'),'utf8');
 	const result=ts.transpileModule(source,{compilerOptions:{target:ts.ScriptTarget.ES2022,module:ts.ModuleKind.ESNext}});
 	return import('data:text/javascript;base64,'+Buffer.from(numericCasts+result.outputText).toString('base64'));
 }
@@ -77,7 +77,7 @@ test('compiled typed amplitude windows preserve samples, reuse output and accept
 	const data=[Buffer.alloc(0),Buffer.from([255,127]),Buffer.alloc(14),Buffer.alloc(58),Buffer.alloc(4096)];
 	for(let row=2;row<data.length;row++)for(let offset=0;offset<data[row].length;offset+=2)data[row].writeInt16LE(((offset*1009+row*701)%65536)-32768,offset);
 	data.push(Buffer.from([0,128]),Buffer.alloc(4096));
-	const source=`import {spectrumBands} from '../../examples/music/sources';
+	const source=`import {spectrumBands} from '../../examples/music/src/sources';
 function analyze(bytes:Buffer,bands:int,unaligned:boolean):void{const levels=new Float32Array(bands);levels.fill(99);let input=bytes;if(unaligned){const storage=Buffer.alloc(bytes.length+1);bytes.copy(storage,1);input=storage.subarray(1);}spectrumBands(input,levels);console.log('LEVELS',levels.join(','));spectrumBands(Buffer.alloc(0),levels);console.log('CLEARED',levels.join(','));}
 function reject(bytes:int,bands:int):void{try{spectrumBands(Buffer.alloc(bytes),new Float32Array(bands));}catch(error){console.log('INVALID',error instanceof Error);}}
 const rows=${JSON.stringify(data.map(bytes=>bytes.toString('hex')))};for(const row of rows){const bytes=Buffer.from(row,'hex');for(const bands of [1,3,8]){analyze(bytes,bands,false);analyze(bytes,bands,true);}}
@@ -93,7 +93,7 @@ reject(2,0);reject(2,9);reject(1,8);reject(4098,8);console.log('DONE');`;
 
 test('compiled Music pipeline preserves overlapping operations and error cleanup',{timeout:60000},async()=>{
 	await mkdir(join(root,'out'),{recursive:true});const directory=await mkdtemp(join(root,'out','music-pipeline-test-'));
-	const source=`import {writeAll,finishPrefetch,readStationChunk} from '../../examples/music/playback';
+	const source=`import {writeAll,finishPrefetch,readStationChunk} from '../../examples/music/src/playback';
 function clock():i64{return Date.now()*1000;}
 function sleep():Promise<void>{return new Promise<void>(resolve=>setTimeout(resolve,1));}
 class Writer {bytes=0;async write<T extends NativeNumeric=int>(pcm:Buffer, timeoutMs?:T):Promise<int>{await sleep();const count=Math.min(2,pcm.length);this.bytes+=count;return count;}}
@@ -113,7 +113,7 @@ await normal();await failedWrite();await failedRead();console.log('DONE');`;
 // A full native queue can time out while paused. A resume delivered just before
 // the rejection must not discard the same unaccepted encoded block or EOF.
 test('Music compressed feed preserves bytes across pause/resume timeout races',async()=>{
-	const source=await readFile(join(root,'examples/music/compressed.ts'),'utf8');
+	const source=await readFile(join(root,'examples/music/src/compressed.ts'),'utf8');
 	const js=ts.transpileModule(source,{compilerOptions:{target:ts.ScriptTarget.ES2022,module:ts.ModuleKind.CommonJS}}).outputText;
 	const exports={};new Function('require','exports',js)(()=>({}),exports);
 	const control={paused:false,stopped:false,pauseEpoch:0};
@@ -133,7 +133,7 @@ test('Music compressed feed preserves bytes across pause/resume timeout races',a
 
 
 async function compressedFeed(schedule=setTimeout){
- const source=await readFile(join(root,'examples/music/compressed.ts'),'utf8');
+ const source=await readFile(join(root,'examples/music/src/compressed.ts'),'utf8');
  const js=ts.transpileModule(source,{compilerOptions:{target:ts.ScriptTarget.ES2022,module:ts.ModuleKind.CommonJS}}).outputText;
  const exports={};new Function('require','exports','setTimeout',js)(()=>({}),exports,schedule);return exports.feed;
 }
@@ -206,7 +206,7 @@ test('encoded lookahead starts no new reads while paused and cancellation retire
 });
 test('compiled encoded lookahead preserves fragmented order and EOF', {timeout:60000},async()=>{
  await mkdir(join(root,'out'),{recursive:true});const directory=await mkdtemp(join(root,'out','encoded-feed-'));
- const source=`import {feed} from '../../examples/music/compressed';
+ const source=`import {feed} from '../../examples/music/src/compressed';
  function sleep():Promise<void>{return new Promise<void>(resolve=>setTimeout(resolve,1));}
  class Reader{count=0;closed=false;async read():Promise<Buffer>{await sleep();this.count++;return this.count<4?Buffer.from([this.count,this.count+10]):Buffer.alloc(0);}async close():Promise<void>{this.closed=true;}}
  class Sink{bytes=Buffer.alloc(0);ended=false;async write(bytes:Buffer):Promise<int>{await sleep();this.bytes=Buffer.concat([this.bytes,bytes.subarray(0,1)]);return 1;}async finish():Promise<void>{this.ended=true;}}
@@ -218,7 +218,7 @@ test('compiled encoded lookahead preserves fragmented order and EOF', {timeout:6
 
 
 async function fileReaderFor(file){
- const source=await readFile(join(root,'examples/music/compressed.ts'),'utf8');
+ const source=await readFile(join(root,'examples/music/src/compressed.ts'),'utf8');
  const js=ts.transpileModule(source,{compilerOptions:{target:ts.ScriptTarget.ES2022,module:ts.ModuleKind.CommonJS}}).outputText;
  const exports={};new Function('require','exports',js)(name=>name==='@silicts/fs/promises'?{async open(){return file;}}:{},exports);
  return await exports.fileReader('/sd/music/test.mp3');

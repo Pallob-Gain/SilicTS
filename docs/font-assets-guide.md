@@ -28,7 +28,7 @@ once if that cache has not been installed; a missing font produces an explicit
 build error. A root custom family uses its imported files instead.
 
 ```sh
-node tools/silicts.mjs build examples/widgets/main.ts --target hosyond-esp32s3-2.8cap --assets external -o out/widgets.uvm
+node tools/silicts.mjs build examples/widgets/src/main.ts --target hosyond-esp32s3-2.8cap --assets external -o out/widgets.uvm
 node tools/silicts.mjs firmware out/widgets.uvm -o out/widgets-device --console usb
 node tools/upload-firmware.mjs --directory out/widgets-device --port COM46
 ```

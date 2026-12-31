@@ -43,7 +43,22 @@ async function refresh(file, content) {
 	}
 }
 
-export async function prepareEditor(directoryPath, { engineRoot = moduleRoot, entries = [] } = {}) {
+/** The same project-relative settings travel with a starter or a copied example. */
+export function projectTsconfig(entries = []) {
+	return {
+		extends: './.silicts/tsconfig.json',
+		compilerOptions: {
+			strict: true, noImplicitOverride: true, noImplicitReturns: true, exactOptionalPropertyTypes: true,
+			noEmit: true, allowJs: true, checkJs: true, target: 'ES2022', module: 'ESNext',
+			moduleResolution: 'Bundler', moduleDetection: 'force', jsx: 'preserve', types: [], noLib: true,
+		},
+		include: ['src', 'config*.ts', ...entries.filter(file => !file.startsWith('src/'))],
+	};
+}
+
+export async function prepareEditor(directoryPath, {
+	engineRoot = moduleRoot, entries = [], tasks = true, checkout = false,
+} = {}) {
 	const root = path.resolve(directoryPath);
 	const local = path.join(root, '.silicts');
 	const vscode = path.join(root, '.vscode');
@@ -57,21 +72,19 @@ export async function prepareEditor(directoryPath, { engineRoot = moduleRoot, en
 	files.push('lib/silicts.d.ts', 'hardware/definitions.d.ts');
 	await directory(root);
 	await directory(local);
-	await directory(vscode);
+	if (tasks) await directory(vscode);
 	await refresh(path.join(local, 'tsconfig.json'), json({
-		compilerOptions: { paths },
+		compilerOptions: {
+			paths,
+			// The plugin is installed once in the source checkout, never in a standalone app.
+			...(checkout && { plugins: [{ name: '@silicts/typescript-plugin' }] }),
+		},
 		files: files.map(file => portable(path.join(sdk.root, file))),
 	}));
 	await refresh(path.join(local, 'silicts.schema.json'), schema);
-	await createConfig(path.join(root, 'tsconfig.json'), {
-		extends: './.silicts/tsconfig.json',
-		compilerOptions: {
-			strict: true, noImplicitOverride: true, noImplicitReturns: true, exactOptionalPropertyTypes: true,
-			noEmit: true, allowJs: true, checkJs: true, target: 'ES2022', module: 'ESNext',
-			moduleResolution: 'Bundler', moduleDetection: 'force', jsx: 'preserve', types: [], noLib: true,
-		},
-		include: ['src', ...entries.map(file => portable(path.relative(root, file))).filter(file => !file.startsWith('src/'))],
-	});
+	const relativeEntries = entries.map(file => portable(path.relative(root, path.resolve(root, file))));
+	await createConfig(path.join(root, 'tsconfig.json'), projectTsconfig(relativeEntries));
+	if (!tasks) return;
 	await createConfig(path.join(vscode, 'tasks.json'), {
 		version: '2.0.0',
 		tasks: ['check', 'sim'].map(command => ({

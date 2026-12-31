@@ -11,7 +11,7 @@ import { validateSource } from '../tools/board-kit-images.mjs';
 import { startHost } from './network-fixtures.mjs';
 
 test('offline round trips use one local binding and log only numbered timings', { timeout: 60000 }, async t => {
-	const fileName = 'examples/benchmark/async-native.ts';
+	const fileName = 'examples/benchmark/src/async-native.ts';
 	validateSource(fileName);
 	const source = await readFile(fileName, 'utf8');
 	const runtime = process.env.UVM_RUNTIME ?? resolve(process.env.CARGO_TARGET_DIR ?? 'target', 'debug',

@@ -21,7 +21,7 @@ The heart, chart, download, chat, shuffle and loop icons are decorative.
 
 ## Native compressed playback
 
-[compressed.ts](compressed.ts) connects a bounded file/HTTP reader to
+[compressed.ts](src/compressed.ts) connects a bounded file/HTTP reader to
 `@silicts/audio/mp3` or `@silicts/audio/aac`. The streaming HTTP response reads
 body chunks without collecting the whole response or including the collecting
 text/JSON helpers. No PC relay or transcoding is required for supported MP3/AAC
@@ -65,7 +65,7 @@ offset, so closing can skip queued samples that had yet to play.
 
 ## Canvas animation
 
-The shared ref in [canvas.ts](canvas.ts) is attached with
+The shared ref in [canvas.ts](src/canvas.ts) is attached with
 `<Canvas ref={spectrum}>`. Drawing uses
 `spectrum.current.getContext('2d')`; there is no reactive command-array property
 on the application’s Canvas.
@@ -108,7 +108,7 @@ animation sleeps while the player is hidden. During that time PCM playback
 skips amplitude calculations and progress updates, and decoder status checks
 skip copying levels and formatting elapsed time.
 
-[Control notifications](control-wake.ts) wake playback through a Promise
+[Control notifications](src/control-wake.ts) wake playback through a Promise
 continuation. PCM volume changes wait for those notifications without a timer.
 Compressed playback checks decoder status every 150 ms independently of
 slider activity, so dragging the slider neither triggers extra reads nor
@@ -222,7 +222,7 @@ The player reuses the same rows and keeps no full directory index. Restart
 after changing the files. If the drive or `/music` is unavailable, the
 bundled track and radio remain available.
 
-The player never formats a volume automatically. `format.ts` is an explicit
+The player never formats a volume automatically. `src/format.ts` is an explicit
 first-time formatter that erases **every file** on the `flash` drive; do not run
 it on a volume whose contents you want to retain.
 
@@ -358,14 +358,14 @@ this limitation when reporting the shorter event-processing phase. Evidence:
 
 ## Silent board fixture
 
-`silent.tsx` runs the player screens, WAV reader, spectrum and PCM queue code on
+`src/silent.tsx` runs the player screens, WAV reader, spectrum and PCM queue code on
 the bundled track. It opens no codec, drive or network and reads no settings, so
 the speaker amplifier stays off. Use it to compare memory and redraw timing. It
 logs late chunks, not missed codec refills. The track needs external assets,
 because it does not fit beside the code in the application partition.
 
 ```sh
-node tools/silicts.mjs build examples/music/silent.tsx --target ES3C28P --assets external --public-dir examples/music/public -o out/silent/silent.uvm
+node tools/silicts.mjs build examples/music/src/silent.tsx --target ES3C28P --assets external --public-dir examples/music/public -o out/silent/silent.uvm
 ```
 
 ## Current boundaries

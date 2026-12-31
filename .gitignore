@@ -3,6 +3,8 @@
 /out/
 /examples/*/out/
 /examples/*/.silicts/
+/examples/*/silicts.lock.json
+/examples/*/.vscode/tasks.json
 /.cache/
 /.uvm/
 **/__pycache__/

@@ -2,7 +2,7 @@
 
 # JSON comparisons
 
-[The standalone benchmark](../json.ts) and [json.c](json.c) run 27 rounds over the same messages. Use rounds 2 to 26 for medians and verify all eight `CHECK` values per round before comparing `BENCH` microseconds or board `CYC` samples.
+[The standalone benchmark](../src/json.ts) and [json.c](json.c) run 27 rounds over the same messages. Use rounds 2 to 26 for medians and verify all eight `CHECK` values per round before comparing `BENCH` microseconds or board `CYC` samples.
 
 Build the board image with `node tools/reference-firmware.mjs build json-c`, or add `json` to the references of a board session. This control has no C++ port. A desktop C11 build verifies checksums only.
 

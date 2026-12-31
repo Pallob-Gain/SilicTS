@@ -119,7 +119,7 @@ These declarations have no executable function bodies. The compiler also reads t
 
 ## 3. Call the generated module from TypeScript
 
-The [application](../examples/native-library/main.ts) uses ordinary named imports:
+The [application](../examples/native-library/src/main.ts) uses ordinary named imports:
 
 ```ts
 import { add, textLength, isPositive, byteValue, loopTest } from '@silicts-libs/native-example';
@@ -140,7 +140,7 @@ console.log('Loop test duration (µs):', end - start);
 Compile it:
 
 ```sh
-node tools/silicts.mjs build examples/native-library/main.ts --target hosyond-esp32s3-2.8cap -o out/native-library.uvm
+node tools/silicts.mjs build examples/native-library/src/main.ts --target hosyond-esp32s3-2.8cap -o out/native-library.uvm
 ```
 
 The compiler type-checks the application, resolves the generated declarations, and emits a native-call instruction plus a name/version import. An identity such as `native.native-example.add.<signature-hash>` includes the signature and library revision; the hash is generated, so do not hard-code it. Native calls require at least UVM9; ABI2 primitive signatures select at least UVM24. `npm run build:nlib:package` first repeats binding, then compiles this package, so newly added exports such as `loopTest` do not depend on stale generated declarations.
@@ -186,7 +186,7 @@ This example's portable source can also be bound for both platforms. Rebind expl
 
 ```powershell
 node tools/silicts.mjs bind examples/native-library/library.h --name native-example --source examples/native-library/library.cpp --target host --target esp32s3
-node tools/silicts.mjs build examples/native-library/main.ts --target desktop -o out/native-library-host.uvm
+node tools/silicts.mjs build examples/native-library/src/main.ts --target desktop -o out/native-library-host.uvm
 node tools/silicts.mjs aot out/native-library-host.uvm -o out/native-library-host.exe --opt 2 --emit-ir out/native-library-host.ll
 "quit" | .\out\native-library-host.exe | ForEach-Object { ($_ | ConvertFrom-Json).logs }
 ```
@@ -244,7 +244,7 @@ For TFT_eSPI, use:
 node tools/silicts.mjs add arduino TFT_eSPI
 ```
 
-This uses the [TFT_eSPI recipe](../native/recipes/tft-espi.json) and [adapter header](../native/recipes/tft-espi-adapter.hpp) to select supported functions, pin configuration, Arduino dependencies, and the ESP32-S3 target. The resulting bindings use the same declaration/manifest/wrapper mechanism. Build the [TFT example](../examples/tft-espi/main.ts) and use the `firmware` command to link its physical implementation; it has no desktop emulation. Arduino target support belongs to the recipe: `add arduino` does not accept the local `bind --target` flag, and `arduino` is not a native target name.
+This uses the [TFT_eSPI recipe](../native/recipes/tft-espi.json) and [adapter header](../native/recipes/tft-espi-adapter.hpp) to select supported functions, pin configuration, Arduino dependencies, and the ESP32-S3 target. The resulting bindings use the same declaration/manifest/wrapper mechanism. Build the [TFT example](../examples/tft-espi/src/main.ts) and use the `firmware` command to link its physical implementation; it has no desktop emulation. Arduino target support belongs to the recipe: `add arduino` does not accept the local `bind --target` flag, and `arduino` is not a native target name.
 
 Use [synchronous callbacks](native-libraries-guide.md#synchronous-callbacks) for ABI2 free functions that borrow a callback and its context during a call. Automatic discovery supports a bounded set of signatures. Overloads, returned pointers, structs, arbitrary callbacks, and pointer/length ownership need explicit adapter work; a JSON recipe alone does not implement arbitrary conversions. The low-level ABI supports buffers and copied byte results, but the generic automatic wrapper generator does not infer those mappings. See [native-library support and limits](native-libraries-guide.md).
 
@@ -253,7 +253,7 @@ Use [synchronous callbacks](native-libraries-guide.md#synchronous-callbacks) for
 | Situation | Action |
 | --- | --- |
 | VS Code cannot find `@silicts-libs/native-example` | Run step 2 from the project root. If needed, run **TypeScript: Restart TS Server** afterward. |
-| An SDK import such as `@silicts/system` is unresolved in the editor | Open the repository root so VS Code uses its `tsconfig.json` SDK mappings. Native examples are included in that project; there is no separate example config. Generate their native bindings before `npm run typecheck`. |
+| An SDK import such as `@silicts/system` is unresolved in the editor | Run `npm run prepare` in the repository or `silicts restore` in a separate application copy to set up local SDK mappings. Generate their native bindings before `npm run typecheck`. |
 | Project directory was moved/renamed, or npm removed the generated package alias | Repeat `bind`; it recreates aliases and refreshes absolute native paths. |
 | Header, implementation, or adapter changed | Repeat `bind`, rebuild the `.uvm`, then rerun `aot` or the applicable firmware link. |
 | The header declares `loopTest`, but TypeScript says the generated module has no such export | Run `npm run build:nlib:package` or repeat step 2. This refreshes declarations, wrappers, revision identities, and the lockfile before recompiling. Restart the editor's TS server if its diagnostics remain stale. |

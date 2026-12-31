@@ -21,7 +21,7 @@ export function App(props) {
 }
 ```
 
-The `@jsxImportSource` comment selects HTML semantics. JSDoc supplies types in `.jsx`; use ordinary types in `.tsx`. A component is a synchronous named function that returns a streaming template. Import nested components from other marked HTML modules. Fragment syntax is supported. The [dashboard](../examples/wifi-server/app.jsx) and its [Metric component](../examples/wifi-server/components/metric.jsx) demonstrate composition.
+The `@jsxImportSource` comment selects HTML semantics. JSDoc supplies types in `.jsx`; use ordinary types in `.tsx`. A component is a synchronous named function that returns a streaming template. Import nested components from other marked HTML modules. Fragment syntax is supported. The [dashboard](../examples/wifi-server/src/app.jsx) and its [Metric component](../examples/wifi-server/src/components/metric.jsx) demonstrate composition.
 
 Gather live data in an asynchronous route handler, then pass plain data to the component:
 

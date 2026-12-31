@@ -37,7 +37,7 @@ function run(binary, commands = [], budget) {
 }
 
 test("real TSX counter executes compiled binary with retained widgets and two targeted updates", () => {
-	const result = run(compileFile(join(root, "examples/counter/main.ts"), { target: "uvm-esp32s3-reference" }), ["click 3", "click 3", "click 4", "click 5"]);
+	const result = run(compileFile(join(root, "examples/counter/src/main.ts"), { target: "uvm-esp32s3-reference" }), ["click 3", "click 3", "click 4", "click 5"]);
 	assert.equal(result.status, 0, result.stderr);
 	assert.equal(result.replies.length, 5);
 	assert.deepEqual(result.replies.map(reply => reply.states[0].value), [0, 1, 2, 1, 0]);
@@ -53,7 +53,7 @@ test("real TSX counter executes compiled binary with retained widgets and two ta
 });
 
 test("reset, disposal, and remount do not accumulate subscriptions", () => {
-	const result = run(compileFile(join(root, "examples/counter/main.ts"), { target: "uvm-esp32s3-reference" }), ["click 3", "reset", "dispose", "snapshot", "click 3", "reset", "click 3"]);
+	const result = run(compileFile(join(root, "examples/counter/src/main.ts"), { target: "uvm-esp32s3-reference" }), ["click 3", "reset", "dispose", "snapshot", "click 3", "reset", "click 3"]);
 	assert.equal(result.status, 0, result.stderr);
 	assert.equal(result.replies[2].states[0].value, 0);
 	assert.equal(result.replies[3].disposed, true);
@@ -161,7 +161,7 @@ export function App() { return <View><Button onClick={() => { while (true) {} }}
 
 test("native CLI runs compiled packages headlessly and rejects invalid options", () => {
 	const path = join(temporary, "counter.uvm");
-	writeFileSync(path, compileFile(join(root, "examples/counter/main.ts"), { target: "uvm-esp32s3-reference" }));
+	writeFileSync(path, compileFile(join(root, "examples/counter/src/main.ts"), { target: "uvm-esp32s3-reference" }));
 	const result = spawnSync(process.execPath, ["tools/silicts.mjs", "run", path, "--runtime", runtime, "--headless", "--click", "3"], { cwd: root, encoding: "utf8", timeout: 10000 });
 	assert.equal(result.status, 0, result.stderr);
 	// The CLI prints each decoded binary reply as one JSON line for people.

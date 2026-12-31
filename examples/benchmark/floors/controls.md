@@ -6,12 +6,12 @@ These C and C++ programs repeat five SilicTS controls. They share [floor.h](floo
 
 | SilicTS control | References | Cases |
 | --- | --- | --- |
-| [json-rows.ts](../json-rows.ts) | [json-rows.c](json-rows.c), [json-rows.cpp](json-rows.cpp) | `raw-rotated`, `raw-ordered`, `typed-ordered` |
-| [records.ts](../records.ts) | [records.c](records.c), [records.cpp](records.cpp) | `record-create-nested`, `record-read-nested`, `interface-dispatch` |
-| [typed-memory.ts](../typed-memory.ts) | [typed-memory.c](typed-memory.c), [typed-memory.cpp](typed-memory.cpp) | `u8-set-1024`, `u8-copy-loop-1024`, `u8-sum-1024`, `map-int-update`, `set-int-update`, `map-string-update`, `set-string-update` |
-| [json-stringify.ts](../json-stringify.ts) | [json-stringify.c](json-stringify.c), [json-stringify.cpp](json-stringify.cpp) | `stringify-plain`, `stringify-escaped` |
-| [calls.ts](../calls.ts) | [calls.cpp](calls.cpp) | 18 forms of calls: module variables, methods, records, classes and callbacks |
-| [functions.ts](../functions.ts) | [functions.cpp](functions.cpp) | 33 loops over texts, lists, records, class fields and module variables |
+| [json-rows.ts](../src/json-rows.ts) | [json-rows.c](json-rows.c), [json-rows.cpp](json-rows.cpp) | `raw-rotated`, `raw-ordered`, `typed-ordered` |
+| [records.ts](../src/records.ts) | [records.c](records.c), [records.cpp](records.cpp) | `record-create-nested`, `record-read-nested`, `interface-dispatch` |
+| [typed-memory.ts](../src/typed-memory.ts) | [typed-memory.c](typed-memory.c), [typed-memory.cpp](typed-memory.cpp) | `u8-set-1024`, `u8-copy-loop-1024`, `u8-sum-1024`, `map-int-update`, `set-int-update`, `map-string-update`, `set-string-update` |
+| [json-stringify.ts](../src/json-stringify.ts) | [json-stringify.c](json-stringify.c), [json-stringify.cpp](json-stringify.cpp) | `stringify-plain`, `stringify-escaped` |
+| [calls.ts](../src/calls.ts) | [calls.cpp](calls.cpp) | 18 forms of calls: module variables, methods, records, classes and callbacks |
+| [functions.ts](../src/functions.ts) | [functions.cpp](functions.cpp) | 33 loops over texts, lists, records, class fields and module variables |
 
 Each program runs 27 rounds and prints one `CHECK` per case. The board kit computes the same values in JavaScript and refuses a capture with any other result. Times include the loop. Setup and verification stay outside. The `u8-*` cases report one pass over 1,024 bytes.
 

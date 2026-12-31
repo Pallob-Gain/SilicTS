@@ -2,7 +2,7 @@
 
 # Changing-input controls
 
-[The SilicTS program](../vary.ts) and the C and C++ references rotate stack depth, search text, clock budget and iterator length. They run independently of the pinned main, extended and async benchmarks.
+[The SilicTS program](../src/vary.ts) and the C and C++ references rotate stack depth, search text, clock budget and iterator length. They run independently of the pinned main, extended and async benchmarks.
 
 For each ESP-IDF comparison use [vary.h](vary.h) with exactly one entry below. The main component needs `esp_timer` and `freertos`. Match the board, 240 MHz clock, cache settings and compiler options across images. Use GCC or Clang with `-O2 -fwrapv -ffp-contract=off` and keep fast math disabled.
 

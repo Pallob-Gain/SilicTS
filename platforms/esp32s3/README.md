@@ -204,6 +204,6 @@ low, and copies payloads into bounded driver-owned memory. GPIO sampling and
 callbacks wait until the native call returns. Reset/disposal disables outputs,
 removes handlers, and releases partially or fully configured resources.
 
-[`examples/gpios/main.ts`](../../examples/gpios/main.ts) uses reference wiring.
+[`examples/gpios/src/main.ts`](../../examples/gpios/src/main.ts) uses reference wiring.
 Firmware compilation/linking verifies integration, not electrical connections,
 ADC accuracy, pulse timing, or motor behavior on a physical board.

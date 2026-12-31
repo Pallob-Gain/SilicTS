@@ -11,7 +11,7 @@ import { execute, runtime } from './thread-fixtures.mjs';
 // Compile only the receive helpers, with a local sink in place of a socket.
 // Keep config, connection setup, hardware and the application entry out of the test.
 async function handlers() {
-	const source = await readFile(new URL('../examples/voice-assistant/live.ts', import.meta.url), 'utf8');
+	const source = await readFile(new URL('../examples/voice-assistant/src/live.ts', import.meta.url), 'utf8');
 	const file = ts.createSourceFile('live.ts', source, ts.ScriptTarget.ES2022, true);
 	const helpers = new Set([
 		'appendBytes', 'createSignal', 'pause', 'raise', 'createFrame', 'fillFrame', 'createCall', 'changed',

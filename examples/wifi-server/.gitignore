@@ -1,1 +1,4 @@
 /config.ts
+/.silicts/
+/out/
+*.simulator.json

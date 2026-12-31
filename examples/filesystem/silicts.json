@@ -1,0 +1,14 @@
+{
+	"$schema": "./.silicts/silicts.schema.json",
+	"schemaVersion": 1,
+	"kind": "app",
+	"name": "filesystem",
+	"entries": [
+		"src/main.ts",
+		"src/format.ts"
+	],
+	"target": "ES3C28P",
+	"assets": "embedded",
+	"warningsAsErrors": false,
+	"dependencies": {}
+}

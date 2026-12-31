@@ -155,12 +155,12 @@ function compileAttempts(source, options, constantNames) {
 }
 
 function compileProgram(source, { fileName = 'app.tsx', files = {}, target, assets = 'embedded', publicDir, prune = true, packageVersion = MACHINE_PACKAGE_VERSION, numerics = 'machine', sdkDirectory: directory,
-	projectRoot, numericWarnings, warningsAsErrors, copyCleanups, dropHandlers = true, expandCalls = true, exactThreads = true, callbackHints = true, fieldRegisters = true, followClasses = true, keepCopies = false, constantNames } = {}, closedHelpers, closedCalls = new Set()) {
+	libraryRoot, projectRoot, numericWarnings, warningsAsErrors, copyCleanups, dropHandlers = true, expandCalls = true, exactThreads = true, callbackHints = true, fieldRegisters = true, followClasses = true, keepCopies = false, constantNames } = {}, closedHelpers, closedCalls = new Set()) {
 	if (packageVersion !== MACHINE_PACKAGE_VERSION)
 		throw new Error(`Package version must be ${MACHINE_PACKAGE_VERSION}. Rebuild from source with the current compiler.`);
 	assets = assetMode(assets);
 	fileName = path.resolve(fileName);
-	const libraries = compilerLibraries(fileName);
+	const libraries = compilerLibraries(fileName, libraryRoot);
 	const catalog = selectSdk(numerics, directory), sdkDirectory = catalog.root;
 	if (catalog.generated) {
 		for (const binding of libraries.natives) binding.source = catalog.source(binding.source);

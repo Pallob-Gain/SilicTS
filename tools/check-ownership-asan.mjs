@@ -239,7 +239,7 @@ try {
 		// bytes in this audit emitter, including the target and driver IDs.
 		mkdirSync(trial, { recursive: true });
 		const file = join(trial, 'probe.uvm');
-		exec(process.execPath, ['tools/silicts.mjs', 'build', 'examples/benchmark/ownership.ts',
+		exec(process.execPath, ['tools/silicts.mjs', 'build', 'examples/benchmark/src/ownership.ts',
 			'--target', 'ES3C28P', '-o', file]);
 		const bytes = readFileSync(file).toString('hex');
 		assert.ok(bytes.length > 0 && bytes.length < 32700, 'D7 board probe exceeds the build environment limit');

@@ -25,6 +25,10 @@ Click **Tap here** twice, then **Reset**. The count should go from 0 to 2 and ba
 
 To start in an existing empty folder, use `silicts init --template touch-counter`. To create a project pinned to a different built-in board, use `silicts new my-board-app --target ES3C28P`.
 
+## Try an existing example
+
+The [example projects](../examples/README.md) have the same structure as a new app. Export one from the repository and run `silicts restore --offline` inside it. Public resources in the app's `public/` folder are bundled automatically. The preview includes the built-in WebSocket client library. Custom C++ examples still need native bindings generated with the source tools.
+
 ## Open the project in an editor
 
 Open the application folder. VS Code needs the preview's `bin` directory on its own PATH for the generated tasks. Launch it from the configured terminal or make that directory available before starting the editor. Use **Terminal → Run Task → SilicTS: check** or **SilicTS: sim**. Hover over `createDisplay` in `src/main.ts` for the SDK declaration and documentation. The TypeScript language service uses the generated SDK paths. Run `silicts check` for SilicTS-specific checks.
@@ -46,7 +50,7 @@ Commit the two SilicTS files, source, assets, shared settings and `.gitignore`. 
 
 ## Select and verify an app
 
-- Commands use the nearest `silicts.json`. From a workspace, pass `--project <folder>` or `--project <path-to-silicts.json>`. Use `--entry src/main.ts` for an app with multiple entries. The entry must be listed in the manifest.
+- Commands use the nearest `silicts.json`. From a workspace, pass `--project <folder>` or `--project <path-to-silicts.json>`. An app with multiple entries defaults to the one declared `src/main.ts` or `src/main.tsx`. Use `--entry` to select another declared file. The entry must be listed in the manifest.
 - `silicts doctor` checks the inventory and the current project, when present. From a workspace it lists declared members. It never installs components. A digest checks local consistency. Release signing is separate.
 - `silicts restore` can create the first lock for an existing v1 app. `--locked` requires that the lock already matches. A different target in the manifest or a different preview build requires an explicit decision. To change the pin, keep a backup of the old lock outside the app, remove the working copy, run `silicts restore` and review the new lock. Local previews do not fetch other releases or external libraries.
 - `silicts check` compiles the selected entry and verifies the resulting package. `sim` recompiles before launching. A failed check leaves any previous successful build in place. Fix the reported source location and retry.
@@ -65,7 +69,7 @@ silicts --from-source 'E:\Work\SilicTS' sim
 
 ### Build the local preview from source
 
-On a configured Windows x64 MSVC development machine, install the checkout dependencies and prepare the pinned LVGL sources and native simulator first. Packaging uses the local GTK MSVC kit, Visual C++ redistributable directory and cached Cargo metadata. See [desktop setup](../platforms/desktop-rust/README.md).
+On a configured Windows x64 MSVC development machine, install the checkout dependencies and prepare the pinned LVGL sources and native simulator first. Packaging uses the local GTK MSVC kit, Visual C++ redistributable directory cached Cargo metadata and LLVM Clang 20 for the desktop SDK library. See [desktop setup](../platforms/desktop-rust/README.md).
 
 ```powershell
 npm run build:preview

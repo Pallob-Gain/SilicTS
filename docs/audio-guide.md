@@ -18,7 +18,7 @@ try {
 }
 ```
 
-This example demonstrates API ownership. For microphone monitoring, avoid feeding a nearby speaker continuously: the board has no acoustic echo cancellation. The [audio example](../examples/audio/main.ts) instead plays a short quiet tone, then captures microphone samples with the output muted.
+This example demonstrates API ownership. For microphone monitoring, avoid feeding a nearby speaker continuously: the board has no acoustic echo cancellation. The [audio example](../examples/audio/src/main.ts) instead plays a short quiet tone, then captures microphone samples with the output muted.
 
 ## Select an input or output
 

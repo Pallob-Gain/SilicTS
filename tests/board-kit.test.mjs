@@ -34,7 +34,7 @@ test('plan separates production, placement and restore, pins hardware, rejects u
 		assert.throws(() => allowed(text), /Forbidden/);
 		assert.throws(() => validateManifest({ ...sample, extra: text }, { target: sample.target }), /Forbidden/);
 	}
-	assert.throws(() => validateSource('examples/music/main.ts'), /isolate/);
+	assert.throws(() => validateSource('examples/music/src/main.ts'), /isolate/);
 	assert.throws(() => validateSource('examples/../display/main.ts'), /Unsupported/);
 	setup.board.port = 'COM8';
 	assert.throws(() => plan(setup), /board profile/);

@@ -3,7 +3,7 @@
 This benchmark compares a directly called `u32` helper with the same arithmetic written in its caller, ordinary `Array<number>.map`, an equivalent indexed number-array loop, and `Array<u32>.map`. All global primitive types work without imports. It needs no display, Wi-Fi, filesystem or explicit threads.
 
 ```powershell
-node tools/silicts.mjs build examples/native-calls/main.ts --target hosyond-esp32s3-2.8cap -o out/native-calls.uvm
+node tools/silicts.mjs build examples/native-calls/src/main.ts --target hosyond-esp32s3-2.8cap -o out/native-calls.uvm
 node tools/silicts.mjs firmware out/native-calls.uvm -o out/native-calls-device --console usb
 npm run upload:binary -- --directory out/native-calls-device --port COM46
 ```

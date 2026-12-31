@@ -1,0 +1,13 @@
+{
+	"$schema": "./.silicts/silicts.schema.json",
+	"schemaVersion": 1,
+	"kind": "app",
+	"name": "headless",
+	"entries": [
+		"src/main.ts"
+	],
+	"target": "uvm-esp32s3-reference",
+	"assets": "embedded",
+	"warningsAsErrors": false,
+	"dependencies": {}
+}

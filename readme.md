@@ -26,7 +26,7 @@ most embedded platforms over time.
 
 ## A touchscreen in TSX
 
-In this simplified [counter](examples/counter/app.tsx), one tap changes a
+In this simplified [counter](examples/counter/src/app.tsx), one tap changes a
 single value. Both labels update automatically.
 
 ```tsx
@@ -44,7 +44,7 @@ export function App() {
 }
 ```
 
-The [entry point](examples/counter/main.ts) handles display and touch
+The [entry point](examples/counter/src/main.ts) handles display and touch
 wiring separately. You can preview the screen in the desktop simulator
 and use the same component on the device. For a larger example, explore
 [Widgets](examples/widgets/README.md) with tabs, charts and an on-screen keyboard.
@@ -83,7 +83,7 @@ For example, after [installing the toolchain](#set-up-the-firmware-toolchain),
 build the [ESP32-S3 benchmark](examples/benchmark/README.md) for the ES3C28P board.
 
 ```sh
-node tools/silicts.mjs build examples/benchmark/extended.ts --target ES3C28P -o out/extended.uvm
+node tools/silicts.mjs build examples/benchmark/src/extended.ts --target ES3C28P -o out/extended.uvm
 node tools/silicts.mjs firmware out/extended.uvm -o out/extended-device --performance-profile speed --console usb --setup
 ```
 
@@ -127,9 +127,9 @@ time for one operation, and lower is better.
 - The C++ side uses `std::string` and `std::unordered_map`. Its JSON reader is a small one
   that was written for this comparison, so other C++ libraries give other times.
 
-The programs are [functions.ts](examples/benchmark/functions.ts),
-[calls.ts](examples/benchmark/calls.ts), [main.ts](examples/benchmark/main.ts) and
-[extended.ts](examples/benchmark/extended.ts). [The notes](examples/benchmark/floors/suites.md)
+The programs are [functions.ts](examples/benchmark/src/functions.ts),
+[calls.ts](examples/benchmark/src/calls.ts), [main.ts](examples/benchmark/src/main.ts) and
+[extended.ts](examples/benchmark/src/extended.ts). [The notes](examples/benchmark/floors/suites.md)
 describe the C++ versions and their build settings.
 
 ### What single optimizations gain
@@ -172,9 +172,11 @@ the linker included.
 
 The [local Windows x64 preview](docs/portable-preview.md) runs a touchscreen app from an unpacked folder. With its `bin` on your PATH, run `silicts new my-counter` and then `silicts sim --project my-counter`. The preview includes the compiler, SDK and simulator. It is a development build. Firmware still uses the checkout workflow below.
 
+[Explore the example projects](examples/README.md). Copy an app, run `silicts restore --offline` inside it and open its folder in your editor.
+
 ### Develop from source
 
-Open the checkout in your IDE. [silicts.json](silicts.json) identifies the workspace. The [Display](examples/display/silicts.json) and [Buffer](examples/buffer/silicts.json) examples declare their own target and entry point. The [JSON schema](docs/spec/silicts.schema.json) provides offline completions for those files. The current checkout CLI still takes an explicit entry and board.
+Open the checkout in your IDE. [silicts.json](silicts.json) identifies the workspace. Each example declares its own target and entry points. Run `npm ci` once in the checkout, or `npm run prepare` after moving it, to refresh local editor paths. The [JSON schema](docs/spec/silicts.schema.json) provides offline completions for those files. The current checkout CLI still takes an explicit entry and board.
 
 To run the desktop simulator, install Node.js 22+, Rust 1.95+ with Cargo,
 the host's native linker, GTK 4.8+ development and runtime libraries,
@@ -263,7 +265,7 @@ own dependencies; see [firmware feature selection](docs/firmware-features.md).
 With LLVM/Clang 20 and the native linker for your Rust host installed:
 
 ```sh
-node tools/silicts.mjs build examples/aot/main.ts --target desktop -o out/aot.uvm
+node tools/silicts.mjs build examples/aot/src/main.ts --target desktop -o out/aot.uvm
 node tools/silicts.mjs aot out/aot.uvm -o out/aot.exe --opt 2 --emit-ir out/aot.ll
 node tools/aot-probe.mjs
 node tools/benchmark-aot.mjs
@@ -297,7 +299,7 @@ Setup fetches ESP-IDF 5.5.1, Espressif Rust 1.97.0.0, Espressif LLVM 20.1.1, Xte
 For the **first firmware build**, also pass `--setup` so the build can fetch its Rust crate dependencies and prepare LVGL when GUI support is selected. This example builds the display-free GPIO workbench:
 
 ```powershell
-node tools/silicts.mjs build examples/gpios/main.ts --target uvm-esp32s3-reference -o out/gpios.uvm
+node tools/silicts.mjs build examples/gpios/src/main.ts --target uvm-esp32s3-reference -o out/gpios.uvm
 node tools/silicts.mjs firmware out/gpios.uvm -o out/gpios-device --setup
 ```
 
@@ -338,7 +340,7 @@ DFU enablement lets a host request a restart into the ESP32-S3 ROM DFU downloade
 ```sh
 node tools/silicts.mjs firmware out/counter.uvm --target uvm-esp32s3-reference -o out/counter-firmware --setup
 node tools/silicts.mjs add arduino TFT_eSPI
-node tools/silicts.mjs build examples/tft-espi/main.ts --target uvm-esp32s3-reference -o out/tft-espi.uvm
+node tools/silicts.mjs build examples/tft-espi/src/main.ts --target uvm-esp32s3-reference -o out/tft-espi.uvm
 node tools/silicts.mjs firmware out/tft-espi.uvm -o out/tft-firmware --setup
 ```
 
@@ -358,7 +360,7 @@ After installing dependencies, run:
 npm run sim:smart-hub
 ```
 
-This builds `examples/smart-hub/main.ts` into a `.uvm` package and opens the Hearth dashboard. Its layout derives from the selected display's width and height; the script currently selects the Hosyond 320×240 board profile. To build and run separately, use `npm run build:smart-hub:package` followed by `node tools/silicts.mjs run out/smart-hub.uvm --gui`. `npm run build:smart-hub` additionally builds ESP32 firmware and is separate from simulation.
+This builds `examples/smart-hub/src/main.ts` into a `.uvm` package and opens the Hearth dashboard. Its layout derives from the selected display's width and height; the script currently selects the Hosyond 320×240 board profile. To build and run separately, use `npm run build:smart-hub:package` followed by `node tools/silicts.mjs run out/smart-hub.uvm --gui`. `npm run build:smart-hub` additionally builds ESP32 firmware and is separate from simulation.
 
 | Screen | Try it |
 | --- | --- |
@@ -376,7 +378,7 @@ All values and controls are simulated. Clock/date/weather and charts are fixed f
 
 ```sh
 node tools/silicts.mjs targets
-node tools/silicts.mjs build examples/counter/main.ts --target uvm-esp32s3-reference -o out/counter.uvm
+node tools/silicts.mjs build examples/counter/src/main.ts --target uvm-esp32s3-reference -o out/counter.uvm
 node tools/silicts.mjs inspect out/counter.uvm
 node tools/silicts.mjs run out/counter.uvm
 node tools/silicts.mjs run out/counter.uvm --display 240x240
@@ -416,7 +418,7 @@ npm run build:modules
 node tools/silicts.mjs run out/modules.uvm
 ```
 
-`npm run sim:modules` combines those steps. Click **Toggle LED** to call the local `toggleAndRead` helper, which calls the SDK's `toggle(pin)` and reads back GPIO7. The output square, text, and Console update together. Both the local helper and [SDK implementation](sdk/hardware/src/gpio.ts) execute as compiled bytecode; only the final GPIO read/write crosses the VM's native binding boundary. See the [modules guide](docs/modules-guide.md) and [example source](examples/modules/main.tsx).
+`npm run sim:modules` combines those steps. Click **Toggle LED** to call the local `toggleAndRead` helper, which calls the SDK's `toggle(pin)` and reads back GPIO7. The output square, text, and Console update together. Both the local helper and [SDK implementation](sdk/hardware/src/gpio.ts) execute as compiled bytecode; only the final GPIO read/write crosses the VM's native binding boundary. See the [modules guide](docs/modules-guide.md) and [example source](examples/modules/src/main.tsx).
 
 For UART send/receive:
 
@@ -450,7 +452,7 @@ node tools/silicts.mjs run out/assets.uvm
 Keep source PNGs in an `assets/` folder or another convenient directory, import them with `import logo from './assets/logo.png'`, and use `<Image source={logo} fit="contain" style={{ width: 64, height: 64 }} />`. Only referenced images are compiled. `--assets embedded` is the default and produces a self-contained package. `--assets external` produces a UVM8-or-newer manifest with compiled pixel files in `assets/` beside the package (RGBA8 for desktop builds, the RGB565 panel format for board targets); move both together. The simulator reads image data only when needed and uses a bounded image cache, independent of storage mode.
 
 ```sh
-node tools/silicts.mjs build examples/smart-hub/main.ts --assets external -o out/smart-hub.uvm
+node tools/silicts.mjs build examples/smart-hub/src/main.ts --assets external -o out/smart-hub.uvm
 node tools/silicts.mjs run out/smart-hub.uvm --asset-cache-mib 4
 ```
 

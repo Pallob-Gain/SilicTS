@@ -30,7 +30,7 @@ the historical results below measure ordinary `number`, not those newer types.
 
 ## Unchanged loop example
 
-[`examples/loop/main.ts`](../examples/loop/main.ts) increments a `number` counter
+[`examples/loop/src/main.ts`](../examples/loop/src/main.ts) increments a `number` counter
 one million times and calls `scheduler.yield()` every 10,000 iterations, including
 iteration zero. All measured runs returned `1000000`. Timing includes the
 example's start-time console log and 100 scheduling pauses; this is not a pure

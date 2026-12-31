@@ -82,7 +82,7 @@ await consume();
 `;
 
 test('the varying producer reaches the scalar await without loading a cell or invoking next', () => {
-	const source = readFileSync(new URL('../examples/benchmark/async-controls.ts', import.meta.url), 'utf8');
+	const source = readFileSync(new URL('../examples/benchmark/src/async-controls.ts', import.meta.url), 'utf8');
 	const code = instructions(source, 'vary');
 	const top = code.findIndex(i => i.op === OP.POLL);
 	const back = code.findIndex((i, pc) => pc > top && i.op === OP.JUMP && i.c === top);

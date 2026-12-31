@@ -36,8 +36,8 @@ for (let index = 0; index < 12; index++) {
 }
 console.log('SSR benchmark done');`;
 const files = {
-	'app.jsx': await readFile(join(root, 'examples/wifi-server/app.jsx'), 'utf8'),
-	'components/metric.jsx': await readFile(join(root, 'examples/wifi-server/components/metric.jsx'), 'utf8'),
+	'app.jsx': await readFile(join(root, 'examples/wifi-server/src/app.jsx'), 'utf8'),
+	'components/metric.jsx': await readFile(join(root, 'examples/wifi-server/src/components/metric.jsx'), 'utf8'),
 };
 const binary = compileSource(source, { packageVersion: CURRENT_PACKAGE_VERSION, fileName: join(directory, 'main.ts'), files, target: 'desktop' });
 const input = join(directory, 'app.uvm');

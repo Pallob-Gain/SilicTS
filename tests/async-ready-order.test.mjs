@@ -115,7 +115,7 @@ test('the isolated handoff control finishes sixteen timer-driven calls', async t
 	await mkdir(output, { recursive: true });
 	const dir = await mkdtemp(join(output, 'async-handoff-'));
 	t.after(() => rm(dir, { recursive: true, force: true }));
-	const fileName = join(root, 'examples', 'benchmark', 'async-handoff.ts');
+	const fileName = join(root, 'examples', 'benchmark', 'src', 'async-handoff.ts');
 	const source = await readFile(fileName, 'utf8');
 	const input = join(dir, 'handoff.uvm');
 	const runtime = join(resolve(root, process.env.CARGO_TARGET_DIR ?? 'target'), 'debug',

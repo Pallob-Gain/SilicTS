@@ -14,8 +14,8 @@ const root = resolve(import.meta.dirname, '..');
 const output = join(root, 'out');
 const runtime = join(process.env.CARGO_TARGET_DIR ? resolve(root, process.env.CARGO_TARGET_DIR) : join(root, 'target'),
 	'debug', process.platform === 'win32' ? 'uvm-runtime.exe' : 'uvm-runtime');
-const echo = readFileSync(join(root, 'examples/echo-bot/echo.ts'), 'utf8');
-const worker = readFileSync(join(root, 'examples/echo-bot/worker.ts'), 'utf8');
+const echo = readFileSync(join(root, 'examples/echo-bot/src/echo.ts'), 'utf8');
+const worker = readFileSync(join(root, 'examples/echo-bot/src/worker.ts'), 'utf8');
 
 function run(body) {
 	mkdirSync(output, { recursive: true });

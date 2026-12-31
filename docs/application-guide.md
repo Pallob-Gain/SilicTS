@@ -18,11 +18,11 @@ The compiler follows supported named/default imports and namespace member refere
 
 Relative default PNG imports provide static image assets; only referenced images are compiled. Runtime execution never needs the source tree. Embedded builds need only the package; external builds also need the generated adjacent `assets/` directory. Hardware setup and styles remain static configuration. SDK APIs come from local source and declarations in `sdk/`. GPIO `read`, `write`, and `toggle` are executable TypeScript. GPIO/SPI/I2C/UART/display constructors use SDK-owned static resource definitions, and UART methods/callbacks use exact-declaration binding metadata. The UI and language primitives retain dedicated lowering.
 
-A `.tsx` entry can instead declare a local component beside its top-level GPIO handles and call `render` with it. The [peripheral example](../examples/peripherals/main.tsx) uses `function PeripheralDemo()` so its event handler can access those handles. Keep this component local: a directly compiled TSX file containing an exported `App` follows the legacy UVM1 path described under [migration](#migrating-direct-tsx-builds).
+A `.tsx` entry can instead declare a local component beside its top-level GPIO handles and call `render` with it. The [peripheral example](../examples/peripherals/src/main.tsx) uses `function PeripheralDemo()` so its event handler can access those handles. Keep this component local: a directly compiled TSX file containing an exported `App` follows the legacy UVM1 path described under [migration](#migrating-direct-tsx-builds).
 
 ## Reusable helpers and SDK functions
 
-Use ordinary synchronous or async functions in source modules. Supported functions include optional/default/rest parameters, binding patterns, generic signatures, and overload declarations with an implementation. Helpers can exchange supported scalar values, records/arrays, class instances, callbacks, Error values, immutable SerialBuffers, managed binary memory, and opaque hardware handles. For example, [examples/modules/logic.ts](../examples/modules/logic.ts) contains:
+Use ordinary synchronous or async functions in source modules. Supported functions include optional/default/rest parameters, binding patterns, generic signatures, and overload declarations with an implementation. Helpers can exchange supported scalar values, records/arrays, class instances, callbacks, Error values, immutable SerialBuffers, managed binary memory, and opaque hardware handles. For example, [examples/modules/src/logic.ts](../examples/modules/src/logic.ts) contains:
 
 ```ts
 import { toggle, type GpioOutput } from '@silicts/hardware';
@@ -46,7 +46,7 @@ An application table such as `export const math = { add };` can be an ordinary o
 
 ## Display application
 
-The checked-in [counter entry](../examples/counter/main.ts) builds for `uvm-esp32s3-reference` and demonstrates explicit custom SPI display and I2C touch wiring. Its setup is:
+The checked-in [counter entry](../examples/counter/src/main.ts) builds for `uvm-esp32s3-reference` and demonstrates explicit custom SPI display and I2C touch wiring. Its setup is:
 
 ```ts
 // main.ts — SilicTS application startup
@@ -105,7 +105,7 @@ export function App() {
 The checked-in counter has additional buttons and styles. Its [wiring guide](../examples/counter/README.md) lists GPIOs, optional touch control wires, and hardware limitations. Build and run that example with:
 
 ```sh
-node tools/silicts.mjs build examples/counter/main.ts --target uvm-esp32s3-reference -o out/counter.uvm
+node tools/silicts.mjs build examples/counter/src/main.ts --target uvm-esp32s3-reference -o out/counter.uvm
 node tools/silicts.mjs inspect out/counter.uvm
 node tools/silicts.mjs run out/counter.uvm
 ```
@@ -116,13 +116,13 @@ One display, one optional touch resource, and one root component are currently s
 
 Resource handles are known valid after build-time configuration checks. Direct conditions on a handle are true and `!handle` is false; they do not detect a missing physical device. Invalid resource declarations fail compilation and cannot be recovered with runtime `try/catch`.
 
-The counter deliberately specifies both drivers, both bus connections, dimensions, and rotation so they can be customized. Its FT6336G declaration supplies external touch hardware; the reference board still has no default touch controller. Applications may instead use the selected profile's matching display defaults: ST7789 wiring for the reference board, ILI9341 for Hosyond, or virtual for desktop. The [Hosyond example](../examples/display/main.ts) uses `const touch = createTouch(); const display = createDisplay({ touch });` to select onboard wiring and a 320×240 viewport at 90 degrees. Desktop defaults to 320×240 at 0 degrees. Each explicit application value overrides its board default; dimensions are not silently exchanged when rotation changes. Use all three overrides `width: 240, height: 320, rotation: 0` for Hosyond portrait. Different drivers or custom connections need explicit dimensions and do not inherit onboard display geometry/calibration.
+The counter deliberately specifies both drivers, both bus connections, dimensions, and rotation so they can be customized. Its FT6336G declaration supplies external touch hardware; the reference board still has no default touch controller. Applications may instead use the selected profile's matching display defaults: ST7789 wiring for the reference board, ILI9341 for Hosyond, or virtual for desktop. The [Hosyond example](../examples/display/src/main.ts) uses `const touch = createTouch(); const display = createDisplay({ touch });` to select onboard wiring and a 320×240 viewport at 90 degrees. Desktop defaults to 320×240 at 0 degrees. Each explicit application value overrides its board default; dimensions are not silently exchanged when rotation changes. Use all three overrides `width: 240, height: 320, rotation: 0` for Hosyond portrait. Different drivers or custom connections need explicit dimensions and do not inherit onboard display geometry/calibration.
 
 `createTouch()` and `createTouch({})` select the board's touch controller, an inactive resource when a physical board has none, or virtual input on desktop. `createDisplay()` selects a board display without touch when its defaults are complete. Omitting `touch` from `createDisplay` disables physical touch; simulator mouse/console interaction remains available. See [display and touch setup](display-touch-guide.md) for disabling touch, external FT6336G wiring, and compatibility details.
 
 ## Desktop display without physical wiring
 
-Use the `desktop` build target when testing UI independently of a board. The checked-in [desktop entry](../examples/desktop/main.ts) imports the same counter component and lets `createDisplay({ width: 320, height: 240 })` and `createTouch({})` select virtual devices. Explicit `driver: 'virtual'` is also supported.
+Use the `desktop` build target when testing UI independently of a board. The checked-in [desktop entry](../examples/desktop/src/main.ts) imports the same counter component and lets `createDisplay({ width: 320, height: 240 })` and `createTouch({})` select virtual devices. Explicit `driver: 'virtual'` is also supported.
 
 ```sh
 npm run build:desktop
@@ -133,7 +133,7 @@ For bootstrap entry builds, omitting `--target` selects `desktop`. Reference-boa
 
 ## Display-free application
 
-The [headless example](../examples/headless/main.ts) uses the reference profile's external LED and button aliases:
+The [headless example](../examples/headless/src/main.ts) uses the reference profile's external LED and button aliases:
 
 ```ts
 // main.ts — SilicTS display-free application
@@ -184,7 +184,7 @@ quit
 
 ## Interact with peripherals
 
-The [peripheral example](../examples/peripherals/main.tsx) combines a display, GPIO input/output, and declared SPI/I2C wiring in one TSX entry:
+The [peripheral example](../examples/peripherals/src/main.tsx) combines a display, GPIO input/output, and declared SPI/I2C wiring in one TSX entry:
 
 ```sh
 npm run build:peripherals
@@ -234,7 +234,7 @@ These features select [UVM6](spec/package-v6.md). The VM produces typed updates 
 
 Static style values can use scalar constants, display metadata getters, arithmetic, comparisons, and conditional expressions. For example, `width: display.getWidth() - 24` resolves during compilation. Imported scalar layout constants can be shared across components; changing the display configuration requires recompilation. A calculation with a member of an `enum` or a `static readonly` member has the result of the program, so `Size.Width / 2` with a width of 325 is 162. A calculation that only has literals, other constants and display sizes keeps its fraction: `325 / 2` is 162.5. Use `Math.trunc` if a layout needs the whole number. A color is a string or a `0xRRGGBBAA` number, for example `backgroundColor: 0xff0000ff`.
 
-A style value that depends on state, such as `backgroundColor: pressed.value ? 'navy' : 'gray'` or `width: level.value * 2`, compiles to a typed reactive binding ([UVM37](spec/package-v37.md#reactive-styles)). The binding is pure, like other bindings: it returns a dimension, a color or an enumeration choice, and the runtime updates only that entry of the widget's binary style record. Color strings must be literals (conditional branches are fine). A computed color must be a `0xRRGGBBAA` number. An out-of-range result is a binding failure. The same per-widget property rules apply as for static styles. See [display metadata](display-touch-guide.md) and the [Smart Hub layout](../examples/smart-hub/layout.ts).
+A style value that depends on state, such as `backgroundColor: pressed.value ? 'navy' : 'gray'` or `width: level.value * 2`, compiles to a typed reactive binding ([UVM37](spec/package-v37.md#reactive-styles)). The binding is pure, like other bindings: it returns a dimension, a color or an enumeration choice, and the runtime updates only that entry of the widget's binary style record. Color strings must be literals (conditional branches are fine). A computed color must be a `0xRRGGBBAA` number. An out-of-range result is a binding failure. The same per-widget property rules apply as for static styles. See [display metadata](display-touch-guide.md) and the [Smart Hub layout](../examples/smart-hub/src/layout.ts).
 
 ## Images and source assets
 
@@ -319,7 +319,7 @@ Resource declarations use `const` and are created at entry top level. Supported 
 
 Classic `for (initializer; condition; incrementor)` and `while` loops support labelled and unlabelled `break` and `continue`. A `for` initializer runs once; its condition runs before each iteration using supported JavaScript truthiness; its incrementor runs after the body or a `continue`, but not after a `break`. Any of the three clauses may be omitted. Initializers may use `let`/`const` declarations (including multiple declarations) or expressions; an uninitialized `let` reads as `undefined` until assigned, subject to TypeScript checking. Loop declarations have their own lexical scope. Comma-separated expressions and void helper calls are allowed in initializer/incrementor positions and expression statements. Loop exits run any `finally` blocks they leave. `do...while`, `for...in`, `for...of`, and statement/loop labels are also supported; `for await...of` awaits values from supported synchronous built-ins inside async functions or application entry. A labelled `continue` must target a loop. See [collections and control flow](collections-guide.md) and [async iteration](async-guide.md#async-iteration) for the supported inputs and cleanup rules. `var` remains unsupported.
 
-Loops have no default instruction cap in the interpreter, LLVM AOT, or reference firmware. `--budget N` explicitly enables a finite per-command limit for testing/debugging; it includes called helpers and binding reevaluation. Memory and stack bounds remain enforced. `examples/loop/main.ts` counts one million iterations, measures elapsed time, and awaits a timer:
+Loops have no default instruction cap in the interpreter, LLVM AOT, or reference firmware. `--budget N` explicitly enables a finite per-command limit for testing/debugging; it includes called helpers and binding reevaluation. Memory and stack bounds remain enforced. `examples/loop/src/main.ts` counts one million iterations, measures elapsed time, and awaits a timer:
 
 ```powershell
 npm.cmd run build:loop
@@ -327,7 +327,7 @@ node tools/silicts.mjs run out/loop.uvm
 # console output includes Sum: 1000000 and Async check complete.
 ```
 
-`examples/system/main.ts` adds optional yielding and explicitly feeds a watchdog during the computation. ESP32-S3 retains its automatic task watchdog until `watchdog.start()` hands monitoring to application code; stop/reset/disposal restore the automatic policy. A long non-yielding loop can therefore still trigger ESP-IDF's time-based watchdog even though there is no instruction cap. The simulator supports Stop/Reset independently of a looping VM. See the [system guide](system-guide.md) for handover, deadlines, fatal expiry, and application callback boundaries.
+`examples/system/src/main.ts` adds optional yielding and explicitly feeds a watchdog during the computation. ESP32-S3 retains its automatic task watchdog until `watchdog.start()` hands monitoring to application code; stop/reset/disposal restore the automatic policy. A long non-yielding loop can therefore still trigger ESP-IDF's time-based watchdog even though there is no instruction cap. The simulator supports Stop/Reset independently of a looping VM. See the [system guide](system-guide.md) for handover, deadlines, fatal expiry, and application callback boundaries.
 
 Reactive text, visibility, and Progress bindings may call pure helpers, including loops and local mutation. State reads inside callees participate in dependency tracking. Transitive state writes, hardware access or handle materialization, logging, Error construction, throws, and exception handlers are rejected in bindings. UART callbacks and helpers can reference state cells and supported static configuration, but cannot capture mutable or dynamically initialized startup locals. SerialBuffer references can pass through helpers during their callback; they cannot escape into state.
 
@@ -368,7 +368,7 @@ Preview sizes use CLI override, then a compatible explicitly saved override, the
 
 Keep the component in `app.tsx`, add a `.ts` entry that imports it, attach optional touch to the display, and call `render(App, { display })`. Build the entry and select the desired target. New bootstrap GUI applications emit at least UVM17 with explicit display orientation and touch configuration. Slider and `setBrightness` require UVM18; see the [display/touch guide](display-touch-guide.md). Headless applications continue to select the format required by their features.
 
-Compiling a file that exports `App` directly (such as `examples/counter/app.tsx`) is an error: the compiler no longer emits direct-TSX UVM1 packages, and every host (firmware, the desktop runtime and the GTK simulator) rejects GUI packages older than [UVM37](spec/package-v37.md); rebuild them from their bootstrap entry. Style values that depend on state, such as `style={{ backgroundColor: on.value ? 'navy' : 'gray' }}`, need no workaround: they compile to typed reactive style bindings. Display-free packages of older versions remain supported: UART-enabled [UVM3](spec/package-v3.md), exception-enabled [UVM4](spec/package-v4.md), image-enabled [UVM5](spec/package-v5.md), retained UI [UVM6](spec/package-v6.md), serial data-event [UVM7](spec/package-v7.md), external-image [UVM8](spec/package-v8.md), helper/native-binding [UVM9](spec/package-v9.md), asynchronous [UVM10](spec/package-v10.md), binary-memory [UVM11](spec/package-v11.md), peripheral [UVM12](spec/package-v12.md), and source-library [UVM13](spec/package-v13.md). See each specification for its exact contract. The compiler selects the version required by used features; an unused helper import alone does not upgrade a package. Programs using only older features retain their encodings, including direct static GPIO operations.
+Compiling a file that exports `App` directly (such as `examples/counter/src/app.tsx`) is an error: the compiler no longer emits direct-TSX UVM1 packages, and every host (firmware, the desktop runtime and the GTK simulator) rejects GUI packages older than [UVM37](spec/package-v37.md); rebuild them from their bootstrap entry. Style values that depend on state, such as `style={{ backgroundColor: on.value ? 'navy' : 'gray' }}`, need no workaround: they compile to typed reactive style bindings. Display-free packages of older versions remain supported: UART-enabled [UVM3](spec/package-v3.md), exception-enabled [UVM4](spec/package-v4.md), image-enabled [UVM5](spec/package-v5.md), retained UI [UVM6](spec/package-v6.md), serial data-event [UVM7](spec/package-v7.md), external-image [UVM8](spec/package-v8.md), helper/native-binding [UVM9](spec/package-v9.md), asynchronous [UVM10](spec/package-v10.md), binary-memory [UVM11](spec/package-v11.md), peripheral [UVM12](spec/package-v12.md), and source-library [UVM13](spec/package-v13.md). See each specification for its exact contract. The compiler selects the version required by used features; an unused helper import alone does not upgrade a package. Programs using only older features retain their encodings, including direct static GPIO operations.
 
 A bootstrap `.tsx` entry is also supported. Use a local component such as `PeripheralDemo`, top-level resource declarations, and `render(PeripheralDemo, { display })`; build that entry with a target. An exported `App` in a directly compiled TSX file is rejected, so use the separate `.ts` entry pattern for existing exported `App` components.
 

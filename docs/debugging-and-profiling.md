@@ -7,7 +7,7 @@ the ESP32 firmware.
 ## Build and decode
 
 ```powershell
-node tools/silicts.mjs build examples/native-calls/main.ts --target hosyond-esp32s3-2.8cap -o out/native-calls.uvm
+node tools/silicts.mjs build examples/native-calls/src/main.ts --target hosyond-esp32s3-2.8cap -o out/native-calls.uvm
 node tools/silicts.mjs firmware out/native-calls.uvm -o out/native-calls-device --console usb
 node tools/silicts.mjs debug out/native-calls-device --trace out/serial.log
 ```

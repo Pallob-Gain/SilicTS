@@ -129,7 +129,7 @@ and returns an empty array at the end. Await each operation before issuing
 another on the same handle. Overlapping operations reject with `EBUSY`.
 Repeated `close()` calls are safe. A directory is live, so changes on disk
 may affect order or positions. Reopen it to restart from the beginning.
-The [Music example](../examples/music/directory.ts) shows how to browse
+The [Music example](../examples/music/src/directory.ts) shows how to browse
 forward and revisit earlier pages with bounded memory.
 
 ## Bounded reads and writes

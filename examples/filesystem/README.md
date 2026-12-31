@@ -1,6 +1,6 @@
 # Persistent filesystem example
 
-`main.ts` mounts the selected board's `flash` drive, updates a persistent run counter, writes and reads four binary bytes, and lists the example directory. It uses `@silicts/fs/promises`, with the same exports available from `@silicts/fs`.
+`src/main.ts` mounts the selected board's `flash` drive, updates a persistent run counter, writes and reads four binary bytes, and lists the example directory. It uses `@silicts/fs/promises`, with the same exports available from `@silicts/fs`.
 
 The Hosyond board defines a FAT filesystem in its flash `storage` partition. The desktop profile defines a private host directory. This example needs no display or networking.
 
@@ -9,12 +9,12 @@ The Hosyond board defines a FAT filesystem in its flash `storage` partition. The
 Prepare the firmware toolchain as described in the [main README](../../readme.md). Build the example for the connected Hosyond board:
 
 ```powershell
-node tools/silicts.mjs build examples/filesystem/main.ts --target hosyond-esp32s3-2.8cap -o out/filesystem.uvm
+node tools/silicts.mjs build examples/filesystem/src/main.ts --target hosyond-esp32s3-2.8cap -o out/filesystem.uvm
 node tools/silicts.mjs firmware out/filesystem.uvm -o out/filesystem-device --console usb
 npm run upload:binary -- --directory out/filesystem-device --port COM46
 ```
 
-For a **new, blank storage partition**, first build and upload `examples/filesystem/format.ts` using the same commands and output paths. Running that program erases the entire `flash` filesystem. Then rebuild and upload `main.ts`. Do not keep the formatter installed: it formats again on each boot. `main.ts` never formats automatically, including after mount failure.
+For a **new, blank storage partition**, first build and upload `examples/filesystem/src/format.ts` using the same commands and output paths. Running that program erases the entire `flash` filesystem. Then rebuild and upload `src/main.ts`. Do not keep the formatter installed: it formats again on each boot. `src/main.ts` never formats automatically, including after mount failure.
 
 Subsequent uploads of the normal example preserve the storage partition when its layout stays unchanged. Uploads contain the firmware images, without an automatically generated filesystem image. Erasing the whole chip or changing the partition layout can lose stored files.
 
@@ -34,7 +34,7 @@ After reset, the counter increases. The example owns only `/flash/silicts-exampl
 Prepare the private simulator volume once by building the explicit formatter to the **same package path** that the normal example will use:
 
 ```powershell
-node tools/silicts.mjs build examples/filesystem/format.ts --target desktop -o out/filesystem-desktop.uvm
+node tools/silicts.mjs build examples/filesystem/src/format.ts --target desktop -o out/filesystem-desktop.uvm
 node tools/silicts.mjs run out/filesystem-desktop.uvm --headless
 ```
 

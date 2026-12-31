@@ -27,7 +27,7 @@ test('NG3 uses only candidate test-mode images with isolated PSRAM placement', (
 		}
 	}
 	assert.throws(() => plan({ ...config, controls: ['ng3', 'ng3'] }), /Repeated/);
-	assert.throws(() => plan({ ...config, suites: [{ ...config.suites[0], source: 'examples/benchmark/ng3-internal.ts' }] }), /standalone/);
+	assert.throws(() => plan({ ...config, suites: [{ ...config.suites[0], source: 'examples/benchmark/src/ng3-internal.ts' }] }), /standalone/);
 });
 
 test('counted rounds use separate profiling images and leave paired timing untouched', () => {
@@ -68,7 +68,7 @@ for (const job of ng3Jobs()) test(job.entry + ' matches real startup counts and 
 	const dir = mkdtempSync(join(tmpdir(), 'silicts-ng3-'));
 	t.after(() => rmSync(dir, { recursive: true, force: true }));
 	const file = join(dir, 'probe.uvm');
-	writeFileSync(file, compileFile(join(root, 'examples/benchmark/' + job.entry + '.ts'), { target: 'ES3C28P' }));
+	writeFileSync(file, compileFile(join(root, 'examples/benchmark/src/' + job.entry + '.ts'), { target: 'ES3C28P' }));
 	const args = [file, '--budget', '100000000'];
 	const result = spawnSync(runtime, args, { timeout: 12000, windowsHide: true, input: 'quit\n' });
 	const psram = job.ng3 === 'psram';

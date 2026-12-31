@@ -21,7 +21,7 @@ test('NG5 changing string inputs retain distinct collision keys and match JavaSc
 	const directory = mkdtempSync(join(tmpdir(), 'silicts-strings-'));
 	t.after(() => rmSync(directory, { recursive: true, force: true }));
 	const binary = join(directory, 'strings.uvm');
-	writeFileSync(binary, compileFile(join(root, 'examples/benchmark/strings.ts'), { target: 'ES3C28P' }));
+	writeFileSync(binary, compileFile(join(root, 'examples/benchmark/src/strings.ts'), { target: 'ES3C28P' }));
 	const result = spawnSync(runtime, [binary], {
 		input: '', encoding: 'latin1', windowsHide: true, timeout: 30000,
 	});

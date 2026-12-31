@@ -74,10 +74,17 @@ export function libraryPlatformNeeds(library) {
 	return { id: library.id, declared: declared !== undefined, needs: [...needs].sort() };
 }
 
-export function projectDirectory(fileName = process.cwd()) {
+// A managed app must not inherit a native binding lock from an enclosing checkout.
+export function projectDirectory(fileName = process.cwd(), boundary) {
 	let directory = fs.existsSync(fileName) && fs.statSync(fileName).isDirectory() ? path.resolve(fileName) : path.dirname(path.resolve(fileName));
+	const root = boundary && path.resolve(boundary);
+	if (root) {
+		const rel = path.relative(root, directory);
+		if (path.isAbsolute(rel) || rel === '..' || rel.startsWith('..' + path.sep))
+			throw new Error('Library lookup must start inside the application');
+	}
 	while (true) {
-		if (fs.existsSync(path.join(directory, 'uvm.lock.json'))) return directory;
+		if (directory === root || fs.existsSync(path.join(directory, 'uvm.lock.json'))) return directory;
 		const parent = path.dirname(directory);
 		if (parent === directory) return process.cwd();
 		directory = parent;
@@ -209,8 +216,8 @@ export function machineLibraryFiles(project, files, projections) {
 	return result;
 }
 
-export function compilerLibraries(fileName) {
-	const sdk = sdkLibraries(), project = installedLibraries(projectDirectory(fileName));
+export function compilerLibraries(fileName, boundary) {
+	const sdk = sdkLibraries(), project = installedLibraries(projectDirectory(fileName, boundary));
 	checkLibraryCollisions([...project, ...sdk]);
 	const modules = {}, natives = [];
 	const descriptors = (library, source) => {

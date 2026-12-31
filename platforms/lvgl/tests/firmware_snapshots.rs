@@ -147,7 +147,7 @@ fn rgb565_frame(renderer: &mut Renderer, runtime: &Runtime) -> Vec<u8> {
 }
 
 fn firmware_render(storage: &str) {
-    let fixture = Fixture::compile("examples/firmware/main.tsx", storage);
+    let fixture = Fixture::compile("examples/firmware/src/main.tsx", storage);
     let reads = Rc::new(Cell::new(0));
     let opens = Rc::new(Cell::new(0));
     let mut package = Package::from_reader(PackageReads {
@@ -229,7 +229,7 @@ fn embedded_firmware_snapshot_renders_without_preloading_assets() {
 
 #[test]
 fn firmware_snapshot_without_assets_initializes_and_renders() {
-    let fixture = Fixture::compile("examples/counter/main.ts", "embedded");
+    let fixture = Fixture::compile("examples/counter/src/main.ts", "embedded");
     let package = Package::from_reader(std::fs::File::open(&fixture.0).unwrap()).unwrap();
     let runtime = Runtime::new(package, DEFAULT_BUDGET).unwrap();
     assert!(runtime.asset_descriptors().is_empty());
@@ -253,7 +253,7 @@ fn firmware_snapshot_without_assets_initializes_and_renders() {
 #[test]
 fn panel_format_images_match_rgba8_on_rgb565_frames() {
     let frame = |target: &str| {
-        let fixture = Fixture::compile_for("examples/assets/main.tsx", "embedded", target);
+        let fixture = Fixture::compile_for("examples/assets/src/main.tsx", "embedded", target);
         let package = Package::from_reader(std::fs::File::open(&fixture.0).unwrap()).unwrap();
         let runtime = Runtime::new(package, DEFAULT_BUDGET).unwrap();
         let mut renderer =

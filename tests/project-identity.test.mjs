@@ -25,7 +25,7 @@ function fixture(t) {
 	return { root, write };
 }
 
-test('checkout declares two independent app targets and keeps the workspace target-free', () => {
+test('checkout declares independent app targets and keeps the workspace target-free', () => {
 	const project = readProject('.', { explicit: true });
 	assert.deepEqual(project.diagnostics, []);
 	assert.equal(project.kind, 'workspace');
@@ -37,7 +37,7 @@ test('checkout declares two independent app targets and keeps the workspace targ
 		const settings = readProject(file);
 		assert.deepEqual(settings.diagnostics, []);
 		assert.equal(settings.target, target);
-		assert.deepEqual(settings.entries, [path.join(path.dirname(file), 'main.ts')]);
+		assert.deepEqual(settings.entries, [path.join(path.dirname(file), 'src/main.ts')]);
 	}
 	const schema = JSON.parse(fs.readFileSync('docs/spec/silicts.schema.json', 'utf8'));
 	assert.deepEqual(new Set(schema.$defs.numericWarnings.propertyNames.enum),

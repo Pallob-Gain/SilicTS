@@ -4,7 +4,7 @@ SilicTS applications can configure buses once in the entry module and pass their
 
 ## I2C sensor example
 
-[The example](../examples/bus-driver/main.ts) configures I2C0 on GPIO4/GPIO5 and a falling-edge button on GPIO6. [The driver](../examples/bus-driver/tmp102.ts) accepts an `I2cBus` and reads a TMP102 temperature register using a repeated START. Its normal-mode conversion follows the [TI TMP102 datasheet](https://www.ti.com/lit/ds/symlink/tmp102.pdf): signed, left-justified 12-bit samples at 0.0625 degrees Celsius per count. Extended mode and sensor configuration are outside this example.
+[The example](../examples/bus-driver/src/main.ts) configures I2C0 on GPIO4/GPIO5 and a falling-edge button on GPIO6. [The driver](../examples/bus-driver/src/tmp102.ts) accepts an `I2cBus` and reads a TMP102 temperature register using a repeated START. Its normal-mode conversion follows the [TI TMP102 datasheet](https://www.ti.com/lit/ds/symlink/tmp102.pdf): signed, left-justified 12-bit samples at 0.0625 degrees Celsius per count. Extended mode and sensor configuration are outside this example.
 
 ```ts
 import { i2c } from '@silicts/hardware';
@@ -21,7 +21,7 @@ console.log(readTemperature(bus, 0x48));
 Build and run the interactive reference example:
 
 ```sh
-node tools/silicts.mjs build examples/bus-driver/main.ts --target uvm-esp32s3-reference -o out/bus-driver.uvm
+node tools/silicts.mjs build examples/bus-driver/src/main.ts --target uvm-esp32s3-reference -o out/bus-driver.uvm
 node tools/silicts.mjs run out/bus-driver.uvm --headless
 ```
 

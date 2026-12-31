@@ -131,7 +131,7 @@ The compiler can fold ASCII text literals with a constant radix at build time. D
 
 Numeric arguments and return values convert at their declared boundaries. Mutable containers retain their exact element types. An `i32[]` cannot be passed as a writable `u8[]`. Use an explicit copy when converting a collection.
 
-Keep exact integers in their declared kinds when passing them to native code. For example, `u64('9007199254740993')` preserves a value that binary64 cannot represent exactly. See [packed memory](packed-memory-guide.md) and the [native calls example](../examples/native-numbers/main.ts). Target-sized native signatures must match the target.
+Keep exact integers in their declared kinds when passing them to native code. For example, `u64('9007199254740993')` preserves a value that binary64 cannot represent exactly. See [packed memory](packed-memory-guide.md) and the [native calls example](../examples/native-numbers/src/main.ts). Target-sized native signatures must match the target.
 
 ## Native execution
 
@@ -149,7 +149,7 @@ By default the open TypeScript file serves as the entry. Use `entries` in the ne
 
 ```sh
 node tools/typecheck.mjs --sdk-only
-node tools/silicts.mjs build examples/primitives/main.ts --target desktop -o out/primitives.uvm
+node tools/silicts.mjs build examples/primitives/src/main.ts --target desktop -o out/primitives.uvm
 node tools/silicts.mjs run out/primitives.uvm --headless
 ```
 

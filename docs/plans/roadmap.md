@@ -2,7 +2,7 @@
 
 # Native-performance roadmap
 
-The [SilicTS product plan](managed/README.md) tracks host tooling separately from native firmware. M1a provides [shared Windows tools](../shared-toolchain.md) and project identity in the source checkout. M1b has a [portable Windows simulator preview](../portable-preview.md). Validate on a clean PC and in VS Code. [Pilot self-contained examples](managed/projects.md#example-migration-proposal) with Display and Buffer before broad migration. Keep hardware delivery separate in M2.
+The [SilicTS product plan](managed/README.md) tracks host tooling separately from native firmware. M1a provides [shared Windows tools](../shared-toolchain.md) and project identity in the source checkout. M1b has a [portable Windows simulator preview](../portable-preview.md). VS Code task and hover checks passed. [Standalone examples](managed/projects.md#standalone-examples) have replaced the flat layouts. Validate the preview on a clean PC and add managed native dependencies in the package stage. Keep hardware delivery separate in M2.
 
 ### Firmware selection across driver families
 
@@ -938,7 +938,7 @@ weak-reference decision are still open.
 | **est.** | An estimate from a design or investigation. No item may claim an estimate as a result until it is measured. |
 
 **Benchmark figures:**
-- They are microseconds per operation from [examples/benchmark/main.ts](../../examples/benchmark/main.ts).
+- They are microseconds per operation from [examples/benchmark/main.ts](../../examples/benchmark/src/main.ts).
 - They are medians, with the empty loop's per-step cost subtracted. The `empty-loop` row itself is raw.
 - See [How to verify on the board](#how-to-verify-on-the-board) for how they are taken.
 
@@ -2349,7 +2349,7 @@ node tools/upload-firmware.mjs out/<stage>/benchmark --port COM46 --baud 460800
 
 ### The BENCH line format
 
-[examples/benchmark/main.ts](../../examples/benchmark/main.ts) prints one line per case per round:
+[examples/benchmark/main.ts](../../examples/benchmark/src/main.ts) prints one line per case per round:
 
 ```
 BENCH <round> <case> <value>

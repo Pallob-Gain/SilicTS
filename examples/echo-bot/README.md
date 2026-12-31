@@ -35,9 +35,9 @@ Only the main owner thread may use the audio device and the display. On the
 board, every TypeScript sample read also costs tens of microseconds. So the work
 is split by what each thread is allowed to touch:
 
-- **Main owner** ([voice.ts](voice.ts), [face.ts](face.ts)): reads the
+- **Main owner** ([voice.ts](src/voice.ts), [face.ts](src/face.ts)): reads the
   microphone, plays replies and draws the face. It never looks at a sample.
-- **Ear** ([worker.ts](worker.ts)), a worker thread pinned to the other CPU
+- **Ear** ([worker.ts](src/worker.ts)), a worker thread pinned to the other CPU
   core: runs the speech detector, keeps the pre-roll and the take, builds the
   lip-sync envelope and synthesizes the giggle.
 
@@ -50,7 +50,7 @@ the owner drops a block instead of waiting; audio input never stalls.
 ## How it works
 
 1. **Listen.** The codec runs at 16 kHz mono. The owner reads 128 ms blocks; the
-   ear splits each into 32 ms chunks for the detector in [echo.ts](echo.ts). It
+   ear splits each into 32 ms chunks for the detector in [echo.ts](src/echo.ts). It
    learns the room's noise level over the first eight chunks. A take starts
    after two consecutive chunks above `noise × 3 + 40`, clamped to 60..6000.
    The level is the mean distance of the samples from their own mean; a quiet
@@ -76,7 +76,7 @@ the owner drops a block instead of waiting; audio input never stalls.
    input buffered meanwhile for at least 350 ms and until reads wait for live
    audio, and asks the ear to listen again.
 
-[face.ts](face.ts) keeps every update small, because it runs on the same thread
+[face.ts](src/face.ts) keeps every update small, because it runs on the same thread
 as the audio transfers. On the board a canvas path command costs about 0.2 ms,
 a fill about 4 ms and a fill colour change about 9 ms. Assigning the colour
 already in use sends nothing. The eyes and the mouth are separate bands of the persistent canvas,
@@ -199,8 +199,8 @@ headless run eventually stops with a Canvas capacity error.
 npm run test:echo-bot
 ```
 
-This builds the Rust runtime, compiles [echo.ts](echo.ts) and
-[worker.ts](worker.ts) and runs them in the VM. It checks:
+This builds the Rust runtime, compiles [echo.ts](src/echo.ts) and
+[worker.ts](src/worker.ts) and runs them in the VM. It checks:
 
 - the detector's pre-roll, click rejection and four-second cap;
 - the detector's level measure, the mouth envelope and the reply boost;

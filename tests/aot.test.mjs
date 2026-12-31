@@ -129,7 +129,7 @@ test('LLVM AOT executes the same verified packages as the interpreter', {
 				['exceptions', 'main.tsx', ['click 3', 'reset']],
 				['smart-hub', 'main.ts', ['click 10', 'reset']],
 			]) {
-				const artifact = compileFileArtifact(join(root, 'examples', name, entry),
+				const artifact = compileFileArtifact(join(root, 'examples', name, 'src', entry),
 					{ target: ['headless', 'counter', 'serial'].includes(name) ? 'uvm-esp32s3-reference' : 'desktop' });
 				const app = await compile(artifact.binary, '2', artifact.assets);
 				const result = equal(app, commands);
@@ -374,7 +374,7 @@ test('LLVM AOT executes the same verified packages as the interpreter', {
 		});
 
 		await t.test('native executable relocates with external assets and does not need source package', async () => {
-			const artifact = compileFileArtifact(join(root, 'examples', 'assets', 'main.tsx'), { assets: 'external' });
+			const artifact = compileFileArtifact(join(root, 'examples', 'assets', 'src', 'main.tsx'), { assets: 'external' });
 			const app = await compile(artifact.binary, '2', artifact.assets);
 			const expected = equal(app, ['asset 0']).replies;
 			const relocated = join(directory, 'relocated');

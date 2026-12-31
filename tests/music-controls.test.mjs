@@ -7,7 +7,7 @@ import ts from 'typescript';
 import {compileSource} from '../compiler/index.mjs';
 const root=resolve(import.meta.dirname,'..');
 async function controls(){
-	const source=await readFile(join(root,'examples/music/control-wake.ts'),'utf8');
+	const source=await readFile(join(root,'examples/music/src/control-wake.ts'),'utf8');
 	const js=ts.transpileModule(source,{compilerOptions:{target:ts.ScriptTarget.ES2022,module:ts.ModuleKind.CommonJS}}).outputText;
 	const exports={},timers=new Map();let next=1;
 	new Function('exports','setTimeout','clearTimeout',js)(exports,(callback,ms)=>{const id=next++;timers.set(id,{callback,ms});return id;},id=>timers.delete(id));
@@ -32,7 +32,7 @@ test('a stale control timeout cannot resolve a newer wait or consume a queued no
 });
 test('compiled Music control wake preserves Promise ordering and retires cancelled timers',{timeout:60000},async()=>{
 	await mkdir(join(root,'out'),{recursive:true});const directory=await mkdtemp(join(root,'out','music-controls-'));
-	const source=`import {controlWake} from '../../examples/music/control-wake';
+	const source=`import {controlWake} from '../../examples/music/src/control-wake';
 const notifyControls=()=>controlWake.notify();const waitForControls=(ms:int)=>controlWake.wait(ms);
 let resumed=false;
 function hasResumed():boolean { return resumed; }

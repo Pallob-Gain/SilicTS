@@ -10,7 +10,7 @@ import ts from 'typescript';
 import { compileFile } from '../compiler/index.mjs';
 import { analyze, ownershipParity, plan } from '../tools/board-kit.mjs';
 import { deviceDigest, trialReceipt } from '../tools/ownership-audit.mjs';
-import { imageEnvironment, imageRecord, ownershipSource, root, sha256, validateManifest } from '../tools/board-kit-images.mjs';
+import { checkImage, imageEnvironment, imageRecord, ownershipSource, root, sha256, validateManifest } from '../tools/board-kit-images.mjs';
 import { analyzeControl, controlJob } from '../tools/board-kit-controls.mjs';
 
 const trial = { trial: true, proof: sha256('test proof'), emitterSha256: sha256('test emitter'),
@@ -125,12 +125,32 @@ async function frozenImage(device, spec, folder) {
 	return image;
 }
 
+test('the source map must match the exact entry selected from the pinned commit', async t => {
+	const folder = mkdtempSync(join(tmpdir(), 'silicts-ownership-'));
+	t.after(() => rmSync(folder, { recursive: true, force: true }));
+	const device = join(folder, 'device');
+	const spec = plan(config()).images.get(controlJob('ownership').name);
+	const flat = spec.source.replace('/src/', '/');
+	await frozenImage(device, spec, folder);
+	await assert.rejects(checkImage(device, spec, flat), /Wrong source/);
+	await assert.rejects(imageRecord(device, spec, 'other.ts'), /Wrong board entry/);
+	writeFileSync(join(device, 'application.uvm.map.json'), JSON.stringify({
+		packageSha256: trial.packageSha256, files: [{ path: flat }],
+	}));
+	const earlier = await imageRecord(device, spec, flat);
+	assert.equal(earlier.entry, flat);
+	assert.deepEqual(earlier.spec, spec);
+	writeFileSync(join(device, 'image.json'), JSON.stringify(earlier));
+	assert.deepEqual(await checkImage(device, spec, flat), earlier);
+	await assert.rejects(checkImage(device, spec, spec.source), /Wrong source/);
+});
+
 test('parity requires the live capture and an unmodified, successful, restored session', async t => {
 	const waves = mkdtempSync(join(tmpdir(), 'silicts-ownership-'));
 	t.after(() => rmSync(waves, { recursive: true, force: true }));
 	const c = config(), dir = join(waves, c.freeze, 'live'), folder = join(waves, 'trial');
 	mkdirSync(dir, { recursive: true });
-	c.workloads = [{ name: 'widgets', source: 'examples/widgets/main.ts', durationSec: 3, profileIntervalMs: 1000 }];
+	c.workloads = [{ name: 'widgets', source: 'examples/widgets/src/main.ts', durationSec: 3, profileIntervalMs: 1000 }];
 	const { batches: [batch], images, probes: [job], workloads: [work] } = plan(c);
 	const seal = { config: sha256(JSON.stringify(c)), images: {}, restored: false,
 		drift: { historical: { passed: true }, repeat: { passed: true } } };

@@ -2,7 +2,7 @@
 
 # References for the pinned suites
 
-These ports print the case names of [main.ts](../main.ts), [extended.ts](../extended.ts) and [async.ts](../async.ts), so one capture of each fills a reference column of the board report. The three SilicTS sources are unchanged.
+These ports print the case names of [main.ts](../src/main.ts), [extended.ts](../src/extended.ts) and [async.ts](../src/async.ts), so one capture of each fills a reference column of the board report. The three SilicTS sources are unchanged.
 
 | Suite | C11 | C++, `int` numbers | C++, `double` numbers |
 | --- | --- | --- | --- |

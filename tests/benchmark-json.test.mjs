@@ -17,7 +17,7 @@ test('changing JSON messages match JavaScript in SilicTS and in the C reference'
 	const directory = mkdtempSync(join(tmpdir(), 'silicts-json-'));
 	t.after(() => rmSync(directory, { recursive: true, force: true }));
 	const binary = join(directory, 'json.uvm');
-	writeFileSync(binary, compileFile(join(root, 'examples/benchmark/json.ts'), { target: 'ES3C28P' }));
+	writeFileSync(binary, compileFile(join(root, 'examples/benchmark/src/json.ts'), { target: 'ES3C28P' }));
 	const run = (file, args) => {
 		const result = spawnSync(file, args, { input: '', encoding: 'latin1', windowsHide: true, timeout: 60000 });
 		assert.ifError(result.error);

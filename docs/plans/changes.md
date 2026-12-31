@@ -2,9 +2,15 @@
 
 # Change log: native-performance work
 
+## Standalone example projects
+
+All 44 [examples](../../examples/README.md) now use the starter layout with an app manifest, local TypeScript configuration and a src directory. The checkout prepares editor paths on npm install. Exported apps can restore the preview offline. The default entry is the main program even when alternatives are declared. Each app owns its assets and settings. UDP now needs its own config.ts. The portable Windows preview includes the SDK host bindings. Project-specific C++ bindings still use the development toolchain.
+
+Verified 44 fresh copies outside the checkout with public configuration templates. Forty passed the portable check and four passed the native source check. The root type check, focused project, example and board-kit tests, and the relocated Windows preview test passed. A copied Native Callback project also ran headlessly and returned 16 and 5. This check did not run the full suite, build firmware or flash hardware.
+
 ## M1b portable Windows simulator preview
 
-Added a [Windows x64 preview](../portable-preview.md) built from this checkout. The Rust launcher finds the app and owns child process lifetime. Its versioned local adapter uses the existing project parser, compiler, package publisher and Rust hosts. The preview includes its own Node runtime, SDK, fonts, GTK libraries and notices. Touch Counter gets local schema completion, SDK declaration paths, VS Code tasks and an exact preview lock. A source comparison keeps separate outputs and uses the live checkout. Existing example locations are unchanged. The [migration proposal](managed/projects.md#example-migration-proposal) covers standalone copies.
+Added a [Windows x64 preview](../portable-preview.md) built from this checkout. The Rust launcher finds the app and owns child process lifetime. Its versioned local adapter uses the existing project parser, compiler, package publisher and Rust hosts. The preview includes its own Node runtime, SDK, fonts, GTK libraries and notices. Touch Counter gets local schema completion, SDK declaration paths, VS Code tasks and an exact preview lock. A source comparison keeps separate outputs and uses the live checkout. Existing example locations are unchanged. The [migration proposal](managed/projects.md#standalone-examples) covers standalone copies.
 
 On the development PC, the launcher unit test and 29 focused tests passed. The packaged integration test verified an app on a different drive, spaces and Unicode, nested lookup, syntax ranges, a visible edit, GTK button and reset, standalone copies of Display and Buffer, source comparison, locked offline relocation, unchanged install files, mismatched versions and missing files. An isolated VS Code 1.151.1 session returned SDK hover text, discovered both generated tasks and completed SilicTS check with exit code zero. Stopping the launcher closed the owned GTK and Node processes. An initial Windows staging rename encountered a transient sharing error. Packaging now retries before rollback. Clean-machine validation and redistribution review remain open. No device image was produced or flashed.
 

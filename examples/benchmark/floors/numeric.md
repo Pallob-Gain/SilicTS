@@ -2,12 +2,12 @@
 
 # Numeric controls for N1
 
-[The standalone SilicTS entry](../numeric.ts) and [its C++20 reference](numeric.cpp) measure the same inputs at the same widths. They leave the adaptive, extended and async speed packages unchanged.
+[The standalone SilicTS entry](../src/numeric.ts) and [its C++20 reference](numeric.cpp) measure the same inputs at the same widths. They leave the adaptive, extended and async speed packages unchanged.
 
 Build the SilicTS package separately from the repository root.
 
 ```sh
-node tools/silicts.mjs build examples/benchmark/numeric.ts --target ES3C28P -o out/numeric.uvm
+node tools/silicts.mjs build examples/benchmark/src/numeric.ts --target ES3C28P -o out/numeric.uvm
 node tools/silicts.mjs firmware out/numeric.uvm -o out/numeric-device --console usb --performance-profile speed
 node tools/verify-firmware.mjs out/numeric-device
 ```

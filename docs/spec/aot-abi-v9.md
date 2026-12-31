@@ -12,7 +12,7 @@ Every verified package uses typed registration. Keep the native object,
 registration and stripped image of one build in the same directory.
 
 ```sh
-node tools/silicts.mjs build examples/buffer/main.ts --target uvm-esp32s3-reference -o out/buffer.uvm
+node tools/silicts.mjs build examples/buffer/src/main.ts --target uvm-esp32s3-reference -o out/buffer.uvm
 node tools/silicts.mjs firmware out/buffer.uvm --mode aot -o out/buffer-v9
 ```
 

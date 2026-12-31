@@ -425,10 +425,9 @@ test('--no-prune keeps every class and member', () => {
 
 // The example's private config.ts is replaced by its committed template.
 const example = (name, entry = 'main.tsx') => {
-	const directory = join(root, 'examples', name);
-	// UDP shares its settings with wifi-server. Always resolve the import
-	// against the checked-in template, including on a clean checkout.
-	const settings = name === 'udp' ? '../wifi-server/config' : './config';
+	const directory = join(root, 'examples', name, 'src');
+	// Exercise each app with its own checked-in template, never private settings.
+	const settings = '../config';
 	const template = join(directory, settings + '.example.ts');
 	return { file: join(directory, entry), files: fs.existsSync(template) ? { [settings + '.ts']: fs.readFileSync(template, 'utf8') } : {} };
 };
@@ -467,10 +466,10 @@ test('every example compiles with pruning and never grows', () => {
 	const libraries = { 'native-library': 'native-example', 'native-callback': 'native-callback', 'native-numbers': 'native-numbers', 'tft-espi': 'tft-espi' };
 	let compiled = 0;
 	for (const name of fs.readdirSync(join(root, 'examples'))) {
-		const entry = ['main.ts', 'main.tsx'].find(item => fs.existsSync(join(root, 'examples', name, item)));
+		const entry = ['main.ts', 'main.tsx'].find(item => fs.existsSync(join(root, 'examples', name, 'src', item)));
 		if (!entry || (libraries[name] && !fs.existsSync(join(root, '.uvm/libraries', libraries[name], 'binding.json')))) continue;
 		const { file, files } = example(name, entry);
-		const options = { target: 'ES3C28P', ...builds.get(`examples/${name}/${entry}`), assets: 'external', files };
+		const options = { target: 'ES3C28P', ...builds.get(`examples/${name}/src/${entry}`), assets: 'external', files };
 		const pruned = compileFileArtifact(file, options), kept = compileFileArtifact(file, { ...options, prune: false });
 		assert.ok(pruned.binary.length <= kept.binary.length, name);
 		compiled++;

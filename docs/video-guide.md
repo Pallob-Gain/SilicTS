@@ -19,7 +19,7 @@ render(App, { display: createDisplay() });
 await video.current!.presentJpeg(jpegBytes);
 ```
 
-Create the ref at module scope. `current` is null before mounting and after disposal. `width` and `height` describe decoded pixels, and each JPEG must match them exactly. Style controls the widget's layout; scaling a video adds native rendering work, so use one source pixel per screen pixel when possible. The surface accepts TSX children as overlays. Use them for controls that stay above each decoded frame. See the [full-screen example](../examples/card-video/main.tsx).
+Create the ref at module scope. `current` is null before mounting and after disposal. `width` and `height` describe decoded pixels, and each JPEG must match them exactly. Style controls the widget's layout; scaling a video adds native rendering work, so use one source pixel per screen pixel when possible. The surface accepts TSX children as overlays. Use them for controls that stay above each decoded frame. See the [full-screen example](../examples/card-video/src/main.tsx).
 
 ## Playing video from an SD card
 
@@ -64,7 +64,7 @@ try {
 
 Create a new `VideoControls` for each file. Give it to `playVideoFile` and
 call its methods from UI event handlers. For a touch UI, create the display
-with a touch controller as shown in [card-video](../examples/card-video/main.tsx).
+with a touch controller as shown in [card-video](../examples/card-video/src/main.tsx).
 
 ```ts
 import { VideoControls, playVideoFile } from '@silicts/video/av';

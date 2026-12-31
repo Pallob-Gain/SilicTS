@@ -100,7 +100,7 @@ test('native widget attributes accept parentheses, Boolean shorthand and JSX tex
 });
 
 test('Widgets example compiles board defaults with panel-format artwork and external fonts', () => {
-	const artifact = compileFileArtifact(join(root, 'examples/widgets/main.ts'), { target: 'hosyond-esp32s3-2.8cap', assets: 'external' });
+	const artifact = compileFileArtifact(join(root, 'examples/widgets/src/main.ts'), { target: 'hosyond-esp32s3-2.8cap', assets: 'external' });
 	assert.equal(artifact.binary.toString('ascii', 0, 4), CURRENT_PACKAGE_MAGIC);
 	assert.equal(artifact.assets.filter(asset => /\.rgb565(a8)?$/.test(asset.path)).length, 2);
 	assert.equal(artifact.assets.filter(asset => asset.path.endsWith('.ttf')).length, 2);

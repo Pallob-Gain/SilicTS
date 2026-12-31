@@ -15,7 +15,7 @@ Sample total: 5
 
 ## Follow the calls
 
-Open [main.ts](main.ts) alongside [library.cpp](library.cpp).
+Open [main.ts](src/main.ts) alongside [library.cpp](library.cpp).
 
 The [header](library.h) uses ordinary C++ function pointers. Only `<stdint.h>` is needed.
 

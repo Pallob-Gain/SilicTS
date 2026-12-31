@@ -8,7 +8,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { analyzeSession, asyncPlacementEvidence, attributeCase, checkDrift, compareSuite,
 	parseCapture, renderReport } from './board-kit-analysis.mjs';
 import { allowed, buildImage, checkImage, createFolder, existing, key, output, ownershipSource, readJson, requireKit,
-	root, runTool, sourceTree, sha256, validateSource, writeJson } from './board-kit-images.mjs';
+	pinnedInputs, root, runTool, sha256, validateSource, writeJson } from './board-kit-images.mjs';
 import { analyzeControl, analyzePairCapture, captureEnd, controlJob } from './board-kit-controls.mjs';
 import { analyzeReference, parseReferenceId, referenceFloors, referenceJobs } from './board-kit-references.mjs';
 import { roadmapCoverage } from './board-kit-roadmap.mjs';
@@ -42,9 +42,9 @@ export function plan(config) {
 	}
 	for (const suite of suites) {
 		const { name, source, final, rounds, timeoutSec } = suite;
-		requireKit(source !== ownershipSource && !source.startsWith('examples/benchmark/ng3-') &&
-			source !== 'examples/benchmark/ng4-soak.ts', 'Use standalone controls outside paired suites');
-		requireKit(!names.has(key(name)) && source.startsWith('examples/benchmark/') &&
+		requireKit(source !== ownershipSource && !source.startsWith('examples/benchmark/src/ng3-') &&
+			source !== 'examples/benchmark/src/ng4-soak.ts', 'Use standalone controls outside paired suites');
+		requireKit(!names.has(key(name)) && source.startsWith('examples/benchmark/src/') &&
 			/^BENCH [0-9]+ [a-zA-Z0-9_-]+$/.test(final) && rounds?.[0] === 2 &&
 			Number.isSafeInteger(rounds[1]) && rounds[1] >= 26 && Number(final.split(' ')[1]) > rounds[1] &&
 			Number.isSafeInteger(timeoutSec) && timeoutSec >= 10 && timeoutSec <= 1800,
@@ -53,7 +53,7 @@ export function plan(config) {
 		for (const role of ['control', 'candidate']) add(name + '-' + role, source, config.commits[role]);
 		batches.push({ name, suite, images: roles.map(role => name + '-' + role) });
 		if (suite.placementTrial) {
-			requireKit(name === 'async' && source === 'examples/benchmark/async.ts' && target === 'ES3C28P',
+			requireKit(name === 'async' && source === 'examples/benchmark/src/async.ts' && target === 'ES3C28P',
 				'Placement trials require ES3C28P async');
 			for (const placement of ['flash', 'iram']) add('async-' + placement, source, config.commits.candidate, { placement });
 			batches.push({ name: 'placement', suite, images: ['async-flash', 'async-iram', 'async-iram', 'async-flash'] });
@@ -63,14 +63,14 @@ export function plan(config) {
 		}
 	}
 	requireKit(names.size > 0 && !names.has('placement') && !names.has('constructor'), 'Invalid board suites');
-	const restore = add('display-restore', 'examples/display/main.ts', config.commits.candidate, { testMode: true });
+	const restore = add('display-restore', 'examples/display/src/main.ts', config.commits.candidate, { testMode: true });
 	const workloads = (config.workloads ?? []).map(spec => {
 		const { name, source, durationSec, profileIntervalMs } = spec;
 		requireKit(Number.isSafeInteger(durationSec) && durationSec > 0 && durationSec <= 1800 &&
-			/^examples\/(?:(?:timers|widgets|smart-hub|buffer)\/main\.ts|music\/silent\.tsx)$/.test(source), 'Invalid workload');
-		if (spec.tabs) requireKit(source === 'examples/widgets/main.ts' && profileIntervalMs > 0 &&
+			/^examples\/(?:(?:timers|widgets|smart-hub|buffer)\/src\/main\.ts|music\/src\/silent\.tsx)$/.test(source), 'Invalid workload');
+		if (spec.tabs) requireKit(source === 'examples/widgets/src/main.ts' && profileIntervalMs > 0 &&
 			!spec.script?.length, 'Tab verification needs a profiled Widgets workload');
-		if (spec.pages) requireKit(source === 'examples/smart-hub/main.ts' && profileIntervalMs > 0 &&
+		if (spec.pages) requireKit(source === 'examples/smart-hub/src/main.ts' && profileIntervalMs > 0 &&
 			!spec.script?.length && target === 'ES3C28P', 'Page verification needs a profiled ES3C28P Smart Hub workload');
 		return { name, capture: { durationSec, timeoutSec: durationSec + 60, script: spec.script ?? [], profileIntervalMs,
 			...(spec.tabs ? { tabs: [1, 2, 0] } : spec.pages ? { pages: true } : {}) },
@@ -90,7 +90,7 @@ export function plan(config) {
 			continue;
 		}
 		if (job.entry === 'ownership' || job.ng3 || job.ng4 || job.accounting) requireKit(target === 'ES3C28P', 'Control trials require ES3C28P');
-		add(job.name, 'examples/benchmark/' + job.entry + '.ts', config.commits.candidate, { profile: !job.standalone,
+		add(job.name, 'examples/benchmark/src/' + job.entry + '.ts', config.commits.candidate, { profile: !job.standalone,
 			...(job.ng3 || job.ng4 ? { testMode: true } : {}), ...(job.accounting ? { testMode: true, accounting: true } : {}) });
 	}
 	return { images, batches, restore, workloads, probes };
@@ -303,7 +303,8 @@ export async function verifyOwnershipParity(evidence, waves = existing(root, 'ou
 	const base = existing(waves, key(evidence.freeze));
 	const dir = existing(base, key(evidence.session));
 	const device = existing(base, join(controlJob('ownership').name, 'device'));
-	const image = await checkImage(device, readJson(existing(device, 'image.json')).spec);
+	const { spec, entry } = readJson(existing(device, 'image.json'));
+	const image = await checkImage(device, spec, entry);
 	const { bytes, sessionSha256 } = ownershipRecord(dir, image);
 	requireKit(sessionSha256 === evidence.sessionSha256 && image.binary === evidence.binarySha256 &&
 		image.package === evidence.packageSha256 && image.ownershipAudit.proof === evidence.proof &&
@@ -362,10 +363,10 @@ async function runSession(config, base, session, referenceOnly = false) {
 	const dirs = new Map(), records = Object.create(null);
 	// Refuse a partial or incompatible freeze before checking the serial port.
 	for (const [name, spec] of images) {
-		sourceTree(spec);
+		const { entry } = pinnedInputs(spec);
 		const dir = existing(base, join(name, 'device'));
 		dirs.set(name, dir);
-		records[name] = await checkImage(dir, spec);
+		records[name] = await checkImage(dir, spec, entry);
 	}
 	for (const batch of batches) inspectPair(...batch.images.slice(0, 2).map(n => records[n]), batch.name === 'placement');
 	const primary = batches[0];
@@ -383,7 +384,7 @@ async function runSession(config, base, session, referenceOnly = false) {
 		async function flash(name) {
 			const directory = dirs.get(name), spec = images.get(name);
 			const verify = async () => {
-				requireKit(JSON.stringify(await checkImage(directory, spec)) === JSON.stringify(records[name]),
+				requireKit(JSON.stringify(await checkImage(directory, spec, records[name].entry)) === JSON.stringify(records[name]),
 					'Frozen image changed before upload');
 				await identify();
 			};

@@ -51,7 +51,7 @@ RMT was selected because ESP-IDF provides simultaneous channel start and finite/
 
 ## Example and simulator
 
-The [encoder example](../examples/encoder/main.ts) uses GPIO4/GPIO5 for input, GPIO8/GPIO9 for output, and an active-low button on GPIO6. These are custom reference-board assignments, not wiring for an integrated Hosyond display.
+The [encoder example](../examples/encoder/src/main.ts) uses GPIO4/GPIO5 for input, GPIO8/GPIO9 for output, and an active-low button on GPIO6. These are custom reference-board assignments, not wiring for an integrated Hosyond display.
 
 ```powershell
 npm run sim:encoder

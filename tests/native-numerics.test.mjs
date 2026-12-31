@@ -41,7 +41,7 @@ test('machine library declarations distinguish transport widths from C source al
 test('compiled C++ ABI2 preserves exact values, f32 bits, reset and checked arguments',{timeout:240000},async()=>{
 	const clang=findClang();
 	const directory=fs.mkdtempSync(path.join(root,'out','native-numerics-'));
-	for(const file of ['library.h','library.cpp','main.ts'])fs.copyFileSync(path.join(root,'examples/native-numbers',file),path.join(directory,file));
+	for(const file of ['library.h','library.cpp','main.ts'])fs.copyFileSync(path.join(root,'examples/native-numbers',file === 'main.ts' ? 'src/main.ts' : file),path.join(directory,file));
 	const manifest=await bindLibrary(directory,{header:'library.h',sources:['library.cpp'],name:'native-numbers',clang});
 	assert.equal(manifest.abiVersion,2);
 	assert.equal(manifest.exports.find(x=>x.name==='add64').result.type,'u64');

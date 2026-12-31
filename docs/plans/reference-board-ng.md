@@ -13,8 +13,8 @@ separate from the [ES3C28P results](native-integration-results.md).
 
 ## Method
 
-Build [extended](../../examples/benchmark/extended.ts), [main](../../examples/benchmark/main.ts),
-[async](../../examples/benchmark/async.ts) and [changing JSON](../../examples/benchmark/json-rows.ts)
+Build [extended](../../examples/benchmark/src/extended.ts), [main](../../examples/benchmark/src/main.ts),
+[async](../../examples/benchmark/src/async.ts) and [changing JSON](../../examples/benchmark/src/json-rows.ts)
 as separate images. For example, from the repository root run
 
 ```sh

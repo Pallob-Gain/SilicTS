@@ -8,15 +8,11 @@
 
 **Local preview.** The [Windows x64 CLI](../../portable-preview.md) supports `new`, `init`, `doctor`, `version`, `check`, `sim` and local `restore` for apps using the bundled SDK. The lock pins one exact preview and target. Registry dependencies, core installation, release switching and device commands are planned. The checkout CLI still uses explicit source and build flags.
 
-### Example migration proposal
+### Standalone examples
 
-Every runnable example should be a project a user can copy and open independently. The repository stays a workspace. Use the starter structure below for ordinary apps, adding assets, native sources or a public directory only where used. Keep the project-relative schema and portable editor settings. Exclude machine paths, outputs, credentials and local tool caches. During the unsigned preview, create a fresh lock in the copied project with `silicts restore`. A published example should pin a reproducible release.
+The [examples](../../../examples/README.md) are separate applications in one development workspace. Keep imports inside each app. Put source under `src/` and optional assets, public resources and configuration templates at the application root. Each app declares its own target and entries. The installed CLI and checkout tools use the same TypeScript settings and prepare local SDK paths separately. A checked-in app never points to a specific developer's preview build.
 
-1. Pilot Display and Buffer. Move entry files and components together, update the board check allowlist, scripts, tests and documentation in the same change, and keep the existing custom-wiring tutorial intact.
-2. Copy each pilot without the checkout, restore offline, run check and simulate it, and verify editor completion. Compare target, settings and behavior with the checkout version. Keep device checks separate.
-3. Group the remaining examples by requirements. Resolve the desktop import from Counter, the firmware image from Assets and the UDP config from Wi-Fi Server. Give each app local inputs or explicit dependencies. Keep test fixtures, benchmark harnesses and package examples distinct from end-user applications.
-
-The existing flat paths stay valid during the proposal. A manifest declares the entry explicitly.
+Use `silicts restore` to pin a copy to its first local preview. Native C++ and Arduino dependencies still use the source workflow. A future published example can pin a reproducible release.
 
 ## Shareable project
 
@@ -62,11 +58,11 @@ SilicTS/
   examples/
     display/
       silicts.json             app manifest selecting ES3C28P
-      main.ts
-      app.tsx
+      src/main.ts
+      src/app.tsx
     buffer/
       silicts.json             app manifest selecting a reference board
-      main.ts
+      src/main.ts
   target/     out/             ignored worktree outputs
 ```
 

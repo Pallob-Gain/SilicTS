@@ -29,7 +29,7 @@ test('NG4 is a separate opt-in candidate image without profiling', () => {
 test('NG4 validates suspended, remounted and complete snapshots with real ready and timer work', t => {
 	const dir = mkdtempSync(join(tmpdir(), 'silicts-ng4-'));
 	t.after(() => rmSync(dir, { recursive: true, force: true }));
-	const fileName = join(root, 'examples/benchmark/ng4-soak.ts');
+	const fileName = join(root, 'examples/benchmark/src/ng4-soak.ts');
 	const file = join(dir, 'probe.uvm');
 	// Run the real inner loop once. Shorten only the handshake and time limit.
 	const source = readFileSync(fileName, 'utf8').replaceAll(', 3000)', ', 10)').replace('601000000', '1');

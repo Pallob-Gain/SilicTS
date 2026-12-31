@@ -36,7 +36,7 @@ for (const [suite, reports] of Object.entries({ main: 26, extended: 35, async: 3
 		await mkdir(resolve('out'), { recursive: true });
 		const dir = await mkdtemp(resolve('out', 'ng3-counts-'));
 		t.after(() => rm(dir, { recursive: true, force: true }));
-		const fileName = resolve('examples/benchmark', suite + '.ts');
+		const fileName = resolve('examples/benchmark/src', suite + '.ts');
 		const source = accountingSource(suite, await readFile(fileName, 'utf8'));
 		const input = join(dir, suite + '.uvm');
 		await writeFile(input, compileSource(source, { fileName, target: 'ES3C28P' }));

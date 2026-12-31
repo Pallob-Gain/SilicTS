@@ -324,13 +324,13 @@ requests collection, and repeated over-quota checks still reject growth. These
 are host correctness and bounded-memory checks, not ESP32 latency or long-duration
 device measurements.
 
-The [memory-stability example](../examples/memory-stability/main.ts) exercises
+The [memory-stability example](../examples/memory-stability/src/main.ts) exercises
 20,000 callback cycles with binary payloads, live timer captures and locals held
 across awaits. It yields to the platform every 64 iterations and logs progress
 every 1,000. It uses no display, networking, filesystem or application threads.
 
 ```powershell
-node tools/silicts.mjs build examples/memory-stability/main.ts --target hosyond-esp32s3-2.8cap -o out/memory-stability.uvm
+node tools/silicts.mjs build examples/memory-stability/src/main.ts --target hosyond-esp32s3-2.8cap -o out/memory-stability.uvm
 node tools/silicts.mjs firmware out/memory-stability.uvm -o out/memory-stability-device --console usb
 npm run upload:binary -- --directory out/memory-stability-device --port COM46
 ```

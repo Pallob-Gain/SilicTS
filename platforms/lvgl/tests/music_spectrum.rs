@@ -102,7 +102,7 @@ fn music_cover_keeps_all_forty_radial_bars_visible_in_native_rgb565() {
     fs::create_dir_all(&directory).unwrap();
     let entry = directory.join("main.tsx");
     let music = root
-        .join("examples/music")
+        .join("examples/music/src")
         .canonicalize()
         .unwrap()
         .to_string_lossy()

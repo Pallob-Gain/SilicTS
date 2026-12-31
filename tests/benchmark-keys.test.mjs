@@ -14,7 +14,7 @@ test('sparse and string keys keep their totals in every round of the key control
 	const directory = mkdtempSync(join(tmpdir(), 'silicts-keys-'));
 	t.after(() => rmSync(directory, { recursive: true, force: true }));
 	const binary = join(directory, 'keys.uvm');
-	writeFileSync(binary, compileFile(join(root, 'examples/benchmark/keys.ts'), { target: 'ES3C28P' }));
+	writeFileSync(binary, compileFile(join(root, 'examples/benchmark/src/keys.ts'), { target: 'ES3C28P' }));
 	const result = spawnSync(runtime, [binary], {
 		input: '', encoding: 'latin1', windowsHide: true, timeout: 120000,
 	});

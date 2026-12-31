@@ -5,7 +5,7 @@ Fonts also follow `--assets embedded|external`, including the default display fo
 Web resources use a separate byte-preserving path from display images. Build with `--public-dir DIR` to package CSS, original PNG/SVG files, static HTML, or other regular files under routes relative to that directory. `--assets embedded|external` applies to both paths. Display PNG imports still become decoded pixels; files in the public directory retain their original bytes.
 
 ```sh
-node tools/silicts.mjs build examples/wifi-server/main.ts --target desktop --public-dir examples/wifi-server/public --assets external -o out/wifi-server-desktop.uvm
+node tools/silicts.mjs build examples/wifi-server/src/main.ts --target desktop --public-dir examples/wifi-server/public --assets external -o out/wifi-server-desktop.uvm
 ```
 
 Use `await response.file('/styles.css')` from an HTTP handler, or inspect/read bounded ranges with `@silicts/resources.info(route)` and `read(id, offset, maxBytes)`. Reads return at most 4096 bytes. File/flash mounts index embedded offsets and verify checksums without retaining whole resources; external files are verified on first use and then read by range. Keep generated sidecars immutable while mounted and restart after a rebuild. Metadata lookup does not load file bytes.
@@ -24,16 +24,16 @@ node tools/silicts.mjs inspect out/assets.uvm
 node tools/silicts.mjs run out/assets.uvm
 ```
 
-The [assets example](../examples/assets/main.tsx) demonstrates images alongside a reactive text/button interface. The default build embeds its images, so copying that `.uvm` file is sufficient. The selected runtime and simulator must support the generated package version.
+The [assets example](../examples/assets/src/main.tsx) demonstrates images alongside a reactive text/button interface. The default build embeds its images, so copying that `.uvm` file is sufficient. The selected runtime and simulator must support the generated package version.
 
 ## Choose storage during compilation
 
 ```sh
 # One self-contained package (the default).
-node tools/silicts.mjs build examples/smart-hub/main.ts --assets embedded -o out/smart-hub.uvm
+node tools/silicts.mjs build examples/smart-hub/src/main.ts --assets embedded -o out/smart-hub.uvm
 
 # Small application package with adjacent compiled image files.
-node tools/silicts.mjs build examples/smart-hub/main.ts --assets external -o out/smart-hub.uvm
+node tools/silicts.mjs build examples/smart-hub/src/main.ts --assets external -o out/smart-hub.uvm
 node tools/silicts.mjs run out/smart-hub.uvm --asset-cache-mib 4
 ```
 

@@ -17,10 +17,11 @@ async function fixture(mode) {
 	await mkdir(join(root, 'out'), { recursive: true });
 	const directory = await mkdtemp(join(root, 'out', 'wifi-example-'));
 	// Ephemeral loopback port avoids changing the example's normal 8080 address.
-	const source = (await readFile(join(example, 'main.ts'), 'utf8')).replace('network.simulated ? 8080 : 80', 'network.simulated ? 0 : 80');
+	const source = (await readFile(join(example, 'src/main.ts'), 'utf8')).replace('network.simulated ? 8080 : 80', 'network.simulated ? 0 : 80');
 	// Test packages must not read or embed the developer's private router settings.
-	const files = { 'config.ts': await readFile(join(example, 'config.example.ts'), 'utf8') };
-	const artifact = compileSourceArtifact(source, { fileName: join(example, 'main.ts'), files, target: 'desktop', assets: mode, publicDir: join(example, 'public') });
+	assert.ok(source.includes("from '../config'"));
+	const files = { '../config.ts': await readFile(join(example, 'config.example.ts'), 'utf8') };
+	const artifact = compileSourceArtifact(source, { fileName: join(example, 'src/main.ts'), files, target: 'desktop', assets: mode, publicDir: join(example, 'public') });
 	const input = join(directory, 'dashboard.uvm');
 	await writeFile(input, artifact.binary);
 	for (const asset of artifact.assets) {

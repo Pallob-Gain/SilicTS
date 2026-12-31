@@ -41,7 +41,7 @@ serial.onData((buffer) => {
 serial.write('SilicTS serial ready\r\n');
 ```
 
-GPIO17/18 are example TX/RX assignments accepted by the current reference profile. They are not a claim about connected hardware. Use `--target uvm-esp32s3-reference` when compiling for that profile, or choose `desktop` for simulated pins without physical reservations. The [checked-in serial entry](../examples/serial/main.ts) demonstrates this workflow.
+GPIO17/18 are example TX/RX assignments accepted by the current reference profile. They are not a claim about connected hardware. Use `--target uvm-esp32s3-reference` when compiling for that profile, or choose `desktop` for simulated pins without physical reservations. The [checked-in serial entry](../examples/serial/src/main.ts) demonstrates this workflow.
 
 | Setting or method | Implemented behavior |
 | --- | --- |

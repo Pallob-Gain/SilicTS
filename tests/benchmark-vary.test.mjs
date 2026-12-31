@@ -14,7 +14,7 @@ test('changing-input controls exercise every depth, message, deadline and iterat
 	const directory = mkdtempSync(join(tmpdir(), 'silicts-vary-'));
 	t.after(() => rmSync(directory, { recursive: true, force: true }));
 	const binary = join(directory, 'vary.uvm');
-	const fileName = join(root, 'examples', 'benchmark', 'vary.ts');
+	const fileName = join(root, 'examples', 'benchmark', 'src', 'vary.ts');
 	writeFileSync(binary, compileFile(fileName, { target: 'ES3C28P' }));
 	const result = spawnSync(runtime, [binary], {
 		input: '', encoding: 'latin1', windowsHide: true, timeout: 30000,

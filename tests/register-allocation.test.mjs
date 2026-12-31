@@ -510,7 +510,7 @@ test('numbers have a role by the way native code gets and uses them', () => {
 
 test('register allocation preserves native code shape and may eliminate moves', { skip: existsSync(emitter) ? false : `${emitter} is not built` }, () => {
 	const cases = [['mixed', { source: mixed }], ['numeric', { source: numeric }], ['guards', { source: guards }],
-		['echo-bot', { entry: join(root, 'examples', 'echo-bot', 'main.tsx'), target: 'ES3C28P' }]];
+		['echo-bot', { entry: join(root, 'examples', 'echo-bot', 'src', 'main.tsx'), target: 'ES3C28P' }]];
 	for (const [name, options] of cases) {
 		const shapes = [true, false].map(allocate => {
 			// The proof of the allocated program can drop the check of a literal that an

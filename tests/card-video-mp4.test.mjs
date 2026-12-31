@@ -214,7 +214,7 @@ test('video-only file playback omits all audio operations', () => {
 });
 
 test('compiled card-video drains AAC and releases SD and decoder handles across clips', {timeout: 60000}, async t => {
-	const fileName = join(root, 'examples/card-video/main.tsx');
+	const fileName = join(root, 'examples/card-video/src/main.tsx');
 	const source = readFileSync(fileName, 'utf8');
 	const binary = compileSource(source, { fileName, target: 'ES3C28P' });
 	for (const op of ['fs.mount', 'fs.opendir', 'fs.dirread', 'fs.closedir', 'video.jpeg.present', 'video.h264.present',
@@ -393,7 +393,7 @@ test('the public MP4 reader has no display or storage dependency and JPEG-only a
 });
 
 test('card-video touchscreen buttons change files, and dragging while paused keeps the preview still', {timeout: 60000}, async t => {
-	const fileName = join(root, 'examples/card-video/main.tsx');
+	const fileName = join(root, 'examples/card-video/src/main.tsx');
 	const source = readFileSync(fileName, 'utf8').replace('await player(video.current!);', `
 		const displaySink: VideoSurface = {
 			width: 320, height: 240,

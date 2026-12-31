@@ -15,7 +15,7 @@
 	"suites": [
 		{
 			"name": "main",
-			"source": "examples/benchmark/main.ts",
+			"source": "examples/benchmark/src/main.ts",
 			"rounds": [2, 26],
 			"final": "BENCH 27 round-ms",
 			"timeoutSec": 300,
@@ -23,7 +23,7 @@
 		},
 		{
 			"name": "extended",
-			"source": "examples/benchmark/extended.ts",
+			"source": "examples/benchmark/src/extended.ts",
 			"rounds": [2, 26],
 			"final": "BENCH 27 round-ms",
 			"timeoutSec": 300,
@@ -31,7 +31,7 @@
 		},
 		{
 			"name": "async",
-			"source": "examples/benchmark/async.ts",
+			"source": "examples/benchmark/src/async.ts",
 			"rounds": [2, 26],
 			"final": "BENCH 44 async-steady-us",
 			"timeoutSec": 300,

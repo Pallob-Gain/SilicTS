@@ -2,8 +2,8 @@
 
 This example demonstrates explicit hardware configuration on
 `uvm-esp32s3-reference`: an ST7789 display on SPI2 and an external FT6336G touch
-controller on I2C0. [main.ts](main.ts) declares both buses and drivers, attaches
-touch to the display, and renders the counter in [app.tsx](app.tsx).
+controller on I2C0. [main.ts](src/main.ts) declares both buses and drivers, attaches
+touch to the display, and renders the counter in [app.tsx](src/app.tsx).
 The board's default touch configuration remains unchanged; the example supplies
 its own controller.
 
@@ -38,7 +38,7 @@ Adapt the pin aliases and device choices to your actual hardware before flashing
 Run from the repository root:
 
 ```powershell
-node tools/silicts.mjs build examples/counter/main.ts --target uvm-esp32s3-reference -o out/counter.uvm
+node tools/silicts.mjs build examples/counter/src/main.ts --target uvm-esp32s3-reference -o out/counter.uvm
 node tools/silicts.mjs run out/counter.uvm
 ```
 

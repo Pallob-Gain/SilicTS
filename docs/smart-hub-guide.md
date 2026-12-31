@@ -22,7 +22,7 @@ A window labeled **DESKTOP SIMULATOR** with Tk scrollbars and no GTK4 label is t
 
 The package script currently selects `hosyond-esp32s3-2.8cap`, whose display defaults to **320×240 logical pixels**. The layout reads `display.getWidth()` and `display.getHeight()`, using compact arrangements for small viewports and larger cards when space permits. Validation covers 320×240, 240×320, 480×320, and 800×480.
 
-Choose a different board with `--target`, or override `width` and `height` in [display.ts](../examples/smart-hub/display.ts), then rebuild. Physical displays also require dimensions and rotation supported by their driver. Layout choices happen during compilation; changing the simulator preview size or resizing its window does not rerun them. The simulator defaults to native 1× pixels with a display frame; select 2×, 4×, or Fit to change presentation scale. Oversized native/enlarged previews scroll. `npm run build:smart-hub` additionally builds firmware for the selected board; simulation uses the package-only command above.
+Choose a different board with `--target`, or override `width` and `height` in [display.ts](../examples/smart-hub/src/display.ts), then rebuild. Physical displays also require dimensions and rotation supported by their driver. Layout choices happen during compilation; changing the simulator preview size or resizing its window does not rerun them. The simulator defaults to native 1× pixels with a display frame; select 2×, 4×, or Fit to change presentation scale. Oversized native/enlarged previews scroll. `npm run build:smart-hub` additionally builds firmware for the selected board; simulation uses the package-only command above.
 
 ## Explore the screens
 
@@ -40,24 +40,24 @@ All readings are simulated. The displayed clock/date and weather are fixed desig
 
 ## Source organization
 
-- [main.ts](../examples/smart-hub/main.ts) renders the app on its configured display.
-- [display.ts](../examples/smart-hub/display.ts) creates the display and optional touch using the selected board's defaults.
-- [layout.ts](../examples/smart-hub/layout.ts) derives scalar layout constants from the compiled display dimensions, shared by all screens.
-- [app.tsx](../examples/smart-hub/app.tsx) owns shared state and composes the header, five retained screens, and footer.
-- [types.ts](../examples/smart-hub/types.ts) describes the shared `State<T>` handles. Each component accepts only the handles it uses through a typed `Pick<HubState, ...>`.
-- [components/header.tsx](../examples/smart-hub/components/header.tsx) and [components/footer.tsx](../examples/smart-hub/components/footer.tsx) contain the persistent title, connection, and status areas.
-- [screens/overview.tsx](../examples/smart-hub/screens/overview.tsx) contains the dashboard and navigation cards.
-- [screens/charging.tsx](../examples/smart-hub/screens/charging.tsx) contains the charger controls and session statistics.
-- [screens/home.tsx](../examples/smart-hub/screens/home.tsx) contains the lights, lock, music, and climate shortcut controls.
-- [screens/meter.tsx](../examples/smart-hub/screens/meter.tsx) contains the energy summaries and chart selection.
-- [screens/climate.tsx](../examples/smart-hub/screens/climate.tsx) contains temperature and eco-mode controls.
+- [main.ts](../examples/smart-hub/src/main.ts) renders the app on its configured display.
+- [display.ts](../examples/smart-hub/src/display.ts) creates the display and optional touch using the selected board's defaults.
+- [layout.ts](../examples/smart-hub/src/layout.ts) derives scalar layout constants from the compiled display dimensions, shared by all screens.
+- [app.tsx](../examples/smart-hub/src/app.tsx) owns shared state and composes the header, five retained screens, and footer.
+- [types.ts](../examples/smart-hub/src/types.ts) describes the shared `State<T>` handles. Each component accepts only the handles it uses through a typed `Pick<HubState, ...>`.
+- [components/header.tsx](../examples/smart-hub/src/components/header.tsx) and [components/footer.tsx](../examples/smart-hub/src/components/footer.tsx) contain the persistent title, connection, and status areas.
+- [screens/overview.tsx](../examples/smart-hub/src/screens/overview.tsx) contains the dashboard and navigation cards.
+- [screens/charging.tsx](../examples/smart-hub/src/screens/charging.tsx) contains the charger controls and session statistics.
+- [screens/home.tsx](../examples/smart-hub/src/screens/home.tsx) contains the lights, lock, music, and climate shortcut controls.
+- [screens/meter.tsx](../examples/smart-hub/src/screens/meter.tsx) contains the energy summaries and chart selection.
+- [screens/climate.tsx](../examples/smart-hub/src/screens/climate.tsx) contains temperature and eco-mode controls.
 - [assets/generate.py](../examples/smart-hub/assets/generate.py) regenerates seven original geometric PNG source assets using Python's standard library. Generation is optional; PNGs are included in the source tree and are bundled during compilation.
 
 The compiler expands named child components at build time. For example, `<Meter page={page} period={period} />` shares the parent's state handles, and the screen reads or writes `props.page.value` and `props.period.value`. Components add no wrapper widgets or runtime rendering calls. All screens remain mounted once, so navigation retains their values and the original hidden-input checks. See [component composition](modules-guide.md#static-component-composition) for the supported props and restrictions.
 
-Each screen composes its compact layout from the adjacent `*-compact.tsx` component and keeps the larger layout for displays at least 800×480. Both branches use the same state handles. Visibility selects the appropriate branch; both widget trees remain allocated. Static removal of unused layout branches is not implemented. Shared sizing, spacing, and portrait choices live in `layout.ts`, and [navigation.tsx](../examples/smart-hub/components/navigation.tsx) keeps compact page titles and the Overview button together.
+Each screen composes its compact layout from the adjacent `*-compact.tsx` component and keeps the larger layout for displays at least 800×480. Both branches use the same state handles. Visibility selects the appropriate branch; both widget trees remain allocated. Static removal of unused layout branches is not implemented. Shared sizing, spacing, and portrait choices live in `layout.ts`, and [navigation.tsx](../examples/smart-hub/src/components/navigation.tsx) keeps compact page titles and the Overview button together.
 
-Icons and chart pixels are embedded by default. The example's `build:smart-hub:package` script explicitly uses external assets; `node tools/silicts.mjs build examples/smart-hub/main.ts --target hosyond-esp32s3-2.8cap --assets external -o out/smart-hub.uvm` keeps them in adjacent compiled asset files. The simulator loads visible-page images on demand into a bounded cache; it never reads source PNGs or executes the generator. See the [assets guide](assets-guide.md) for relocation and cache configuration.
+Icons and chart pixels are embedded by default. The example's `build:smart-hub:package` script explicitly uses external assets; `node tools/silicts.mjs build examples/smart-hub/src/main.ts --target hosyond-esp32s3-2.8cap --assets external -o out/smart-hub.uvm` keeps them in adjacent compiled asset files. The simulator loads visible-page images on demand into a bounded cache; it never reads source PNGs or executes the generator. See the [assets guide](assets-guide.md) for relocation and cache configuration.
 
 ## Retained screens
 

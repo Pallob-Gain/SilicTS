@@ -31,7 +31,7 @@ test('N1 numeric controls match the C++ results for both round-one seeds', t => 
 	const directory = mkdtempSync(join(tmpdir(), 'silicts-numeric-'));
 	t.after(() => rmSync(directory, { recursive: true, force: true }));
 	const binary = join(directory, 'numeric.uvm');
-	writeFileSync(binary, compileFile(resolve('examples/benchmark/numeric.ts'), { target: 'ES3C28P' }));
+	writeFileSync(binary, compileFile(resolve('examples/benchmark/src/numeric.ts'), { target: 'ES3C28P' }));
 	const result = spawnSync(runtime, [binary], {
 		input: 'quit\n', encoding: 'latin1', windowsHide: true, timeout: 30000,
 	});

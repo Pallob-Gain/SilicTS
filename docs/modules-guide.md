@@ -9,7 +9,7 @@ npm run build:modules
 node tools/silicts.mjs run out/modules.uvm
 ```
 
-Or use `npm run sim:modules`. The [example](../examples/modules/main.tsx) calls [local helpers](../examples/modules/logic.ts) and the SDK's `toggle` function. Click **Toggle LED** to update GPIO7, the displayed state, and the simulator console. The simulator GPIO panel shows the same output level.
+Or use `npm run sim:modules`. The [example](../examples/modules/src/main.tsx) calls [local helpers](../examples/modules/src/logic.ts) and the SDK's `toggle` function. Click **Toggle LED** to update GPIO7, the displayed state, and the simulator console. The simulator GPIO panel shows the same output level.
 
 ## Ordinary functions
 
