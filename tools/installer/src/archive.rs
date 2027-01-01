@@ -213,13 +213,12 @@ impl Gtk {
         for i in 0..zip.len() {
             let item = zip.by_index_raw(i)?;
             let key = item.name().replace('\\', "/").to_ascii_lowercase();
-            if let Some((entry, slot)) = wanted.get_mut(&key) {
-                if slot.replace(i).is_some()
+            if let Some((entry, slot)) = wanted.get_mut(&key)
+                && (slot.replace(i).is_some()
                     || item.size() != entry.bytes
-                    || !regular_entry(&file, item.central_header_start())?
-                {
-                    return Err(format!("Duplicate or invalid GTK member {key}").into());
-                }
+                    || !regular_entry(&file, item.central_header_start())?)
+            {
+                return Err(format!("Duplicate or invalid GTK member {key}").into());
             }
         }
         let mut buffer = vec![0u8; 64 * 1024];

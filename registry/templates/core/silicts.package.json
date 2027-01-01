@@ -1,0 +1,15 @@
+{
+	"schemaVersion": 1,
+	"kind": "core",
+	"id": "example-chip",
+	"name": "Example chip profile",
+	"description": "Illustrative two-pin capability table for testing a profile submission.",
+	"repository": "example/silicts-chip",
+	"version": "0.1.0",
+	"license": "MIT",
+	"files": {
+		"chip.json": "chip.json",
+		"README.md": "README.md",
+		"LICENSE": "LICENSE"
+	}
+}

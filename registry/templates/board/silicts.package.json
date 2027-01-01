@@ -1,0 +1,15 @@
+{
+	"schemaVersion": 1,
+	"kind": "board",
+	"id": "example-s3",
+	"name": "Example ESP32-S3 board",
+	"description": "Illustrative ESP32-S3 pin map for testing a board submission.",
+	"repository": "example/silicts-board",
+	"version": "0.1.0",
+	"license": "MIT",
+	"files": {
+		"board.json": "board.json",
+		"README.md": "README.md",
+		"LICENSE": "LICENSE"
+	}
+}

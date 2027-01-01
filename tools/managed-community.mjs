@@ -8,12 +8,20 @@ export async function registryCommand(args, options) {
 	if (action === 'search') return catalog.search(args.slice(1).join(' '));
 	if (action === 'verify' && args.length === 1) return catalog.verify(options);
 	if (action === 'restore' && args.length === 1) return catalog.restore(options);
-	if (action === 'install' && id && args.length <= 4) {
-		const matches = catalog.search('', kind).filter(p => p.id === id && (version === undefined || p.version === version));
-		if (matches.length !== 1) throw new Error('Select one reviewed package and version with silicts registry search.');
-		return [await catalog.install(matches[0], options)];
+	if (action === 'list' && args.length === 1) return catalog.list(options);
+	if (id && ['install', 'update'].includes(action) && args.length <= 4) {
+		const releases = catalog.versions(kind, id);
+		const selected = version ? releases.find(p => p.version === version)
+			: action === 'update' || releases.length === 1 ? releases[0] : null;
+		if (!selected) throw new Error('Select one reviewed package and version with silicts registry search.');
+		return [await catalog[action](selected, options)];
 	}
-	throw new Error('Use silicts registry search [query], install <kind> <id> [version], verify or restore.');
+	if (id && ['repair', 'remove'].includes(action) && args.length === 3) {
+		const pin = catalog.list(options).find(p => p.id === id && p.kind === kind);
+		if (!pin) throw new Error('Not pinned in this project: ' + kind + '/' + id);
+		return [await catalog[action](pin, options)];
+	}
+	throw new Error('Use silicts registry search [query], list, install|update <kind> <id> [version], repair|remove <kind> <id>, verify or restore.');
 }
 
 export function projectBoards(project) {

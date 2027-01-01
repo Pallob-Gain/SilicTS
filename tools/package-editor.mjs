@@ -12,7 +12,7 @@ const manifest = JSON.parse(readFileSync(join(source, 'package.json'), 'utf8'));
 // The checkout-only language server plugin imports the compiler by relative
 // path. Installed apps already have the SDK declarations and CLI checker.
 manifest.files = ['extension.cjs', 'build-settings.cjs', 'host.cjs', 'preview.cjs', 'management.cjs',
-	'toolchain.cjs', 'insights.cjs', 'catalog.cjs', 'first-app.md', 'CHANGELOG.md'];
+	'toolchain.cjs', 'release-feed.cjs', 'insights.cjs', 'live.cjs', 'catalog.cjs', 'packages.cjs', 'first-app.md', 'CHANGELOG.md'];
 delete manifest.private;
 delete manifest.dependencies;
 delete manifest.contributes.typescriptServerPlugins;
@@ -35,7 +35,10 @@ try {
 	writeFileSync(join(temp, 'icon.png'), icon);
 	copyFileSync(new URL('../registry/catalog.json', import.meta.url), join(temp, 'catalog.json'));
 	writeFileSync(join(temp, 'sdk-reference.json'), JSON.stringify(editorReference()));
-	manifest.files.push('LICENSE', 'icon.png', 'catalog.json', 'sdk-reference.json');
+	const ts = new URL('../node_modules/typescript/', import.meta.url);
+	copyFileSync(new URL('lib/typescript.js', ts), join(temp, 'typescript.cjs'));
+	for (const name of ['LICENSE.txt', 'ThirdPartyNoticeText.txt']) copyFileSync(new URL(name, ts), join(temp, 'typescript-' + name));
+	manifest.files.push('typescript.cjs', 'typescript-LICENSE.txt', 'typescript-ThirdPartyNoticeText.txt', 'LICENSE', 'icon.png', 'catalog.json', 'sdk-reference.json');
 	writeFileSync(join(temp, 'package.json'), JSON.stringify(manifest, null, '\t'));
 	const prefix = process.argv.includes('--marketplace') ? manifest.name + '-' : 'silicts-local-';
 	const output = join(out, prefix + manifest.version + '.vsix');

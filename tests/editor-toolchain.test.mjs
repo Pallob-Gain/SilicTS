@@ -213,3 +213,23 @@ test('a junction above a missing release root cannot redirect installation', asy
 	assert.deepEqual(await fs.readdir(folder), []);
 	assert.deepEqual(calls, []);
 });
+
+test('inactive release removal checks the entire inventory without executing the selected version', async t => {
+	const { root, next, calls, make } = await environment(t);
+	const dir = path.join(root, current);
+	const exe = await next.unpack(dir);
+	const manifest = path.join(dir, 'engine', 'preview.json');
+	next.pin.previewSha256 = hash(await fs.readFile(manifest));
+	const tools = make();
+	const inventory = await tools.removalInventory(dir, current);
+	assert.ok(inventory.files.has(exe));
+	assert.equal(inventory.files.size, 3);
+	assert.equal(inventory.folders.at(-1), dir);
+	const extra = path.join(dir, 'notes.txt');
+	await fs.writeFile(extra, 'User content');
+	await assert.rejects(tools.removalInventory(dir, current), /Unexpected entry/);
+	assert.equal(await fs.readFile(extra, 'utf8'), 'User content');
+	await fs.appendFile(manifest, '\n');
+	await assert.rejects(tools.removalInventory(dir, current), /inventory file was modified/);
+	assert.deepEqual(calls, []);
+});

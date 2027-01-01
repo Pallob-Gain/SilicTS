@@ -2,9 +2,8 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { resolve } from 'node:path';
-import ts from 'typescript';
+import { validateContents } from './registry-validation.mjs';
 import catalog from './vscode-extension/catalog.cjs';
-import { validateBoard, validateChip, loadChip } from '../hardware/board-packages.mjs';
 
 const entries = catalog.search();
 const before = process.env.REGISTRY_BASE;
@@ -22,18 +21,7 @@ if (before) {
 
 if (process.argv.includes('--online')) {
 	for (const entry of entries) {
-		const files = await catalog.download(entry);
-		const decode = file => new TextDecoder('utf-8', { fatal: true }).decode(files.get(file));
-		if (entry.kind === 'board') {
-			const board = JSON.parse(decode('board.json'));
-			validateBoard(board, loadChip(board.chip));
-		}
-		if (entry.kind === 'core') validateChip(JSON.parse(decode('chip.json')));
-		// Parse sources as data. Do not load or run submitted modules or install scripts.
-		for (const file of files.keys()) if (/\.tsx?$/.test(file)) {
-			const source = ts.createSourceFile(file, decode(file), ts.ScriptTarget.Latest);
-			assert.equal(source.parseDiagnostics.length, 0, 'Invalid TypeScript syntax in ' + entry.id + '/' + file);
-		}
+		validateContents(entry, await catalog.download(entry));
 		console.log('Verified', entry.kind, entry.id, entry.version);
 	}
 }

@@ -7,7 +7,7 @@ export interface I2cOptions {
 	frequencyHz?: u32;
 }
 
-/** Static resource setup linked to this module's trusted build definition. */
+/** Open an I²C controller on an SDA/SCL pair that supports open drain. Share the bus handle with devices on this pair. The default clock is 400 kHz. */
 export function open(options: I2cOptions): I2cBus;
 export function write(bus: I2cBus, address: u8, data: SerialBuffer | ArrayBuffer | ArrayBufferView): boolean;
 export function read(bus: I2cBus, address: u8, length: int): SerialBuffer | null;

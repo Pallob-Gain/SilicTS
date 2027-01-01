@@ -40,7 +40,7 @@ async function fixture(t) {
 		activateBoard: (app, id) => logs.push(['board', id]), activateCore: (app, id) => logs.push(['core', id]),
 	};
 	const registry = {
-		search: () => [{ kind: settings.kind, name: 'Demo', id: 'demo', version: '1.0.0', description: 'Package' }],
+		search: () => [{ kind: settings.kind, name: 'Demo', id: settings.id ?? 'demo', version: '1.0.0', description: 'Package' }],
 		install: async (entry, options) => {
 			assert.equal(options.project, root);
 			logs.push(['add', entry.kind, options.offline]);
@@ -152,11 +152,14 @@ test('registry changes require consent and core and board selection use separate
 		actions.push('Add to Project');
 		await m.browse();
 	}
+	settings.id = 'esp32s3';
+	actions.push('Add to Project');
+	await m.browse();
 	actions.push('Restore Packages');
 	await m.packages(true);
 	assert.deepEqual(logs, [
 		['add', 'library', true], ['add', 'board', true], ['board', 'demo'], ['add', 'core', true],
-		['core', 'demo'], ['restore', root], ['verify', root],
+		['add', 'core', true], ['core', 'esp32s3'], ['restore', root], ['verify', root],
 	]);
 });
 
@@ -173,4 +176,45 @@ test('repair restores the selected older copy without upgrading or removing the 
 	await m.startup();
 	assert.equal(m.activeRelease().hold, true);
 	assert.deepEqual(logs, [['use', a.version]]);
+});
+
+test('background diagnostics and disabled updates cannot request an installer', async t => {
+	const { m, a, b, select, tools, settings, actions, logs, prompts, root, services } = await fixture(t);
+	select(a);
+	const digest = 'a'.repeat(64);
+	const lock = path.join(root, 'silicts.lock.json');
+	const contents = JSON.stringify({ engine: { version: b.version, digest } });
+	await fs.writeFile(lock, contents);
+	tools.listInstalled = async () => [];
+	tools.refresh = async ({ offline, version }) => {
+		if (!offline) logs.push(['network', version]);
+		return { ...tools.latest, inventorySha256: digest };
+	};
+	settings.toolchainUpdates = 'off';
+	await m.startup();
+	await assert.rejects(m.forProject(root, { prompt: false }), /requires SilicTS/);
+	settings.offline = true;
+	await assert.rejects(m.forProject(root), /requires SilicTS/);
+	assert.deepEqual(prompts, []);
+	assert.deepEqual(logs, []);
+	settings.offline = false;
+	actions.push('Install Locked Version');
+	assert.equal(await m.forProject(root), b.exe);
+	assert.deepEqual(logs, [['network', b.version], ['install', b.version]]);
+	assert.equal(services.selected(), a.exe);
+	assert.equal(await fs.readFile(lock, 'utf8'), contents);
+});
+
+test('a mismatched project lock cannot be used to install a different release', async t => {
+	const { m, a, b, select, tools, actions, logs, root, prompts } = await fixture(t);
+	select(a);
+	const lock = path.join(root, 'silicts.lock.json');
+	await fs.writeFile(lock, JSON.stringify({ engine: { version: b.version, digest: '0'.repeat(64) } }));
+	tools.listInstalled = async () => [];
+	tools.refresh = async () => ({ ...tools.latest, inventorySha256: '1'.repeat(64) });
+	actions.push('Install Locked Version');
+	await assert.rejects(m.forProject(root), /does not match/);
+	await assert.rejects(m.forProject(root), /requires SilicTS/);
+	assert.equal(prompts.length, 1);
+	assert.deepEqual(logs, []);
 });

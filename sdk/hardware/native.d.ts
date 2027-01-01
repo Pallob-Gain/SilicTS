@@ -10,8 +10,18 @@ export interface GpioInputOptions {
 }
 export interface GpioOutputOptions { pin: u8; initial?: boolean }
 
-/** Static resource declarations: options must be known during compilation. */
+/** Claim one input at compile time. Choose a board pin with the requested pull and interrupt capabilities. */
 export function input(options: GpioInputOptions): GpioInput;
+/**
+ * Claim one output at compile time. Use a free exposed GPIO and set initial to choose the startup level.
+ * @example
+ * ```ts
+ * import { gpio } from '@silicts/hardware';
+ * import { target } from '@silicts/target';
+ * const led = gpio.output({ pin: target.pins.GPIO2, initial: false });
+ * led.write(true);
+ * ```
+ */
 export function output(options: GpioOutputOptions): GpioOutput;
 
 /** Runtime operations linked by the SDK native binding catalog. */

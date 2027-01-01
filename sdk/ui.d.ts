@@ -8,6 +8,7 @@ declare namespace JSX {
 }
 
 declare module '@uvm/ui' {
+	/** Mount the root component on a display created once in the application entry. */
 	export function render(component: () => JSX.Element, options: {
 		display: import('@uvm/display').Display;
 		/** @deprecated Attach touch with createDisplay({ ..., touch }) instead. Do not specify both. */
@@ -16,6 +17,7 @@ declare module '@uvm/ui' {
 	export type Child = JSX.Child;
 	export interface State<T> { value: T }
 
+	/** Create reactive state. Read .value in a component and assign .value from its event handlers. */
 	export function state(value: string): State<string>;
 	export function state(value: boolean): State<boolean>;
 	export function state(value: null): State<null>;
@@ -88,7 +90,9 @@ declare module '@uvm/ui' {
 	}
 	/** Non-root Views may retain their subtree while excluding it from layout/input. */
 	export function View(props: { style?: Style; visible?: boolean; children?: Child }): JSX.Element;
+	/** Display scalar children as text. Use style.fontSize for logical pixels and style.color for the foreground. */
 	export function Text(props: { style?: Style; children?: Child }): JSX.Element;
+	/** Run onClick when pressed. Set enabled to false to disable input while preserving the layout. */
 	export function Button(props: { style?: Style; enabled?: boolean; onClick?: () => void; children?: Child }): JSX.Element;
 	export interface ImageSource { readonly __uvmImageSource: unique symbol }
 	export interface ImageStyle {
@@ -110,8 +114,34 @@ declare module '@uvm/ui' {
 	}
 	/** A finite value from 0 through 100. Invalid values cause an application panic. */
 	export function Progress(props: { value: f32; variant?: 'bar' | 'ring'; style?: ProgressStyle }): JSX.Element;
-	/** Controlled slider, 0..100. Taller sliders increase from bottom to top. Other sliders increase left to right. Assign onChange percentages to state. */
-	export function Slider(props: { value: int; enabled?: boolean; onChange?: (value: int) => void; style?: ProgressStyle }): JSX.Element;
+	/**
+	 * Controlled slider, 0..100. Set the height above the width to increase from bottom to top.
+	 * A square or wider slider increases from left to right. Dimensions determine direction.
+	 * @example
+	 * ```tsx
+	 * import { Slider, View, state } from '@silicts/ui';
+	 *
+	 * export function App() {
+	 *     const level = state<int>(50);
+	 *     return (
+	 *         <View style={{ flex: 1 }}>
+	 *             <Slider value={level.value} onChange={value => { level.value = value; }}
+	 *                 style={{ width: 180, height: 24, color: '#1e8042' }} />
+	 *         </View>
+	 *     );
+	 * }
+	 * ```
+	 */
+	export function Slider(props: {
+		/** Current integer percentage, from 0 to 100. */
+		value: int;
+		/** Set false to disable user input. */
+		enabled?: boolean;
+		/** Assign the new percentage to the same state that supplies value. */
+		onChange?: (value: int) => void;
+		/** Width and height default to 160 × 24. Use color for the fill and backgroundColor for the track. */
+		style?: ProgressStyle;
+	}): JSX.Element;
 }
 
 declare module '*.png' {

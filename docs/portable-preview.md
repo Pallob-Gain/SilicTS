@@ -47,6 +47,39 @@ if ($LASTEXITCODE -ne 0) { throw 'Installer provenance verification failed.' }
 
 Only after verification succeeds, use `.\silicts-init.exe --dry-run` to inspect the installer or `.\silicts-init.exe` to install. The installer contains the release manifest and checks each download before installation. Maintainers can [verify the complete set of assets](plans/managed/github-delivery.md#verify-a-windows-candidate-with-sigstore).
 
+## Manage terminal installations
+
+The commands below are in the development CLI. The original 0.1.0 release predates terminal updates. Check `silicts --help` first. Install a release that includes these commands in its default Windows location to use version switching. Locally built and portable copies can inspect releases without taking over your terminal.
+
+```powershell
+silicts self list
+silicts update --check
+silicts update --yes
+silicts --version
+silicts doctor --offline
+```
+
+`update` without `--yes` previews the download, destination and release notes. With `--yes`, SilicTS reuses a verified copy or installs the latest stable release alongside the current one. It checks the installed inventory and runs the new CLI's version and doctor checks before changing the default. It keeps the launcher on your PATH. A failed verification leaves the selection unchanged.
+
+For a release newer than the bundled checksums, install [GitHub CLI](https://cli.github.com/) in `%ProgramFiles%\GitHub CLI`. SilicTS checks that the [GitHub attestation](#verify-the-installer-with-github-cli) covers the metadata, ZIP and installer from the same Windows release workflow on `main`. The terminal and extension share verified release files. Their default selections are independent. Use `--offline` to limit operations to locally available versions.
+
+| Task | Command |
+| --- | --- |
+| Install a specific version without selecting it | `silicts self install <version> --yes` |
+| Choose an installed release | `silicts self use <version>` |
+| Return to the previous selection | `silicts self rollback` |
+| Verify or replace the selected release alongside a damaged copy | `silicts self repair --yes` |
+| Restore a missing project engine after reviewing the lock | `silicts restore --locked --yes` |
+| Preview removing a single inactive release | `silicts uninstall <version>` |
+| Remove that inactive release | `silicts uninstall <version> --yes` |
+| Check installed firmware tools without connecting a board | `silicts doctor --device` |
+
+Replace `<version>` with an exact release such as `0.1.0`. Keep the original launcher installed while using it to select other releases. Run `silicts uninstall` for instructions on [removing the launcher with its matching installer](shared-toolchain.md#remove-the-default-windows-release). A damaged launcher that cannot start also requires an external installer. Keep project files outside installation folders.
+
+**Projects keep their own versions.** For example, after a terminal update, `silicts check` in a locked app selects its installed engine by version and inventory digest. If that exact engine is missing, the command stops. Only `restore --yes` can fetch it on the project's behalf. A project cannot name an executable or download location. Keep `silicts.lock.json` under source control.
+
+For device compilers and cached archives, see [Maintain the shared core](shared-toolchain.md#maintain-the-shared-core-from-the-windows-cli). To install libraries, boards and chip profiles, see [Community registry](community-registry.md).
+
 ## Build the local preview from source
 
 You can build and install SilicTS directly from the Git repository on **Windows x64**. Skip to [Install from a local ZIP](#start-from-a-local-zip) if you already have the archive.
@@ -185,7 +218,7 @@ Commit the two SilicTS files, source, assets, shared settings and `.gitignore`. 
 
 - Commands use the nearest `silicts.json`. From a workspace, pass `--project <folder>` or `--project <path-to-silicts.json>`. An app with multiple entries defaults to the one declared `src/main.ts` or `src/main.tsx`. Use `--entry` to select another declared file. The entry must be listed in the manifest.
 - `silicts doctor` checks the inventory and the current project, when present. From a workspace it lists declared members. It never installs components. A digest checks local consistency. Release signing is separate.
-- `silicts restore` can create the first lock for an existing v1 app. `--locked` requires that the lock already matches. A different target in the manifest or a different preview build requires an explicit decision. To change the pin, keep a backup of the old lock outside the app, remove the working copy, run `silicts restore` and review the new lock. The preview does not fetch other engine releases. Restore can fetch Arduino sources unless you pass `--offline`.
+- `silicts restore` can create the first lock for an existing v1 app. `--locked` requires that the lock already matches. A different target in the manifest or a different preview build requires an explicit decision. To change the pin, keep a backup of the old lock outside the app, remove the working copy, run `silicts restore` and review the new lock. For a missing release on a managed installation, see [terminal version management](#manage-terminal-installations). Restore can fetch Arduino sources unless you pass `--offline`.
 - `silicts check` compiles the selected entry and verifies the resulting package. `sim` recompiles before launching. A failed check leaves any previous successful build in place. Fix the reported source location and retry.
 - `silicts sim --headless --click 4 --json` reports the initial and updated states of Touch Counter. `silicts sim --smoke` opens a GTK window, tests a button and reset, then closes it. Use plain `sim` for interactive work.
 - `--json` returns a single versioned result with a request ID, status, diagnostics and any generated artifacts. Source ranges use zero-based UTF-16 positions. Process exit zero means success. The Windows launcher supervises owned processes so closing it also closes the simulator.

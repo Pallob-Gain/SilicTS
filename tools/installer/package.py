@@ -73,6 +73,7 @@ def build_installer(path, report, output):
     # The bootstrap embeds this same notice. Check before building from an older ZIP.
     license_text = (crate.parents[1] / 'LICENSE').read_text(encoding='utf-8')
     with zipfile.ZipFile(path) as archive:
+        preview_sha256 = hashlib.sha256(archive.read('engine/preview.json')).hexdigest()
         if ('engine/LICENSE' not in archive.namelist()
                 or archive.read('engine/LICENSE').decode('utf-8').splitlines() != license_text.splitlines()):
             raise ValueError('Rebuild the Windows preview with the current SilicTS license')
@@ -87,6 +88,7 @@ def build_installer(path, report, output):
         manifest = {key: report[key] for key in (
             'schemaVersion', 'host', 'version', 'protocolVersion', 'packageVersion',
             'aotAbiVersion', 'bytes', 'unpackedBytes', 'entries', 'sha256', 'inventorySha256')}
+        manifest['previewSha256'] = preview_sha256
         manifest['archive'] = f'SilicTS-{version}-win32-x64.zip'
         zip_path = stage / manifest['archive']
         public = os.environ.get('SILICTS_PUBLIC_RELEASE') == '1'

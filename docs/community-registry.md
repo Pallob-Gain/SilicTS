@@ -1,12 +1,12 @@
 # Community registry
 
-Use the registry to add a TypeScript library, a board definition or a chip profile to one SilicTS application. Authors keep their sources in public GitHub repositories. The CLI and the VS Code extension ship a reviewed snapshot of [the catalog](../registry/catalog.json). Browsing works offline. Updating your tools brings in new catalog entries.
+Use the registry to add a TypeScript library, a board definition or a chip profile to a SilicTS application. Authors keep their sources in public GitHub repositories. The CLI and VS Code extension ship a reviewed snapshot of [the catalog](../registry/catalog.json). Browsing and checking for package updates work offline. Update your tools to receive newer snapshots.
 
 ## Add a package from VS Code
 
 1. Open the application folder containing `silicts.json`. Run **SilicTS: Browse Community Registry** from the Command Palette.
-2. Search by name, kind or description. Choose an entry and review the repository, commit and license.
-3. Choose **Add to Project**. For libraries, use the relative import shown by the extension. For a board, select it as the project target. For a chip profile, allow the separate toolchain setup when you need a firmware build.
+2. Search by name, kind or description. Choose an entry and review its repository, commit and license.
+3. Choose **Add to Project**. For libraries, use the relative import shown by the extension. For a board, select it as the project target. For ESP32-S3 firmware builds, set up the toolchain separately.
 
 Try **Byte protocol**. In `src/main.ts`, use the installed module to compute the standard CRC-16/CCITT-FALSE check value.
 
@@ -16,15 +16,18 @@ import { crc16 } from '../vendor/silicts/libraries/pallob-gain.protocol/index';
 console.log(crc16([49, 50, 51, 52, 53, 54, 55, 56, 57])); // 10673
 ```
 
-The original 0.1.0 CLI can compile these relative imports and already includes the ES3C28P and ESP32-S3. Use the extension to manage packages with that CLI. The extension verifies the package lock before starting a check, simulation, build or upload. Terminal-side registry checks, custom board selection and the following terminal commands require a CLI that lists `registry` in `silicts --help`.
+Run **SilicTS: Manage Registry Packages** to inspect each project's pins and available updates. Select a package, choose a reviewed version and confirm the revision. For an edited or missing package, choose **Repair Package**. To remove a verified package, choose **Remove from Project**. Remove your application's imports separately.
+
+The original 0.1.0 CLI can compile relative imports and includes the ES3C28P and ESP32-S3. Use the extension to manage packages with that CLI. The extension verifies the registry lock before starting a check, simulation, build or upload. Custom board selection and the terminal commands below require a CLI release listing those commands in `silicts --help`.
 
 ## Use the terminal
 
-Search from any folder. Run the remaining commands from an application directory, or add `--project <folder>`. If several versions match, specify the version explicitly.
+Search from any folder. Run the remaining commands from an application directory, or add `--project <folder>`. If several versions match an install, specify one explicitly.
 
 ```sh
 silicts registry search crc-16
 silicts registry install library pallob-gain.protocol 0.1.0
+silicts registry list
 silicts registry verify
 ```
 
@@ -42,39 +45,71 @@ silicts core install esp32s3
 | --- | --- | --- |
 | Library | `vendor/silicts/libraries/<publisher.package>/index.ts` | Source code compiled when imported. The [native library guide](native-libraries-guide.md) covers C/C++ and Arduino bindings separately. |
 | Board | `hardware/boards/<id>/board.json` | A project-local board selectable by ID, using drivers available in the selected engine. |
-| Core | `hardware/chips/<id>/chip.json` | Pin and peripheral capabilities. The installed CLI supplies the compiler backend and provisions the vendor tools separately. |
+| Core | `hardware/chips/<id>/chip.json` | Pin and peripheral capabilities. The CLI supplies the compiler backend and provisions the vendor tools separately. |
 
-A board can use an existing chip profile. A chip profile alone cannot add support for a new CPU or provide an executable backend. The managed firmware toolchain currently supports ESP32-S3. For a new architecture, see [Contributing](../CONTRIBUTING.md).
+Registry board submissions must target a chip definition bundled with the engine. You can submit and pin additional chip profiles independently. A chip profile alone cannot add support for a new CPU or provide an executable backend. The managed firmware toolchain currently supports ESP32-S3. For a new architecture, see [Contributing](../CONTRIBUTING.md).
+
+## Manage versions
+
+`silicts registry list` reports each pin's version, file state and any newer reviewed version. Add `--json` for the structured inventory. These examples use Byte protocol. Substitute the kind and ID of any installed package.
+
+| Goal | Command |
+| --- | --- |
+| Update to the newest reviewed version | `silicts registry update library pallob-gain.protocol` |
+| Return to a specific published version | `silicts registry update library pallob-gain.protocol 0.1.0` |
+| Download the pinned version again, preserving local edits | `silicts registry repair library pallob-gain.protocol` |
+| Remove the verified directory and pin | `silicts registry remove library pallob-gain.protocol` |
+
+Updates are explicit. An install never replaces another version. A version change checks the currently installed files, downloads the selected release and verifies every file before replacing the old version. An invalid download leaves the original files and lock unchanged. Choose a different project target before removing a selected board. Remove boards that use a pinned chip before removing the chip profile.
 
 ## Share and restore a project
 
-Commit `silicts.registry.lock.json` alongside `silicts.json` and `silicts.lock.json`. The separate registry lock records the exact source commit, version and file inventory digest. The engine lock and native bindings keep their existing formats. Use a tool release containing those pins.
+Commit `silicts.registry.lock.json` alongside `silicts.json` and `silicts.lock.json`. The separate registry lock records the exact source commit, version and file inventory digest. Use a tool release containing those pins.
 
 - Run **SilicTS: Verify Registry Packages** or `silicts registry verify` to check every file against the bundled snapshot.
-- Run **SilicTS: Restore Registry Packages** or `silicts registry restore` to fetch missing package directories. A registry-aware `silicts restore --locked` also restores these packages.
-- Use `silicts registry restore --offline` to check that every package is present without contacting GitHub. To work offline on another machine, copy the pinned directories unchanged. If checking them into Git, disable line-ending conversion for those paths. Verification compares exact bytes.
-- If an installed file differs, back up your edits and move that package directory aside before restoring. The installer preserves edited files and refuses to replace an existing pin with another version.
-- After an interrupted install, check that no other install is running, move any leftover `.silicts-registry-install` folder aside, then run restore. A published pin can recover its missing package.
+- Run **SilicTS: Restore Registry Packages** or `silicts registry restore` to fetch missing package directories. A registry-aware `silicts restore --locked` also restores them.
+- Use `silicts registry restore --offline` to check all packages without contacting GitHub. To work offline on another machine, copy the pinned directories unchanged. If checking them into Git, disable line-ending conversion for those paths. Verification compares exact bytes.
+- Restore and update stop if a file differs. Repair moves the previous directory into a unique `.silicts-registry-backup-*` folder under the project. Review and save your edits from the reported backup before deleting it.
+- After an interrupted operation, check that no other installation is running, then move any leftover `.silicts-registry-install` directory aside. Its `previous` subdirectory may contain the prior package. Use `registry list` to identify missing or mismatched pins and restore or repair them. Recover a damaged lock from version control.
 
-## Contribute a package through GitHub
+## Submit a package from your own GitHub repository
 
-1. Put the package in a public GitHub repository. Include a license, API documentation, a working example and tests. For a board include a schematic or pin reference and board revision. Follow the [board and driver guide](board-and-driver-guide.md). For a chip include the capability table and identify its supported backend.
-2. Choose a release commit and get its full 40-character SHA with `git rev-parse HEAD`. Copy a matching entry in [registry/catalog.json](../registry/catalog.json). Follow the [schema](../registry/catalog.schema.json) and use a new version for every change. Give a library the ID `<lowercase-github-owner>.<name>`. Hardware IDs must match their descriptors.
-3. Declare a complete, flat file list with `LICENSE` and the entry file in the table above. You may also add `README.md` and supporting TypeScript or TSX files for a library. Source paths are relative to the GitHub repository root. Destination paths are single filenames. Keep each package within 64 files and 8 MiB. Packages must be self-contained and may use the SilicTS SDK. There are no install hooks or transitive package downloads.
-4. Record exact byte counts and SHA-256 values from the committed blobs. Run this example in the package repository once per file, changing `src/index.ts` to the source path.
+### 1. Prepare the files
 
-```sh
-node -e "const b=require('node:child_process').execFileSync('git',['show','HEAD:src/index.ts'],{maxBuffer:8388608}); console.log(b.length,require('node:crypto').createHash('sha256').update(b).digest('hex'))"
-```
+Copy the contents of one template directory to the root of a new repository. These are examples for authors. They are absent from the published catalog.
 
-5. In the SilicTS checkout, install development dependencies and check the catalog.
+| Starter | What to customize |
+| --- | --- |
+| [BME280 TypeScript library](../registry/templates/library) | Use a publisher-prefixed ID, document the public API and include a tested example. The sample decodes raw counts and includes a desktop test vector. |
+| [ESP32-S3 board](../registry/templates/board) | Identify the board revision, cite its schematic and check memory, GPIO reservations and pin aliases. Follow the [board and driver guide](board-and-driver-guide.md). |
+| [Chip capability profile](../registry/templates/core) | Cite the device reference, describe the capabilities and state which backend is available. The sample profile is illustrative and has no firmware backend. |
+
+Edit [`silicts.package.json`](../registry/templates/library/silicts.package.json) using the [author schema](../registry/package.schema.json). Replace `example` with your GitHub owner, set `repository` to `Owner/Repo`, choose a three-part version such as `1.0.0` and retain applicable license notices. Use `<lowercase-github-owner>.<name>` for a library. Hardware IDs must match the descriptor.
+
+The `files` object maps installed filenames to paths from your repository root. Include `LICENSE` and the entry file for your package kind. You may include `README.md` and library helpers ending in `.ts` or `.tsx`. Use a flat installed directory and keep each package within 64 files and 8 MiB. Use static imports from listed sibling modules or the SilicTS SDK. There are no install hooks or transitive downloads.
+
+### 2. Generate a review entry
+
+Commit the files in your own repository. From a separate SilicTS development checkout with Node 24 and Git, run the following commands. Replace `../my-package` with your package repository.
 
 ```sh
 npm ci --ignore-scripts
+node tools/prepare-registry.mjs ../my-package
+```
+
+The generator reads the manifest and files from the committed Git objects. It ignores working-tree edits and uses the bytes GitHub will serve, including line endings. To select a different commit, append its full 40-character SHA. The tool validates the ID, version, inventory, imports and hardware data, calculates byte counts and SHA-256 values, and prints one JSON entry. It leaves both repositories unchanged.
+
+### 3. Request review
+
+Make the release commit available in your public repository. Append the generated entry to the `packages` array in [registry/catalog.json](../registry/catalog.json) following the [catalog schema](../registry/catalog.schema.json). Leave existing entries unchanged. Check your proposed catalog from the SilicTS checkout.
+
+```sh
 node tools/check-registry.mjs --online
 node --test tests/registry.test.mjs
 ```
 
-6. Open a pull request with the catalog entry, source revision, example and test results. [Read-only CI](../.github/workflows/community-registry.yml) checks prior pins, fetches the listed bytes at immutable commits and parses the TS syntax and hardware descriptions. It never installs or executes the downloaded modules. Maintainers review ownership, licensing, imports, compatibility and hardware evidence before accepting the entry. The approved snapshot reaches users with a subsequent CLI or extension release.
+Open a pull request with the catalog entry, source revision, example, supported targets and test results. Include a maintainer contact and distinguish desktop, firmware build and physical device tests. [Read-only CI](../.github/workflows/community-registry.yml) checks previous pins, fetches the listed bytes at immutable commits and repeats the static validation. It never installs or executes downloaded modules. Maintainers review ownership, licensing, imports, compatibility and hardware evidence. Approved entries reach users with a subsequent CLI or extension release.
 
-The trust boundary is the installed release and its reviewed catalog. Packages have integrity checks against that snapshot. They do not carry separate publisher signatures. Review a library before importing it and verify hardware pin assignments before flashing.
+For an update, keep the existing ID and GitHub owner, increment the version, commit the changes and repeat steps 2 and 3. Existing projects keep their previous pin until the user explicitly chooses another version.
+
+The installed release and its reviewed catalog are the trust boundary. Checksums verify package contents against that snapshot. There are no separate publisher signatures. Review libraries before importing them and verify board wiring before flashing.

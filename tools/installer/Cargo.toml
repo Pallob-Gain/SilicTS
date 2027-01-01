@@ -1,7 +1,7 @@
 # SilicTS Windows release bootstrap.
 [package]
 name = "silicts-init"
-version = "0.1.0"
+version = "0.1.1"
 license = "MIT"
 edition = "2024"
 rust-version = "1.95"
@@ -19,7 +19,7 @@ zip = { version = "0.6.6", default-features = false, features = ["deflate"] }
 
 [target.'cfg(windows)'.dependencies]
 winreg = "0.52.0"
-windows-sys = { version = "=0.61.2", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging", "Win32_System_SystemInformation"] }
+windows-sys = { version = "=0.61.2", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_UI_WindowsAndMessaging", "Win32_System_SystemInformation"] }
 
 [profile.release]
 opt-level = "s"

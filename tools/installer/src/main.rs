@@ -2,6 +2,7 @@
 // Each signed executable embeds one manifest. No channel lookup or checksum
 // supplied by the download server can change what this executable installs.
 mod archive;
+mod uninstall;
 mod user_path;
 
 use serde::Deserialize;
@@ -29,6 +30,7 @@ struct Release {
     entries: usize,
     sha256: String,
     inventory_sha256: String,
+    preview_sha256: String,
     protocol_version: u32,
     package_version: u32,
     aot_abi_version: u32,
@@ -67,6 +69,7 @@ impl Release {
             || r.archive != format!("SilicTS-{}-win32-x64.zip", r.version)
             || !valid_hash(&r.sha256)
             || !valid_hash(&r.inventory_sha256)
+            || !valid_hash(&r.preview_sha256)
             || r.bytes == 0
             || r.unpacked_bytes == 0
             || r.entries < 2
@@ -78,6 +81,17 @@ impl Release {
         Ok(r)
     }
 
+    fn destination(&self, local: &Path) -> Result<PathBuf> {
+        if !local.is_absolute()
+            || local
+                .components()
+                .any(|part| matches!(part, std::path::Component::ParentDir))
+        {
+            return Err("Windows LocalAppData directory is unavailable.".into());
+        }
+        Ok(local.join("Programs/SilicTS/releases").join(&self.version))
+    }
+
     fn url(&self) -> String {
         format!("{RELEASES}/v{}/{}", self.version, self.archive)
     }
@@ -86,7 +100,8 @@ impl Release {
         let exe = home.join("bin/silicts.exe");
         for action in ["--version", "doctor"] {
             let output = Command::new(&exe)
-                .args([action, "--json"])
+                .args([action, "--json", "--offline"])
+                .env("SILICTS_EXACT_ENGINE", "1")
                 .current_dir(home)
                 .env_remove("NODE_OPTIONS")
                 .env_remove("NODE_PATH")
@@ -133,15 +148,7 @@ impl Release {
         let _lock = if portable {
             None
         } else {
-            let lock = fs::OpenOptions::new()
-                .create(true)
-                .truncate(false)
-                .write(true)
-                .open(parent.join("install.lock"))
-                .map_err(io_error)?;
-            lock.try_lock()
-                .map_err(|_| "Another SilicTS install is in progress.")?;
-            Some(lock)
+            Some(install_lock(parent)?)
         };
         if !matches!(dest.symlink_metadata(), Err(e) if e.kind() == io::ErrorKind::NotFound) {
             return Err(format!(
@@ -192,6 +199,19 @@ impl Release {
         }
         Ok(dest.join("bin"))
     }
+}
+
+fn install_lock(parent: &Path) -> Result<fs::File> {
+    let file = parent.join("install.lock");
+    let lock = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(file)
+        .map_err(io_error)?;
+    lock.try_lock()
+        .map_err(|_| "Another SilicTS installation or removal is in progress.")?;
+    Ok(lock)
 }
 
 fn io_error(e: io::Error) -> String {
@@ -248,6 +268,7 @@ fn download(_: &str, _: &Path, _: u64) -> Result<()> {
 
 fn run() -> Result<()> {
     let mut yes = false;
+    let mut uninstall = false;
     let mut path = true;
     let mut dry = false;
     let mut portable = None;
@@ -255,6 +276,7 @@ fn run() -> Result<()> {
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--yes" => yes = true,
+            "--uninstall" if !uninstall => uninstall = true,
             "--no-modify-path" => path = false,
             "--dry-run" => dry = true,
             "--portable" if portable.is_none() => {
@@ -271,7 +293,7 @@ fn run() -> Result<()> {
             }
             "--help" | "-h" => {
                 println!(
-                    "silicts-init [--yes] [--portable NEW_DIRECTORY] [--no-modify-path] [--dry-run] [--license]\nInstall the matching Windows x64 CLI, SDK and simulator for this user."
+                    "silicts-init [--yes] [--portable NEW_DIRECTORY] [--no-modify-path] [--dry-run] [--license]\nInstall the matching Windows x64 CLI, SDK and simulator for this user.\n\nsilicts-init --uninstall [--yes] [--no-modify-path]\nPreview removal of this exact per-user release. Add --yes to apply."
                 );
                 return Ok(());
             }
@@ -284,13 +306,20 @@ fn run() -> Result<()> {
     let r = Release::parse(MANIFEST)?;
     let is_portable = portable.is_some();
     let dest = match portable {
+        Some(_) if uninstall => {
+            return Err("--uninstall only supports the default per-user installation.".into());
+        }
         Some(dir) => dir,
-        None => env::var_os("LOCALAPPDATA")
-            .map(PathBuf::from)
-            .filter(|p| p.is_absolute())
-            .ok_or("Windows LocalAppData directory is unavailable.")?
-            .join("Programs/SilicTS/releases")
-            .join(&r.version),
+        None => {
+            let local = PathBuf::from(
+                env::var_os("LOCALAPPDATA")
+                    .ok_or("Windows LocalAppData directory is unavailable.")?,
+            );
+            if uninstall {
+                return r.uninstall(&local, yes && !dry, path, user_path::deactivate);
+            }
+            r.destination(&local)?
+        }
     };
     let mut installed = r.unpacked_bytes;
     println!(

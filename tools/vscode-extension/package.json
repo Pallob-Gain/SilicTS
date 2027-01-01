@@ -1,7 +1,7 @@
 {
 	"name": "silicts-typescript",
 	"publisher": "silicts",
-	"version": "0.1.1",
+	"version": "0.1.2",
 	"displayName": "SilicTS",
 	"description": "Build embedded TypeScript apps and reactive TSX touchscreens. Simulate on your desktop, flash ESP32-S3 boards and monitor serial output.",
 	"preview": true,
@@ -89,6 +89,11 @@
 				"command": "silicts.registry",
 				"category": "SilicTS",
 				"title": "Browse Community Registry"
+			},
+			{
+				"command": "silicts.managePackages",
+				"category": "SilicTS",
+				"title": "Manage Registry Packages"
 			},
 			{
 				"command": "silicts.verifyPackages",
@@ -205,7 +210,13 @@
 					],
 					"default": "notify",
 					"scope": "machine",
-					"description": "When this extension includes a newer verified toolchain release, ask first, install automatically or wait for a manual check. Applies to extension-managed installations only."
+					"description": "When GitHub Releases offers a newer verified toolchain, ask first, install automatically or wait for a manual check. Applies to extension-managed installations only."
+				},
+				"silicts.liveDiagnostics": {
+					"type": "boolean",
+					"default": true,
+					"scope": "resource",
+					"description": "Check unsaved files for unsupported annotations and literal hardware conflicts using the bundled SDK and the saved application target."
 				},
 				"silicts.checkOnSave": {
 					"type": "boolean",

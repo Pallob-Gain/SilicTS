@@ -9,7 +9,7 @@ async function run() {
 	const installed = await vscode.commands.getCommands(true);
 	for (const key of ['setup', 'newProject', 'selectChip', 'selectBoard', 'selectPort', 'uploadPort', 'check', 'sim',
 		'installCore', 'build', 'buildFlags', 'cancelBuild', 'upload', 'cancelUpload', 'monitor',
-		'install', 'update', 'repair', 'switchVersion', 'registry', 'verifyPackages', 'restorePackages', 'sdkDocs', 'projectHelp', 'openTerminal']) {
+		'install', 'update', 'repair', 'switchVersion', 'registry', 'managePackages', 'verifyPackages', 'restorePackages', 'sdkDocs', 'projectHelp', 'openTerminal']) {
 		assert.ok(installed.includes('silicts.' + key), 'Missing command ' + key);
 	}
 	console.log('Activated SilicTS in VS Code with all project and installation commands. ' + extension.extensionPath);

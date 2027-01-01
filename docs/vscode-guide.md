@@ -26,7 +26,7 @@ See [VS Code's development workflow](https://code.visualstudio.com/api/get-start
 
 Both local and Marketplace builds render the [SilicTS logo](assets/silicts.svg) as a 256 × 256 PNG. After changing the SVG, run `npm run build:editor -- --update-icon` and commit the refreshed `tools/vscode-extension/icon.png` for the Extension Development Host. CI checks that this copy matches the packaged logo.
 
-Run `npm run build:editor` from the checkout. It uses Microsoft's [VSIX packaging tool](https://code.visualstudio.com/api/working-with-extensions/publishing-extension) via npm. The first run requires an internet connection. The output is `out/silicts-local-0.1.1.vsix`. In a test profile, run **Extensions: Install from VSIX…** and select the file.
+Run `npm run build:editor` from the checkout. It uses Microsoft's [VSIX packaging tool](https://code.visualstudio.com/api/working-with-extensions/publishing-extension) via npm. The first run requires an internet connection. The output is `out/silicts-local-0.1.2.vsix`. In a test profile, run **Extensions: Install from VSIX…** and select the file.
 
 The VSIX contains the project commands. It uses a separate installation of the compiler, SDK and simulator. The [VS Code Marketplace workflow](https://github.com/Pallob-Gain/SilicTS/actions/workflows/vscode-marketplace.yml) also produces a `silicts-vscode` artifact on branches that contain the workflow. Download the ZIP from the trusted run and extract the VSIX before installing.
 
@@ -45,22 +45,22 @@ The local installer checks every copied file and refuses to replace an existing 
 
 ## Update, repair or roll back
 
-SilicTS installs releases side by side in `%LOCALAPPDATA%\Programs\SilicTS\releases`. The first Windows release is **0.1.0**. The extension and compiler have independent version numbers. The list of approved installers and file inventories ships inside the extension. Update the extension to receive new release pins.
+SilicTS installs releases side by side in `%LOCALAPPDATA%\Programs\SilicTS\releases`. The first Windows release is **0.1.0**. The extension and compiler have independent version numbers. The extension includes trusted checksums for known installers and file inventories. Starting with extension 0.1.2, it checks newer GitHub Releases using [the same verification logic as the CLI](portable-preview.md#manage-terminal-installations). Install GitHub CLI in its default Windows location to verify new releases.
 
 | Command or user setting | Effect |
 | --- | --- |
-| **Check for Toolchain Updates** | Compare the managed installation with the latest approved version in this extension. |
+| **Check for Toolchain Updates** | Compare the managed installation with the latest verified stable version. |
 | `silicts.toolchainUpdates` | `notify` asks when a newer release is available. `automatic` installs it on activation. `off` leaves checks to you. Offline mode prevents downloads. |
 | **Repair Toolchain** | Verify the current release. If it is damaged, install a fresh copy of the same version alongside it. A failed attempt leaves the previous selection in place. |
 | **Switch Toolchain Version (Rollback)** | Select an installed release after verifying its complete inventory and running `doctor`. Selecting an older release pauses automatic upgrades until you choose to update. |
 
 Automatic updates apply only to extension-managed releases. Manually selected development builds stay in place. If setup is interrupted, run setup again. It can reuse a completely installed release. The bootstrap digest, package digest and installed inventory must match before activation. [Sigstore provenance](plans/managed/github-delivery.md#verify-a-windows-candidate-with-sigstore) is available for independent verification.
 
-New projects use the selected version. When a project pins a different release in `silicts.lock.json`, the extension looks for a verified local copy with that version and digest. Keep earlier versions for those projects. A missing version needs a matching installation. An extension update never rewrites your project lock. Already running terminals keep their environment. The extension leaves the Windows user PATH and installations managed outside VS Code alone.
+New projects use the selected version. When a project pins a different release in `silicts.lock.json`, the extension looks for a verified local copy with that version and digest. Keep earlier versions for those projects. If the engine is missing, an explicit project command can offer to verify and download that exact release. Background checks on save do not ask to install software. An extension update never rewrites your project lock. Already running terminals keep their environment. The extension leaves the Windows user PATH and installations managed outside VS Code alone.
 
 ## Community packages
 
-Open the project and run **SilicTS: Browse Community Registry**. Choose a library, board or chip profile, review its GitHub commit and license and confirm. **Verify Registry Packages** checks the locked contents. **Restore Registry Packages** retrieves missing packages. See the [registry guide](community-registry.md) for the project layout, CLI compatibility and contribution process.
+Open the project and run **SilicTS: Browse Community Registry**. Choose a library, board or chip profile, review its GitHub commit and license and confirm. **Manage Registry Packages** lists installed versions and lets you update, repair or remove a package. **Verify Registry Packages** checks the locked contents. **Restore Registry Packages** retrieves missing packages. See the [registry guide](community-registry.md) for the project layout, CLI compatibility and contribution process.
 
 ## Select a chip, board or port
 
@@ -101,7 +101,7 @@ The `target` command requires a matching project lock. After copying a project w
 
 ## Completion and diagnostics
 
-Save your source and open **Problems** to see diagnostics from the selected compiler. Use **SilicTS: Browse SDK Reference** for offline lookup or **SilicTS: Open Project Context for AI** to prepare a read-only project summary. See [SDK reference, diagnostics and project context](sdk-editor.md) for examples and privacy details.
+Hover over SDK imports and TSX props for examples. Complete `target.pins.` for the current built-in board. Open **Problems** for live type and hardware checks, press **Ctrl+.** for fixes, and save for full checks from the selected compiler. Use **SilicTS: Browse SDK Reference** for offline lookup or **SilicTS: Open Project Context for AI** to prepare a read-only project summary. See [SDK reference, diagnostics and project context](sdk-editor.md) for examples and privacy details.
 
 Managed apps have generated SDK paths and a local JSON schema. Run `silicts restore` to refresh them after moving an installation. The VSIX uses those declarations for completions and the CLI for project checks.
 

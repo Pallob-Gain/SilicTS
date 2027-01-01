@@ -1,5 +1,12 @@
 # SilicTS for VS Code
 
+## 0.1.2
+
+- Get SDK examples, TSX prop help and board pin completions while editing. Review pin capabilities and peripheral limits in the offline reference or the read-only project summary for AI.
+- See unsupported annotations and literal hardware conflicts before saving. Use Quick Fix for numeric types, board details and native argument guidance.
+- Use **Manage Registry Packages** to update, repair or remove installed packages.
+- Verify newer toolchain releases with GitHub attestations using the GitHub CLI installed under Windows Program Files.
+
 ## 0.1.1
 
 - Install the public Windows x64 toolchain from GitHub Releases or reuse a verified installation.

@@ -2,6 +2,13 @@
 
 # Change log: native-performance work
 
+## Manage installed tools, project packages and SDK help
+
+- The Windows launcher and extension share release discovery, inventory verification and side-by-side installations. A matching project lock selects an installed engine. New downloads require a verified release and user authorization. Terminal selection, rollback and repair keep the project pin intact.
+- The installer can remove its exact Windows installation. Core maintenance checks ownership and active users, and cache cleanup is limited to recognized compiler archives.
+- VS Code provides offline TSX and hardware suggestions, per-file diagnostics, quick fixes and a project summary. The same SDK index generates a linked Markdown reference. Saving a file never initiates an installer prompt.
+- Added reviewed GitHub package updates, repair and removal, contribution templates, and checks against modifying previously approved revisions. Chip profiles describe hardware. Firmware support for a new CPU still requires a backend.
+
 ## Prepare the VS Code Marketplace package
 
 The [extension](../vscode-guide.md) includes the SilicTS icon, searchable metadata, a setup guide and a first-project walkthrough. The [Marketplace workflow](managed/github-delivery.md#publish-the-vs-code-extension) builds and checks a VSIX independently of the Windows installer. Only an explicit version request from `main` can publish through the publisher's GitHub policy.

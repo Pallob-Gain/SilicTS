@@ -61,7 +61,12 @@ try {
 	const license = read(path.join(root, 'LICENSE'));
 	assert.equal(read(path.join(bundle, 'engine/LICENSE')), license);
 	const doctor = run(temp, ['doctor']);
+
 	assert.ok(doctor.installation.files > 0);
+	assert.equal(run(temp, ['self', 'list']).toolchain.active.version, doctor.engine.version);
+	assert.equal(run(temp, ['update', '--check']).toolchain.action, 'update');
+	assert.ok(Array.isArray(run(temp, ['registry', 'search']).packages));
+	assert.equal(run(temp, ['cache', 'clean']).cache.dryRun, true);
 	const listed = run(temp, ['core', 'list']).cores;
 	assert.equal(listed.find(c => c.id === 'esp32s3')?.installed, false);
 	assert.equal(run(temp, ['core', 'install', 'esp32s3'], { fails: true }).diagnostics[0].code, 'SIL1501');
@@ -172,6 +177,19 @@ try { await open(stream, 'localhost'); } catch { console.log('offline'); }
 	assert.deepEqual(snapshot(relocated), movedBefore);
 	run(relocated, ['new', 'nested'], { ...moved, fails: true });
 	assert.equal(read(lockFile), lock);
+	// Exercise the real manager in a fresh per-user tree without changing the
+	// developer's installation or making a network request.
+	const programs = path.join(temp, 'Programs/SilicTS/releases');
+	fs.mkdirSync(programs, { recursive: true });
+	const install = path.join(programs, doctor.engine.version);
+	fs.renameSync(relocated, install);
+	try {
+		assert.equal(run(temp, ['self', 'list'], { install }).toolchain.installed.length, 1);
+		assert.equal(run(temp, ['self', 'use', doctor.engine.version], { install }).toolchain.active.digest, doctor.engine.digest);
+		assert.equal(run(src, ['restore', '--locked'], { install }).lock, 'matched');
+		assert.match(run(temp, ['uninstall'], { install }).toolchain.message, /silicts-init/);
+		assert.equal(read(lockFile), lock);
+	} finally { fs.renameSync(install, relocated); }
 	fs.unlinkSync(path.join(relocated, 'engine/bin/uvm-simulator.exe'));
 	assert.equal(run(temp, ['doctor'], { ...moved, fails: true }).diagnostics[0].code, 'SIL1004');
 	const manifest = path.join(relocated, 'engine/preview.json');

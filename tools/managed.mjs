@@ -16,19 +16,28 @@ const result = { protocolVersion: 1, requestId, status: 'ok', command: 'launcher
 function options() {
 	const rest = args.filter(a => a !== '--json' && a !== '--offline');
 	const command = result.command = rest[0] === '--version' ? 'version' : rest[0] ?? 'help';
+	if (['self', 'update', 'uninstall'].includes(command)) return {};
 	if (command === 'registry') return { registry: rest.slice(1) };
 	if (['bind', 'add', 'library', 'remove'].includes(command)) {
 		return { libraries: rest, shared: rest.includes('--global') || rest.includes('-g') };
 	}
-	if (command === 'core') {
-		if (rest.length === 2 && rest[1] === 'list') return { list: true };
-		if (rest.length === 3 && rest[1] === 'install' && !rest[2].startsWith('-')) return { install: rest[2] };
-		fail('SIL1005', 'Use silicts core list or silicts core install <chip>.');
+	if (command === 'core' || command === 'cache') {
+		const [, action, ...params] = rest;
+		const yes = params.at(-1) === '--yes';
+		if (yes) params.pop();
+		if (command === 'cache') {
+			if (action === 'clean' && !params.length) return { yes };
+			fail('SIL1005', 'Use silicts cache clean [--yes].');
+		}
+		if (action === 'list' && !params.length && !yes) return { list: true };
+		if (['install', 'update', 'remove'].includes(action) && params.length === 1 && !params[0].startsWith('-') && !(action === 'install' && yes))
+			return { action, chip: params[0], yes };
+		fail('SIL1005', 'Use silicts core list, install, update or remove.');
 	}
 	const allowed = {
 		build: ['entry'], upload: ['entry', 'port', 'dry-run'], monitor: ['port', 'baud', 'duration-ms'],
-		new: ['template', 'target'], init: ['template', 'target'], targets: [], target: [], doctor: [], version: [],
-		restore: ['locked'], check: ['target', 'entry'], sim: ['target', 'entry', 'smoke', 'headless', 'click'],
+		new: ['template', 'target'], init: ['template', 'target'], targets: [], target: [], doctor: ['device'], version: [],
+		restore: ['locked', 'yes'], check: ['target', 'entry'], sim: ['target', 'entry', 'smoke', 'headless', 'click'],
 	};
 	if (!Object.hasOwn(allowed, command)) fail('SIL1005', 'Unknown command ' + command, 'Run silicts --help.');
 	const flags = {};
@@ -45,7 +54,7 @@ function options() {
 		const key = token.slice(2);
 		if (!token.startsWith('--') || !allowed[command].includes(key) || Object.hasOwn(flags, key))
 			fail('SIL1005', 'Unexpected argument ' + token + ' for ' + command, 'Run silicts --help.');
-		if (['locked', 'headless', 'smoke', 'dry-run'].includes(key)) flags[key] = true;
+		if (['locked', 'yes', 'headless', 'smoke', 'dry-run', 'device'].includes(key)) flags[key] = true;
 		else {
 			const value = rest[++i];
 			if (!value || value.startsWith('-')) fail('SIL1005', 'Missing value for ' + token);
@@ -101,17 +110,37 @@ async function run() {
 	const flags = options();
 	const { command } = result;
 	const engine = result.engine = selectEngine(request);
-	if (command === 'version') return;
 	const offline = args.includes('--offline');
+	const maintenance = ['self', 'update', 'uninstall'].includes(command);
+	if (maintenance && mode !== 'preview') fail('SIL1005', 'Run maintenance from the installed Windows CLI.');
+	if (mode === 'preview' && (maintenance || (manager && process.env.SILICTS_EXACT_ENGINE !== '1'))) {
+		const { manageRelease } = await import('./managed-releases.mjs');
+		result.toolchain = await manageRelease(request, engine, { signal,
+			onProgress: message => { if (!json) console.error(message); } });
+		if (result.toolchain?.forwarded) process.exitCode = result.toolchain.code;
+		if (result.toolchain) return;
+	}
+	if (command === 'version') return;
+	if (command === 'doctor' && flags.device) {
+		const { deviceReadiness } = await import('./managed-core.mjs');
+		result.device = await deviceReadiness({ offline, signal, json });
+		if (!result.device.ready) fail('SIL1503', result.device.message, result.device.hint);
+	}
 	if (flags.registry?.[0] === 'search') {
 		const { registryCommand } = await import('./managed-community.mjs');
 		result.packages = await registryCommand(flags.registry);
 		return;
 	}
-	if (command === 'core') {
-		const { listCores, installCore } = await import('./managed-core.mjs');
-		if (flags.list) result.cores = await listCores();
-		else result.core = await installCore(flags.install, { offline, signal, json });
+	if (command === 'core' || command === 'cache') {
+		const { listCores, installCore, updateCore, removeCore, cleanCache } = await import('./managed-core.mjs');
+		const config = { offline, signal, json, yes: flags.yes };
+		if (mode === 'source' && (flags.yes || command === 'cache' || flags.action === 'remove' || flags.action === 'update'))
+			fail('SIL1005', 'Run maintenance from the installed Windows CLI.');
+		if (command === 'cache') result.cache = await cleanCache(config);
+		else if (flags.list) result.cores = await listCores();
+		else if (flags.action === 'install') result.core = await installCore(flags.chip, config);
+		else if (flags.action === 'update') result.core = await updateCore(flags.chip, config);
+		else result.core = await removeCore(flags.chip, config);
 		return;
 	}
 	if (command === 'targets') {
@@ -167,7 +196,7 @@ async function run() {
 	}
 	if (project.kind !== 'app') fail('SIL1108', 'Expected a schema v1 application in silicts.json.');
 	if (flags.registry) {
-		if (mode === 'source' && flags.registry[0] !== 'verify') fail('SIL1005', 'Use the installed CLI to change registry pins.');
+		if (mode === 'source' && !['verify', 'list'].includes(flags.registry[0])) fail('SIL1005', 'Use the installed CLI to change registry pins.');
 		const { registryCommand } = await import('./managed-community.mjs');
 		result.packages = await registryCommand(flags.registry, { project: root, offline, signal });
 		return;
@@ -271,6 +300,7 @@ async function run() {
 }
 
 function print() {
+	if (result.toolchain?.forwarded) return;
 	if (json) return console.log(JSON.stringify(result));
 	const { engine, projectRoot, command, artifacts, simulation } = result;
 	if (mode === 'source') console.log('SOURCE', engineRoot, engine?.revision || '', engine?.dirty ? '(modified)' : '');
@@ -281,6 +311,15 @@ function print() {
 		if (d.hint) console.error(d.hint);
 	}
 	if (result.status !== 'ok') return;
+	if (result.device) console.log(result.device.message);
+	const change = result.toolchain || result.cache || (result.core?.action && result.core);
+	if (change) {
+		if (change.installed instanceof Array) for (const row of change.installed) console.log(row.version, row.exe);
+		console.log(change.message);
+		if (change.dryRun && args.includes('--check')) console.log('Run silicts update --yes to apply this update.');
+		else if (change.dryRun) console.log('Review the proposed change, then repeat the command with --yes to apply it.');
+		return;
+	}
 	if (command === 'registry') {
 		for (const p of result.packages) console.log(p.kind, p.id, p.version, p.hint ?? p.description);
 		return;

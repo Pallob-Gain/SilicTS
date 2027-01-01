@@ -1,4 +1,4 @@
-// SilicTS Windows release installation and recovery for VS Code. MIT.
+// SilicTS Windows release installation and recovery for the CLI and VS Code. MIT.
 'use strict';
 
 const { createHash, randomUUID } = require('node:crypto');
@@ -8,9 +8,10 @@ const https = require('node:https');
 const path = require('node:path');
 const execute = require('node:util').promisify(require('node:child_process').execFile);
 const { run } = require('./host.cjs');
+const feed = require('./release-feed.cjs');
 
 // Append verified releases here, keeping earlier pins for offline rollback.
-// The Marketplace extension delivers the trust anchors. Never learn a hash
+// The manager and extension ship bootstrap pins. Never learn a hash
 // from the same server response as the executable it is meant to verify.
 const releases = [{
 	version: '0.1.0',
@@ -57,14 +58,18 @@ async function regularDirectory(dir) {
 // Check the release before starting even the version probe. The inventory
 // digest is pinned separately from the installer so a CLI installed earlier
 // from the terminal can be reused without downloading or trusting its code.
-async function verifyFiles(dir, release, signal) {
+async function verifyFiles(dir, release, signal, inventory) {
 	await regularDirectory(dir);
 	const manifest = path.join(dir, 'engine', 'preview.json');
 	await regularDirectory(path.dirname(manifest));
 	const stat = await fs.lstat(manifest);
 	if (!stat.isFile() || stat.nlink !== 1 || stat.size > 8 * 1024 * 1024)
 		throw new Error('Invalid SilicTS release inventory.');
-	const { version, files, digest } = JSON.parse(await fs.readFile(manifest, 'utf8'));
+	const bytes = await fs.readFile(manifest);
+	if (release.previewSha256 && hash(bytes) !== release.previewSha256)
+		throw new Error('The release inventory file was modified.');
+	inventory?.files.set(manifest, stat);
+	const { version, files, digest } = JSON.parse(bytes);
 	if (version !== release.version || digest !== release.inventorySha256 || !Array.isArray(files)
 		|| files.length !== release.files || hash(JSON.stringify(files)) !== digest)
 		throw new Error('This installation does not match the SilicTS ' + release.version + ' release.');
@@ -81,6 +86,7 @@ async function verifyFiles(dir, release, signal) {
 			if (name === 'engine/preview.json') continue;
 			if (file.isDirectory() && folders.has(name)) {
 				await visit(full, name + '/');
+				inventory?.folders.push(full);
 				continue;
 			}
 			const item = pending.get(name);
@@ -92,6 +98,7 @@ async function verifyFiles(dir, release, signal) {
 			if (info.size < 1024 * 1024) sha.update(await fs.readFile(full));
 			else for await (const chunk of createReadStream(full, { signal })) sha.update(chunk);
 			if (sha.digest('hex') !== item.sha256) throw new Error('Changed SilicTS file: ' + name);
+			inventory?.files.set(full, info);
 			pending.delete(name);
 		}
 	}
@@ -108,49 +115,53 @@ function request(url, signal) {
 }
 
 async function download(release, get, signal) {
-	let url = new URL(release.url);
-	const timeout = AbortSignal.timeout(90000);
-	const abort = signal ? AbortSignal.any([signal, timeout]) : timeout;
-	for (let redirects = 0; redirects <= 4; redirects++) {
-		if (url.protocol !== 'https:' || url.port || url.username || url.password ||
-			!['github.com', 'release-assets.githubusercontent.com'].includes(url.hostname))
-			throw new Error('Unexpected SilicTS release host.');
-		const response = await get(url, abort);
-		if (response.statusCode !== 200) {
-			response.destroy();
-			if ([301, 302, 303, 307, 308].includes(response.statusCode) && response.headers.location) {
-				url = new URL(response.headers.location, url);
-				continue;
-			}
-			throw new Error('Cannot download SilicTS installer (HTTP ' + response.statusCode + ').');
-		}
-		const data = Buffer.alloc(release.bytes);
-		let size = 0;
-		for await (const chunk of response) {
-			if (size + chunk.length > data.length) throw new Error('Oversized SilicTS installer.');
-			data.set(chunk, size);
-			size += chunk.length;
-		}
-		if (size !== release.bytes || hash(data) !== release.sha256)
-			throw new Error('SilicTS installer verification failed. Nothing was run.');
-		return data;
-	}
-	throw new Error('Too many SilicTS installer redirects.');
+	const data = await feed.fetchAsset(new URL(release.url), get, signal, release.bytes ?? 32 * 1024 ** 2);
+	if ((release.bytes !== undefined && data.length !== release.bytes) || hash(data) !== release.sha256)
+		throw new Error('SilicTS installer verification failed. Nothing was run.');
+	return data;
 }
 
 // Dependencies are fixed in the extension. Tests substitute isolated fixtures
 // for the host and the release service without running a downloaded program.
 function createToolchain(pins, { platform = process.platform, arch = process.arch, get = request,
-	exec = execute, probe = run } = {}) {
-	const catalogue = pins.map(pin => Object.freeze({
+	exec = execute, probe = run, verifyBuild } = {}) {
+	const toRelease = pin => Object.freeze({
 		...pin, url: 'https://github.com/Pallob-Gain/SilicTS/releases/download/v' + pin.version + '/silicts-init.exe',
-	})).sort((a, b) => isNewer(a.version, b.version) ? -1 : isNewer(b.version, a.version) ? 1 : 0);
-	const latest = catalogue[0];
+	});
+	const newest = (a, b) => isNewer(a.version, b.version) ? -1 : isNewer(b.version, a.version) ? 1 : 0;
+	const catalogue = pins.map(toRelease).sort(newest);
+	// Saved receipts support offline selection. A new installer download needs
+	// a bundled pin or a fresh attestation check during this process.
+	const verified = new Set(pins.map(pin => pin.version));
+	function remember(pin) {
+		const existing = catalogue.find(item => item.version === pin.version);
+		if (existing) {
+			if (existing.sha256 !== pin.sha256 || existing.inventorySha256 !== pin.inventorySha256)
+				throw new Error('Conflicting SilicTS release identities.');
+			return existing;
+		}
+		const release = toRelease(pin);
+		catalogue.push(release);
+		catalogue.sort(newest);
+		return release;
+	}
+
+	async function refresh({ root = defaultRoot(), offline = false, version, signal } = {}) {
+		if (version !== undefined) feed.version(version);
+		for (const pin of await feed.savedPins(root, regularDirectory)) remember(pin);
+		if (offline || (version && verified.has(version)))
+			return version ? releaseFor(version) : catalogue[0];
+		const fresh = await feed.discover({ requested: version, root, signal, get, regularDirectory, verifyBuild,
+			known: catalogue.filter(r => verified.has(r.version)) });
+		remember(fresh);
+		verified.add(fresh.version);
+		return version ? releaseFor(version) : catalogue[0];
+	}
 
 	function releaseFor(version) {
 		if (platform !== 'win32' || arch !== 'x64') throw new Error('SilicTS releases require Windows x64.');
 		const pin = catalogue.find(r => r.version === version);
-		if (!pin || !stable.test(version)) throw new Error('This SilicTS release is unavailable in this extension.');
+		if (!pin || !stable.test(version)) throw new Error('This SilicTS release is unavailable locally. Run silicts self install with the exact version while online.');
 		return pin;
 	}
 
@@ -195,7 +206,7 @@ function createToolchain(pins, { platform = process.platform, arch = process.arc
 		return reply;
 	}
 
-	async function install({ version = latest.version, root = defaultRoot(), offline = false,
+	async function install({ version = catalogue[0].version, root = defaultRoot(), offline = false,
 		signal, onProgress = () => {} } = {}) {
 		const pin = releaseFor(version);
 		signal?.throwIfAborted();
@@ -220,6 +231,7 @@ function createToolchain(pins, { platform = process.platform, arch = process.arc
 		} catch (error) { if (error.code !== 'ENOENT') throw error; }
 
 		onProgress('Downloading and verifying the SilicTS ' + version + ' installer…');
+		if (!verified.has(version)) await refresh({ root, version, signal });
 		const data = await download(pin, get, signal);
 		signal?.throwIfAborted();
 		const temp = await fs.mkdtemp(path.join(root, '.setup-'));
@@ -246,7 +258,16 @@ function createToolchain(pins, { platform = process.platform, arch = process.arc
 		return { exe, version, reused: false };
 	}
 
-	return { latest, releaseFor, listInstalled, verifyInstalled, install };
+	// Removal checks the staged tree without running it. Only return paths
+	// visited under this directory, with children before their parents.
+	async function removalInventory(directory, version, signal) {
+		const inventory = { files: new Map(), folders: [] };
+		await verifyFiles(directory, releaseFor(version), signal, inventory);
+		inventory.folders.push(directory);
+		return inventory;
+	}
+
+	return { get latest() { return catalogue[0]; }, refresh, releaseFor, listInstalled, verifyInstalled, install, removalInventory };
 }
 
-module.exports = { ...createToolchain(releases), defaultRoot, isNewer, createToolchain };
+module.exports = Object.assign(createToolchain(releases), { defaultRoot, isNewer, createToolchain, regularDirectory });

@@ -1,0 +1,22 @@
+{
+	"format": "silicts-chip-v1",
+	"id": "example-chip",
+	"pins": [
+		{
+			"number": 0,
+			"capabilities": [
+				"input",
+				"output"
+			]
+		},
+		{
+			"number": 1,
+			"capabilities": [
+				"input"
+			]
+		}
+	],
+	"spiPorts": [],
+	"i2cPorts": [],
+	"uartPorts": []
+}

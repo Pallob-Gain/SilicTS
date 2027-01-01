@@ -12,7 +12,7 @@ function management(vscode, context, services, tools = releases, registry = cata
 	const state = context.globalState;
 	const supported = services.supported ?? (process.platform === 'win32' && process.arch === 'x64' && !!process.env.LOCALAPPDATA);
 	const trusted = () => workspace.isTrusted && !vscode.env.remoteName;
-	const latest = tools.latest;
+	let latest = tools.latest;
 	const mib = bytes => Math.ceil(bytes / 1048576) + ' MiB';
 	let busy = false;
 
@@ -50,12 +50,31 @@ function management(vscode, context, services, tools = releases, registry = cata
 		return active?.exe === selected() ? active : undefined;
 	}
 
-	async function download({ automatic = false, repair = false } = {}) {
+	async function refresh({ manual, version } = {}) {
+		if (!tools.refresh || !supported) return;
+		const check = signal => tools.refresh({ version, offline: offline(), signal });
+		const available = manual ? await progress('Checking verified SilicTS releases', check) : await check();
+		if (available && !version) latest = available;
+		return available;
+	}
+
+	async function download({ automatic = false, repair = false, refreshed = false } = {}) {
 		if (!trusted()) return;
 		if (!supported) throw new Error('The SilicTS download requires Windows x64. Use Set Up SilicTS to select an existing executable.');
 		if (offline()) throw new Error('Turn off silicts.offline to download a release. You can switch installed versions offline.');
 		const before = selected();
 		const active = activeRelease();
+		if (!refreshed && tools.refresh) {
+			try {
+				if (!await refresh({ manual: true, version: repair && active ? active.version : undefined })) return;
+			} catch (error) {
+				// A signed-inventory bootstrap pin still works without a local gh installation.
+				if (repair || automatic || active) throw error;
+				const proceed = await window.showWarningMessage(error.message +
+					' Use the version already approved by this extension?', 'Use ' + latest.version);
+				if (proceed !== 'Use ' + latest.version) return;
+			}
+		}
 		const release = repair && active ? tools.releaseFor(active.version) : latest;
 		if (!repair && active && tools.isNewer(active.version, release.version))
 			throw new Error('Your selected tools are newer. Update the VS Code extension or use Switch Toolchain Version.');
@@ -79,6 +98,8 @@ function management(vscode, context, services, tools = releases, registry = cata
 
 	async function switchVersion() {
 		const before = selected();
+		if (!trusted()) return;
+		latest = await tools.refresh?.({ offline: true }) ?? latest;
 		const versions = (await tools.listInstalled()).filter(item => item.exe !== before);
 		if (!versions.length) {
 			void window.showInformationMessage('No other installed release was found. Use Set Up SilicTS to locate a trusted local installation.');
@@ -104,16 +125,24 @@ function management(vscode, context, services, tools = releases, registry = cata
 		const active = activeRelease();
 		if (!manual && (!active || active.hold || offline() || policy === 'off' || busy)) return;
 		if (!active) return download();
-		if (!tools.isNewer(latest.version, active.version)) {
-			if (manual) void window.showInformationMessage('SilicTS ' + active.version + ' is current for this extension. Update the extension to receive newer releases.');
+		try {
+			if (tools.refresh && !await refresh({ manual })) return;
+		} catch (error) {
+			if (manual) throw error;
+			console.warn('SilicTS could not check for updates.', error.message);
 			return;
 		}
-		if (!manual && policy === 'automatic') return download({ automatic: true });
+		if (!trusted() || selected() !== active.exe) return;
+		if (!tools.isNewer(latest.version, active.version)) {
+			if (manual) void window.showInformationMessage('SilicTS ' + active.version + ' is current among verified releases.');
+			return;
+		}
+		if (!manual && policy === 'automatic') return download({ automatic: true, refreshed: true });
 		if (!manual) {
 			const choice = await window.showInformationMessage('SilicTS ' + latest.version + ' is available for download.', 'Review Update');
 			if (choice !== 'Review Update' || selected() !== active.exe) return;
 		}
-		return download();
+		return download({ refreshed: true });
 	}
 
 	async function recover() {
@@ -137,8 +166,8 @@ function management(vscode, context, services, tools = releases, registry = cata
 
 	// Only an explicit, verified installation can supply a toolchain. A
 	// project lock selects a version, never a path, URL or command line.
-	const checked = new Map();
-	async function forProject(root) {
+	const checked = new Map(), asked = new Set();
+	async function forProject(root, { prompt = true } = {}) {
 		const active = activeRelease();
 		if (!root || !active || !trusted()) return selected();
 		let lock;
@@ -150,6 +179,7 @@ function management(vscode, context, services, tools = releases, registry = cata
 		} catch { return selected(); } // The CLI diagnoses invalid project locks.
 		const version = lock?.engine?.version;
 		if (!version || typeof version !== 'string' || version === active.version) return selected();
+		await tools.refresh?.({ offline: true });
 		for (const entry of await tools.listInstalled()) {
 			if (entry.version !== version) continue;
 			if (!checked.has(entry.exe)) checked.set(entry.exe, tools.verifyInstalled(entry.exe, version));
@@ -157,6 +187,22 @@ function management(vscode, context, services, tools = releases, registry = cata
 				const reply = await checked.get(entry.exe);
 				if (reply.engine.digest === lock.engine.digest && trusted()) return entry.exe;
 			} catch { checked.delete(entry.exe); }
+		}
+		if (prompt && tools.refresh && !offline() && /^[0-9]+\.[0-9]+\.[0-9]+$/.test(version) &&
+			/^[a-f0-9]{64}$/.test(lock.engine.digest) && !asked.has(root + version + lock.engine.digest)) {
+			asked.add(root + version + lock.engine.digest);
+			const yes = await window.showInformationMessage('Install SilicTS ' + version + ' for this project?', {
+				modal: true, detail: 'The project lock requires a different version. Verify and install it alongside your current version without changing the default or project lock.',
+			}, 'Install Locked Version');
+			if (yes === 'Install Locked Version' && trusted() && !offline()) {
+				const pin = await refresh({ manual: true, version });
+				if (!pin) throw new Error('SilicTS verification was cancelled. The project lock is unchanged.');
+				if (pin.inventorySha256 !== lock.engine.digest) throw new Error('The project lock does not match the verified release.');
+				if (!trusted() || offline()) return;
+				const item = await progress('Installing SilicTS ' + version, (signal, onProgress) =>
+					tools.install({ version, signal, onProgress }), false);
+				if (item && trusted()) return item.exe;
+			}
 		}
 		throw new Error('This project requires SilicTS ' + version + '. Use Set Up SilicTS to select the matching installation. The lock is unchanged.');
 	}
@@ -187,6 +233,8 @@ function management(vscode, context, services, tools = releases, registry = cata
 		const entry = choice.entry;
 		const current = await project();
 		if (!current) return;
+		if (registry.list && (await registry.list({ project: current.uri.fsPath })).some(p => p.kind === entry.kind && p.id === entry.id))
+			return managePackages(current, entry);
 		const action = 'Add to Project';
 		const yes = await window.showInformationMessage('Add ' + entry.name + ' ' + entry.version + ' to ' + current.name + '?', {
 			modal: true, detail: entry.description + '\n\n' + entry.repository + ' · ' + entry.license + '\nRevision ' + entry.commit +
@@ -198,8 +246,15 @@ function management(vscode, context, services, tools = releases, registry = cata
 			registry.install(entry, { project: current.uri.fsPath, offline: offline(), signal }));
 		if (!result) return;
 		if (entry.kind === 'board') return activateBoard(current, entry.id);
-		if (entry.kind === 'core') return activateCore(current, entry.id);
+		if (entry.kind === 'core' && entry.id === 'esp32s3') return activateCore(current, entry.id);
 		void window.showInformationMessage(result.hint || 'Added ' + entry.name + ' to ' + current.name);
+	}
+
+	async function managePackages(current, entry) {
+		if (!trusted()) return;
+		current ??= await project();
+		if (current) return require('./packages.cjs').packagesUi({ vscode, registry, project: current, entry,
+			offline, progress, trusted, checkLock });
 	}
 
 	async function packages(restore) {
@@ -221,7 +276,7 @@ function management(vscode, context, services, tools = releases, registry = cata
 		if (ok) void window.showInformationMessage('Verified the registry packages in ' + current.name + '.');
 	}
 
-	return { supported, latest, forProject, startup, activeRelease, verifyProject, recover, download, switchVersion, updates, browse, packages };
+	return { supported, get latest() { return latest; }, managePackages, forProject, startup, activeRelease, verifyProject, recover, download, switchVersion, updates, browse, packages };
 }
 
 module.exports = { management };

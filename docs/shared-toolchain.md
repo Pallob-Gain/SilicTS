@@ -31,6 +31,40 @@ The key identifies the host, layout and pinned ESP tool versions. Each checkout 
 
 For a portable location or CI, set `$env:SILICTS_HOME = 'E:\SilicTS-Home'` **before** setup. Use an absolute path outside the checkout. It supplies `data`, `config` and `cache` and selects managed mode. Pick a short local path and keep it stable because Python environments contain absolute paths. An explicit `SILICTS_TOOLCHAIN` mode takes precedence. Individual `UVM_ESP_*` paths still work when explicitly supplied. Clear them and `UVM_LVGL_SOURCE` when importing or verifying the shared installation.
 
+## Maintain the shared core from the Windows CLI
+
+The [portable CLI](portable-preview.md#build-and-flash-a-device) and managed checkouts share these tools. From the installed Windows CLI, run the following commands to inspect them. You can run them outside a project.
+
+```powershell
+silicts doctor --device
+silicts core update esp32s3
+silicts core remove esp32s3
+silicts cache clean
+```
+
+Use `silicts core list` for a quick inventory that runs no downloaded tools. `doctor --device` also checks executable versions, the GCC target, Python dependencies, ESP-IDF and ROM symbols. If the core is missing, it lists missing components and looks for Python, Git and tar. Add `--json` to see the resolved setup paths. The check neither installs tools nor connects to a board. A successful check still leaves host C++ build prerequisites, application-specific downloads and the actual device to verify.
+
+The other three commands show a plan by default. Review the location before repeating one with `--yes`. Applying removal or cleanup requires Python for the shared setup lock.
+
+- `silicts core update esp32s3 --yes` installs the exact tool versions required by this engine or verifies them if present. `--offline` requires an existing installation. Moving to an engine with different pins uses a separate version directory and keeps the previous tools.
+- `silicts core remove esp32s3 --yes` removes the Rust and Clang compiler directories for this pin. Device builds in **every checkout using this pin** will need the core installed again. Stop builds in all checkouts before removal. The CLI checks for active managed builds, uploads, setup and Cargo locks. A separate source build outside its Cargo step can be invisible to these checks. Removal leaves the ESP-IDF checkout, Python and Cargo environments, vendor files, downloads and project outputs intact. Run `silicts core install esp32s3` to restore the compilers.
+- `silicts cache clean --yes` deletes only Rust and Clang archives in this pin's downloads directory that match the expected names and SHA-256 digests. It keeps installed tools, other downloads and build caches. A future installation may need to download those archives again.
+
+A fresh CLI installation records a digest of both compiler directories in `data/packages/<key>/.silicts-compilers.json`. Removal refuses compiler trees with missing or mismatched receipts, modified contents or links. It also preserves imported tools and any version explicitly activated by a development checkout. A previous installation without a receipt remains usable. Verification alone never takes ownership of existing files.
+
+## Remove the default Windows release
+
+Close the CLI and simulator. From outside the installation, use the [verified installer](portable-preview.md#verify-the-installer-with-github-cli) for that exact release. The installer works offline and lists the verified location and size before removal.
+
+```powershell
+.\silicts-init.exe --uninstall
+.\silicts-init.exe --uninstall --yes
+```
+
+Only the second command removes files. It targets `%LOCALAPPDATA%\Programs\SilicTS\releases\<version>` and removes that version's `bin` entry from the user PATH. Add `--no-modify-path` to preserve PATH. Reopen the terminal after a PATH change.
+
+Removal stops if the installer detects missing, altered, linked or unexpected files. Keep any added files and review the reported path before retrying. Other releases, projects, shared chip tools and caches stay in place. This command excludes custom portable directories.
+
 ## New development machine
 
 ```powershell

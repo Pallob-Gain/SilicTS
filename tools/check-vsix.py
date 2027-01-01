@@ -33,9 +33,14 @@ def check(path):
 
         files = {'LICENSE.txt': ROOT / 'LICENSE'}
         for name in ('extension.cjs', 'build-settings.cjs', 'host.cjs',
-                     'preview.cjs', 'management.cjs', 'toolchain.cjs', 'insights.cjs', 'catalog.cjs', 'first-app.md'):
+                     'preview.cjs', 'management.cjs', 'toolchain.cjs', 'release-feed.cjs',
+                     'insights.cjs', 'live.cjs', 'catalog.cjs', 'packages.cjs', 'first-app.md'):
             files[name] = SOURCE / name
         files['catalog.json'] = ROOT / 'registry/catalog.json'
+        typescript = ROOT / 'node_modules/typescript'
+        files['typescript.cjs'] = typescript / 'lib/typescript.js'
+        for name in ('LICENSE.txt', 'ThirdPartyNoticeText.txt'):
+            files['typescript-' + name] = typescript / name
         reference = json.loads(archive.read('extension/sdk-reference.json'))
         if not all(reference.get(key) for key in ('version', 'boards', 'modules', 'numeric', 'examples')):
             raise ValueError('Missing SDK reference information')

@@ -16,19 +16,31 @@ SilicTS   TypeScript and TSX for embedded devices
   silicts targets                List built-in and project boards and desktop
   silicts registry search [query]
   silicts registry install library|board|core <id> [version]
-  silicts registry verify|restore [--offline]
+  silicts registry list|verify|restore [--offline]
+  silicts registry update library|board|core <id> [version]
+  silicts registry repair|remove library|board|core <id>
   silicts target <board-id>      Set the app target and update its lock
-  silicts doctor                 Check the installation and current project
+  silicts doctor [--device]      Check the installation, current project and optional device tools
+  silicts update [--check | --yes]       Review or activate a verified stable update
+  silicts self list                      List terminal releases
+  silicts self install <version> [--yes]  Install a verified release alongside the current one
+  silicts self use <version>             Activate an installed release
+  silicts self rollback                  Switch to the previous selection
+  silicts self repair [--yes]            Verify and repair the selected release
+  silicts uninstall [version] [--yes]    Review removal or remove a verified inactive release
+  silicts-init.exe --uninstall [--yes]   Remove its matching Windows installation externally
   silicts check                  Compile and verify the selected entry
   silicts sim                    Run the interactive simulator
   silicts sim --headless [--click ID]   Inspect the app without a window
   silicts sim --smoke            Exercise a control and close the window
   silicts core list                       Show available chip cores
   silicts core install esp32s3            Install or verify the shared ESP32-S3 tools
+  silicts core update|remove esp32s3 [--yes]   Review or apply core maintenance
+  silicts cache clean [--yes]            Review or remove cached downloads
   silicts build                           Build and verify firmware for this project
   silicts upload --port <port> [--dry-run]    Verify and flash an existing build
   silicts monitor --port <port> [--baud 115200] [--duration-ms <ms>]
-  silicts restore [--locked]     Restore bindings and prepare editor files
+  silicts restore [--locked] [--yes]     Restore project files and allow a missing pinned engine
   silicts --version              Display the manager and engine versions
 
 Native libraries
@@ -140,7 +152,10 @@ fn native_environment(cmd: &mut Command, engine: &Path, args: &[String]) {
     let Some(command) = args.iter().find(|s| !s.starts_with('-')) else {
         return;
     };
-    let device = matches!(command.as_str(), "core" | "build" | "upload" | "monitor");
+    let device = matches!(
+        command.as_str(),
+        "core" | "build" | "upload" | "monitor" | "cache"
+    ) || (command == "doctor" && args.iter().any(|s| s == "--device"));
     if !device && !matches!(command.as_str(), "bind" | "add" | "sim" | "restore") {
         return;
     }
@@ -249,7 +264,9 @@ fn launch(mut args: Vec<String>, request_id: &str) -> Result<u8, String> {
             .iter()
             .find(|s| !s.starts_with('-'))
             .map(String::as_str);
-        if matches!(command, Some("core" | "build" | "upload" | "monitor")) {
+        if matches!(command, Some("core" | "build" | "upload" | "monitor"))
+            || (command == Some("doctor") && args.iter().any(|a| a == "--device"))
+        {
             let path = env::var_os("PATH").unwrap_or_default();
             if let Some(git) = path_tool(&path, "git.exe".as_ref()) {
                 if let Some(dir) = git.parent() {

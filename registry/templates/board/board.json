@@ -1,0 +1,21 @@
+{
+	"format": "silicts-board-v1",
+	"id": "example-s3",
+	"name": "Example ESP32-S3 board",
+	"chip": "esp32s3",
+	"revision": "example-1",
+	"memory": {
+		"flash": {
+			"sizeMiB": 8
+		}
+	},
+	"exposedPins": [
+		4,
+		5
+	],
+	"reservedPins": {},
+	"pins": {
+		"SDA": 4,
+		"SCL": 5
+	}
+}

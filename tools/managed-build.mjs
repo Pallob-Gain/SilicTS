@@ -6,6 +6,7 @@ import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { engineRoot, fail, outputPath } from './managed-project.mjs';
 import { coreEnvironment, listCores } from './managed-core.mjs';
+import { withCoreUse } from './managed-maintenance.mjs';
 
 const hash = data => createHash('sha256').update(data).digest('hex');
 const worker = fileURLToPath(import.meta.url);
@@ -81,16 +82,14 @@ export async function buildDevice({ project, engine, entry, core, packageFile, p
 	});
 }
 
-async function compile({ root, directory, packageFile, packageSha256, target, offline, bundledEmitter, settings }) {
+async function compile(tools, { root, directory, packageFile, packageSha256, target, offline, bundledEmitter, settings }) {
 	const { parseFirmware, buildFirmware } = await import('./firmware.mjs');
-	const { ensureEspTools } = await import('./setup-esp.mjs');
 	const { verifyFirmware } = await import('./verify-firmware.mjs');
 	const { readProject } = await import('../compiler/numeric-config.mjs');
 	const current = readProject(join(root, 'silicts.json'), { explicit: true, root });
 	if (JSON.stringify(current.build ?? {}) !== JSON.stringify(settings) || current.target !== target)
 		throw new Error('Project settings changed. Run silicts build again.');
 	const options = parseFirmware([packageFile, '--project', root, '-o', directory, ...(offline ? [] : ['--setup'])]);
-	const tools = await ensureEspTools();
 	const { manifest, appBin, mergedBin, elf } = await buildFirmware(options, { bundledEmitter, tools });
 	const verified = await verifyFirmware(directory, tools);
 	if (verified.target !== target || verified.packageSha256 !== packageSha256)
@@ -103,7 +102,9 @@ async function compile({ root, directory, packageFile, packageSha256, target, of
 if (process.send && process.argv[1] && resolve(process.argv[1]) === worker) {
 	process.once('message', async input => {
 		try {
-			process.send({ firmware: await compile(input) });
+			const { ensureEspTools } = await import('./setup-esp.mjs');
+			const tools = await ensureEspTools();
+			process.send({ firmware: await withCoreUse(tools, () => compile(tools, input)) });
 		} catch (error) {
 			process.exitCode = 1;
 			process.send({ error: error.message });
@@ -125,5 +126,5 @@ export async function uploadBuild({ project, engine, entry, core, mode, packageS
 	process.env.SILICTS_TOOLCHAIN = 'managed';
 	const tools = await ensureEspTools({ environment });
 	if (!json) console.log('Checking firmware from', engineRoot);
-	return uploadDevice({ directory, target: project.target, packageSha256, port, dryRun, signal, json, tools });
+	return withCoreUse(tools, () => uploadDevice({ directory, target: project.target, packageSha256, port, dryRun, signal, json, tools }));
 }

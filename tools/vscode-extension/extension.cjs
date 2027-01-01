@@ -33,7 +33,7 @@ function register(vscode, context, cli = host) {
 	const state = context.workspaceState;
 	const selected = () => context.globalState.get('manager');
 	const insights = require('./insights.cjs').register(vscode, context, {
-		selected, cli, resolveProject: root => tools.forProject(root),
+		selected, cli, resolveProject: root => tools.forProject(root, { prompt: false }),
 	});
 	const offline = () => workspace.getConfiguration('silicts').get('offline', false);
 	const items = {};
@@ -290,7 +290,7 @@ function register(vscode, context, cli = host) {
 		if (!exe) return;
 		const terminal = window.createTerminal({
 			name: 'SilicTS', cwd: current?.uri,
-			env: { PATH: path.dirname(exe) + path.delimiter + (process.env.PATH || '') },
+			env: { SILICTS_EXACT_ENGINE: '1', PATH: path.dirname(exe) + path.delimiter + (process.env.PATH || '') },
 		});
 		terminal.show();
 	}
@@ -368,7 +368,7 @@ function register(vscode, context, cli = host) {
 
 	function runTask(exe, action, args, current) {
 		if (offline() && ['installCore', 'build', 'check', 'sim'].includes(action)) args = [...args, '--offline'];
-		const execution = new vscode.ProcessExecution(exe, args, { cwd: current?.uri.fsPath ?? path.dirname(exe) });
+		const execution = new vscode.ProcessExecution(exe, args, { cwd: current?.uri.fsPath ?? path.dirname(exe), env: { SILICTS_EXACT_ENGINE: '1' } });
 		const definition = { type: 'silicts', action, project: current?.uri.toString() };
 		const task = new vscode.Task(definition, current?.scope ?? vscode.TaskScope.Global, action, 'SilicTS', execution);
 		return vscode.tasks.executeTask(task);
@@ -475,7 +475,7 @@ function register(vscode, context, cli = host) {
 	});
 	for (const [id, handler] of Object.entries({
 		install: () => tools.download(), update: () => tools.updates(), repair: () => tools.download({ repair: true }),
-		switchVersion: tools.switchVersion, registry: tools.browse, verifyPackages: () => tools.packages(false),
+		switchVersion: tools.switchVersion, registry: tools.browse, managePackages: () => tools.managePackages(), verifyPackages: () => tools.packages(false),
 		restorePackages: () => tools.packages(true), sdkDocs: () => insights.sdkDocs(),
 		projectHelp: async () => { const app = await project(); if (app) return insights.projectHelp(app.uri); },
 		setup, newProject, openTerminal, selectChip: () => changeBoard(true), selectBoard: () => changeBoard(false),

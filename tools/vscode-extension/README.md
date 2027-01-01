@@ -15,14 +15,16 @@ You need Windows x64, the [Microsoft Visual C++ x64 runtime](https://aka.ms/vc14
 2. Run **SilicTS: New Project**. Choose **Desktop simulator**, **desktop** and **Touch Counter**. Select a parent folder and enter a name.
 3. Click **Simulate**. Try **Tap here** and **Reset**. Close the simulator, change `taps.value++` in `src/app.tsx` to `taps.value += 2`, save and simulate again.
 
-The installer downloads the [Windows release](https://github.com/Pallob-Gain/SilicTS/releases/tag/v0.1.0) and GTK simulator dependencies. An existing verified release in the default folder is reused. No separate Node.js or Rust setup is required.
+The installer downloads a verified [Windows release](https://github.com/Pallob-Gain/SilicTS/releases) and GTK simulator dependencies. An existing verified release in the default folder is reused. No separate Node.js or Rust setup is required.
 
 ## Work in the editor
 
-- Save a file to see SilicTS compiler errors in **Problems**. The checker runs offline. Set `silicts.checkOnSave` to `false` if you prefer manual checks.
-- Run **SilicTS: Browse SDK Reference** to look up signatures, board pins, numeric types and starter code offline.
+- Hover over an SDK symbol or press **Ctrl+Space** for signatures, component props and pin aliases. Try `Slider` from `@silicts/ui` or `target.pins.` from `@silicts/target`.
+- See unsupported annotations and literal GPIO, peripheral or display conflicts as you type. Press **Ctrl+.** to replace `number` with a machine type or review board capabilities. Set `silicts.liveDiagnostics` to `false` to disable these checks.
+- Save for full offline compiler diagnostics in **Problems**. The compiler checks all files in the selected entry and uses the installed SDK. Set `silicts.checkOnSave` to `false` for manual checks.
+- Run **SilicTS: Browse SDK Reference** to explore [signatures, board pins, numeric types and starter code](https://github.com/Pallob-Gain/SilicTS/blob/main/docs/sdk-editor.md) offline.
 - Run **SilicTS: Open Project Context for AI** for a read-only summary you can share with a coding assistant. The extension sends nothing to a chat service.
-- Run **SilicTS: Browse Community Registry** to find [libraries, boards and chip profiles](https://github.com/Pallob-Gain/SilicTS/blob/main/docs/community-registry.md) from GitHub. Review the source and license before adding a package.
+- Run **SilicTS: Browse Community Registry** to find [libraries, boards and chip profiles](https://github.com/Pallob-Gain/SilicTS/blob/main/docs/community-registry.md) from GitHub. Review the source and license before adding a package. Use **SilicTS: Manage Registry Packages** to update, repair or remove it.
 - Run **SilicTS: Open Toolchain Terminal** to use `silicts` with the selected tools in a new terminal.
 
 ## Change hardware
@@ -56,9 +58,9 @@ The extension checks that the selected port is still available before use. If yo
 
 ## Updates and recovery
 
-The extension verifies the installer against a SHA-256 digest shipped in the extension. It verifies the installed files and runs `silicts doctor` before selecting that version. Windows releases live under `%LOCALAPPDATA%\Programs\SilicTS\releases`. Setup leaves your Windows PATH unchanged.
+For newer releases the extension uses the GitHub CLI at `%ProgramFiles%\GitHub CLI\gh.exe` to check GitHub attestations for the release metadata, archive and installer. If verification is unavailable during the first install, you can choose the version pinned by the extension. The extension checks the installer digest, verifies the installed files and runs `silicts doctor` before selecting a version. Windows releases live under `%LOCALAPPDATA%\Programs\SilicTS\releases`. Setup leaves your Windows PATH unchanged.
 
-New extension versions can include newer toolchain releases. By default the extension asks before updating. Set `silicts.toolchainUpdates` to `automatic` for unattended installation or `off` for manual checks. Use **Check for Toolchain Updates**, **Repair Toolchain** or **Switch Toolchain Version (Rollback)** from the Command Palette. Verified older installations stay available to projects that pin them.
+The extension checks for verified toolchain releases on GitHub. By default it asks before updating. Set `silicts.toolchainUpdates` to `automatic` for unattended installation or `off` for manual checks. Use **Check for Toolchain Updates**, **Repair Toolchain** or **Switch Toolchain Version (Rollback)** from the Command Palette. Verified older installations stay available to projects that pin them.
 
 For your own build, run **Set Up SilicTS** and locate `bin/silicts.exe` or choose **Install Local Preview**. Only select a build you trust. [Installation options](https://github.com/Pallob-Gain/SilicTS/blob/main/docs/vscode-guide.md)
 

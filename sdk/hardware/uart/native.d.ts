@@ -10,7 +10,7 @@ export interface UartOptions {
 	stopBits?: 1 | 2;
 }
 
-/** Static resource setup linked to this module's trusted build definition. */
+/** Open a UART on TX and RX pins. The default is 115200 baud, eight data bits, no parity and one stop bit. Check the firmware console assignment. */
 export function open(options: UartOptions): Uart;
 export function read(serial: Uart): u8 | null;
 export function write(serial: Uart, value: u8 | string | SerialBuffer | ArrayBuffer | ArrayBufferView): void;

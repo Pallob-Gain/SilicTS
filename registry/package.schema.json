@@ -1,0 +1,75 @@
+{
+	"$schema": "https://json-schema.org/draft/2020-12/schema",
+	"title": "SilicTS package submission",
+	"type": "object",
+	"required": [
+		"schemaVersion",
+		"kind",
+		"id",
+		"name",
+		"description",
+		"version",
+		"repository",
+		"license",
+		"files"
+	],
+	"additionalProperties": false,
+	"properties": {
+		"schemaVersion": {
+			"const": 1
+		},
+		"kind": {
+			"enum": [
+				"library",
+				"board",
+				"core"
+			]
+		},
+		"id": {
+			"type": "string",
+			"pattern": "^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$"
+		},
+		"name": {
+			"$ref": "#/$defs/label"
+		},
+		"description": {
+			"$ref": "#/$defs/label"
+		},
+		"version": {
+			"type": "string",
+			"pattern": "^(0|[1-9]\\d*)(\\.(0|[1-9]\\d*)){2}$"
+		},
+		"repository": {
+			"type": "string",
+			"pattern": "^[a-zA-Z0-9-]+/[a-zA-Z0-9][\\w.-]*$"
+		},
+		"license": {
+			"type": "string",
+			"pattern": "^[a-zA-Z0-9.+-]+$"
+		},
+		"files": {
+			"type": "object",
+			"minProperties": 2,
+			"maxProperties": 64,
+			"required": [
+				"LICENSE"
+			],
+			"propertyNames": {
+				"type": "string",
+				"pattern": "^(LICENSE|README\\.md|board\\.json|chip\\.json|[a-zA-Z0-9][a-zA-Z0-9._-]*\\.tsx?)$"
+			},
+			"additionalProperties": {
+				"type": "string",
+				"maxLength": 200,
+				"pattern": "^[a-zA-Z0-9][a-zA-Z0-9._-]*(/[a-zA-Z0-9][a-zA-Z0-9._-]*)*$"
+			}
+		}
+	},
+	"$defs": {
+		"label": {
+			"type": "string",
+			"minLength": 1,
+			"maxLength": 200
+		}
+	}
+}

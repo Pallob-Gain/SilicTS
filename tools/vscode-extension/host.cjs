@@ -26,6 +26,7 @@ async function findManagers(searchPath, saved) {
 async function run(exe, args, { signal, diagnostics = false } = {}) {
 	if (!path.isAbsolute(exe)) throw new Error('Select an absolute SilicTS executable path.');
 	const env = Object.fromEntries(Object.entries(process.env).filter(([name]) => !/^NODE_(OPTIONS|PATH)$/i.test(name)));
+	env.SILICTS_EXACT_ENGINE = '1';
 	let output, failed;
 	try {
 		({ stdout: output } = await exec(exe, [...args, '--json'], {

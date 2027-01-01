@@ -166,7 +166,7 @@ Keep the driver you already use. SilicTS can generate typed functions and a nati
 
 ## Documentation and examples
 
-[Look up SDK APIs and share project context](docs/sdk-editor.md) · [Find libraries, boards and chip profiles on GitHub](docs/community-registry.md)
+[Manage installed versions](docs/portable-preview.md#manage-terminal-installations) · [Look up SDK APIs and share project context](docs/sdk-editor.md) · [Find libraries, boards and chip profiles on GitHub](docs/community-registry.md)
 
 | Build something | Learn how |
 | --- | --- |

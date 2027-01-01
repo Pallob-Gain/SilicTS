@@ -50,7 +50,7 @@ async function stage(stageDir, options) {
 		write(path, readFileSync(source), component);
 	}
 	const engine = (file, component = 'compiler') => copy(join(root, file), 'engine/' + file, component);
-	engine('tools/vscode-extension/catalog.cjs');
+	for (const file of ['catalog.cjs', 'toolchain.cjs', 'host.cjs', 'release-feed.cjs']) engine('tools/vscode-extension/' + file);
 	engine('registry/catalog.json');
 	const release = file => join(root, 'target/release', file + '.exe');
 	const manager = release('silicts'), runtime = release('uvm-runtime'), simulator = release('uvm-simulator');

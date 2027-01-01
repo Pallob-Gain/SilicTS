@@ -1,4 +1,4 @@
-// SilicTS offline SDK reference and saved-project diagnostics. MIT.
+// SilicTS SDK reference, editing assistance and saved-project diagnostics. MIT.
 'use strict';
 
 const fs = require('node:fs/promises');
@@ -58,7 +58,7 @@ function publish(vscode, collection, root, issues) {
 	return [...files.values()].map(([uri]) => uri);
 }
 
-function watch(vscode, context, { selected, cli, resolveProject, delay = 550 }) {
+function watch(vscode, context, { selected, cli, resolveProject, delay = 550, onPublish }) {
 	const { workspace, tasks } = vscode;
 	const collection = vscode.languages.createDiagnosticCollection('SilicTS');
 	const projects = new Map();
@@ -114,7 +114,10 @@ function watch(vscode, context, { selected, cli, resolveProject, delay = 550 }) 
 				const manager = resolveProject ? await resolveProject(root) : exe;
 				if (!manager || exe !== selected() || !current()) return;
 				const reply = await cli.run(manager, args, { signal: job.controller.signal, diagnostics: true });
-				if (exe === selected() && current()) job.files = publish(vscode, collection, root, reply.diagnostics);
+				if (exe === selected() && current()) {
+					job.files = publish(vscode, collection, root, reply.diagnostics);
+					onPublish?.(job.files);
+				}
 			} catch {
 				if (exe === selected() && current()) job.files = publish(vscode, collection, root, [{
 					code: 'checkOnSave', severity: 'warning',
@@ -147,11 +150,50 @@ function watch(vscode, context, { selected, cli, resolveProject, delay = 550 }) 
 
 const fence = (code, language = 'ts') => '```' + language + '\n' + code + '\n```';
 const sdkTitle = ref => '# SilicTS SDK ' + ref.version;
-const entryText = ({ name, signature, doc }) => ['## ' + name, doc, fence(signature)].filter(Boolean).join('\n\n');
+function describe({ signature, doc, fields, methods, examples }) {
+	const members = (fields ?? methods ?? []).map(item => '- `' + item.signature + '`' + (item.doc ? ' — ' + item.doc : ''));
+	return [fence(signature), doc, members.join('\n'), ...(examples ?? [])].filter(Boolean).join('\n\n');
+}
+const entryText = entry => '## ' + entry.name + '\n\n' + describe(entry);
+const nativeHelp = [
+	'## Native argument types',
+	'Follow **Go to Definition** on the imported function from `@silicts-libs/<id>`. Compare each argument with the generated declaration. Check signedness, width, callback parameters and the return type against the header. Use a value of the required type and validate its range before conversion. A type assertion does not convert the value.',
+	'Run `silicts library list` to check the selected library. If generated declarations are missing, run `silicts restore --locked --offline` with the matching toolchain and cached inputs. If you changed a local C header, repeat the original bind command and review the resulting lock. Keep generated files unchanged.',
+].join('\n\n');
+
+function boardText(ref, target) {
+	const board = ref.boards[target];
+	const chip = ref.chips?.[board.chip];
+	const display = board.display;
+	const lines = [
+		'## ' + target, board.name + ' · ' + board.chip,
+		'Exposed GPIOs — ' + (board.exposedPins?.join(', ') || 'see installed board definition'),
+		'Reserved GPIOs — ' + (Object.entries(board.reservedPins).map(([pin, why]) => pin + ' (' + why + ')').join(', ') || 'none listed'),
+		'Onboard display — ' + (display ? [display.driver, display.width && display.width + '×' + display.height,
+			display.rotation != null && display.rotation + '°'].filter(Boolean).join(' · ') : 'supply driver and connection'),
+		'Touch — ' + (board.touch || 'none') + ' · Audio — ' + (board.audio || 'none') + ' · Drives — ' + (board.drives.join(', ') || 'none'),
+	];
+	if (ref.displayDrivers) lines.push('Bundled display drivers — ' + ref.displayDrivers.map(d =>
+		d.id + ' (' + d.transport + (d.geometry ? ', ' + d.geometry.nativeWidth + '×' + d.geometry.nativeHeight : '') + ')').join(', '));
+	if (chip) {
+		lines.push(['spi', 'i2c', 'uart', 'i2s'].flatMap(kind => (chip[kind + 'Ports'] ?? []).map(n => kind.toUpperCase() + n)).join(' · '));
+		const caps = chip.peripherals;
+		if (caps) lines.push('ADC1 pins available on this board — ' +
+			(caps.adcPins.filter(pin => board.exposedPins.includes(pin) && !Object.hasOwn(board.reservedPins, pin)).join(', ') || 'none'),
+			'LEDC channels — ' + caps.ledcChannels + ' · PCNT units — ' + caps.pcntUnits + ' · MCPWM groups — ' + caps.mcpwmGroups +
+			' · RMT TX channels — ' + caps.rmtTxChannels);
+	}
+	lines.push('Check wiring and console assignments before using a pin. Multiple aliases can name the same GPIO. Share a bus handle between devices on one controller.',
+		['| Pin alias | GPIO | Capabilities or reservation |', '| --- | --- | --- |', ...Object.entries(board.pins).map(([name, pin]) =>
+			'| `' + name + '` | ' + pin + ' | ' + (board.reservedPins[pin] || chip?.capabilities[pin]?.join(', ') || '') + ' |')].join('\n'));
+	return lines.join('\n\n');
+}
 
 function choices(ref) {
 	const items = [{
 		label: 'Choosing a numeric type', description: 'Global types', text: () => ref.numeric,
+	}, {
+		label: 'Native argument types', description: 'C and C++ bindings', text: () => nativeHelp,
 	}, {
 		label: 'Starter projects', description: 'Hello and Touch Counter',
 		text: () => ref.examples.map(({ file, code }) =>
@@ -159,7 +201,7 @@ function choices(ref) {
 	}];
 	for (const [target, board] of Object.entries(ref.boards)) items.push({
 		label: target, description: board.name, detail: board.chip,
-		text: () => '## ' + target + '\n\n' + fence(JSON.stringify(board, null, 2), 'json'),
+		text: () => boardText(ref, target),
 	});
 	for (const [module, entries] of Object.entries(ref.modules)) {
 		items.push({ label: module, description: 'All exports', text: () => entries.map(entryText).join('\n\n') });
@@ -176,23 +218,27 @@ async function projectMarkdown(root, ref) {
 	const lock = await json(path.join(root, 'silicts.lock.json')).catch(() => undefined);
 	const version = lock?.engine?.version;
 	const compatible = version === ref.version && lock.target === app.target;
-	const board = Object.hasOwn(ref.boards, app.target) && ref.boards[app.target];
+	const board = typeof app.target === 'string' && Object.hasOwn(ref.boards, app.target) && ref.boards[app.target];
 	// The only values from the user project are allowlisted metadata. Never
 	// splice source, comments, credentials, local paths or arbitrary JSON into a prompt.
 	const context = [
 		'# SilicTS project context',
 		'Bundled SDK reference ' + ref.version + '. ' + (compatible ? 'The lock names this version and board.' :
 			'The project lock is missing or differs. Verify the selected SDK and target before using these examples.'),
-		board ? 'Board `' + app.target + '`\n\n' + fence(JSON.stringify(board, null, 2), 'json') :
+		board ? boardText(ref, app.target) :
 			'This board is absent from the bundled reference. Consult its installed board definition.',
 		'Use `silicts.json` for application entries, target, assets and build settings. The project’s `.silicts/tsconfig.json` maps installed SDK and local library imports to their declarations. Use `silicts restore --offline` to prepare missing editor settings with a matching installation.',
 		'Use the strict TypeScript subset and global numeric types. Avoid `any`, `unknown` and `number` annotations. Use the editor hover and Go to Definition for the selected SDK. Check saved work with `silicts check --offline`. Simulation, firmware builds and device uploads are separate actions.',
 		'## Global numbers\n\n' + ref.numeric,
+		'Define static hardware resources at startup. Use `target.pins` aliases and check the exposed pins, claims and controller limits for the selected board. Keep UI bindings pure and update state from event handlers.',
+		nativeHelp,
 		'## Public modules\n\n' + Object.entries(ref.modules).map(([name, exports]) =>
 			'- `' + name + '` — ' + exports.map(s => s.name).join(', ')).join('\n'),
 		'## Starter for this board',
 	];
 	const touch = board?.display && board.touch;
+	const example = ref.modules[touch ? '@silicts/ui' : '@silicts/hardware']?.find(e => e.name === (touch ? 'Slider' : 'input'));
+	if (example) context.push(entryText(example));
 	for (const { file, code } of ref.examples) if (file.startsWith(touch ? 'touch-counter/' : 'hello/'))
 		context.push('### ' + file + '\n\n' + fence(code, file.endsWith('tsx') ? 'tsx' : 'ts'));
 	return context.join('\n\n') + '\n';
@@ -201,7 +247,7 @@ async function projectMarkdown(root, ref) {
 function register(vscode, context, options) {
 	const { workspace, window } = vscode;
 	if (!vscode.languages) return { reset() {} };
-	const reset = watch(vscode, context, options);
+
 	const open = new Map();
 	const scheme = 'silicts-reference';
 	context.subscriptions.push(workspace.registerTextDocumentContentProvider(scheme, {
@@ -236,6 +282,16 @@ function register(vscode, context, options) {
 		}
 	}
 
+	const onPublish = vscode.languages.registerHoverProvider && require('./live.cjs').register(vscode, context, {
+		load, locate, describe,
+		async showBoard(target) {
+			const ref = await load();
+			if (typeof target === 'string' && Object.hasOwn(ref.boards, target))
+				await show(target, sdkTitle(ref) + '\n\n' + boardText(ref, target));
+		},
+		showNative: () => show('Native-bindings', nativeHelp),
+	});
+	const reset = watch(vscode, context, { ...options, onPublish });
 	return {
 		reset,
 		async sdkDocs() {
@@ -253,4 +309,4 @@ function register(vscode, context, options) {
 	};
 }
 
-module.exports = { register, watch, choices, projectMarkdown };
+module.exports = { register, watch, choices, projectMarkdown, locate, describe };

@@ -1,0 +1,15 @@
+{
+	"schemaVersion": 1,
+	"kind": "library",
+	"id": "example.bme280",
+	"name": "BME280 raw samples",
+	"description": "Read and decode raw BME280 pressure, temperature and humidity counts over I2C.",
+	"repository": "example/silicts-bme280",
+	"version": "0.1.0",
+	"license": "MIT",
+	"files": {
+		"index.ts": "index.ts",
+		"README.md": "README.md",
+		"LICENSE": "LICENSE"
+	}
+}
