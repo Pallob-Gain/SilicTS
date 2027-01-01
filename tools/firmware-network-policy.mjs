@@ -56,6 +56,11 @@ export function validateFirmwareNetworkSelection(plan, features, symbols, { nati
 		if (!plan.tlsServer && server && nativeLibraries.length === 0)
 			throw new Error('Client-only TLS firmware linked the mbedTLS server handshake');
 	}
+	const bundle = defined(symbols, '_binary_x509_crt_bundle_start');
+	if (plan.tlsBundle && (!bundle || !defined(symbols, 'esp_crt_bundle_attach')))
+		throw new Error('Firmware is missing its selected public TLS certificate bundle');
+	if (!plan.tlsBundle && bundle && nativeLibraries.length === 0)
+		throw new Error('Firmware linked the public TLS certificate bundle without a default-trust client');
 	const https = defined(symbols, 'httpd_ssl_start');
 	if (plan.httpsServer && !https) throw new Error('Firmware is missing its selected HTTPS listener');
 	if (!plan.httpsServer && https && nativeLibraries.length === 0)

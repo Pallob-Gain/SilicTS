@@ -37,8 +37,8 @@ export interface ConnectOptions extends ClientOptions {
 	host: string;
 	/** Default 443. */
 	port?: int;
-	/** PEM roots that the server's certificate chain must lead to. */
-	ca: string;
+	/** Omit for the platform's public roots. A PEM string replaces them for this connection. */
+	ca?: string | undefined;
 	/** Name the certificate must carry, also sent as Host; default `host`. */
 	serverName?: string;
 }

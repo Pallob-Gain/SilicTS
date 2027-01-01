@@ -88,13 +88,15 @@ test('client entrypoints select only their transport without HTTP server, SSR or
 		assert.ok(metadata.nativeImports.every(binding=>!/^silicts\.(http|ssr|display|wifi|ws)\./.test(binding.name)));
 	}
 });
-test('HTTPS client rejects wrong peer identity and missing trust before sending HTTP', {timeout:30000}, async()=>{
+test('HTTPS rejects wrong identity, an empty CA, and private issuers outside public trust before sending HTTP', {timeout:30000}, async()=>{
 	const server=await peer(true);let app;
 	try {
 		app=await fixture(`import {request} from '@silicts/https/client';
 		async function check(name:string,ca:string):Promise<void>{try{await request({host:'127.0.0.1',port:${server.port},serverName:name,ca,timeoutMs:5000});console.log('BAD');}catch(error){console.log('TLS REJECT',error instanceof Error);}}
-		await check('wrong.example',${JSON.stringify(server.ca)});await check('localhost','');console.log('DONE');`);
-		await app.waitLog(log=>log==='DONE');assert.equal(app.logs.filter(log=>log==='TLS REJECT true').length,2);assert.equal(server.requests.length,0);
+		await check('wrong.example',${JSON.stringify(server.ca)});await check('localhost','');
+		try{await request({host:'127.0.0.1',port:${server.port},serverName:'localhost',timeoutMs:5000});console.log('BAD');}catch(error){console.log('TLS REJECT',error instanceof Error);}
+		console.log('DONE');`);
+		await app.waitLog(log=>log==='DONE');assert.equal(app.logs.filter(log=>log==='TLS REJECT true').length,3);assert.equal(server.requests.length,0);
 	}finally{if(app)await app.stop();await server.close();}
 });
 test('reset and disposal close an outbound client while its body read is pending', {timeout:30000}, async()=>{

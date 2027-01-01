@@ -22,7 +22,7 @@ test('ESP DNS retains cancelled callbacks, bounds lookup slots, and preserves TL
 	assert.ok(clang, missing);
 	const source = readFileSync(join(root, 'platforms/esp32s3/main/uvm_network_transports.h'), 'utf8');
 	const tls = source.slice(source.indexOf('static void tls_operation('));
-	const connect = tls.slice(tls.indexOf('    if(op==UVM_NET_TLS_CONNECT) {'), tls.indexOf('\n    resource_t *r;'));
+	const connect = tls.slice(tls.indexOf('    bool bundled='), tls.indexOf('\n    resource_t *r;'));
 	const configuration = source.slice(source.indexOf('static char *tls_configuration('), source.indexOf('static void tls_server_config('));
 	assert.ok(configuration.includes('tls_config_copy'), 'Exercise the actual TLS configuration block');
 	assert.ok(connect.includes('lookup_ipv4') && connect.includes('esp_tls_conn_new_async'), 'Exercise the actual TLS connect implementation');
@@ -35,6 +35,7 @@ test('ESP DNS retains cancelled callbacks, bounds lookup slots, and preserves TL
 	writeFileSync(join(directory, 'test.c'), String.raw`
 #define _CRT_SECURE_NO_WARNINGS
 #define UVM_WITH_TCP 1 /* This fixture intentionally exercises the direct TCP SDK. */
+#include "uvm_network_ops.h"
 #include <assert.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -69,19 +70,28 @@ static const char *inet_ntop(int family,const void *raw,char *out,size_t length)
     return written>0&&(size_t)written<length?out:NULL;
 }
 typedef struct {
-    uint64_t token,created; int phase,wait_fd; int64_t deadline,wake_at; bool dns_pending,failed,done;
+    uint64_t token,created; int op,phase,wait_fd; int64_t deadline,wake_at; bool dns_pending,failed,done;
     char resolved_host[16],output[128]; const char *host,*server_name; double timeout,port;
 } job_t;
 static int64_t clock_ms=1000;
 static int64_t now_ms(void){return clock_ms;}
 static bool expired(job_t *j){return j->deadline&&now_ms()>=j->deadline;}
-/* Typed TLS arguments: 2 is the CA, 3 the optional serverName. */
-static const char *text_arg(job_t *j,int index){assert(index==0||index==2||index==3);return index==0?j->host:index==2?"TRUSTED CA":j->server_name?j->server_name:"";}
+/* Only the bundle operation omits the CA and moves the name and timeout. */
+static const char *text_arg(job_t *j,int index){
+    if(index==0)return j->host;
+    if(j->op==UVM_NET_TLS_CONNECT_DEFAULT){assert(index==2);}
+    else if(index==2)return "TRUSTED CA";
+    else assert(index==3);
+    return j->server_name?j->server_name:"";
+}
 static double number_arg(job_t *j,int index){return index==1&&j->port?j->port:j->timeout;}
 static bool integer(double value,unsigned low,unsigned high){return isfinite(value)&&value>=low&&value<=high&&floor(value)==value;}
 static void fail(job_t *j,const char *message){j->failed=true;j->phase=-1;snprintf(j->output,sizeof(j->output),"%s",message);}
 static void result(job_t *j,int kind,const void *bytes,size_t length){assert(kind==RESULT_STRING&&length<sizeof(j->output));memcpy(j->output,bytes,length);j->output[length]=0;j->done=true;}
-static void deadline(job_t *j,int argument,int fallback){(void)argument;if(!integer(j->timeout,0,3600000)){fail(j,"Invalid timeout");return;}j->deadline=now_ms()+(int64_t)(j->timeout?j->timeout:fallback);}
+static void deadline(job_t *j,int argument,int fallback){
+    if(j->op==UVM_NET_TLS_CONNECT_DEFAULT)assert(argument==3);
+    if(j->op==UVM_NET_TLS_CONNECT)assert(argument==4);
+    if(!integer(j->timeout,0,3600000)){fail(j,"Invalid timeout");return;}j->deadline=now_ms()+(int64_t)(j->timeout?j->timeout:fallback);}
 typedef void (*start_callback)(void *);
 typedef void (*done_callback)(const char *,const ip_addr_t *,void *);
 static struct { start_callback fn; void *context; } starts[64];
@@ -103,8 +113,16 @@ static void wake_workers(void){wakes++;}
 #include "uvm_network_dns.h"
 
 /* Minimal TLS seams: the production configuration and connect blocks are injected below. */
-#include "uvm_network_ops.h"
-typedef struct { const unsigned char *cacert_buf; size_t cacert_bytes; const char *common_name; bool skip_common_name,non_block; int timeout_ms; } esp_tls_cfg_t;
+#ifdef UVM_WITH_TLS_BUNDLE
+static int esp_crt_bundle_attach(void *conf){return 0;}
+#endif
+typedef struct {
+    const unsigned char *cacert_buf; size_t cacert_bytes; const char *common_name;
+    bool skip_common_name,non_block; int timeout_ms;
+#ifdef UVM_WITH_TLS_BUNDLE
+    int (*crt_bundle_attach)(void *);
+#endif
+} esp_tls_cfg_t;
 typedef enum { ESP_TLS_INIT, ESP_TLS_CONNECTING, ESP_TLS_HANDSHAKE, ESP_TLS_FAIL, ESP_TLS_DONE } esp_tls_conn_state_t;
 typedef struct { uint64_t id; int fd; bool secure; void *tls; char *tls_config; esp_tls_cfg_t tls_client; } resource_t;
 static resource_t session;
@@ -120,7 +138,13 @@ static resource_t *by_id(uint64_t id){return id&&id==session.id?&session:NULL;}
 static void *esp_tls_init(void){session_state=ESP_TLS_INIT;return &session;}
 static void esp_tls_get_conn_state(void *tls,esp_tls_conn_state_t *state){assert(tls==&session);*state=session_state;}
 static int esp_tls_conn_new_async(const char *host,size_t size,int port,const esp_tls_cfg_t *config,void *tls){
-    assert(tls==&session&&size==strlen(host)&&port==443);assert(config->non_block&&!config->skip_common_name&&config->cacert_bytes==11);
+    assert(tls==&session&&size==strlen(host)&&port==443);assert(config->non_block&&!config->skip_common_name);
+#ifdef UVM_WITH_TLS_BUNDLE
+    if(config->crt_bundle_attach){
+        assert(config->crt_bundle_attach==esp_crt_bundle_attach&&!config->cacert_buf&&!config->cacert_bytes);
+    }else
+#endif
+    {assert(config->cacert_bytes==11&&!memcmp(config->cacert_buf,"TRUSTED CA",11));}
     /* The first call blocks in ESP-TLS's own select(): unlocked, counted as blocked, bounded by the deadline. */
     if(session_state==ESP_TLS_INIT){assert(!locked&&workers_blocked==1&&config->timeout_ms>=1);blocked_calls++;}
     strcpy(seen_address,host);strcpy(seen_identity,config->common_name);connects++;clock_ms+=handshake_cost;
@@ -130,7 +154,9 @@ static void esp_tls_get_conn_sockfd(void *tls,int *fd){assert(tls==&session);*fd
 static void wait_socket(job_t *j,int fd,bool writing){assert(!writing);j->wait_fd=fd;}
 static void handle_result(job_t *j,resource_t *resource){assert(resource==&session);j->done=true;}
 ` + serverGroup(configuration) + String.raw`
-static void tls_connect(job_t *j){int op=UVM_NET_TLS_CONNECT;
+static void tls_connect(job_t *j){
+    if(!j->op)j->op=UVM_NET_TLS_CONNECT;
+    int op=j->op;
 ` + connect + String.raw`
 }
 static void tcp_start(job_t *j){
@@ -196,14 +222,32 @@ int main(void){
     assert(!pending.done&&!pending.failed&&pending.wait_fd==42&&pending.wake_at==clock_ms+10&&locked&&!workers_blocked);
     handshake_status=1;tls_connect(&pending);assert(pending.done&&blocked_calls==connects-1);release(&session);
     assert(releases==4);
+#ifdef UVM_WITH_TLS_BUNDLE
+    /* Bundle trust preserves SNI, independent of the destination and job lifetime. */
+    char name[]="service.example";
+    job_t bundled=connection(22,"127.0.0.1",250);bundled.op=UVM_NET_TLS_CONNECT_DEFAULT;bundled.server_name=name;
+    tls_connect(&bundled);
+    assert(bundled.done&&bundled.deadline==clock_ms+250&&session.tls_client.crt_bundle_attach==esp_crt_bundle_attach);
+    assert(!strcmp(seen_identity,"service.example")&&!strcmp(seen_address,"127.0.0.1"));
+    name[0]='X';assert(!strcmp(session.tls_client.common_name,"service.example"));release(&session);
+    job_t unnamed=connection(23,"localhost",5000);unnamed.op=UVM_NET_TLS_CONNECT_DEFAULT;
+    tls_connect(&unnamed);assert(unnamed.done&&!strcmp(seen_identity,"localhost"));release(&session);
+    job_t bad_name=connection(24,"127.0.0.1",5000);bad_name.op=UVM_NET_TLS_CONNECT_DEFAULT;bad_name.server_name="bad.name:443";
+    tls_connect(&bad_name);assert(bad_name.failed&&!session.id);
+    handshake_status=-1;
+    job_t untrusted=connection(25,"localhost",5000);untrusted.op=UVM_NET_TLS_CONNECT_DEFAULT;
+    tls_connect(&untrusted);assert(untrusted.failed&&!session.id&&strstr(untrusted.output,"certificate"));
+#endif
     return 0;
 }
 `);
 	const binary = join(directory, process.platform === 'win32' ? 'test.exe' : 'test');
-	const built = spawnSync(clang, ['-std=c11', '-Wall', '-Werror', '-I', join(root, 'platforms/esp32s3/main'), join(directory, 'test.c'), '-o', binary], { encoding: 'utf8', windowsHide: true });
-	assert.equal(built.status, 0, built.stderr || built.stdout);
-	const ran = spawnSync(binary, [], { encoding: 'utf8', windowsHide: true });
-	assert.equal(ran.status, 0, ran.stderr || ran.stdout);
+	for (const flags of [[], ['-DUVM_WITH_TLS_BUNDLE=1']]) {
+		const built = spawnSync(clang, ['-std=c11', '-Wall', '-Werror', ...flags, '-I', join(root, 'platforms/esp32s3/main'), join(directory, 'test.c'), '-o', binary], { encoding: 'utf8', windowsHide: true });
+		assert.equal(built.status, 0, built.stderr || built.stdout);
+		const ran = spawnSync(binary, [], { encoding: 'utf8', windowsHide: true });
+		assert.equal(ran.status, 0, ran.stderr || ran.stdout);
+	}
 });
 
 test('ESP TLS configuration copies typed trust and identity strings within their bounds', {

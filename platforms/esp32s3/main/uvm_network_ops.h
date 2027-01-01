@@ -44,6 +44,7 @@ typedef enum {
     UVM_NET_WS_READ,
     UVM_NET_WS_WRITE,
     UVM_NET_WS_CLOSE,
+    UVM_NET_TLS_CONNECT_DEFAULT,
     UVM_NET_OPERATION_END
 } uvm_network_operation;
 

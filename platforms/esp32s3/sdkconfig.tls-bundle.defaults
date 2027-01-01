@@ -1,0 +1,3 @@
+# SilicTS public trust uses the pinned ESP-IDF root store, including less common issuers.
+CONFIG_MBEDTLS_CERTIFICATE_BUNDLE=y
+CONFIG_MBEDTLS_CERTIFICATE_BUNDLE_DEFAULT_FULL=y

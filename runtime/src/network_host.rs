@@ -709,23 +709,24 @@ impl Service {
                 };
                 ready(OwnedValue::Handle(self.insert(resource)))
             }
-            "silicts.tcp.connect" | "silicts.tls.connect" => {
+            "silicts.tcp.connect" | "silicts.tls.connect" | "silicts.tls.connectDefault" => {
                 if self.connections() >= MAX_CONNECTIONS {
                     return Err("Network connection limit reached".into());
                 }
-                let host = dns::host(text(&args, 0)?)?;
+                let hostname = text(&args, 0)?;
+                let host = dns::host(hostname)?;
                 let port = number(&args, 1, 1, 65535)? as u16;
-                let config = if name == "silicts.tls.connect" {
-                    Some(tls::client_config(
-                        text(&args, 2)?,
-                        text(&args, 3)?,
-                        text(&args, 0)?,
-                        self.tls_clock.as_ref(),
-                    )?)
-                } else {
-                    None
+                let client = |ca, server_name| {
+                    tls::client_config(ca, server_name, hostname, self.tls_clock.as_ref())
                 };
-                let timeout = number(&args, if config.is_some() { 4 } else { 2 }, 0, 60000)?;
+                let (config, timeout_index) = match name {
+                    "silicts.tls.connect" => {
+                        (Some(client(Some(text(&args, 2)?), text(&args, 3)?)?), 4)
+                    }
+                    "silicts.tls.connectDefault" => (Some(client(None, text(&args, 2)?)?), 3),
+                    _ => (None, 2),
+                };
+                let timeout = number(&args, timeout_index, 0, 60000)?;
                 let timeout = Duration::from_millis(if timeout == 0 {
                     5000
                 } else {
@@ -1728,6 +1729,30 @@ mod tests {
             TcpListener::bind(addr).is_ok(),
             "shutdown must release listeners"
         );
+    }
+
+    #[test]
+    fn tls_client_checks_trust_name_and_timeout_before_connecting() {
+        let mut service = Service::default();
+        let host = || vec![string("127.0.0.1"), num(443)];
+        let mut args = host();
+        args.extend([string(""), string("localhost"), num(1000)]);
+        assert_eq!(
+            service
+                .prepare("silicts.tls.connect", args)
+                .err()
+                .as_deref(),
+            Some("TLS requires ca")
+        );
+        let mut args = host();
+        args.extend([string("bad host"), num(1000)]);
+        assert!(service
+            .prepare("silicts.tls.connectDefault", args)
+            .err()
+            .is_some_and(|e| e.contains("serverName")));
+        let mut args = host();
+        args.extend([string("localhost"), num(60001)]);
+        assert!(service.prepare("silicts.tls.connectDefault", args).is_err());
     }
 
     #[test]

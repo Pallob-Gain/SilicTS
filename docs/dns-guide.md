@@ -33,8 +33,8 @@ try {
 }
 ```
 
-This snippet illustrates the connection API; supply the trusted PEM certificate
-and a server that understands the request. TLS requires a valid device clock.
+This example uses a private CA. Omit `ca` for a server that uses a publicly
+trusted certificate. TLS requires a valid device clock.
 The original hostname is retained for certificate verification and SNI even
 though the socket connects to a resolved IPv4 address. An explicit `serverName`
 overrides that identity, without changing the connection destination. There is

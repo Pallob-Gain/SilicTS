@@ -2458,7 +2458,7 @@ class FunctionCompiler {
 			return result;
 		}
 		if (ts.isConditionalExpression(node)) {
-			const only = this.compiler.machine?.typed?.choice(node);
+			const only = this.compiler.machine?.typed?.choice(node) ?? this.compiler.resourceOptions.tlsChoice(node);
 			if (only) {
 				const result = this.register(node);
 				this.emit(OP.MOVE, result, this.expression(only));

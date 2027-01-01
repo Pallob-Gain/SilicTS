@@ -57,7 +57,7 @@ The `.local` name in an application requires a resolver that can resolve it; Sil
 
 ## Verified HTTPS
 
-Import the separate HTTPS entrypoint and provide explicit PEM certificate-authority trust. The optional `serverName` defaults to `host` and is used for TLS identity verification and SNI. Connecting to a numeric address while verifying a DNS name is supported.
+Import the separate HTTPS entrypoint. Public services use the [built-in root certificates](network-protocols-guide.md#tls-streams) by default. For a private service, supply `ca` as shown below. The optional `serverName` defaults to `host` and is used for TLS identity verification and SNI. Connecting to a numeric address while verifying a DNS name is supported.
 
 ```ts
 import { request } from '@silicts/https/client';
@@ -79,7 +79,7 @@ try {
 }
 ```
 
-`trustedEpochMilliseconds` and `trustedCaPem` above are application-provided values. CA material must be nonempty and at most 8192 UTF-8 bytes. The client does not download trust or synchronize time itself. A trusted CA, valid certificate dates, and matching server identity are required; there is no insecure verification bypass.
+`trustedEpochMilliseconds` and `trustedCaPem` above are application-provided values. An explicit `ca` replaces the public roots for that request and must be nonempty and at most 8192 UTF-8 bytes. Omit it for public trust. The client does not download trust or synchronize time itself. A trusted CA, valid certificate dates, and matching server identity are required; there is no insecure verification bypass.
 
 ## Reading and closing responses
 

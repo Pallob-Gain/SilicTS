@@ -256,12 +256,13 @@ function startEvent(): string {
  * Connect and start a session; resolves once the model is listening. Throws
  * with a short reason when it cannot, having released the connection.
  */
-export async function dial(ca: string, listener: Listener): Promise<Call> {
+export async function dial(listener: Listener): Promise<Call> {
 	const call = createCall(listener);
 	const server = settings.server;
 	const headers: Headers = { Authorization: 'Bearer ' + settings.openai.apiKey };
 	const ws = await connect({
-		host: server.host, port: server.port, path: server.path, ca, serverName: server.serverName !== '' ? server.serverName : server.host,
+		host: server.host, port: server.port, path: server.path,
+		ca: server.ca === '' ? undefined : server.ca, serverName: server.serverName !== '' ? server.serverName : server.host,
 		headers, maxMessageBytes: MESSAGE_LIMIT, timeoutMs: 15000,
 	});
 	call.ws = ws;

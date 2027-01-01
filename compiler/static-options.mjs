@@ -151,6 +151,51 @@ export class StaticOptions {
 		this.calls.set(node, { selectors });
 	}
 
+	// Only omit the platform root bundle when every direct caller supplies a
+	// string. Unknown calls, spreads, mutable options and mixed use keep both
+	// paths. Never use the presence of a TS annotation to select a trust store.
+	tlsChoice(node) {
+		const c = this.compiler, test = node.condition;
+		if (!ts.isBinaryExpression(test) || test.operatorToken.kind !== ts.SyntaxKind.EqualsEqualsEqualsToken ||
+			!ts.isIdentifier(test.right) || test.right.text !== 'undefined' || !ts.isIdentifier(test.left) ||
+			node.getSourceFile() !== c.sdkSource(c.sourceModules['@uvm/tls'])) return;
+		const connect = ts.findAncestor(node, ts.isFunctionDeclaration);
+		if (connect?.name?.text !== 'connect' || this.caParameter(test.left) !== connect) return;
+
+		const explicit = (fn, forward) => {
+			const calls = c.asyncLanguage.directCalls.functions.get(fn);
+			return calls?.length && calls.every(call => {
+				const options = unwrap(call.arguments[0]);
+				if (!options || !ts.isObjectLiteralExpression(options)) return false;
+				let ca;
+				for (const field of options.properties) {
+					if (ts.isSpreadAssignment(field) || ts.isComputedPropertyName(field.name)) return false;
+					if (field.name.text !== 'ca') continue;
+					if (ca || !(ts.isPropertyAssignment(field) || ts.isShorthandPropertyAssignment(field))) return false;
+					ca = unwrap(field.initializer ?? field.name);
+				}
+				if (!ca) return false;
+				if (ts.isStringLiteralLike(ca) || ts.isIdentifier(ca) && typeof c.moduleLiterals.get(c.resolveSymbol(ca)) === 'string') return true;
+				// HTTPS and WSS forward a const copy of their own options.ca.
+				const wrapper = forward && this.caParameter(ca);
+				return wrapper && ['@uvm/https/client', '@uvm/https/stream', '@uvm/websocket/client'].some(
+					id => c.sdkSource(c.sourceModules[id]) === wrapper.getSourceFile()) && explicit(wrapper, false);
+			});
+		};
+		if (explicit(connect, true)) return node.whenFalse;
+	}
+
+	caParameter(value) {
+		if (!ts.isIdentifier(value)) return;
+		const c = this.compiler, decl = c.resolveSymbol(value)?.valueDeclaration;
+		if (!decl || !ts.isVariableDeclaration(decl) || !(decl.parent.flags & ts.NodeFlags.Const)) return;
+		const read = decl.initializer;
+		if (!read || !ts.isPropertyAccessExpression(read) || read.name.text !== 'ca' || !ts.isIdentifier(read.expression)) return;
+		const parameter = c.resolveSymbol(read.expression)?.valueDeclaration;
+		if (parameter && ts.isParameter(parameter) && ts.isFunctionDeclaration(parameter.parent) &&
+			parameter.parent.parameters[0] === parameter) return parameter.parent;
+	}
+
 	bind(node) {
 		const call = this.calls.get(node);
 		const c = this.compiler;

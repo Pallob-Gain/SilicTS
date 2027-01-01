@@ -60,6 +60,7 @@ test('compiled TCP and TLS validate the caller width before narrowing write dead
 		'system/index.ts': 'export const timer={ getMicroseconds():i64{return 1234;} };',
 		'net/types.ts': 'export type NativeHandle=int; export interface AddressInfo {address:string;port:int}',
 		'net/native.ts': `
+			export async function tlsConnectDefault(host:string,port:int,name:string,wait:int):Promise<int>{throw new Error('unexpected connect');}
 			export async function tlsSetTime(epoch:i64):Promise<void>{throw new Error('unexpected clock');}
 			${kinds.map(kind => `
 				export async function ${kind}Write(handle:int,bytes:Buffer,wait:int):Promise<int>{console.log('${kind}',wait);return bytes.length;}

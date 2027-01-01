@@ -19,7 +19,7 @@ Wi-Fi status/events, interface and socket information, and HTTP request metadata
 | `@silicts/http` | [sdk/http](../sdk/http/index.ts) | Requests, streamed responses, server lifecycle |
 | `@silicts/https` | [sdk/https](../sdk/https/index.ts) | Certificate-configured HTTPS listeners |
 | `@silicts/http/client` | [sdk/http/client](../sdk/http/client.ts) | Outbound bounded HTTP requests and streamed responses |
-| `@silicts/https/client` | [sdk/https/client](../sdk/https/client.ts) | Outbound HTTPS with explicit CA trust and peer verification |
+| `@silicts/https/client` | [sdk/https/client](../sdk/https/client.ts) | Outbound HTTPS with public roots or a custom CA and peer verification |
 | `@silicts/tls` | [sdk/tls](../sdk/tls/index.ts) | Verified encrypted streams and explicit verification time |
 | `@silicts/udp` | [sdk/udp](../sdk/udp/index.ts) | Bounded IPv4 datagrams |
 | `@silicts/sntp` | [sdk/sntp](../sdk/sntp/index.ts) | One SNTP time query; sets the TLS clock |

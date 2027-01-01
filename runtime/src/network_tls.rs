@@ -5,7 +5,7 @@ use rustls::{
 };
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 
 #[derive(Clone, Debug)]
@@ -60,20 +60,33 @@ pub(super) fn server_config(certificate: &str, key: &str) -> Result<Arc<ServerCo
     config.send_tls13_tickets = 0;
     Ok(Arc::new(config))
 }
-/// An empty server name verifies the connection host.
-pub(super) fn client_config(
-    ca: &str,
-    server_name: &str,
-    host: &str,
-    clock: Option<&Clock>,
-) -> Result<(Arc<ClientConfig>, ServerName<'static>), String> {
-    configuration(ca, server_name)?;
+/// Only an omitted CA selects the built-in store. Explicit trust is isolated per connection.
+fn client_roots(ca: Option<&str>) -> Result<Arc<RootCertStore>, String> {
+    static PUBLIC: LazyLock<Arc<RootCertStore>> = LazyLock::new(|| {
+        Arc::new(RootCertStore {
+            roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
+        })
+    });
+    let Some(pem) = ca else {
+        return Ok(Arc::clone(&PUBLIC));
+    };
     let mut roots = RootCertStore::empty();
-    for certificate in certificates(required(ca, "ca")?)? {
+    for certificate in certificates(required(pem, "ca")?)? {
         roots
             .add(certificate)
             .map_err(|_| "Invalid TLS CA certificate")?;
     }
+    Ok(Arc::new(roots))
+}
+/// An empty server name verifies the connection host.
+pub(super) fn client_config(
+    ca: Option<&str>,
+    server_name: &str,
+    host: &str,
+    clock: Option<&Clock>,
+) -> Result<(Arc<ClientConfig>, ServerName<'static>), String> {
+    configuration(ca.unwrap_or_default(), server_name)?;
+    let roots = client_roots(ca)?;
     let name = if server_name.is_empty() {
         host
     } else {
@@ -270,5 +283,23 @@ impl Listener {
             ),
         };
         Ok((stream, peer))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tls_client_roots_are_shared_only_for_default_trust() {
+        let public = client_roots(None).unwrap();
+        assert_eq!(public.len(), webpki_roots::TLS_SERVER_ROOTS.len());
+        assert!(!public.is_empty());
+        let custom = client_roots(Some(include_str!("../../tests/fixtures/tls/ca.pem"))).unwrap();
+        assert_eq!(custom.len(), 1);
+        assert!(!public.roots.contains(&custom.roots[0]));
+        assert!(client_roots(Some("")).is_err());
+        assert!(client_roots(Some("malformed")).is_err());
+        assert!(Arc::ptr_eq(&public, &client_roots(None).unwrap()));
     }
 }

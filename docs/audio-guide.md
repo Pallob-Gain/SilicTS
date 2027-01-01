@@ -237,12 +237,11 @@ For example, after WiFi is connected and trusted certificate time is set:
 import { requestStream } from '@silicts/https/stream';
 import { setTime } from '@silicts/tls';
 
-// Supply a trusted current Unix time and the server's PEM CA from your config.
+// Supply a trusted current Unix time before connecting.
 await setTime(trustedEpochMilliseconds);
 const response = await requestStream({
   host: streamHost,
   path: streamPath,
-  ca: trustedCaPem,
   timeoutMs: 15000,
   headers: { 'icy-metadata': '0' },
 });
@@ -254,7 +253,7 @@ try {
 }
 ```
 
-Use a direct MP3 or AAC-LC/ADTS media endpoint. Verify its status and content type before feeding it; HTML pages, playlist files, error documents and interleaved ICY metadata are not audio frames. Redirects are not followed automatically: choose the final endpoint or validate redirects explicitly. Request metadata-free radio bytes, and reject a response with `icy-metaint` unless the application explicitly removes those metadata blocks. HTTPS requires explicit CA trust, hostname verification and a valid trusted clock; never replace certificate verification with an insecure fallback. See the [TLS guide](network-protocols-guide.md#tls-streams).
+Use a direct MP3 or AAC-LC/ADTS media endpoint. Verify its status and content type before feeding it; HTML pages, playlist files, error documents and interleaved ICY metadata are not audio frames. Redirects are not followed automatically: choose the final endpoint or validate redirects explicitly. Request metadata-free radio bytes, and reject a response with `icy-metaint` unless the application explicitly removes those metadata blocks. HTTPS verifies the hostname and dates against the public roots by default. Supply `ca` for private trust and set a trusted clock before connecting. See the [TLS guide](network-protocols-guide.md#tls-streams).
 
 ### Build selection, flash layout and license
 

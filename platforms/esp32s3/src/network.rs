@@ -66,6 +66,7 @@ pub(crate) const OPERATIONS: &[&str] = &[
     "silicts.ws.read",
     "silicts.ws.write",
     "silicts.ws.close",
+    "silicts.tls.connectDefault",
 ];
 
 #[derive(Default)]

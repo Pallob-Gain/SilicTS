@@ -78,6 +78,13 @@ pub static BINDINGS: &[Binding] = &[
         [Text, Number, Text, Text, Number],
         Handle
     ),
+    // host, port, serverName ("" = host), timeoutMs. Only this import needs public roots.
+    binding!(
+        "silicts.tls.connectDefault",
+        1,
+        [Text, Number, Text, Number],
+        Handle
+    ),
     binding!("silicts.tls.accept", 1, [Handle, Number], Handle),
     binding!("silicts.tls.read", 1, [Handle, Number, Number], Buffer),
     binding!("silicts.tls.write", 1, [Handle, Buffer, Number], Primitive(6)),

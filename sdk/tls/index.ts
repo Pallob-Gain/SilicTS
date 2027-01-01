@@ -5,7 +5,14 @@ import { remainingMilliseconds } from '../system/deadline';
 import type { NativeHandle, AddressInfo } from '../net/types';
 export interface ServerOptions { certificate: string; privateKey: string }
 export interface ListenOptions extends ServerOptions { host?: string; port: int }
-export interface ConnectOptions { host: string; port: int; ca: string; serverName?: string; timeoutMs?: int }
+export interface ConnectOptions {
+	host: string;
+	port: int;
+	/** Omit for the platform's public roots. A PEM string replaces them for this connection. */
+	ca?: string | undefined;
+	serverName?: string;
+	timeoutMs?: int;
+}
 /** Set a trusted Unix time for certificate validation (2020..2100). Does not disable validation. */
 export async function setTime(epochMilliseconds: i64): Promise<void> {
 	await native.tlsSetTime(epochMilliseconds);
@@ -52,5 +59,8 @@ export async function listen(options: ListenOptions): Promise<Server> {
 	return new Server(await native.tlsListen(options.host ?? '0.0.0.0', options.port, options.certificate, options.privateKey));
 }
 export async function connect(options: ConnectOptions): Promise<Socket> {
-	return new Socket(await native.tlsConnect(options.host, options.port, options.ca, options.serverName ?? options.host, options.timeoutMs ?? 5000));
+	const ca = options.ca, serverName = options.serverName ?? options.host, timeoutMs = options.timeoutMs ?? 5000;
+	return new Socket(ca === undefined
+		? await native.tlsConnectDefault(options.host, options.port, serverName, timeoutMs)
+		: await native.tlsConnect(options.host, options.port, ca, serverName, timeoutMs));
 }

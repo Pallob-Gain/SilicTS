@@ -34,6 +34,8 @@ export declare function tlsSetTime(epochMilliseconds: i64): Promise<void>;
 export declare function tlsListen(host: string, port: int, certificate: string, privateKey: string): Promise<NativeHandle>;
 /** An empty serverName verifies host. */
 export declare function tlsConnect(host: string, port: int, ca: string, serverName: string, timeoutMs: int): Promise<NativeHandle>;
+/** Verify using the platform's built-in public roots. */
+export declare function tlsConnectDefault(host: string, port: int, serverName: string, timeoutMs: int): Promise<NativeHandle>;
 export declare function tlsAccept(handle: NativeHandle, timeoutMs: int): Promise<NativeHandle>;
 export declare function tlsRead(handle: NativeHandle, maxBytes: int, timeoutMs: int): Promise<Buffer>;
 export declare function tlsWrite(handle: NativeHandle, bytes: Buffer, timeoutMs: int): Promise<int>;

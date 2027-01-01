@@ -6,8 +6,8 @@ export const settings = {
 	wifi: { ssid: '', password: '' },
 	/** Board drive searched for /music/*.wav, *.mp3 and *.aac (ADTS AAC-LC). */
 	drive: 'flash',
-	/** Direct MP3 HTTP stream, no relay. Use the HTTPS SDK with explicit CA/time
-	 * for encrypted sources (see README). No automatic TLS downgrade. */
+	/** Direct MP3 HTTP stream, no relay. For encrypted sources, use the HTTPS SDK
+	 * with a trusted clock and optional CA override (see README). */
 	station: {
 		title: 'Groove Salad',
 		artist: 'SomaFM Â· personal listening',

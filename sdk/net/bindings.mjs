@@ -57,6 +57,7 @@ const definitions = [
 	['wsRead', 'ws.read', ['networkHandle', 'number', 'number'], 'buffer'],
 	['wsWrite', 'ws.write', ['networkHandle', 'buffer', 'number'], 'number'],
 	['wsClose', 'ws.close', ['networkHandle'], 'void'],
+	['tlsConnectDefault', 'tls.connectDefault', ['string', 'number', 'string', 'number'], 'networkHandle'],
 ];
 export const NATIVE_BINDINGS = Object.freeze(definitions.map(([name, id, parameters, result, version]) => ({
 	source: native, export: name, id: 'silicts.' + id, version: version ?? (result === 'value' ? 2 : 1),

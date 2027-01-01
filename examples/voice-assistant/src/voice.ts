@@ -24,7 +24,6 @@ import { dial, connected, endReason, sendAudio, silence, flushed, mute, hangUp, 
 	createSignal, pause, raise, errorText } from './live';
 import type { Call, Listener, Signal } from './live';
 import { clockIsSet, sync } from '@silicts/sntp';
-import { openaiRoots } from './openai-ca';
 import { settings } from '../config';
 
 /** Shows a status line under the face. */
@@ -268,7 +267,7 @@ async function call(): Promise<void> {
 		// A tap while connecting cancels before a billed session opens.
 		if (voice.tapped) throw new Error('Cancelled');
 		show('Calling...');
-		session = await dial(settings.server.ca !== '' ? settings.server.ca : openaiRoots, listener);
+		session = await dial(listener);
 		voice.deadline = timer.getMicroseconds() + i64(settings.maxCallMs) * 1000;
 		await talk(session, audio);
 	} catch (error) {

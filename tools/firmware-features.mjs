@@ -134,6 +134,9 @@ export function firmwareNetworkSelection(features, nativeImports = [], libraryNe
 		httpServer: apis.includes('http') || apis.includes('ws') || httpsServer,
 		tlsServer: httpsServer || imported('silicts.tls.listen') || imported('silicts.tls.accept'),
 		httpsServer,
+		// Only the default-trust client imports this native operation. Never infer
+		// trust from Wi-Fi, a TLS listener, or a caller's PEM at link time.
+		...(imported('silicts.tls.connectDefault') ? { tlsBundle: true } : {}),
 		ipv6: ipv6NeededBy.length > 0,
 		ipv6NeededBy,
 		softAp: imported(ACCESS_POINT) || softApNeededBy.length > 0,
@@ -184,12 +187,13 @@ export function validateFirmwareNativeLibraryNeeds(records, nativeLibraries, { s
 // selects a client-only mbedTLS; the TLS server overlay restores both roles.
 export function firmwareNetworkSdkconfigOverlays(features, nativeImports = [], libraryNeeds = []) {
 	if (!features.network) return [];
-	const apis = features.networkApis, { httpServer, tlsServer, httpsServer, ipv6, softAp } = firmwareNetworkSelection(features, nativeImports, libraryNeeds);
+	const apis = features.networkApis, { httpServer, tlsServer, tlsBundle, httpsServer, ipv6, softAp } = firmwareNetworkSelection(features, nativeImports, libraryNeeds);
 	return [
 		...(ipv6 ? [] : ['sdkconfig.ipv4-only.defaults']),
 		...(softAp ? [] : ['sdkconfig.station-only.defaults']),
 		...(httpServer ? ['sdkconfig.http-server.defaults'] : []),
 		...(apis.includes('tls') ? ['sdkconfig.tls.defaults'] : []),
+		...(tlsBundle ? ['sdkconfig.tls-bundle.defaults'] : []),
 		...(tlsServer ? ['sdkconfig.tls-server.defaults'] : []),
 		...(httpsServer ? ['sdkconfig.https-server.defaults'] : []),
 		...(apis.includes('udp') ? ['sdkconfig.udp.defaults'] : []),
@@ -1014,7 +1018,8 @@ export function firmwareComponents(features, { arduino = false, usbDfu = false, 
 		// An HTTPS listener is the HTTP server group over TLS server sessions;
 		// TLS clients link neither server sessions nor esp_https_server.
 		requires.push('esp-tls', ...(network.httpsServer ? ['esp_https_server'] : []), 'mbedtls');
-		defines.push('UVM_WITH_TLS', ...(network.tlsServer ? ['UVM_WITH_TLS_SERVER'] : []), ...(network.httpsServer ? ['UVM_WITH_HTTPS_SERVER'] : []));
+		defines.push('UVM_WITH_TLS', ...(network.tlsBundle ? ['UVM_WITH_TLS_BUNDLE'] : []),
+			...(network.tlsServer ? ['UVM_WITH_TLS_SERVER'] : []), ...(network.httpsServer ? ['UVM_WITH_HTTPS_SERVER'] : []));
 	}
 	if (features.networkApis?.includes('ws')) {
 		requires.push('mbedtls');

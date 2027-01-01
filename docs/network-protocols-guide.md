@@ -77,7 +77,7 @@ verified TLS stream (`wss://`):
 import { connect } from '@silicts/websocket/client';
 
 const socket = await connect({
-	host: 'api.example.com', path: '/v1/events', ca: rootCertificatesPem,
+	host: 'api.example.com', path: '/v1/events',
 	headers: { Authorization: 'Bearer ' + token }, maxMessageBytes: 65536,
 });
 try {
@@ -87,7 +87,8 @@ try {
 } finally { await socket.close(); }
 ```
 
-`connect` opens a `@silicts/tls` stream (port 443 by default; `serverName`
+`connect` uses [the same public roots or optional `ca` override as TLS](#tls-streams).
+It opens a `@silicts/tls` stream (port 443 by default; `serverName`
 defaults to `host` and is also the `Host` header), then performs the opening
 handshake within `timeoutMs` (1..60000, default 10000). `open(stream, host,
 options)` upgrades any open byte stream with `read`, `write` and `close`, such as
@@ -181,6 +182,33 @@ operating system's stack and expose the same IPv4 API.
 
 ## TLS streams
 
+TLS, HTTPS (including streaming) and secure WebSockets use the same trust settings.
+For a public service, omit `ca` or pass `undefined`. The client verifies the server's
+certificate chain, hostname and validity dates before exchanging application data.
+
+```ts
+import { connect } from '@silicts/tls';
+
+// Set the device clock first. The simulator already has a system clock.
+const socket = await connect({ host: 'example.com', port: 443 });
+await socket.close();
+```
+
+ESP32-S3 firmware uses the full [ESP-IDF certificate bundle](https://docs.espressif.com/projects/esp-idf/en/v5.5.1/esp32s3/api-reference/protocols/esp_crt_bundle.html).
+The simulator uses [webpki-roots](https://docs.rs/webpki-roots/latest/webpki_roots/).
+Both use Mozilla public roots. Versions may differ. The build uses the installed
+toolchain's copy and needs no certificate download during linking or on the device.
+Update the toolchain and rebuild and flash the firmware to refresh deployed roots.
+
+The builder links the bundle only when the application can use default trust.
+If the compiler can prove every connection supplies a PEM string, it can omit
+the bundle. A runtime choice between custom and public roots keeps both paths.
+
+For a private service or a narrower trust policy, supply a nonempty PEM string
+in `ca`. It **replaces** the public roots for that connection. An empty string,
+an invalid CA or a verification failure never triggers a retry with public trust.
+Supply the CA certificate only. Keep the CA's private key off the client.
+
 ```ts
 import { connect, setTime } from '@silicts/tls';
 
@@ -202,8 +230,7 @@ try {
 The transport host is a canonical IPv4 address or bounded ASCII hostname.
 Hostname resolution selects one IPv4 result. `serverName` selects the certificate
 identity/SNI and defaults to the original host, never the resolved address. See
-[DNS and hostnames](dns-guide.md). The client requires an explicit PEM CA
-and verifies trust, name, and certificate validity. There is no insecure bypass.
+[DNS and hostnames](dns-guide.md). Both trust modes enforce the same identity and date checks.
 Native desktop TLS uses rustls; ESP32 uses ESP-TLS/mbedTLS with certificate-date
 checks enabled. TLS 1.2 is supported on both; desktop also supports TLS 1.3.
 The supported ESP32 boards allocate mbedTLS state from PSRAM to reduce pressure
@@ -341,7 +368,7 @@ deadline for each body read, including chunk framing and trailers. It returns an
 empty Buffer at normal EOF. Ordinary `read()` retains the original request's
 total deadline. Reads must be awaited sequentially; `close()` can cancel a pending
 read. The stream retains a 2 GiB total-body limit; reconnect long-running sources
-when necessary. HTTPS requires explicit CA trust, hostname verification and a
-valid trusted clock, exactly as the full client does. See the
+when necessary. HTTPS uses the same [TLS trust settings](#tls-streams), hostname verification and
+clock requirements as the full client. See the
 [native audio guide](audio-guide.md#files-and-httphttps-sources) for a media source
 example and supported decoder formats.

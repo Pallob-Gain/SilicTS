@@ -51,14 +51,19 @@ static void udp_operation(job_t *j,int op) {
 
 #ifdef UVM_WITH_TLS
 /* Typed arguments 2 and 3 are certificate/privateKey for servers and
- * ca/serverName for clients. The resource owns one "first\0second\0" copy
+ * ca/serverName for explicit trust. Only the separate default-trust operation
+ * omits ca, shifting serverName to argument 2. The resource owns one "first\0second\0" copy
  * because ESP-TLS keeps the pointers. Submission already rejected NULs. */
 static char *tls_configuration(job_t *j,bool server) {
-    const char *first=text_arg(j,2),*second=text_arg(j,3);
+    bool bundled=false;
+#ifdef UVM_WITH_TLS_BUNDLE
+    bundled=!server && j->op==UVM_NET_TLS_CONNECT_DEFAULT;
+#endif
+    const char *first=bundled?"":text_arg(j,2),*second=text_arg(j,bundled?2:3);
     if(!first||!second){fail(j,"Invalid TLS configuration");return NULL;}
     size_t a=strlen(first),b=strlen(second);
     if(a>8192||b>8192||a+b>12288){fail(j,"TLS configuration exceeds 12288 bytes");return NULL;}
-    if(!a||(server&&!b)){fail(j,"TLS requires certificate trust or server identity");return NULL;}
+    if((!a&&!bundled)||(server&&!b)){fail(j,"TLS requires certificate trust or server identity");return NULL;}
     char *config=malloc(a+b+2);
     if(!config){fail(j,"TLS configuration allocation failed");return NULL;}
     memcpy(config,first,a+1);memcpy(config+a+1,second,b+1);
@@ -112,13 +117,17 @@ static void tls_operation(job_t *j,int op) {
         free(j->output);j->output=NULL;j->output_len=0;j->phase=0;r->kind=TLS_LISTENER;r->tls_config=config;r->secure=true;tls_server_config(r);handle_result(j,r);return;
     }
 #endif
-    if(op==UVM_NET_TLS_CONNECT) {
+    bool bundled=false;
+#ifdef UVM_WITH_TLS_BUNDLE
+    bundled=op==UVM_NET_TLS_CONNECT_DEFAULT;
+#endif
+    if(op==UVM_NET_TLS_CONNECT||bundled) {
         if(j->phase==0) {
             const char *host=text_arg(j,0);double port=number_arg(j,1);char literal[16];
             if(!network_hostname(host,literal)||!integer(port,1,65535)){fail(j,"TLS connect requires an IPv4 address or ASCII hostname and port 1..65535");return;}
             if(time(NULL)<1577836800){fail(j,"TLS requires a valid clock; call tls.setTime with trusted Unix time before connecting");return;}
             if(transport_connections()>=CLIENTS){fail(j,"Network connection capacity reached");return;}
-            deadline(j,4,5000);if(j->phase==-1)return;if(!j->deadline||j->deadline>now_ms()+5000)j->deadline=now_ms()+5000;
+            deadline(j,bundled?3:4,5000);if(j->phase==-1)return;if(!j->deadline||j->deadline>now_ms()+5000)j->deadline=now_ms()+5000;
             j->phase=2;
         }
         if(j->phase==2) {
@@ -139,8 +148,15 @@ static void tls_operation(job_t *j,int op) {
             resource_t *r=allocate(TLS_SOCKET);if(!r){free(config);fail(j,"Network resource capacity reached");return;}
             r->tls_config=config;r->secure=true;r->tls=esp_tls_init();
             if(!r->tls){release(r);fail(j,"TLS session allocation failed");return;}
-            r->tls_client=(esp_tls_cfg_t){.cacert_buf=(const unsigned char *)config,.cacert_bytes=strlen(config)+1,
-                .common_name=name,.skip_common_name=false,.non_block=true,.timeout_ms=5000};
+            r->tls_client=(esp_tls_cfg_t){.common_name=name,.skip_common_name=false,.non_block=true,.timeout_ms=5000};
+#ifdef UVM_WITH_TLS_BUNDLE
+            if(bundled)r->tls_client.crt_bundle_attach=esp_crt_bundle_attach;
+            else
+#endif
+            {
+                r->tls_client.cacert_buf=(const unsigned char *)config;
+                r->tls_client.cacert_bytes=strlen(config)+1;
+            }
             j->created=r->id;j->phase=1;
         }
         resource_t *r=by_id(j->created);if(!r){fail(j,"TLS connection closed");return;}

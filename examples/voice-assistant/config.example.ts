@@ -28,7 +28,7 @@ export const settings = {
 		/** Let the backend model search the web; needs backendModel. */
 		webSearch: false,
 	},
-	/** Where calls go. Change only to test against another server. */
+	/** Keep ca blank for platform trust. A nonempty PEM overrides it for a private endpoint. */
 	server: { host: 'api.openai.com', port: 443, path: '/v1/live/sessions', ca: '', serverName: '' },
 	/** Asked once for the date before the first call on the board. */
 	ntpServer: 'pool.ntp.org',

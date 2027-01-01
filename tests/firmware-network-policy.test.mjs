@@ -133,3 +133,19 @@ test('network selections of earlier builds are rejected', () => {
 	for (const old of [undefined, { version: 1, tcp: false }, { version: 2, tcp: false, httpServer: false }, { ...plan, version: 3 }, { ...plan, version: 5 }])
 		assert.throws(() => validateFirmwareNetworkSelection(old, features, ip4), /selection disagrees/);
 });
+
+test('only default-trust TLS clients select the public bundle and both symbols must survive linking', () => {
+	const features = { network: true, networkApis: ['tls'] };
+	const roots = '3c010000 R _binary_x509_crt_bundle_start\n', attach = '42000200 T esp_crt_bundle_attach\n';
+	const options = { nativeImports: [{ name: 'silicts.tls.connectDefault' }] };
+	const plan = firmwareNetworkSelection(features, options.nativeImports);
+	assert.equal(plan.tlsBundle, true);
+	assert.deepEqual(validateFirmwareNetworkSelection(plan, features, ip4 + roots + attach, options), plan);
+	for (const missing of [ip4, ip4 + roots, ip4 + attach])
+		assert.throws(() => validateFirmwareNetworkSelection(plan, features, missing, options), /missing its selected public TLS/);
+	const privateOptions = { nativeImports: [{ name: 'silicts.tls.connect' }] };
+	const privateOnly = firmwareNetworkSelection(features, privateOptions.nativeImports);
+	assert.throws(() => validateFirmwareNetworkSelection(plan, features, ip4 + roots + attach, privateOptions), /selection disagrees/);
+	assert.throws(() => validateFirmwareNetworkSelection(privateOnly, features, ip4 + roots, privateOptions), /without a default-trust client/);
+	assert.deepEqual(validateFirmwareNetworkSelection(privateOnly, features, ip4, privateOptions), privateOnly);
+});

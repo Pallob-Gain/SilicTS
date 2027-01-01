@@ -47,6 +47,12 @@
 #endif
 #ifdef UVM_WITH_TLS
 #include "esp_tls.h"
+#ifdef UVM_WITH_TLS_BUNDLE
+#ifndef CONFIG_MBEDTLS_CERTIFICATE_BUNDLE
+#error "Default TLS trust requires the ESP-IDF certificate bundle"
+#endif
+#include "esp_crt_bundle.h"
+#endif
 #ifdef UVM_WITH_HTTPS_SERVER
 #include "esp_https_server.h"
 #endif
@@ -865,6 +871,9 @@ static void step(job_t *j) {
 #endif
 #ifdef UVM_WITH_TLS
     else if(op>=UVM_NET_TLS_SET_TIME && op<=UVM_NET_TLS_CLOSE)tls_operation(j,op);
+#ifdef UVM_WITH_TLS_BUNDLE
+    else if(op==UVM_NET_TLS_CONNECT_DEFAULT)tls_operation(j,op);
+#endif
 #ifdef UVM_WITH_HTTPS_SERVER
     /* An HTTPS listener is an HTTP server with a TLS session per connection. */
     else if(op==UVM_NET_TLS_HTTP_LISTEN)listen_http(j);

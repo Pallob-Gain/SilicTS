@@ -45,8 +45,8 @@ export const hasMarkup = node => ts.isJsxElement(node) || ts.isJsxSelfClosingEle
  * fit uses it.
  */
 export class DirectCalls {
-	/** The declared functions that are only called. */
-	functions = new Set();
+	/** All callers of each declared function that is only used in direct calls. */
+	functions = new Map();
 	/** The function of each constant that is only called, by the symbol of the constant. */
 	arrows = new Map();
 	/** The function of each constant that also has other uses. */
@@ -95,7 +95,7 @@ export class DirectCalls {
 		for (const [symbol, { fn, declaration, calls, isShared }] of candidates) {
 			if (!calls.length) continue;
 			if (fn !== declaration) { (isShared ? this.shared : this.arrows).set(symbol, fn); this.callers.set(fn, calls); }
-			else if (!isShared) this.functions.add(fn);
+			else if (!isShared) this.functions.set(fn, calls);
 			for (const call of calls) this.calls.add(call);
 		}
 		this.#dropEarly();

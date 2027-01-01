@@ -88,6 +88,8 @@ export function validateFirmwareProtocolConfig(config, features, selection) {
 		|| Boolean(config.MBEDTLS_TLS_SERVER) !== (selection?.tlsServer === true))) {
 		throw new Error('Generated TLS configuration must enable certificate-date checks, the client role, the server role exactly when a TLS listener is linked, and PSRAM allocation');
 	}
+	if (selection?.tlsBundle && (config.MBEDTLS_CERTIFICATE_BUNDLE !== true || config.MBEDTLS_CERTIFICATE_BUNDLE_DEFAULT_FULL !== true))
+		throw new Error('Selected public TLS trust requires the full ESP-IDF certificate bundle');
 	if (selection?.httpsServer && config.ESP_HTTPS_SERVER_ENABLE !== true) {
 		throw new Error('Generated HTTPS listener configuration must enable esp_https_server');
 	}

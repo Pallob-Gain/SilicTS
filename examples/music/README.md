@@ -193,9 +193,9 @@ There is a bounded deadline for each body read rather than a single deadline
 for the entire live stream.
 
 For an HTTPS source, adapt the reader to `requestStream` from
-`@silicts/https/stream`, provide explicit PEM CA trust and establish trusted
-wall-clock time with `@silicts/tls.setTime(...)` before connecting. Keep
-hostname and certificate-date verification enabled. Changing `port` to 443
+`@silicts/https/stream` and set the clock with `setTime` from `@silicts/tls`
+before connecting. Public roots are used by default. Supply `ca` to trust a
+private issuer instead. Changing `port` to 443
 alone does not enable TLS, and there is no automatic plaintext fallback.
 See [network protocols](../../docs/network-protocols-guide.md).
 

@@ -960,3 +960,23 @@ test('fixed math groups are separate features checked by their out-of-line Rust 
 	assert.doesNotThrow(() => verify([], ['math', 'math_tan'], { ...fixed, aotAbiVersion: 9 }));
 	assert.doesNotThrow(() => verify([], ['math', 'math_tan'], { ...fixed, mode: 'vm' }));
 });
+
+test('public CA selection follows the reachable default TLS client, including mixed-use images', () => {
+	for (const names of [['wifi.connect'], ['tls.listen'], ['tls.connect'], ['tls.connectDefault'], ['tls.connect', 'tls.connectDefault']]) {
+		const nativeImports = names.map(name => ({ name: 'silicts.' + name }));
+		const features = firmwareFeatures({ nativeImports }), plan = firmwareNetworkSelection(features, nativeImports);
+		const publicRoots = names.includes('tls.connectDefault');
+		assert.equal(Boolean(plan.tlsBundle), publicRoots);
+		assert.equal(firmwareNetworkSdkconfigOverlays(features, nativeImports).includes('sdkconfig.tls-bundle.defaults'), publicRoots);
+		assert.equal(firmwareComponents(features, { nativeImports }).defines.includes('UVM_WITH_TLS_BUNDLE'), publicRoots);
+		const config = { MBEDTLS_HAVE_TIME_DATE: true, MBEDTLS_EXTERNAL_MEM_ALLOC: true, MBEDTLS_TLS_CLIENT: true,
+			MBEDTLS_TLS_SERVER: plan.tlsServer, LWIP_IPV6: false };
+		if (publicRoots) {
+			assert.throws(() => validateFirmwareProtocolConfig(config, features, plan), /full ESP-IDF certificate bundle/);
+			config.MBEDTLS_CERTIFICATE_BUNDLE = true;
+			assert.throws(() => validateFirmwareProtocolConfig(config, features, plan), /full ESP-IDF certificate bundle/);
+			config.MBEDTLS_CERTIFICATE_BUNDLE_DEFAULT_FULL = true;
+		}
+		assert.doesNotThrow(() => validateFirmwareProtocolConfig(config, features, plan));
+	}
+});

@@ -64,8 +64,9 @@ separately. The log line at hang-up shows the seconds OpenAI billed.
    for the time once over UDP and passes it to `@silicts/tls`. The simulator already
    knows the date and skips this.
 2. **Connect.** `connect` from `@silicts/websocket/client` opens a verified TLS
-   connection to `api.openai.com` (trusting the two Google Trust Services roots
-   in [openai-ca.ts](src/openai-ca.ts)) and upgrades it to a WebSocket.
+   connection to `api.openai.com` and upgrades it to a WebSocket. Leave the example's
+   `server.ca` blank to use the platform's [public roots](../../docs/network-protocols-guide.md#tls-streams).
+   A nonempty PEM replaces public trust for a private endpoint.
 3. **Start.** [live.ts](src/live.ts) sends `session.start` with the model, the
    instructions, the voice and 16 kHz PCM audio in both directions, then waits
    for `session.started`. The default instructions ask the model not to make
@@ -188,5 +189,4 @@ example uses native Buffer operations for bulk transfers.
 | [live.ts](src/live.ts) | GPT-Live events, audio delta decoding, the playback ring |
 | [sound.ts](src/sound.ts) | Audio constants and loudness estimates |
 | [face.ts](src/face.ts), [layout.ts](src/layout.ts), [display.ts](src/display.ts) | The echo bot's face, with a two-line status |
-| [openai-ca.ts](src/openai-ca.ts) | Trust roots for `api.openai.com` |
 | [config.example.ts](config.example.ts), [config.d.ts](config.d.ts) | Settings template and its type |
