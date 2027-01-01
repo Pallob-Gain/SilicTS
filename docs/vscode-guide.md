@@ -45,7 +45,7 @@ The local installer checks every copied file and refuses to replace an existing 
 
 ## Update, repair or roll back
 
-SilicTS installs releases side by side in `%LOCALAPPDATA%\Programs\SilicTS\releases`. The first Windows release is **0.1.0**. The extension and compiler have independent version numbers. The extension includes trusted checksums for known installers and file inventories. Starting with extension 0.1.2, it checks newer GitHub Releases using [the same verification logic as the CLI](portable-preview.md#manage-terminal-installations). Install GitHub CLI in its default Windows location to verify new releases.
+SilicTS installs releases side by side in `%LOCALAPPDATA%\Programs\SilicTS\releases`. Extension **0.1.2** can install Windows **0.1.1** and reuse **0.1.0** for older projects. The extension and compiler have independent version numbers. The extension includes trusted checksums for known installers and file inventories. Starting with extension 0.1.2, it checks newer GitHub Releases using [the same verification logic as the CLI](portable-preview.md#manage-terminal-installations). Install GitHub CLI in its default Windows location to verify new releases.
 
 | Command or user setting | Effect |
 | --- | --- |

@@ -89,16 +89,18 @@ Install [SilicTS for VS Code](https://marketplace.visualstudio.com/items?itemNam
 
 ### Install SilicTS from GitHub Releases
 
-**Windows x64 · [SilicTS 0.1.0](https://github.com/Pallob-Gain/SilicTS/releases/tag/v0.1.0)**
+**Windows x64 · [SilicTS 0.1.1](https://github.com/Pallob-Gain/SilicTS/releases/tag/v0.1.1)**
+
+Upgrading from `0.1.0`? Run this installer once and keep the earlier version for projects that use it. From `0.1.1`, you can [manage updates in the terminal](docs/portable-preview.md#manage-terminal-installations).
 
 In PowerShell, run the command below. It checks the installer against the SHA-256 of the [Sigstore-verified release](docs/portable-preview.md#verify-the-installer-with-github-cli). Review the download sizes and destination before confirming. If prompted for the [Microsoft Visual C++ x64 runtime](https://aka.ms/vc14/vc_redist.x64.exe), install it and rerun the command.
 
 ```powershell
 & {
     $ErrorActionPreference = 'Stop'
-    $url = 'https://github.com/Pallob-Gain/SilicTS/releases/download/v0.1.0/silicts-init.exe'
+    $url = 'https://github.com/Pallob-Gain/SilicTS/releases/download/v0.1.1/silicts-init.exe'
     $setup = Join-Path $env:TEMP "silicts-init-$(New-Guid).exe"
-    $expected = 'd5488b17d7d4a0fab165454cbfe6224c5267a8962ba2bd58dd283a500c98647f'
+    $expected = '509d29ade626ea4c37f41489b25cf6e7ac025cbc844c4c2def2ddb351e0ad921'
     try {
         Invoke-WebRequest -UseBasicParsing -Uri $url -OutFile $setup
         if ((Get-FileHash -LiteralPath $setup -Algorithm SHA256).Hash -ne $expected) {

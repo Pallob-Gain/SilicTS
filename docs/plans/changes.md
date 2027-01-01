@@ -2,6 +2,10 @@
 
 # Change log: native-performance work
 
+## Windows 0.1.1 and VS Code 0.1.2
+
+The [Windows release](https://github.com/Pallob-Gain/SilicTS/releases/tag/v0.1.1) was built from `bf3b5ec3ec87b0e163881a90f4115ece7d3146bd`. The terminal setup instructions and extension installer use the verified 0.1.1 release. Version 0.1.0 remains available for existing applications.
+
 ## Manage installed tools, project packages and SDK help
 
 - The Windows launcher and extension share release discovery, inventory verification and side-by-side installations. A matching project lock selects an installed engine. New downloads require a verified release and user authorization. Terminal selection, rollback and repair keep the project pin intact.

@@ -8,17 +8,17 @@ The [SilicTS MIT license](../LICENSE) is included in `engine/LICENSE`. See `noti
 
 ## Download the portable ZIP from GitHub Releases
 
-For a regular installation, follow the [PowerShell quick start](../readme.md#install-silicts-from-github-releases). It installs to `%LOCALAPPDATA%\Programs\SilicTS\releases\0.1.0` and adds the version’s `bin` folder to your user PATH. Open a new terminal after setup.
+For a regular installation, follow the [PowerShell quick start](../readme.md#install-silicts-from-github-releases). It installs to `%LOCALAPPDATA%\Programs\SilicTS\releases\0.1.1` and adds the version’s `bin` folder to your user PATH. Open a new terminal after setup.
 
-For a portable copy, run the following in PowerShell. Choose a **new** folder for `$install`. The installer downloads the exact [0.1.0 ZIP](https://github.com/Pallob-Gain/SilicTS/releases/tag/v0.1.0) and the [GTK 4 kit](https://github.com/wingtk/gvsbuild/releases/tag/2024.12.0), then verifies both downloads and installs only the required files. Extracting the release ZIP alone leaves out the GTK runtime. Both installation modes need the [Visual C++ x64 runtime](https://aka.ms/vc14/vc_redist.x64.exe).
+For a portable copy, run the following in PowerShell. Choose a **new** folder for `$install`. The installer downloads the exact [0.1.1 ZIP](https://github.com/Pallob-Gain/SilicTS/releases/tag/v0.1.1) and the [GTK 4 kit](https://github.com/wingtk/gvsbuild/releases/tag/2024.12.0), then verifies both downloads and installs only the required files. Extracting the release ZIP alone leaves out the GTK runtime. Both installation modes need the [Visual C++ x64 runtime](https://aka.ms/vc14/vc_redist.x64.exe).
 
 ```powershell
-$install = Join-Path $HOME 'SilicTS-0.1.0'
+$install = Join-Path $HOME 'SilicTS-0.1.1'
 & {
     $ErrorActionPreference = 'Stop'
-    $url = 'https://github.com/Pallob-Gain/SilicTS/releases/download/v0.1.0/silicts-init.exe'
+    $url = 'https://github.com/Pallob-Gain/SilicTS/releases/download/v0.1.1/silicts-init.exe'
     $setup = Join-Path $env:TEMP "silicts-init-$(New-Guid).exe"
-    $expected = 'd5488b17d7d4a0fab165454cbfe6224c5267a8962ba2bd58dd283a500c98647f'
+    $expected = '509d29ade626ea4c37f41489b25cf6e7ac025cbc844c4c2def2ddb351e0ad921'
     try {
         Invoke-WebRequest -UseBasicParsing -Uri $url -OutFile $setup
         if ((Get-FileHash -LiteralPath $setup -Algorithm SHA256).Hash -ne $expected) {
@@ -39,9 +39,9 @@ After setup, run `Set-Location -LiteralPath $install` and [try Touch Counter](#t
 The release has a detached Sigstore build attestation. Windows may show an unknown publisher because the executable has no Authenticode signature. To check the workflow, branch and exact commit yourself, use a recent [GitHub CLI](https://cli.github.com/manual/gh_attestation_verify) in an empty folder.
 
 ```powershell
-gh release download v0.1.0 --repo Pallob-Gain/SilicTS --pattern silicts-init.exe
+gh release download v0.1.1 --repo Pallob-Gain/SilicTS --pattern silicts-init.exe
 if ($LASTEXITCODE -ne 0) { throw 'Download failed.' }
-gh attestation verify .\silicts-init.exe --repo Pallob-Gain/SilicTS --signer-workflow Pallob-Gain/SilicTS/.github/workflows/windows-release.yml --source-ref refs/heads/main --source-digest 482b8258cde40160e13346d1b182ecb54fa623b1 --deny-self-hosted-runners
+gh attestation verify .\silicts-init.exe --repo Pallob-Gain/SilicTS --signer-workflow Pallob-Gain/SilicTS/.github/workflows/windows-release.yml --source-ref refs/heads/main --source-digest bf3b5ec3ec87b0e163881a90f4115ece7d3146bd --deny-self-hosted-runners
 if ($LASTEXITCODE -ne 0) { throw 'Installer provenance verification failed.' }
 ```
 
@@ -49,7 +49,7 @@ Only after verification succeeds, use `.\silicts-init.exe --dry-run` to inspect 
 
 ## Manage terminal installations
 
-The commands below are in the development CLI. The original 0.1.0 release predates terminal updates. Check `silicts --help` first. Install a release that includes these commands in its default Windows location to use version switching. Locally built and portable copies can inspect releases without taking over your terminal.
+These commands are available from **0.1.1**. If you use 0.1.0, run the [0.1.1 installer](../readme.md#install-silicts-from-github-releases) once, open a new terminal and check `silicts --version`. The older engine stays available for locked projects. Use the default Windows installation location for version switching. Locally built and portable copies can inspect releases without taking over your terminal.
 
 ```powershell
 silicts self list
