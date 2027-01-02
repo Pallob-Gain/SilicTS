@@ -2,6 +2,10 @@
 
 # Change log: native-performance work
 
+## Windows 0.1.2 and VS Code 0.1.3
+
+The [Windows release](https://github.com/Pallob-Gain/SilicTS/releases/tag/v0.1.2) comes from `98547b3142ccb2e6b8c9f5778802e6cdb8895e17`. The installer retries brief Windows directory locks after the simulator exits. The desktop simulator includes ADC controls, local serial TCP mirroring and storage selection. The extension adds starter pin selection and can launch a development checkout or a separate simulator.
+
 ## Chip core integration
 
 - Shared driver code now lives in `hardware/drivers`. The selected core supplies its HAL through `SilicTS.h`, including ESP-IDF audio transport for ES8311. The Waveshare SKU 25098 board uses a 40 MHz display clock across all rotations. Its quad PSRAM setting is unchanged.

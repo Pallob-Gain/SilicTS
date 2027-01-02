@@ -2,6 +2,9 @@
 
 ## 0.1.3
 
+- Start with **Blink** or **Analog Read**. Choose a chip and board to see which pins you can use.
+- Install SilicTS 0.1.2 from GitHub Releases. The desktop simulator includes adjustable ADC inputs, folder selection for storage and an optional local TCP connection for serial clients.
+
 - Find installed Windows releases in **Set Up SilicTS** even when the CLI is missing from PATH. Verify and reuse the selected copy offline.
 - Choose a local simulator executable or a trusted development checkout in **Set Up SilicTS**. Reset either choice independently. Hover over **Simulate** to see the active paths.
 

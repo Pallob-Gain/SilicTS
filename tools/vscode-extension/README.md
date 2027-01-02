@@ -1,6 +1,6 @@
 # SilicTS for Visual Studio Code
 
-Write embedded applications in TypeScript and build reactive touchscreens in TSX. Try your UI in the desktop simulator, then select an ESP32-S3 board, build firmware and upload it over USB.
+Write embedded applications in TypeScript and build reactive touchscreens in TSX. Run the app in the desktop simulator, then select your board, build native firmware and upload it over USB. ESP32-S3 supports touchscreen projects. See [chip support](https://github.com/Pallob-Gain/SilicTS/blob/main/docs/chip-cores.md#available-cores) for experimental ESP32 and Teensy 4.1 targets.
 
 ![SilicTS Widgets demo showing a profile](https://raw.githubusercontent.com/Pallob-Gain/SilicTS/main/docs/assets/widgets-profile.png)
 ![Touchscreen charts in the SilicTS simulator](https://raw.githubusercontent.com/Pallob-Gain/SilicTS/main/docs/assets/widgets-analytics.png)
@@ -18,6 +18,12 @@ You need Windows x64, the [Microsoft Visual C++ x64 runtime](https://aka.ms/vc14
 To start without a display, choose **Blink** or **Analog Read** in **SilicTS: New Project**. Blink can toggle the board LED when the board declares a usable one, or you can choose an output GPIO for an external LED. Analog Read samples the selected ADC input every 500 ms. Open **Monitor** for board output. The installed CLI advertises the available starters and pins for each board.
 
 The installer downloads a verified [Windows release](https://github.com/Pallob-Gain/SilicTS/releases) and GTK simulator dependencies. An existing verified release in the default folder is reused. No separate Node.js or Rust setup is required.
+
+## Simulate hardware
+
+Create an **Analog Read** project for **desktop**, select pin 1 and click **Simulate**. In **Peripherals**, drag the ADC slider to change the reading in the console. The [Studio Light example](https://github.com/Pallob-Gain/SilicTS/blob/main/readme.md#simulate-the-touchscreen-and-hardware) shows how two inputs can control a touchscreen and PWM outputs together.
+
+![SilicTS Simulator with two ADC controls, a live TSX touchscreen and PWM outputs](https://raw.githubusercontent.com/Pallob-Gain/SilicTS/main/docs/assets/simulator-studio-light.png)
 
 ## Work in the editor
 

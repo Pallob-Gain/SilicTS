@@ -98,7 +98,7 @@ Install [SilicTS for VS Code](https://marketplace.visualstudio.com/items?itemNam
 
 ### Install SilicTS from GitHub Releases
 
-**Windows x64 · [SilicTS 0.1.1](https://github.com/Pallob-Gain/SilicTS/releases/tag/v0.1.1)**
+**Windows x64 · [SilicTS 0.1.2](https://github.com/Pallob-Gain/SilicTS/releases/tag/v0.1.2)**
 
 Upgrading from `0.1.0`? Run this installer once and keep the earlier version for projects that use it. From `0.1.1`, you can [manage updates in the terminal](docs/portable-preview.md#manage-terminal-installations).
 
@@ -107,9 +107,9 @@ In PowerShell, run the command below. It checks the installer against the SHA-25
 ```powershell
 & {
     $ErrorActionPreference = 'Stop'
-    $url = 'https://github.com/Pallob-Gain/SilicTS/releases/download/v0.1.1/silicts-init.exe'
+    $url = 'https://github.com/Pallob-Gain/SilicTS/releases/download/v0.1.2/silicts-init.exe'
     $setup = Join-Path $env:TEMP "silicts-init-$(New-Guid).exe"
-    $expected = '509d29ade626ea4c37f41489b25cf6e7ac025cbc844c4c2def2ddb351e0ad921'
+    $expected = 'a77e029b20827e48bf74e5b35d49556797b9d5862cc1f84c3a7432e4ea7e96e7'
     try {
         Invoke-WebRequest -UseBasicParsing -Uri $url -OutFile $setup
         if ((Get-FileHash -LiteralPath $setup -Algorithm SHA256).Hash -ne $expected) {
@@ -150,13 +150,13 @@ Install [SilicTS for VS Code](https://marketplace.visualstudio.com/items?itemNam
 | --- | --- | --- | --- |
 | ESP32-S3 | [LCDWIKI ES3C28P](hardware/boards/ES3C28P.json) | `ES3C28P` | 2.8-inch touchscreen, speaker and microphone |
 | ESP32-S3 | [Reference development board](hardware/boards/uvm-esp32s3-reference.json) | `uvm-esp32s3-reference` | Example wiring for custom hardware |
-| ESP32-S3 | [Waveshare 1.28-inch round LCD](hardware/boards/waveshare-esp32-s3-touch-lcd-1.28/README.md) | `waveshare-esp32-s3-touch-lcd-1.28` | Display and touch drivers included. Hardware testing pending. |
+| ESP32-S3 | [Waveshare 1.28-inch round LCD](hardware/boards/waveshare-esp32-s3-touch-lcd-1.28/README.md) | `waveshare-esp32-s3-touch-lcd-1.28` | Display confirmed on SKU 25098. Touch testing pending. |
 | ESP32, ESP32-S2 | Development boards | `uvm-esp32-reference`, `uvm-esp32s2-reference` | Experimental headless ESP-IDF firmware |
 | ESP32-C2, C3, C5, C6 | [Development boards](hardware/boards/) | `esp32c2`, `esp32c3`, `esp32c5`, `esp32c6` | Experimental headless RISC-V firmware |
 | ESP32-H2, ESP32-P4 | [Development boards](hardware/boards/) | `esp32h2`, `esp32p4` | Experimental headless RISC-V firmware |
 | NXP i.MX RT1062 | [Teensy 4.1](hardware/boards/teensy41.json) | `teensy41` | Experimental native GPIO, ADC1, timers and USB serial |
 
-The [board catalog](hardware/boards/README.md) includes 346 boards from Arduino-ESP32 3.3.0. Run `silicts targets` in a development build to see selectable boards. The Hosyond ID `hosyond-esp32s3-2.8cap` is an alias for `ES3C28P`. Check [core support and limitations](docs/chip-cores.md) before choosing a board. The new ports still need physical testing.
+The [board catalog](hardware/boards/README.md) includes 346 boards from Arduino-ESP32 3.3.0. Run `silicts targets` to see selectable boards. The Hosyond ID `hosyond-esp32s3-2.8cap` is an alias for `ES3C28P`. Check [core support and limitations](docs/chip-cores.md) before choosing a board. The new ports still need physical testing.
 
 ### Start without a display
 
@@ -167,7 +167,7 @@ silicts new my-led --template blink --target uvm-esp32s3-reference
 silicts new my-sensor --template analog-read --target ES3C28P --pin 2
 ```
 
-Open either folder and run `silicts sim`. For a device, install its core and run `silicts build` inside the project. The new templates are available in development builds.
+Open either folder and run `silicts sim`. For a device, install its core and run `silicts build` inside the project. Blink and Analog Read require SilicTS 0.1.2 or later.
 
 ### Run Touch Counter on a board
 
