@@ -2,7 +2,7 @@
 
 ## 0.1.4
 
-- Install SilicTS 0.1.3 with the verified Windows installer. Earlier versions remain available for existing projects.
+- Install SilicTS 0.1.4 with the verified Windows installer. This release fixes a simulator startup timeout. Earlier versions remain available for existing projects.
 - Preview circular screens and rounded corners in the simulator. Set `edge` and `cornerRadius` in `createDisplay()` or use the board defaults.
 
 ## 0.1.3

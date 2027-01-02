@@ -56,6 +56,17 @@ const releases = [{
 	packageVersion: 40,
 	aotAbiVersion: 10,
 	files: 2277,
+}, {
+	version: '0.1.4',
+	sha256: 'dcf85eedea100fbe54195a73017b82628b500afef09dd99354d03d688edf2341',
+	bytes: 808448,
+	downloadBytes: 808448 + 48876169 + 193112032,
+	installedBytes: 133387427 + 44793077,
+	inventorySha256: '10ba7af1f02e79a723c2d46e3cb272a0b4019ba0083540d01a6182587075a4e0',
+	previewSha256: 'd036d73e3efa8843c9880f383196a9ae7d0fd1d7a6c862dd09aa483482aa9d70',
+	packageVersion: 40,
+	aotAbiVersion: 10,
+	files: 2277,
 }];
 
 const stable = /^(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)$/;

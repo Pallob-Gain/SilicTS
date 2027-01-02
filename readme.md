@@ -104,7 +104,7 @@ Install [SilicTS for VS Code](https://marketplace.visualstudio.com/items?itemNam
 
 ### Install SilicTS from GitHub Releases
 
-**Windows x64 · [SilicTS 0.1.3](https://github.com/Pallob-Gain/SilicTS/releases/tag/v0.1.3)**
+**Windows x64 · [SilicTS 0.1.4](https://github.com/Pallob-Gain/SilicTS/releases/tag/v0.1.4)**
 
 Upgrading from `0.1.0`? Run this installer once and keep the earlier version for projects that use it. From `0.1.1`, you can [manage updates in the terminal](docs/portable-preview.md#manage-terminal-installations).
 
@@ -113,9 +113,9 @@ In PowerShell, run the command below. It checks the installer against the SHA-25
 ```powershell
 & {
     $ErrorActionPreference = 'Stop'
-    $url = 'https://github.com/Pallob-Gain/SilicTS/releases/download/v0.1.3/silicts-init.exe'
+    $url = 'https://github.com/Pallob-Gain/SilicTS/releases/download/v0.1.4/silicts-init.exe'
     $setup = Join-Path $env:TEMP "silicts-init-$(New-Guid).exe"
-    $expected = 'b69df5f11070f1f7cba2233cbe43e6104cbbd85131fac7072e7b2aa9ed46bd71'
+    $expected = 'dcf85eedea100fbe54195a73017b82628b500afef09dd99354d03d688edf2341'
     try {
         Invoke-WebRequest -UseBasicParsing -Uri $url -OutFile $setup
         if ((Get-FileHash -LiteralPath $setup -Algorithm SHA256).Hash -ne $expected) {

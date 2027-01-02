@@ -2,6 +2,10 @@
 
 # Change log: native-performance work
 
+## Windows 0.1.4 and VS Code 0.1.4
+
+The [Windows patch](https://github.com/Pallob-Gain/SilicTS/releases/tag/v0.1.4) comes from `77c206bfce4fbe0b4b77c86e35cc511b872a93a0`. It lets GTK resolve the Windows home directory to prevent simulator startup timeouts. The extension pins the verified 0.1.4 installer and retains earlier versions for rollback.
+
 ## Windows 0.1.3
 
 The [Windows release](https://github.com/Pallob-Gain/SilicTS/releases/tag/v0.1.3) comes from `9bc04d045e7aad01d60c194a4bf72d43ead2a676`. The desktop simulator clips the picture and touch input to the display edge in the board definition or `createDisplay()`. The Waveshare 1.28-inch board uses a circle by default. The matching source map carries the outline, leaving package bytes unchanged. A local portable installation revealed a GTK startup delay when the Windows launcher assigned the project output directory to `HOME`. Removing that override restored startup while keeping temporary files and XDG directories in the project output.
