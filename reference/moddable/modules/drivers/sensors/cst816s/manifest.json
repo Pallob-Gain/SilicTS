@@ -1,8 +1,0 @@
-{
-	"modules": {
-		"embedded:sensor/Touch/CST816S": "./cst816s"
-	},
-	"preload": [
-		"embedded:sensor/Touch/CST816S"
-	]
-}

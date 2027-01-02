@@ -1,8 +1,0 @@
-{
-  "modules": {
-    "*": [
-      "./jsonparser"
-    ]
-  },
-  "preload": "jsonparser"
-}

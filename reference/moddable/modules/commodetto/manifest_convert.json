@@ -1,6 +1,0 @@
-{
-	"modules": {
-		"commodetto/Convert": "$(COMMODETTO)/commodettoConvert"
-	},
-	"preload": "commodetto/Convert"
-}

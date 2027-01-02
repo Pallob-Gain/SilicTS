@@ -1,9 +1,0 @@
-{
-	"include": [
-		"$(MODULES)/pins/digital"
-	],
-	"modules": {
-		"led": "$(MODULES)/drivers/led/*"
-	},
-	"preload": "led"
-}

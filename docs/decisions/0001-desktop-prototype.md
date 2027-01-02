@@ -19,7 +19,7 @@ Compile the real TSX counter into a binary package, load it through a verifier, 
 - Component state is statically allocated per mount. The compiler lowers handler references to those state IDs. This supports the counter's captures without pretending to implement arbitrary closures or an object garbage collector.
 - Scalar signals use dynamic dependency collection. An event completes before a deduplicated binding flush. Read-only bindings cannot mutate state. Component disposal currently means disposal of the entire application; dynamic component scopes and keyed lists are later work.
 - Python/Tk supplies an initial native desktop renderer because it is available in the development environment and lets us validate real interaction immediately. All application computation remains in Rust. The transport uses bounded commands and line-oriented JSON replies; this diagnostic host protocol is separate from the portable binary format.
-- The original SDK is preserved intact under `reference/moddable/`. New code uses its own build and test workflows. No SDK binary build is needed to run the new prototype.
+- The prototype used the [Moddable SDK](https://github.com/Moddable-OpenSource/moddable/tree/61c84af99c4f6b4ee191862fa1d07cb284caaf50) as a reference. SilicTS builds and runs independently. The original checkout remains in Git history.
 
 ## Acceptance checks
 

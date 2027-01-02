@@ -1,7 +1,0 @@
-{
-	"include": "$(MODULES)/files/resource",
-	"modules": {
-		"*": "./ResourceIterator"
-	},
-	"preload": "ResourceIterator"
-}

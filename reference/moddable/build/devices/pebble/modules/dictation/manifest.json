@@ -1,8 +1,0 @@
-{
-	"modules": {
-		"pebble/dictation": "./dictation"
-	},
-	"preload": [
-		"pebble/dictation"
-	]
-}

@@ -222,5 +222,3 @@ A board definition for hardware you own is a useful first contribution. If the c
 SilicTS is available under the [MIT License](LICENSE). You can build and sell products with SilicTS and choose a license for your application. Keep the SilicTS copyright and permission notice with copies or substantial portions of SilicTS that you distribute.
 
 The MIT license covers original SilicTS code, examples and documentation. Older comments about a pending license predate this decision. Third-party code, libraries, fonts and other assets retain their own terms. See the [LVGL and font notices](platforms/lvgl/THIRD_PARTY_NOTICES.md) and [desktop audio notices](platforms/desktop-rust/THIRD_PARTY_AUDIO.md).
-
-The [original Moddable checkout](reference/moddable) retains its own notices. [Upstream provenance](reference/UPSTREAM.md) records the baseline commit. The SilicTS prototype does not copy XS implementation code.

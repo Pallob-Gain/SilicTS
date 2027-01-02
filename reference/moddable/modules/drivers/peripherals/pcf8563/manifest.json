@@ -1,9 +1,0 @@
-{
-	"modules": {
-		"embedded:RTC/PCF8563": "$(MODDABLE)/modules/drivers/peripherals/pcf8563/pcf8563"
-	},
-	"preload": [
-		"embedded:RTC/PCF8563"
-	]
-}
-

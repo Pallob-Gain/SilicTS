@@ -1,9 +1,0 @@
-{
-	"include": [
-		"$(MODULES)/drivers/neopixel"
-	],
-	"modules": {
-		"led/neopixel": "./neopixel"
-	},
-	"preload": "led/neopixel"
-}

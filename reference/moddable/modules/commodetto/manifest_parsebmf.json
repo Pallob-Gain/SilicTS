@@ -1,6 +1,0 @@
-{
-	"modules": {
-		"commodetto/parseBMF": "$(COMMODETTO)/commodettoParseBMF"
-	},
-	"preload": "commodetto/parseBMF"
-}

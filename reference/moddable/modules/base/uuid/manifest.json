@@ -1,9 +1,0 @@
-{
-	"include": [
-		"$(MODDABLE)/modules/network/net"
-	],
-	"modules": {
-		"*": "$(MODULES)/base/uuid/*"
-	},
-	"preload": "uuid"
-}

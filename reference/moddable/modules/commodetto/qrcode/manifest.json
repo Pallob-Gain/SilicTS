@@ -1,8 +1,0 @@
-{
-	"modules": {
-		"*": [
-			"./pocoqrcode"
-		]
-	},
-	"preload": "pocoqrcode"
-}
