@@ -24,7 +24,7 @@ The firmware builder checks the package target before selecting native tools, so
 
 ## How a device gets its native implementation
 
-On ES3C28P the compiler selects the ESP32-S3 core and ESP-IDF. The [portable panel driver](../hardware/drivers/display/ili9341/ili9341.c) and [touch driver](../hardware/drivers/touch/ft6336g/ft6336g.c) both include [SilicTS.h](../native/include/SilicTS.h). Each source gets its own hardware interface at compile time. The board supplies wiring, and the platform owns bus transfers, interrupts and DMA. An application that opens the speaker also selects the [ES8311 adapter](../platforms/esp-idf/drivers/audio/es8311/uvm_audio_es8311.c).
+On ES3C28P the compiler selects the ESP32-S3 core and ESP-IDF. The [ILI9341 panel](../hardware/drivers/display/ili9341/ili9341.c), [FT6336G touch controller](../hardware/drivers/touch/ft6336g/ft6336g.c) and [ES8311 codec](../hardware/drivers/audio/es8311/es8311.c) all use [SilicTS.h](../native/include/SilicTS.h). The compiler selects each required interface at build time. The board supplies the wiring. The platform owns bus transfers, interrupts and DMA.
 
 A platform provides shared headers under `platforms/<platform>/hal/`. A chip may replace one header under `cores/<vendor>/<chip>/hal/`. Only use a device-specific adapter directory when the full implementation must differ. A core can also override [storage profiles](../platforms/esp-idf/storage/fatfs.json) through `storageOverride`. See [adding drivers](board-and-driver-guide.md#add-a-native-driver) and [selecting native library code](native-libraries-guide.md#select-native-code-by-chip-or-platform).
 

@@ -32,11 +32,11 @@ static inline __attribute__((always_inline)) silicts_panel_status_t silicts_pane
     gpio_config_t config = { .pin_bit_mask = 1ULL << pin, .mode = GPIO_MODE_OUTPUT };
     return gpio_config(&config);
 }
-#define silicts_panel_write_reset gpio_set_level
-#define silicts_panel_delay_ms(ms) vTaskDelay(pdMS_TO_TICKS(ms))
-#define silicts_panel_command esp_lcd_panel_io_tx_param
+#define SILICTS_DETAIL_PANEL_WRITE_RESET gpio_set_level
+#define SILICTS_DETAIL_PANEL_DELAY_MS(ms) vTaskDelay(pdMS_TO_TICKS(ms))
+#define SILICTS_DETAIL_PANEL_COMMAND esp_lcd_panel_io_tx_param
 /* Pixel bytes remain borrowed through the panel IO completion callback. */
-#define silicts_panel_pixels esp_lcd_panel_io_tx_color
+#define SILICTS_DETAIL_PANEL_PIXELS esp_lcd_panel_io_tx_color
 
 /* Bind the controller's named callbacks in the existing device instance.
  * Controllers without gap or sleep support pass NULL for those operations. */

@@ -323,7 +323,9 @@ The pin evidence is the manufacturer's [specification](https://www.lcdwiki.com/r
 
 ## Selected native packages and cost
 
-`hardware/drivers/audio/es8311/driver.json` selects the `i2s-codec-v1` adapter and pins Espressif `esp_codec_dev` 1.3.6 by archive/source hashes. The builder caches only ES8311 sources and their required headers/license, verifies cache content on reuse, and compiles the adapter plus three selected upstream C files. It does not link every codec or a generic sample conversion layer. A native C-only package can declare that it requires neither C++ exceptions nor RTTI; undeclared native requirements remain conservative.
+The [ES8311 driver](../hardware/drivers/audio/es8311/es8311.c) implements the codec hooks in [SilicTS.h](../native/include/SilicTS.h). It controls the chip through I²C register transfers. The [I²S HAL](../platforms/esp-idf/hal/i2s/silicts_codec.h) owns the clocks, DMA reservations and amplifier. Volume and gain changes use integer register calculations and leave the PCM samples untouched.
+
+The driver ships with its [upstream notice](../hardware/drivers/audio/es8311/NOTICE.md). Firmware builds need no separate codec source download. A [host test](../tests/audio-es8311-parity.test.mjs) compares register traffic with Espressif’s `esp_codec_dev` 1.3.6 when cached and checks the recorded trace on clean machines.
 
 With no reachable audio calls, the firmware omits the audio worker, codec, I2S driver dependency and audio configuration trailer. A board description alone does not enable them. The selected audio driver is part of the package's frozen board policy. JSON discovery, dependency selection and board resource checks run on the build host. MCU transfers use selected native function pointers once per bounded chunk, with no driver-name lookup or per-sample managed calls. PCM crosses the owned native completion boundary in bounded buffers; converting a captured native buffer to a mutable SDK Buffer currently performs a bounded copy.
 

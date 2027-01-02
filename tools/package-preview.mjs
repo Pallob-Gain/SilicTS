@@ -65,7 +65,7 @@ async function stage(stageDir, options) {
 	for (const file of ['ownership-audit.mjs', 'aot-layout.mjs', 'aot-integer-loops.mjs',
 		'verify-firmware.mjs', 'upload-firmware.mjs', 'device-lock.mjs', 'host-lock.mjs', 'host_lock.py',
 		'managed-monitor.py', 'setup-esp.mjs', 'setup-teensy.mjs', 'setup-lvgl.mjs', 'setup-usb-dfu.mjs',
-		'audio-codec.mjs', 'h264-codec.mjs', 'openh264-codec.mjs', 'video-codec.mjs']) firmware('tools/' + file);
+		'h264-codec.mjs', 'openh264-codec.mjs', 'video-codec.mjs']) firmware('tools/' + file);
 	for (const file of readdirSync(join(root, 'tools'))) {
 		if (/^firmware(?:-[\w-]+)?\.mjs$/.test(file)) firmware('tools/' + file);
 	}

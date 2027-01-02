@@ -485,8 +485,11 @@ int main(void) {
 });
 
 test('ILI9341 honors color order, inversion and rotated panel addressing with fail-fast writes', options, () => {
-	const panelHal = readFileSync(join(root, 'platforms/esp-idf/hal/spi/silicts_panel.h'), 'utf8')
+	const backend = readFileSync(join(root, 'platforms/esp-idf/hal/spi/silicts_panel.h'), 'utf8')
 		.replace(/^#(?:include|pragma)[^\r\n]*/gm, '');
+	const panelHal = '#define SILICTS_DETAIL_CHIP "esp32s3"\n#define SILICTS_DETAIL_PLATFORM "esp-idf"\n'
+		+ '#define SILICTS_DETAIL_DRIVER_HEADER\n#define SILICTS_HAL_DISPLAY 1\n'
+		+ readFileSync(join(root, 'native/include/SilicTS.h'), 'utf8').replace('#include SILICTS_DETAIL_DRIVER_HEADER', backend);
 	check('panel-driver-', join(root, 'hardware/drivers/display/ili9341/ili9341.c'), common + orientation + String.raw`
 #define LCD_RGB_ELEMENT_ORDER_RGB 0
 #define LCD_RGB_ELEMENT_ORDER_BGR 1

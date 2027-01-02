@@ -160,11 +160,18 @@ hardware/drivers/display/ili9341/
     ili9341.h        controller commands and register initialization
     ili9341.c        portable driver including <SilicTS.h>
 
+hardware/drivers/audio/es8311/
+    driver.json      I²C and I²S requirements
+    es8311.h         device register definitions
+    es8311.c         clock setup, volume, microphone and shutdown commands
+
+native/include/SilicTS.h          portable C and C++ driver contracts
 platforms/esp-idf/
     platform.json                 shared interface rules and SDK dependencies
     hal/spi/silicts_panel.h       native panel and DMA operations
     hal/i2c/silicts_touch.h       interrupt-driven I²C input
-    drivers/audio/es8311/         integration with a vendor codec library
+    hal/i2c/silicts_i2c.h         register reads and writes
+    hal/i2s/silicts_codec.h       mono PCM transport, clocks and amplifier
 ```
 
 1. Create `hardware/drivers/<kind>/<id>/driver.json`. Use the [ILI9341 manifest](../hardware/drivers/display/ili9341/driver.json) or [FT6336G manifest](../hardware/drivers/touch/ft6336g/driver.json) as a starting point. The compiler checks the controller's requirements against the board and core.
@@ -177,11 +184,21 @@ The [ILI9341](../hardware/drivers/display/ili9341/ili9341.c) and [GC9A01](../har
 
 [FT6336G](../hardware/drivers/touch/ft6336g/ft6336g.c) and [CST816S](../hardware/drivers/touch/cst816s/cst816s.c) use `i2c-touch-report-v1`. Each describes its report layout, setup writes and coordinate decoding before including `SilicTS.h`. One [I²C touch implementation](../platforms/esp-idf/hal/i2c/silicts_touch.h) owns interrupt handling, the acquisition task, event ordering and cleanup.
 
+[ES8311](../hardware/drivers/audio/es8311/es8311.c) implements the three `i2s-codec-v1` hooks declared in [SilicTS.h](../native/include/SilicTS.h). The driver calls `silicts_i2c_read_reg8` and `silicts_i2c_write_reg8` on a borrowed bus handle. A compatible platform supplies those functions, keeps the amplifier muted through setup and calls the hooks directly.
+
+| Device hook | When the platform calls it |
+| --- | --- |
+| `silicts_codec_start` | Once the requested clock and direction are ready, before enabling the amplifier |
+| `silicts_codec_level` | For initial output volume and later volume or gain changes |
+| `silicts_codec_stop` | Before releasing the bus and clocks, including recovery from a partial start |
+
+The transport uses mono 16-bit Philips I²S with MCLK at 256 times the sample rate. A driver must return the first bus error, support shutdown after a partial start and allow a failed shutdown to be retried. Keep streaming PCM and DMA completion in the platform. A new codec compatible with this contract needs only its hardware directory.
+
 To add a platform, implement the required operations once in `platforms/<platform>/hal/` and declare the supported interface in [platform.json](../platforms/esp-idf/platform.json). The compiler searches `cores/<vendor>/<chip>/hal/` first for a chip-specific header. A missing required header fails the build. Only enable the interface after the backend supports its buses, native calls and resource lifecycle. Each compiled driver gets the same chip and capability macros as [FFI libraries](native-libraries-guide.md#select-native-code-by-chip-or-platform). Other source files do not get the driver's HAL selection.
 
 ### When a device needs a native adapter
 
-Use a complete adapter for vendor-specific code such as [ES8311](../platforms/esp-idf/drivers/audio/es8311/uvm_audio_es8311.c). ESP-IDF supplies its codec component. For ST7789, ESP-IDF already supplies the panel factory. These SDK dependencies are recorded in the platform interface rules.
+If a platform SDK already supplies an entire driver, its interface can name the factory directly. For example, ST7789 uses the ESP-IDF panel factory. Prefer the shared HAL for new device protocols.
 
 For built-in devices the builder checks `cores/<vendor>/<chip>/drivers/<kind>/<id>/`, then `platforms/<platform>/drivers/<kind>/<id>/`, then an SDK factory or the portable package. Put only implementation sources and private headers in an adapter directory. It contributes its immediate `.c` and `.cpp` files. A broken override fails the build. A local package cannot select a built-in adapter by copying its ID.
 
@@ -268,4 +285,4 @@ See the [Hosyond device validation report](board-driver-validation.md) for measu
 
 Aliases resolve relative to their file, retain the requested alias identity, and keep relative chip/driver paths anchored to the actual board definition. Cycles and excessive nesting fail at build time. Copy the canonical JSON when creating a new physical board.
 
-The board's `defaultAudio` declares an I2C-controlled I2S codec, MCU clock/data directions and speaker-amplifier polarity. Linked `@silicts/audio` calls activate it; unused audio descriptions claim no pins or firmware dependencies. Audio driver packages use kind `audio`, transport `i2s`, native interface `i2s-codec-v1` and a statically selected factory. See the [audio guide](audio-guide.md) for the verified ES8311 wiring and executable API. Adding another board using an existing codec needs no compiler board-name branch; a new codec implementation requires a compatible native adapter package.
+The board's `defaultAudio` declares an I2C-controlled I2S codec, MCU clock/data directions and speaker-amplifier polarity. Linked `@silicts/audio` calls activate it; unused audio descriptions claim no pins or firmware dependencies. Audio driver packages use kind `audio`, transport `i2s`, native interface `i2s-codec-v1` and a statically selected factory. See the [audio guide](audio-guide.md) for the verified ES8311 wiring and executable API. For another board with the same codec and a compatible HAL, specify the wiring in the board definition.

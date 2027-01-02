@@ -295,6 +295,17 @@ static esp_err_t close_device(void){
 #endif
     return status;
 }
+/* An interrupted open may still own clocks or DMA after its cleanup failed.
+ * A handle was never issued. Retry cleanup only on a new open, on the same
+ * worker, and never steal a live handle or reuse a partially closed device. */
+static bool can_open(audio_job *j){
+    if(!device_opened())return true;
+    if(handle){fail(j,"EBUSY","audio device is already open");return false;}
+    esp_err_t status=close_device();
+    if(status==ESP_OK)return true;
+    fail_driver(j,status,"Previous audio open could not be cleaned up");
+    return false;
+}
 #if UVM_AUDIO_DECODE
 static bool decoder_cancel(void *context){return cancelled((audio_job *)context);}
 static void encoded_operation(audio_job *j){
@@ -342,7 +353,7 @@ static void execute(audio_job *j){
     if(AUDIO_IS(j,AUDIO_MP3_OPEN) || AUDIO_IS(j,AUDIO_AAC_OPEN)){
         double volume=number(j,0);
         if(!integer(volume,0,100)){fail(j,"EINVAL","Volume must be an integer in 0..100");return;}
-        if(device_opened()){fail(j,"EBUSY","Audio device is already open");return;}
+        if(!can_open(j))return;
         if(next_handle==UINT64_MAX){fail(j,"EOVERFLOW","Audio handle identity exhausted");return;}
         const bool mp3=!AUDIO_USES(AUDIO_AAC_OPEN) || AUDIO_IS(j,AUDIO_MP3_OPEN);
         esp_err_t status=uvm_audio_decode_open(mp3?UVM_AUDIO_FORMAT_MP3:UVM_AUDIO_FORMAT_AAC,driver,&uvm_audio_board,(unsigned)volume,&decoder);
@@ -357,7 +368,7 @@ static void execute(audio_job *j){
         double rate=number(j,0),channels=number(j,1),volume=number(j,2);
         if(!integer(rate,8000,48000)||(rate!=8000&&rate!=16000&&rate!=32000&&rate!=44100&&rate!=48000)||
            channels!=1||!integer(volume,0,100)){fail(j,"EINVAL","audio supports mono S16LE at 8000,16000,32000,44100,48000 Hz and volume 0..100");return;}
-        if(device_opened()){fail(j,"EBUSY","audio device is already open");return;}
+        if(!can_open(j))return;
         if(next_handle==UINT64_MAX){fail(j,"EOVERFLOW","audio handle identity exhausted");return;}
 #if UVM_AUDIO_STREAM
         if(j->operation==AUDIO_STREAM_OPEN && (uvm_audio_board.data_out<0 || !driver->write ||

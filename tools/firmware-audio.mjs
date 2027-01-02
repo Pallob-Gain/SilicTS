@@ -82,6 +82,7 @@ export function firmwareAudioHeader(audio, selected, selection, options) {
 		mclk:i.mclk ?? -1,bclk:i.bclk,ws:i.ws,data_out:i.dataOut ?? -1,data_in:i.dataIn ?? -1,
 		sda:c.sda,scl:c.scl,amplifier_pin:audio.amplifier?.pin ?? -1,amplifier_active_low:audio.amplifier?.activeLevel === 0 ? 'true':'false' };
 	return '#pragma once\n#include "uvm_audio_driver.h"\n' + selected.native.headers.map(header => `#include "${header}"\n`).join('')
+		+ (selected.native.headers.length ? '' : `#ifdef __cplusplus\nextern "C"\n#endif\nconst uvm_audio_driver *${selected.native.factory}(void);\n`)
 		+ `#define UVM_AUDIO_SELECTED_DRIVER ${selected.native.factory}\n`
 		+ operations
 		+ 'static const uvm_audio_config uvm_audio_board = {\n'

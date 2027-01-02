@@ -102,7 +102,11 @@ test('audio memory policy survives source-independent validation and pins exact 
 	const driver=resolveDriver('audio','es8311');
 	const snapshot=driverSnapshot(driver);
 	assert.equal(validateDriverSnapshots([snapshot],hardware.boardPolicy.drivers)[0].id,'es8311');
-	snapshot.manifest.vendor.version='999';
+	assert.equal(snapshot.manifest.vendor, undefined);
+	assert.ok(snapshot.files.some(([name]) => name === 'es8311.c'));
+	const hal = snapshot.files.find(([name]) => name.endsWith('/hal/i2s/silicts_codec.h'));
+	assert.ok(hal, 'the selected I2S HAL must be frozen with the driver');
+	hal[1] = '0'.repeat(64);
 	assert.throws(()=>validateDriverSnapshots([snapshot],hardware.boardPolicy.drivers),/fingerprints changed/);
 	const forged=structuredClone(hardware.boardPolicy);forged.version=1;forged.sha256=boardPolicyHash(forged);
 	assert.throws(()=>validateBoardPolicy(forged),/driver policy|PSRAM requires/);
@@ -121,7 +125,7 @@ test('audio native dependencies are selected independently from GUI and network'
 	const stream=firmwareComponents(features,{policies:application.boardPolicy.drivers,nativeImports:[{name:'silicts.audio.stream.open',version:1}]});
 	assert.ok(stream.defines.includes('UVM_AUDIO_STREAM=1'));
 	assert.deepEqual(stream.requires,component.requires);
-	assert.ok(component.sources.some(file=>file.endsWith('uvm_audio_es8311.c')));
+	assert.ok(component.sources.includes(path.resolve('hardware/drivers/audio/es8311/es8311.c')));
 	assert.ok(component.requires.includes('esp_driver_i2s'));
 	assert.ok(!component.requires.includes('esp_wifi'));
 	const plain=firmwareFeatures({application:validateHardwareConfig({target}),nativeImports:[]});
@@ -133,7 +137,9 @@ test('audio native dependencies are selected independently from GUI and network'
 	const driver=resolveDriver('audio','es8311');
 	assert.deepEqual(firmwareCxxPolicy({driverPackages:[{driver,native:driver.platforms.esp32s3}]}),{version:1,exceptions:false,rtti:false});
 	const header=firmwareAudioHeader(application.audio,{driver,native:driver.platforms.esp32s3});
+	assert.match(header,/const uvm_audio_driver \*uvm_audio_es8311_driver\(void\);/);
 	assert.match(header,/UVM_AUDIO_SELECTED_DRIVER uvm_audio_es8311_driver/);
+	assert.doesNotMatch(header,/uvm_audio_es8311\.h|esp_codec_dev/);
 	assert.match(header,/data_out = 8/);assert.match(header,/data_in = 6/);assert.match(header,/amplifier_active_low = true/);
 });
 

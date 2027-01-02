@@ -5,7 +5,6 @@ import { constants, copyFile, link, lstat, mkdir, unlink } from 'node:fs/promise
 import { dirname, join } from 'node:path';
 import lvgl from '../platforms/lvgl/vendor.json' with { type: 'json' };
 import { USB_DFU_COMPONENT } from './setup-usb-dfu.mjs';
-import { AUDIO_CODEC_VERSION, AUDIO_CODEC_SHA256 } from './audio-codec.mjs';
 import { AUDIO_DECODERS_VERSION, AUDIO_DECODERS_SHA256 } from './firmware-audio-decoders.mjs';
 import { VIDEO_CODEC_VERSION, VIDEO_CODEC_SHA256 } from './video-codec.mjs';
 import { H264_CODEC_VERSION, H264_CODEC_SHA256 } from './h264-codec.mjs';
@@ -16,7 +15,6 @@ import { OPENH264_REVISION, OPENH264_SHA256 } from './openh264-codec.mjs';
 export const vendorArchives = Object.freeze([
 	{ name: 'lvgl', relative: `vendor/lvgl-v${lvgl.version}.zip`, sha256: lvgl.sha256 },
 	{ name: 'tinyusb', relative: 'esp/usb-dfu/downloads/tinyusb-0.17.0_2.zip', sha256: USB_DFU_COMPONENT.sha256 },
-	{ name: 'esp_codec_dev', relative: `audio-codec/esp_codec_dev-${AUDIO_CODEC_VERSION}.zip`, sha256: AUDIO_CODEC_SHA256 },
 	{ name: 'esp_audio_codec', relative: `audio-decoders/esp_audio_codec-${AUDIO_DECODERS_VERSION}.zip`, sha256: AUDIO_DECODERS_SHA256 },
 	{ name: 'esp_new_jpeg', relative: `video-codec/esp_new_jpeg-${VIDEO_CODEC_VERSION}.zip`, sha256: VIDEO_CODEC_SHA256 },
 	{ name: 'esp_h264', relative: `video-codec/esp_h264-${H264_CODEC_VERSION}.zip`, sha256: H264_CODEC_SHA256 },

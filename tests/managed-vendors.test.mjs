@@ -6,7 +6,6 @@ import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import test from 'node:test';
 import { FontAssets } from '../compiler/fonts.mjs';
-import { prepareAudioCodec } from '../tools/audio-codec.mjs';
 import { prepareAudioDecoders } from '../tools/firmware-audio-decoders.mjs';
 import { prepareH264Codec } from '../tools/h264-codec.mjs';
 import { prepareOpenH264Codec } from '../tools/openh264-codec.mjs';
@@ -18,7 +17,7 @@ import { prepareVideoCodec } from '../tools/video-codec.mjs';
 
 const legacy = resolve(import.meta.dirname, '../.cache');
 const codecs = {
-	esp_codec_dev: prepareAudioCodec, esp_audio_codec: prepareAudioDecoders, esp_new_jpeg: prepareVideoCodec,
+	esp_audio_codec: prepareAudioDecoders, esp_new_jpeg: prepareVideoCodec,
 	esp_h264: prepareH264Codec, openh264: prepareOpenH264Codec,
 };
 
@@ -41,6 +40,8 @@ test('managed GUI and codec setup never falls back to checkout or downloads impl
 	for (const prepare of Object.values(codecs)) await assert.rejects(prepare(), /--setup/);
 	assert.equal(globalThis.fetch.mock.callCount(), 0);
 	assert.ok(existsSync(join(directory, 'video-codec')));
+	assert.ok(!vendorArchives.some(archive => archive.name === 'esp_codec_dev'));
+	assert.ok(!existsSync(join(directory, 'audio-codec')));
 });
 
 test('migration skips unverified inputs and preserves modified downloads', async t => {
@@ -64,7 +65,9 @@ test('offline smoke imports local pinned downloads and verifies expanded LVGL an
 	timeout: 120000,
 }, async t => {
 	const destinationRoot = await isolated(t);
-	const input = { sourceRoot: legacy, destinationRoot };
+	// A managed developer machine can supply the same pinned archives without
+	// copying them back into a worktree's legacy cache.
+	const input = { sourceRoot: process.env.SILICTS_TEST_VENDOR_SOURCE ?? legacy, destinationRoot };
 	const result = await importVendorArchives(input);
 	assert.deepEqual(result.invalid, []);
 	assert.ok(result.imported.includes('lvgl'));

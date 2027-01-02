@@ -35,7 +35,6 @@ import { firmwareWidgets, firmwareWidgetHeader } from './firmware-widgets.mjs';
 import { firmwareStorage, firmwareStorageHeader, firmwareStoragePartitionCsv, firmwareStorageSelection } from './firmware-storage.mjs';
 import { firmwareThreadStacks, firmwareThreadStackHeader } from './firmware-thread-stacks.mjs';
 import { preparePthreadCompatibility } from './firmware-pthread.mjs';
-import { prepareAudioCodec, AUDIO_CODEC_VERSION, AUDIO_CODEC_SHA256 } from './audio-codec.mjs';
 import { firmwareAudioHeader, firmwareAudioSelection, firmwareAudioDriverDefines } from './firmware-audio.mjs';
 import { firmwareAudioDecoders, prepareAudioDecoders } from './firmware-audio-decoders.mjs';
 import { firmwareVideoDecoder, openH264MemoryOptions } from './firmware-video.mjs';
@@ -206,7 +205,7 @@ async function files(directory, extension = '.c') {
 		const file=join(directory,entry.name);if(entry.isDirectory())result.push(...await files(file,extension));else if(entry.name.endsWith(extension))result.push(file);
 	}return result;
 }
-async function generateProject(directory,tools,native,rustLibrary,object,features,board,console,buildOptions,usbDfu,storage,storageSelection,guiWidgets,threadStacks,projectRoot,driverPolicies,audio,audioCodec,audioSelection,audioDecoders,decoderDependency,videoDecoder,videoDependency,h264Dependency,touchProfileSources,consoleInput,diagnosticFeatures,nativeImports,pathPrefixes=[],asyncHot,memoryHeader) {
+async function generateProject(directory,tools,native,rustLibrary,object,features,board,console,buildOptions,usbDfu,storage,storageSelection,guiWidgets,threadStacks,projectRoot,driverPolicies,audio,audioSelection,audioDecoders,decoderDependency,videoDecoder,videoDependency,h264Dependency,touchProfileSources,consoleInput,diagnosticFeatures,nativeImports,pathPrefixes=[],asyncHot,memoryHeader) {
 	const {gui,network}=features;
 	const core=firmwareCore(board.chip),platform=join(root,core.platformSources);
 	const component=firmwareComponents(features,{chip:board.chip,psram:Boolean(resolveBoardMemory(board).psram),arduino:native.needsArduino,usbDfu:Boolean(usbDfu),nativeLibraries:projectLibraryIds(native.libraries),nativeImports,project:projectRoot,policies:driverPolicies,audioDecoders,videoDecoder});
@@ -260,7 +259,7 @@ async function generateProject(directory,tools,native,rustLibrary,object,feature
 	const pthreadCompatibility=await preparePthreadCompatibility(tools.env.IDF_PATH,project);
 	await writeFile(join(project,'CMakeLists.txt'),`# uVM generated ESP-IDF project.\ncmake_minimum_required(VERSION 3.16)\n${extra}set(COMPONENTS main)\ninclude($ENV{IDF_PATH}/tools/cmake/project.cmake)\n${firmwareMacroPrefixCmake(pathPrefixes,tools.paths,{directory,projectRoot,platform:core.platform})}project(uvm_firmware)\n${pthreadCompatibility}${firmwareHeapCmake(buildOptions.performance)}`);
 	const lvgl=tools.env.UVM_LVGL_SOURCE??join(tools.paths.vendorRoot,'vendor','lvgl');
-	const sources=[...component.sources.map(file=>isAbsolute(file)?file:join(platform,'main',file)),...native.sources,...(audioCodec?.sources??[])];
+	const sources=[...component.sources.map(file=>isAbsolute(file)?file:join(platform,'main',file)),...native.sources];
 	if(gui) {
 		const cacheBytes=Number(process.env.UVM_TTF_CACHE_BYTES??8192);
 		if(!Number.isInteger(cacheBytes)||cacheBytes<0||cacheBytes>65536)throw new Error('UVM_TTF_CACHE_BYTES must be an integer within 0..65536');
@@ -273,7 +272,7 @@ async function generateProject(directory,tools,native,rustLibrary,object,feature
 		if(guiWidgets?.canvas2d)sources.push(...await files(join(lvgl,'src/libs/thorvg'),'.cpp'));
 	}
 	if(h264Dependency)sources.push(...h264Dependency.sources);
-	const includes=[main,...selectedDrivers.flatMap(({driver})=>driver.halDirectories),join(platform,'main'),...(nativePlatform(core).hal??[]).map(bus=>join(platform,'hal',bus)),...(gui?[join(root,'platforms/lvgl/native'),lvgl]:[]),...native.includeDirectories,...(audioCodec?.includeDirectories??[]),...(decoderDependency?.includeDirectories??[]),...(videoDependency?.includeDirectories??[]),...(h264Dependency?.includeDirectories??[]),...selectedDrivers.flatMap(({driver,native})=>native.includeDirectories.map(file=>resolve(driver.baseDirectory,file)))];
+	const includes=[main,...selectedDrivers.flatMap(({driver})=>driver.halDirectories),join(platform,'main'),...(nativePlatform(core).hal??[]).map(bus=>join(platform,'hal',bus)),...(gui?[join(root,'platforms/lvgl/native'),lvgl]:[]),...native.includeDirectories,...(decoderDependency?.includeDirectories??[]),...(videoDependency?.includeDirectories??[]),...(h264Dependency?.includeDirectories??[]),...selectedDrivers.flatMap(({driver,native})=>native.includeDirectories.map(file=>resolve(driver.baseDirectory,file)))];
 	if(usbDfu)includes.push(join(platform,'main/usb-dfu'));
 	// Pinned IDF 5.5.1 header enumeration adapter; the C file guards this version.
 	if(component.defines.includes('UVM_WITH_HTTP_SERVER'))includes.push(join(tools.env.IDF_PATH,'components/esp_http_server/src'),join(tools.env.IDF_PATH,'components/esp_http_server/src/port/esp32'));
@@ -297,6 +296,18 @@ async function generateProject(directory,tools,native,rustLibrary,object,feature
 	if(native.needsArduino)await appendFile(join(main,'CMakeLists.txt'),`# Keep Arduino and native-library log macros on the selected ESP-IDF console.\nidf_component_get_property(silicts_arduino_lib arduino-esp32 COMPONENT_LIB)\ntarget_compile_definitions(\${silicts_arduino_lib} PUBLIC CORE_DEBUG_LEVEL=${CORE_DEBUG_LEVELS.indexOf(buildOptions.coreDebugLevel)} USE_ESP_IDF_LOG)\n`);
 	return project;
 }
+
+// Preserve links between the notices pinned alongside the selected driver's sources.
+export async function stageDriverNotices(destination, packages) {
+	for (const { driver, native } of packages) {
+		const notices = ['LICENSE', 'NOTICE.md'].filter(file => native.files.includes(file));
+		if (!notices.length) continue;
+		const folder = join(destination, driver.kind + '-' + driver.id);
+		await mkdir(folder, { recursive: true });
+		for (const file of notices) await copyFile(join(driver.baseDirectory, file), join(folder, file));
+	}
+}
+
 export async function buildFirmware(options, { bundledEmitter = false, tools: installedTools } = {}) {
 	const input=resolve(options.input),mode=options.mode??'aot';
 	let consoleMode=options.console??'uart';
@@ -363,20 +374,13 @@ export async function buildFirmware(options, { bundledEmitter = false, tools: in
 	const storage=firmwareStorage(description,board.firmware.flashSizeMiB*1024*1024,board.chip);
 	const driverPolicies=description.application?.boardPolicy?.drivers??[];
 	const selectedDrivers=firmwareDriverPackages(features,{chip:board.chip,project:projectRoot,policies:driverPolicies});
+	if(selectedDrivers.some(({driver})=>driver.kind==='audio'&&driver.vendor))throw new Error('Unsupported selected audio vendor dependency');
 	const selectedTouch=selectedDrivers.find(item=>item.driver.kind==='touch');
 	const touchProfileSources=firmwareTouchProfileSources(selectedTouch);
-	const selectedAudio=selectedDrivers.find(item=>item.driver.kind==='audio');
 	// Keep notices beside the firmware, outside the flashed image.
 	await mkdir(join(directory,'licenses'),{recursive:true});
 	await copyFile(join(root,'LICENSE'),join(directory,'licenses','SilicTS-LICENSE'));
-	let audioCodec;
-	if(selectedAudio?.driver.vendor){
-		const vendor=selectedAudio.driver.vendor;
-		if(vendor.name!=='espressif/esp_codec_dev'||vendor.version!==AUDIO_CODEC_VERSION||vendor.sha256!==AUDIO_CODEC_SHA256)throw new Error('Unsupported selected audio vendor dependency');
-		audioCodec=await prepareAudioCodec({python:tools.python,setup:options.setup});
-		await copyFile(audioCodec.license,join(directory,'licenses','esp_codec_dev-LICENSE'));
-
-	}
+	await stageDriverNotices(join(directory,'licenses'),selectedDrivers);
 	let decoderDependency;
 	if(audioDecoders.codecs.length){
 		decoderDependency=await prepareAudioDecoders({python:tools.python,setup:options.setup});
@@ -506,7 +510,7 @@ export async function buildFirmware(options, { bundledEmitter = false, tools: in
 	}
 	const memoryInput={asyncInputs,startup:description.startup,ownerTurn:description.ownerTurn,application:description.application,audioDecoders,videoDecoder};
 	const memoryHeader=firmwareDisplayMemoryHeader(memoryInput,resolveBoardMemory(board),core);
-	const project=await generateProject(directory,tools,native,rustLibrary,mode==='aot'?object:null,features,board,consoleConfig,buildOptions,usbDfu,storage,storageSelection,guiWidgets,threadStacks,projectRoot,driverPolicies,description.application?.audio,audioCodec,audioSelection,audioDecoders,decoderDependency,videoDecoder,videoDependency,h264Dependency,touchProfileSources,consoleInput,diagnosticFeatures,description.nativeImports??[],pathPrefixes,asyncHot,memoryHeader);
+	const project=await generateProject(directory,tools,native,rustLibrary,mode==='aot'?object:null,features,board,consoleConfig,buildOptions,usbDfu,storage,storageSelection,guiWidgets,threadStacks,projectRoot,driverPolicies,description.application?.audio,audioSelection,audioDecoders,decoderDependency,videoDecoder,videoDependency,h264Dependency,touchProfileSources,consoleInput,diagnosticFeatures,description.nativeImports??[],pathPrefixes,asyncHot,memoryHeader);
 	const build=await selectFirmwareBuild(directory,tools);
 	// Native source dependencies are pinned by uvm.lock.json. Avoid Arduino's
 	// unrelated optional RainMaker/Zigbee/speech component downloads.

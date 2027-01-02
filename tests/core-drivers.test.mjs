@@ -34,7 +34,7 @@ test('ES3C28P keeps the same driver inputs, source order and generated headers',
 	assert.deepEqual(components.sources.filter(source => /ili9341|ft6336|es8311/.test(source))
 		.map(file => relative(drivers, file).split(sep).join('/')), [
 		'hardware/drivers/display/ili9341/ili9341.c', 'hardware/drivers/touch/ft6336g/ft6336g.c',
-		'platforms/esp-idf/drivers/audio/es8311/uvm_audio_es8311.c',
+		'hardware/drivers/audio/es8311/es8311.c',
 	]);
 	assert.equal(selectedDriverHeader(packages[0], board), selectedDriverHeader(nativeDriver('display', 'ili9341'), board));
 	const selection = firmwareAudioSelection(description);

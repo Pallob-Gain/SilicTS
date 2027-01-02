@@ -1,4 +1,4 @@
-// SilicTS pinned ES8311 source provisioning. Project license not selected.
+// SilicTS test-only reference for ES8311 register trace comparisons. MIT licensed.
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -54,7 +54,7 @@ export async function prepareAudioCodec({setup=false,cacheDirectory=path.join(to
 		try{bytes=await fs.readFile(providedArchive??archive);}catch(error){if(error.code!=='ENOENT'||providedArchive)throw error;}
 		if(bytes&&digest(bytes)!==AUDIO_CODEC_SHA256)throw new Error('Pinned audio codec archive checksum mismatch');
 		if(!bytes){
-			if(!setup&&toolchainPaths({root}).managed)throw new Error('Missing pinned audio codec archive. Run firmware with --setup.');
+			if(!setup&&toolchainPaths({root}).managed)throw new Error('Missing pinned ES8311 test reference archive.');
 			const response=await fetch(AUDIO_CODEC_URL,{signal:AbortSignal.timeout(60000)});
 			if(!response.ok)throw new Error(`Audio codec download failed: HTTP ${response.status}`);
 			const parts=[];let size=0;

@@ -430,7 +430,7 @@ export async function verifyFirmware(directory,tools) {
 	check(symbols.includes(' T uvm_audio_submit')===features.audio,'Linked audio adapter disagrees with package features');
 	const audioDriver=driverSnapshots?.find(item=>item.kind==='audio');
 	if(features.audio)check(audioDriver&&symbols.includes(` T ${nativeDriverPlatform(audioDriver.manifest,board.chip).factory}`),'Missing selected audio driver factory');
-	else check(!/\b[ Tt] (?:uvm_audio_|es8311_codec_new)/.test(symbols),'Unused native audio implementation was linked');
+	else check(!/\b[ Tt] (?:uvm_audio_|silicts_codec_)/.test(symbols),'Unused native audio implementation was linked');
 	validateFirmwareFlashSelection(layout.name,features,{audioDecoders,videoDecoder,flashSizeMiB:board.firmware.flashSizeMiB});
 	if(features.network)check(networkingLinked,'Missing linked ESP networking backend');
 	// Firmware reads compiled widget records and typed native results, so

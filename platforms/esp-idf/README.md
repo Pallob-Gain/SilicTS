@@ -4,7 +4,7 @@ The Espressif [chip cores](../../cores/espressif) share this backend. Each core 
 
 ## Driver layout
 
-[Platform interfaces](platform.json) connect portable drivers to [SilicTS.h](../../native/include/SilicTS.h). Shared bus and interrupt code lives in `hal/`. Vendor-only integrations live in `drivers/`. Keep device protocols and their manifests in [hardware/drivers](../../hardware/drivers). See [adding a native driver](../../docs/board-and-driver-guide.md#add-a-native-driver).
+[Platform interfaces](platform.json) connect portable drivers to [SilicTS.h](../../native/include/SilicTS.h). Shared bus and interrupt code lives in `hal/`. The [I²S transport](hal/i2s/silicts_codec.h) calls the selected codec directly. The [I²C HAL](hal/i2c/silicts_i2c.h) implements the register operations. Keep device protocols and their manifests in [hardware/drivers](../../hardware/drivers). See [adding a native driver](../../docs/board-and-driver-guide.md#add-a-native-driver).
 
 ## ESP32-S3
 

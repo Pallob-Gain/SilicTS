@@ -108,7 +108,9 @@ function portableBinding(device, recipe, base, platform, core, source) {
 	const file = checkedFile(owner, header, owner);
 	for (const dir of recipe.includeDirectories ?? []) includes.push(checkedFile(platform.directory, dir, platform.directory, true));
 	const factory = recipe.factory?.replaceAll('{id}', cName(id));
-	const defines = [...targetDefines(core.id), 'SILICTS_DETAIL_DRIVER_HEADER=' + JSON.stringify(header)];
+	const defines = [...targetDefines(core.id), 'SILICTS_HAL_' + kind.toUpperCase() + '=1',
+		'SILICTS_DETAIL_DRIVER_HEADER=' + JSON.stringify(header)];
+	if (factory) defines.push('SILICTS_DETAIL_DRIVER_FACTORY=' + factory);
 	Object.defineProperty(binding, halInputs, { value: { includes, file, defines } });
 	return Object.assign(binding, { contract: device.interface, interface: recipe.interface, targetDefines: defines,
 		...(factory ? { factory } : {}), headers: recipe.halHeaders ?? [], requires: recipe.requires ?? [],
@@ -147,8 +149,6 @@ function nativeBinding(device, recipe, base, directory, platform, sdk) {
 	binding.files = files.map(local);
 	binding.includeDirectories = [relativePath(base, directory), '.',
 		...(recipe.includeDirectories ?? []).map(name => relativePath(base, checkedFile(platform, name, platform, true)))];
-	const vendor = Object.hasOwn(recipe.vendorComponents ?? {}, id) && recipe.vendorComponents[id];
-	if (vendor) binding.vendor = vendor;
 	return binding;
 }
 

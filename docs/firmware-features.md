@@ -98,7 +98,7 @@ drive automatically. The generated partition table can describe a writable flash
 volume, but normal firmware uploads contain no storage image. See the
 [filesystem guide](filesystem-guide.md) for paths, limits and provisioning.
 
-Audio follows the same reachability rule. `defaultAudio` on a board alone adds no audio worker, codec or I2S dependency. The initial ES8311 adapter uses native DMA chunks and hardware volume; its explicit C-only declaration also keeps C++ exceptions/RTTI disabled in audio-only builds. The build verifies the selected driver fingerprint and output ELF symbols. See [audio](audio-guide.md).
+Audio follows the same reachability rule. `defaultAudio` on a board alone adds no audio worker, codec or I2S dependency. The portable ES8311 driver controls hardware volume through the I²C HAL. The I²S HAL handles native DMA transfers. The selected C sources allow audio-only builds to omit C++ exceptions and RTTI. The build verifies the selected driver fingerprint and output ELF symbols. See [audio](audio-guide.md).
 
 Fixed firmware with a known set of callers also specializes individual
 operations. `audioSelection` and `storageSelection` in `firmware.json` record

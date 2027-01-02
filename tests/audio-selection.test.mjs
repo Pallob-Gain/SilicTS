@@ -128,6 +128,7 @@ int accepts_write(void) { audio_operation op; uint32_t n; return parse_operation
 		const result = spawnSync(clang, [
 			'-std=c11', '-Wall', '-Wextra', '-Werror', '-O2', '-S', '-emit-llvm', ...flags,
 			'-I', dir, '-I', resolve('platforms/esp-idf/main'),
+			...driver.halDirectories.flatMap(directory => ['-I', directory]),
 			...selected.native.includeDirectories.flatMap(entry => ['-I', resolve(driver.baseDirectory, entry)]),
 			join(dir, 'probe.c'), '-o', '-',
 		], { encoding: 'utf8', windowsHide: true, timeout: 30000 });

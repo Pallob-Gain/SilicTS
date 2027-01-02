@@ -1,6 +1,8 @@
-/* SilicTS ES8311 adapter: native I2S DMA and hardware codec volume.
- * Project license not selected. Uses pinned Apache-2.0 esp_codec_dev 1.3.6.
- * The microphone is analog; ADC/DAC conversion occurs in the ES8311. */
+/* SilicTS ESP-IDF mono I2S transport. MIT licensed.
+ * Included through SilicTS.h once in the selected codec's translation unit.
+ * The driver supplies the I2C register protocol. This HAL owns the board's
+ * channels, DMA rings, amplifier, control bus and shutdown order. */
+#pragma once
 #include <stdlib.h>
 #include <string.h>
 #include "freertos/FreeRTOS.h"
@@ -10,10 +12,8 @@
 #if UVM_AUDIO_STREAM
 #include "esp_attr.h"
 #endif
-#include "es8311_codec.h"
-#include "uvm_audio_es8311.h"
-#include "es8311.h"
-#include "uvm_i2c.h"
+#include "uvm_audio_driver.h"
+#include "i2c/silicts_i2c.h"
 
 /* A missing selection retains the full driver. The board config always
  * describes the physical wiring, including pins a fixed image won't use. */
@@ -25,8 +25,6 @@
 #endif
 
 struct uvm_audio_device {
-    audio_codec_ctrl_if_t control;
-    const audio_codec_if_t *codec;
     i2c_master_dev_handle_t i2c;
     i2s_chan_handle_t tx;
 #if !UVM_AUDIO_OMIT_CAPTURE
@@ -37,7 +35,6 @@ struct uvm_audio_device {
     uint32_t *tx_misses;
 #endif
     uvm_audio_config config;
-    esp_err_t control_error;
     bool tx_enabled, amplifier_owned, codec_enabled, closing, borrowed;
 #if !UVM_AUDIO_OMIT_CAPTURE
     bool rx_initialized, rx_enabled;
@@ -58,39 +55,15 @@ static struct {
 #endif
     bool borrowed;
 } reserved;
-static bool control_open(const audio_codec_ctrl_if_t *ctrl) {
-    return ((const uvm_audio_device *)ctrl)->i2c != NULL;
-}
-static int control_read(const audio_codec_ctrl_if_t *ctrl,int reg,int reg_len,void *data,int length) {
-    uvm_audio_device *d=(uvm_audio_device *)ctrl;
-    if(d->control_error!=ESP_OK)return d->control_error;
-    if(reg_len!=1 || length!=1 || !data || reg<0 || reg>255)return d->control_error=ESP_ERR_INVALID_ARG;
-    uint8_t address=(uint8_t)reg;
-    return d->control_error=i2c_master_transmit_receive(d->i2c,&address,1,data,1,100);
-}
-static int control_write(const audio_codec_ctrl_if_t *ctrl,int reg,int reg_len,void *data,int length) {
-    uvm_audio_device *d=(uvm_audio_device *)ctrl;
-    if(d->control_error!=ESP_OK)return d->control_error;
-    if(reg_len!=1 || length!=1 || !data || reg<0 || reg>255)return d->control_error=ESP_ERR_INVALID_ARG;
-    uint8_t bytes[2]={(uint8_t)reg,*(uint8_t *)data};
-    return d->control_error=i2c_master_transmit(d->i2c,bytes,sizeof(bytes),100);
-}
 static esp_err_t amplifier(uvm_audio_device *d,bool enable) {
     if(!d->amplifier_owned)return ESP_OK;
     return gpio_set_level((gpio_num_t)d->config.amplifier_pin,enable ? !d->config.amplifier_active_low : d->config.amplifier_active_low);
 }
 static esp_err_t audio_level(uvm_audio_device *d,uint32_t percent,uint32_t gain) {
-    if(!d || !d->codec || percent>100 || gain>UVM_AUDIO_MAX_GAIN_DB)return ESP_ERR_INVALID_ARG;
+    if(!d || !d->codec_enabled || percent>100 || gain>UVM_AUDIO_MAX_GAIN_DB)return ESP_ERR_INVALID_ARG;
     if(d->closing)return ESP_ERR_INVALID_STATE;
     if(d->config.data_out<0)return ESP_ERR_NOT_SUPPORTED;
-    d->control_error=ESP_OK;
-    /* Codec hardware gain; no PCM conversions, floating mixing, or software DSP.
-     * Volume maps 1..100% to -49.5..0 dB and the output gain adds 0..24 dB. The
-     * DAC register reaches +32 dB, which covers that sum after the pinned
-     * driver's PA/DAC voltage correction (+3.6 dB here). */
-    int error=d->codec->set_vol(d->codec,es8311_volume_db(percent,gain));
-    if(error==ESP_OK)error=d->codec->mute(d->codec,percent==0);
-    if(d->control_error!=ESP_OK)error=d->control_error;
+    int error=silicts_codec_level((silicts_i2c_t)d->i2c,percent,gain);
 #if !UVM_AUDIO_OMIT_GAIN
     if(error==ESP_OK){d->volume=percent;d->gain=gain;}
 #endif
@@ -116,19 +89,11 @@ static esp_err_t audio_close(uvm_audio_device **owner) {
     d->closing=true;
     esp_err_t error=amplifier(d,false);
     if(error!=ESP_OK)return error;
-    if(d->codec){
-        if(d->codec_enabled){
-            d->control_error=ESP_OK;
-            error=d->codec->enable(d->codec,false);
-            if(error==ESP_OK)error=d->control_error;
-            /* Preserve codec, clocks and I2C ownership when suspension failed.
-             * Retrying close can still send the required register sequence. */
-            if(error!=ESP_OK)return error;
-            d->codec_enabled=false;
-        }
-        /* Pinned ES8311 owns only this allocation. enable(false) already
-         * performs suspend; close() repeats it but discards register failures. */
-        free((void *)d->codec);d->codec=NULL;
+    if(d->codec_enabled){
+        /* Keep the clocks and control bus alive when suspend needs a retry. */
+        error=silicts_codec_stop((silicts_i2c_t)d->i2c);
+        if(error!=ESP_OK)return error;
+        d->codec_enabled=false;
     }
     if(d->tx_enabled){esp_err_t e=i2s_channel_disable(d->tx);if(e==ESP_OK)d->tx_enabled=false;else error=e;}
     bool enabled=d->tx_enabled;
@@ -164,8 +129,9 @@ static i2s_std_config_t audio_bus_config(const uvm_audio_config *config,uint32_t
     i2s_std_config_t bus={
         .clk_cfg=I2S_STD_CLK_DEFAULT_CONFIG(rate),
         .slot_cfg=I2S_STD_PHILIPS_SLOT_DEFAULT_CONFIG(I2S_DATA_BIT_WIDTH_16BIT,I2S_SLOT_MODE_MONO),
-        .gpio_cfg={.mclk=config->mclk,.bclk=config->bclk,.ws=config->ws,.dout=config->data_out,
-            .din=UVM_AUDIO_OMIT_CAPTURE?-1:config->data_in},
+        .gpio_cfg={.mclk=(gpio_num_t)config->mclk,.bclk=(gpio_num_t)config->bclk,
+            .ws=(gpio_num_t)config->ws,.dout=(gpio_num_t)config->data_out,
+            .din=(gpio_num_t)(UVM_AUDIO_OMIT_CAPTURE?-1:config->data_in)},
     };
     bus.clk_cfg.mclk_multiple=I2S_MCLK_MULTIPLE_256;
     bus.slot_cfg.slot_mask=I2S_STD_SLOT_LEFT;
@@ -173,7 +139,7 @@ static i2s_std_config_t audio_bus_config(const uvm_audio_config *config,uint32_t
 }
 #define TX_DMA_DESCRIPTORS 4
 static i2s_chan_config_t audio_channel_config(uint32_t port) {
-    i2s_chan_config_t channel=I2S_CHANNEL_DEFAULT_CONFIG(port,I2S_ROLE_MASTER);
+    i2s_chan_config_t channel=I2S_CHANNEL_DEFAULT_CONFIG((i2s_port_t)port,I2S_ROLE_MASTER);
     /* One active S16 mono slot. IDF keeps a partial descriptor's write
      * offset even if DMA has already recycled it. The PCM worker submits
      * whole blocks, including any zero-padded tail, to avoid that stale offset. */
@@ -190,7 +156,7 @@ static bool IRAM_ATTR tx_queue_overflow(i2s_chan_handle_t tx,i2s_event_data_t *e
     (void)tx;(void)event;
     /* The TX interrupt is the sole writer while enabled. IDF discards the
      * oldest unfilled descriptor when it reaches the head of the DMA ring. */
-    uint32_t *misses=context;
+    uint32_t *misses=(uint32_t *)context;
     __atomic_store_n(misses,__atomic_load_n(misses,__ATOMIC_RELAXED)+1u,__ATOMIC_RELAXED);
     return false;
 }
@@ -229,7 +195,7 @@ static esp_err_t reserved_prepare(reserved_channel *c,uint32_t rate) {
 /* A reused TX ring can still hold PCM queued before the previous close (auto
  * clear only zeroes sent descriptors); overwrite it with silence before enabling. */
 static esp_err_t reserved_silence(i2s_chan_handle_t tx) {
-    static const uint8_t zero[512];
+    static const uint8_t zero[512]={0};
     size_t loaded;
     do{esp_err_t error=i2s_channel_preload_data(tx,zero,sizeof(zero),&loaded);if(error!=ESP_OK)return error;}while(loaded);
     return ESP_OK;
@@ -300,7 +266,8 @@ static esp_err_t audio_start_capture(uvm_audio_device *d) {
 static esp_err_t audio_open(const uvm_audio_config *config,uint32_t rate,uint32_t channels,uint32_t volume,uvm_audio_device **owner) {
     if(!usable_config(config) || !owner || *owner || channels!=1 || volume>100 ||
        (rate!=8000 && rate!=11025 && rate!=12000 && rate!=16000 && rate!=22050 && rate!=24000 && rate!=32000 && rate!=44100 && rate!=48000))return ESP_ERR_INVALID_ARG;
-    uvm_audio_device *d=calloc(1,sizeof(*d));if(!d)return ESP_ERR_NO_MEM;
+    bool capture=false;
+    uvm_audio_device *d=(uvm_audio_device *)calloc(1,sizeof(*d));if(!d)return ESP_ERR_NO_MEM;
     *owner=d;d->config=*config;
 #if !UVM_AUDIO_OMIT_CAPTURE
     d->rate=rate;
@@ -316,7 +283,6 @@ static esp_err_t audio_open(const uvm_audio_config *config,uint32_t rate,uint32_
     }
     error=uvm_i2c_device_open(config->control_port,config->sda,config->scl,config->control_hz,config->address,&d->i2c);
     if(error!=ESP_OK)goto failed;
-    d->control=(audio_codec_ctrl_if_t){.is_open=control_open,.read_reg=control_read,.write_reg=control_write};
     if(reservation_fits(config)){
         d->borrowed=reserved.borrowed=true;
         d->tx=config->data_out>=0?reserved.tx.handle:NULL;
@@ -342,30 +308,19 @@ static esp_err_t audio_open(const uvm_audio_config *config,uint32_t rate,uint32_
         error=i2s_channel_enable(d->tx);if(error!=ESP_OK)goto failed;
         d->tx_enabled=true;
     }
-    es8311_codec_cfg_t codec={.ctrl_if=&d->control,.codec_mode=d->tx?ESP_CODEC_DEV_WORK_MODE_DAC:0,
-        .pa_pin=-1,.master_mode=false,.use_mclk=true,.digital_mic=false,.no_dac_ref=true,.mclk_div=256,
-        .hw_gain={.pa_voltage=5.0f,.codec_dac_voltage=3.3f}};
 #if !UVM_AUDIO_OMIT_CAPTURE
     /* Reserve the paired RX channel now, but allocate its 8192-byte DMA ring
      * only when capture is requested. Speaker-only PCM on a duplex board must
      * not consume microphone DMA memory. RX uses the already-running TX clock;
      * initialization does not stop/reconfigure the TX DMA channel. */
     if(d->rx && !d->tx){error=audio_start_capture(d);if(error!=ESP_OK)goto failed;}
-    if(d->rx)codec.codec_mode|=ESP_CODEC_DEV_WORK_MODE_ADC;
+    capture=d->rx!=NULL;
 #endif
-    /* PA is owned here, remaining muted throughout partial initialization. */
-    d->codec=es8311_codec_new(&codec);
-    if(!d->codec){error=d->control_error==ESP_OK?ESP_FAIL:d->control_error;goto failed;}
-    esp_codec_dev_sample_info_t sample={.bits_per_sample=16,.channel=1,.channel_mask=1,.sample_rate=rate,.mclk_multiple=256};
-    error=d->codec->set_fs(d->codec,&sample);
-    /* Upstream set_fs ignores individual register errors; our control adapter
-     * latches the first failure and refuses all later writes in that operation. */
-    if(error==ESP_OK)error=d->control_error;
+    /* Keep the amplifier muted until the chip is configured. Even a partial
+     * startup may have powered up the codec, so attempt suspend on failure. */
+    d->codec_enabled=true;
+    error=silicts_codec_start((silicts_i2c_t)d->i2c,rate,d->tx!=NULL,capture);
     if(error!=ESP_OK)goto failed;
-    error=d->codec->enable(d->codec,true);if(error==ESP_OK)error=d->control_error;if(error!=ESP_OK)goto failed;d->codec_enabled=true;
-#if !UVM_AUDIO_OMIT_CAPTURE
-    if(d->rx){error=d->codec->set_mic_gain(d->codec,24.0f);if(error==ESP_OK)error=d->control_error;if(error!=ESP_OK)goto failed;}
-#endif
     if(d->tx){error=audio_volume(d,volume);if(error!=ESP_OK)goto failed;}
     error=amplifier(d,true);if(error!=ESP_OK)goto failed;
     return ESP_OK;
@@ -398,16 +353,21 @@ static esp_err_t audio_playback_capacity(uvm_audio_device *d,size_t *bytes) {
     if(error==ESP_OK)*bytes=info.total_dma_buf_size;
     return error;
 }
-const uvm_audio_driver *uvm_audio_es8311_driver(void) {
+#ifdef __cplusplus
+extern "C"
+#endif
+const uvm_audio_driver *SILICTS_DETAIL_DRIVER_FACTORY(void) {
     static const uvm_audio_driver driver={
-        .open=audio_open,.write=audio_write,.volume=audio_volume,.close=audio_close,
-        .playback_capacity=audio_playback_capacity,.reserve=audio_reserve,
+        .open=audio_open,
 #if !UVM_AUDIO_OMIT_CAPTURE
         .read=audio_read,
 #endif
+        .write=audio_write,.volume=audio_volume,.close=audio_close,
+        .playback_capacity=audio_playback_capacity,
 #if !UVM_AUDIO_OMIT_GAIN
         .gain=audio_gain,
 #endif
+        .reserve=audio_reserve,
 #if UVM_AUDIO_STREAM
         .playback_misses=audio_playback_misses,
 #endif

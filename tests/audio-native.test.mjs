@@ -24,7 +24,7 @@ void uvm_owner_notify(void) {}
 struct uvm_audio_device { int live; };
 static unsigned opens,closes,writes,reads,drained;
 static bool drain_test,cancel_drain,no_speaker;
-static bool close_fail,open_fail,timeout_io,partial_io,odd_io;
+static bool close_fail,partial_open,timeout_io,partial_io,odd_io;
 static int64_t clock_us;
 static uint8_t written[4096];
 static uint32_t last_volume;
@@ -44,7 +44,9 @@ void taskYIELD(void){}
 void ulTaskNotifyTake(int b,unsigned t){(void)b;(void)t;}
 static esp_err_t mock_open(const uvm_audio_config *c,uint32_t rate,uint32_t channels,uint32_t volume,uvm_audio_device **d){
  assert(c->data_out==8&&c->data_in==6&&c->amplifier_active_low);assert(rate==16000&&channels==1&&volume==40);opens++;
- if(open_fail)return ESP_FAIL;*d=calloc(1,sizeof(**d));(*d)->live=1;return ESP_OK;
+ // A failed startup may retain the device if the codec also failed to suspend.
+ assert(!*d);*d=calloc(1,sizeof(**d));assert(*d);(*d)->live=1;
+ return partial_open?ESP_FAIL:ESP_OK;
 }
 static esp_err_t mock_close(uvm_audio_device **d){if(close_fail)return ESP_FAIL;if(*d){assert((*d)->live);free(*d);*d=NULL;closes++;}return ESP_OK;}
 static esp_err_t mock_volume(uvm_audio_device *d,uint32_t v){assert(d->live&&v<=100);last_volume=v;return ESP_OK;}
@@ -88,6 +90,33 @@ static uvm_native_argument num(double n){uvm_native_argument a={.tag=UVM_NATIVE_
 static uvm_native_argument cap(uint64_t id,uint64_t gen){uvm_native_argument a={.tag=UVM_NATIVE_HANDLE,.value.handle={.id=id,.generation=gen,.kind=18}};return a;}
 static int result_kind(uint64_t wanted,uint8_t *bytes,uint32_t *size,double *number){uint64_t token=0;int kind=0;assert(uvm_audio_next(&token,&kind,number,bytes,4096,size)==1&&token==wanted);return kind;}
 static void ack(uint64_t token){uvm_audio_acknowledge(token);worker_step();}
+static void test_partial_open(void){
+ uint8_t bytes[4096];uint32_t size;double value;
+ uvm_native_argument args[]={num(16000),num(1),num(40)};
+ unsigned opened=opens,closed=closes;
+ partial_open=close_fail=true;
+ assert(!uvm_audio_submit(300,AUDIO_OPEN,args,3));worker_step();
+ assert(result_kind(300,bytes,&size,&value)==5&&!memcmp(bytes,"EIO:",4));ack(300);
+ assert(device&&!handle&&opens==opened+1&&closes==closed);
+ uvm_audio_device *retained=device;
+ partial_open=false;
+ // A second failed cleanup must not leak this owner or open a second device.
+ assert(!uvm_audio_submit(301,AUDIO_OPEN,args,3));worker_step();
+ assert(result_kind(301,bytes,&size,&value)==5&&!memcmp(bytes,"EIO:",4));ack(301);
+ assert(device==retained&&!handle&&opens==opened+1&&closes==closed);
+ close_fail=false;
+ assert(!uvm_audio_submit(302,AUDIO_OPEN,args,3));worker_step();
+ assert(result_kind(302,bytes,&size,&value)==4);ack(302);
+ assert(device&&handle&&opens==opened+2&&closes==closed+1);
+ // A valid handle always keeps ownership, even when a new open is attempted.
+ uvm_native_argument active=cap(handle,generation);
+ assert(!uvm_audio_submit(303,AUDIO_OPEN,args,3));worker_step();
+ assert(result_kind(303,bytes,&size,&value)==5&&!memcmp(bytes,"EBUSY:",6));ack(303);
+ assert(device&&handle&&opens==opened+2&&closes==closed+1);
+ assert(!uvm_audio_submit(304,AUDIO_CLOSE,&active,1));worker_step();
+ assert(result_kind(304,bytes,&size,&value)==0);ack(304);
+ assert(!device&&!handle&&closes==closed+2);
+}
 #if UVM_AUDIO_STREAM
 // Acknowledge without an extra worker step, so every simulated I2S
 // opportunity and every submission is explicit in the timing tests.
@@ -322,6 +351,7 @@ int main(void){
  args[0]=cap(id,gen);args[1]=num(2);args[2]=num(1);assert(!uvm_audio_submit(20,AUDIO_READ,args,3));worker_step();assert(result_kind(20,bytes,&size,&value)==5);ack(20);
  assert(uvm_audio_submit(21,AUDIO_OPERATION_END,args,3)==-1);
  audio_job unsupported={0};fail_driver(&unsupported,ESP_ERR_NOT_SUPPORTED,"unsupported endpoint");assert(unsupported.kind==5&&!strncmp(unsupported.error,"ENOTSUP:",8));
+ test_partial_open();
 #if UVM_AUDIO_STREAM
  test_stream();
 #else
