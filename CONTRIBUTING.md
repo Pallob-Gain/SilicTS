@@ -58,6 +58,16 @@ For a plain development board, start with [GPIO](examples/gpios). See [shared to
 
 ## Tests
 
+After `npm ci`, prepare the native bindings used by the example type checks. These commands need [LLVM Clang 20](docs/aot-guide.md) and download the Arduino library on first use.
+
+```sh
+npm run bind:nlib
+npm run bind:native-callback
+npm run bind:native-numbers
+node tools/silicts.mjs bind examples/benchmark/heap/heap.h --name benchmark-heap --source examples/benchmark/heap/heap.c --language c --target esp32s3 --target host
+node tools/silicts.mjs add arduino TFT_eSPI --version 2.5.43
+```
+
 Run `npm test` for the workspace checks. Run `npm run test:gui` on a graphical desktop for the GUI smoke tests. See [how to submit results](#open-a-pull-request).
 
 ## Add a board

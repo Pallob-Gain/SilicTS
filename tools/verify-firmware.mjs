@@ -178,7 +178,7 @@ export async function verifyIntegerLoops(directory,manifest,description,symbols)
 		check(!sourceMap||map,'Firmware source map is missing');
 		const emitted=await readFile(join(scratch,'build.ll'),'utf8');
 		const indices=manifest.directNativeCallbacks??[];
-		check(directCallbackEntries(emitted,indices,description.nativeImports).size===indices.length,
+		check(directCallbackEntries(emitted,indices,description?.nativeImports??[]).size===indices.length,
 			'Direct callback selection disagrees with the verified package');
 		return validateFirmwareIntegerLoops(summary,{
 			report:await readFile(await assertFirmwareOutputPath(directory,join(directory,'application.loops.json')),'utf8'),

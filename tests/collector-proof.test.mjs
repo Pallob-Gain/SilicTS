@@ -277,18 +277,21 @@ load();`);
 
 test('opening files repeatedly needs no collector and selects only the used operations', t => {
 	const compile = workspace(t);
-	const select = (body, prune) => compile('files', `import { mount, open, stat } from '@silicts/fs';\n${body}`, 'es3c28p', prune);
+	const select = (body, prune) => compile('files', `import { mount, open, opendir, stat } from '@silicts/fs';\n${body}`, 'es3c28p', prune);
 	const opened = select(`await mount('flash');
 for (let i = 0; i < 3; i++) { const file = await open('/flash/a'); await file.read(16); await file.close(); }`);
 	assert.equal(opened.policy, 'omitted-acyclic-promises-v1');
 	assert.deepEqual(opened.imports.filter(name => name.startsWith('silicts.fs.')).sort(),
 		['silicts.fs.close', 'silicts.fs.mount', 'silicts.fs.open', 'silicts.fs.read']);
-	// The file class adds nothing while no reachable code constructs it.
+	const directory = select("const dir = await opendir('/flash'); await dir.read(); await dir.close();");
+	assert.deepEqual([...directory.imports].sort(), ['silicts.fs.closedir', 'silicts.fs.dirread', 'silicts.fs.opendir']);
+	// Neither handle adds methods when no reachable code constructs one.
 	assert.deepEqual(select("console.log((await stat('/flash/a')).size);").imports, ['silicts.fs.stat']);
 	assert.deepEqual(select('console.log(1);').imports, []);
-	// An unpruned build keeps the class and all that its methods call. Nothing
-	// starts these methods, so the program holds no promise.
+	// Disabling pruning retains both handle classes. Their methods never run here.
 	const unpruned = select('console.log(1);', false);
 	assert.equal(unpruned.policy, 'omitted-acyclic-v1');
-	assert.deepEqual([...unpruned.imports].sort(), ['silicts.fs.close', 'silicts.fs.read', 'silicts.fs.sync', 'silicts.fs.write']);
+	assert.deepEqual([...unpruned.imports].sort(), [
+		'silicts.fs.close', 'silicts.fs.closedir', 'silicts.fs.dirread', 'silicts.fs.read', 'silicts.fs.sync', 'silicts.fs.write',
+	]);
 });

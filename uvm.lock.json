@@ -2,6 +2,20 @@
 	"format": "uvm-libraries-v1",
 	"libraries": [
 		{
+			"id": "benchmark-heap",
+			"manifest": ".uvm/libraries/benchmark-heap/binding.json",
+			"provider": "local",
+			"header": "examples/benchmark/heap/heap.h",
+			"sources": [
+				"examples/benchmark/heap/heap.c"
+			],
+			"targets": [
+				"esp32s3",
+				"host"
+			],
+			"revision": "cd063559396eeca0d2b6dfb2b3894ffd4bb1c79964ca6ee358fb02351a17c9c8"
+		},
+		{
 			"id": "native-callback",
 			"manifest": ".uvm/libraries/native-callback/binding.json",
 			"provider": "local",
@@ -26,7 +40,7 @@
 			"targets": [
 				"esp32s3"
 			],
-			"revision": "f457bb930f25249841ac1539b8cca217e32289505d0c0651a78bf794abfff0b5"
+			"revision": "4be8dea90409cb409ca5e735534e7987ee57e8cdab4f502e85feb9c565348600"
 		},
 		{
 			"id": "native-numbers",
@@ -37,9 +51,10 @@
 				"examples/native-numbers/library.cpp"
 			],
 			"targets": [
-				"esp32s3"
+				"esp32s3",
+				"host"
 			],
-			"revision": "2a5ae758ae508b01bb2266ace3938d1268605d718ea8aca13bd5fa681d472a59"
+			"revision": "ca1d05712b3de2e7d69e385b896a340a73d539aa737a435f256612f09abd7ead"
 		},
 		{
 			"id": "tft-espi",
