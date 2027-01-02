@@ -11,8 +11,12 @@
 	"platformSources": "platforms/esp32s3",
 	"romFile": "esp32s3_rev0_rom.elf",
 	"build": {
+		"backend": "esp-idf",
+		"imageChipId": 9,
+		"bootloaderOffset": 0,
 		"targetTriple": "xtensa-esp-elf",
 		"rustTarget": "xtensa-esp32s3-espidf",
+		"internalRamRustFlags": [],
 		"rustFlags": [
 			"-Ctarget-feature=-s32c1i"
 		],
@@ -24,10 +28,12 @@
 	},
 	"memory": {
 		"flashMiB": [
+			4,
 			8,
 			16
 		],
-		"requiresPsram": true,
+		"requiresPsram": false,
+		"supportsPsram": true,
 		"legacyPsram": {
 			"sizeMiB": 8,
 			"interface": "octal"

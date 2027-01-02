@@ -6,6 +6,22 @@ Board JSON is development input. Firmware receives bounded binary configuration,
 
 For a different chip or platform, see [How SilicTS selects a chip core](chip-cores.md).
 
+## Find a board
+
+Run these commands in a terminal with the SilicTS CLI installed.
+
+~~~sh
+silicts targets
+silicts targets --all
+silicts targets --all --json
+~~~
+
+The first command lists the boards available in VS Code and the desktop simulator target. In a project it also includes boards pinned through the registry. The `--all` flag adds reference-only boards, with the exact reasons each one is unavailable. In JSON, read `targets[].referenceOnly` and `targets[].referenceReasons`.
+
+A reference-only file can help you identify pins or the board variant. Before creating a buildable profile, verify every listed hardware detail against your module. For example, a board may ship with more than one PSRAM size. Choosing an ID in the CLI cannot supply missing hardware details. A buildable profile still needs testing on the physical board.
+
+From a source checkout, use `node tools/silicts.mjs targets --all`. This command only reads local descriptions and never installs a toolchain.
+
 ## Create a board reference
 
 Start with a board using the same chip and peripherals. For example, from the repository root in PowerShell:
@@ -96,7 +112,19 @@ Use `"interface": "octal"` for octal PSRAM and declare the fitted capacity. Thes
 
 The ESP32-S3 builder derives the PSRAM Kconfig choice from the frozen board description, using 80 MHz and ESP-IDF chip-type/capacity auto-detection for either interface. It validates the resolved settings and retains the PSRAM atomics workaround. `sizeMiB` is declared expected hardware capacity; a host build cannot measure the memory fitted to a physical device or guarantee an application's peak RAM fits.
 
-New board files should use `memory.flash.sizeMiB`. The deprecated `firmware.flashSizeMiB` remains accepted for older descriptions; if both fields exist they must agree. ESP32-S3 descriptions without memory metadata keep the previous 8 MiB octal PSRAM assumption. An explicit memory section with missing or null `psram` does not enable a no-PSRAM firmware build: that configuration is currently rejected with a diagnostic. Describe the actual board rather than adding fictional PSRAM to bypass the check.
+For a board with 4 MiB flash and no PSRAM, declare just the flash.
+
+```json
+{
+	"memory": {
+		"flash": { "sizeMiB": 4 }
+	}
+}
+```
+
+Omitting `memory.psram` or setting it to `null` selects internal RAM. The builder disables external RAM initialization and its atomic workaround. It checks static regions, the main task stack and any startup buffers whose sizes it can prove. Peak dynamic heap usage still needs measurement on the board. See [internal RAM firmware](chip-cores.md#board-selection-and-memory) for the available drivers.
+
+For new boards always include `memory`. Legacy ESP32-S3 descriptions with only `firmware.flashSizeMiB` retain their 8 MiB octal PSRAM default. If both flash fields exist, their values must agree.
 
 Explicit memory uses frozen board-policy version 3. The package preserves the flash capacity plus PSRAM capacity/interface, so firmware rebuilding uses the compiled snapshot instead of reloading the original JSON. Rebuild `.uvm` after changing memory hardware. Policy versions 1 and 2 remain readable. Selection adds no per-operation runtime dispatch.
 

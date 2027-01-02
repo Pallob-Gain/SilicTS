@@ -1,10 +1,10 @@
 # SilicTS hardware descriptions
 
-Status: static target validation, desktop simulation, and experimental ESP32-S3 firmware drivers. Native LCD drivers are ST7789, ILI9341 and GC9A01A; touch drivers include FT6336G and CST816S. GC9A01A/CST816S have host/build validation only; physical testing remains pending. SSD1306 remains declaration/simulation only.
+The [chip core guide](../docs/chip-cores.md) lists supported firmware targets and experimental ports. The following display drivers target ESP32-S3. Native LCD drivers are ST7789, ILI9341 and GC9A01A; touch drivers include FT6336G and CST816S. GC9A01A/CST816S have host/build validation only; physical testing remains pending. SSD1306 remains declaration/simulation only.
 
 For the complete entry-to-package workflow, see the [application guide](../docs/application-guide.md). This document describes the hardware configuration accepted by that workflow.
 
-Chip and board descriptions are versioned JSON data. The compiler discovers definitions by ID or accepts a local board path; there is no source-code-maintained list of board names. Legacy explicitly selected literal TypeScript descriptions remain readable as data and are never executed. The build freezes only required capability and driver metadata into UVM26, and Rust independently validates resource bounds and wiring before startup. Follow the [board and driver guide](../docs/board-and-driver-guide.md) to add your own board or native driver package.
+Chip and board descriptions are versioned JSON data. The compiler discovers definitions by ID or accepts a local board path; there is no source-code-maintained list of board names. Legacy explicitly selected literal TypeScript descriptions remain readable as data and are never executed. The build freezes only required capability and driver metadata into the package, and Rust independently validates resource bounds and wiring before startup. Follow the [board and driver guide](../docs/board-and-driver-guide.md) to add your own board or native driver package.
 
 ## Memory hardware
 
@@ -19,7 +19,7 @@ Board JSON declares physical memory separately from console/build policy:
 }
 ```
 
-A 2 MiB quad-PSRAM board instead declares `{ "sizeMiB": 2, "interface": "quad" }`. The builder selects that interface at 80 MHz and keeps ESP-IDF capacity auto-detection and the PSRAM atomic workaround. Capacity is declared hardware information, not a host measurement or a guarantee that an application fits. Explicitly absent PSRAM is not currently supported by the ESP32-S3 firmware builder.
+A 2 MiB quad-PSRAM board instead declares `{ "sizeMiB": 2, "interface": "quad" }`. The builder selects that interface at 80 MHz and keeps ESP-IDF capacity auto-detection and the PSRAM atomic workaround. Capacity is declared hardware information, not a host measurement or a guarantee that an application fits. For headless applications on boards without PSRAM, omit the PSRAM entry. The firmware builder selects internal RAM and disables external RAM initialization.
 
 New references use `memory.flash.sizeMiB`; the deprecated `firmware.flashSizeMiB` remains compatible and must agree if both are supplied. Legacy ESP32-S3 descriptions without memory metadata retain the 8 MiB octal assumption. Board-policy version 3 freezes explicit memory into the package, avoiding runtime board JSON lookup and preserving firmware rebuilds without source files. See [physical memory](../docs/board-and-driver-guide.md#describe-physical-memory) for the full contract.
 

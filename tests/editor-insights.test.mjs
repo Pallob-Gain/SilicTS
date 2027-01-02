@@ -171,6 +171,9 @@ test('the offline reference follows exports, ambient aliases, overloads, classes
 	assert.doesNotMatch(JSON.stringify(ref), /[A-Z]:[\\/]|\/Users\/|\/home\//);
 	assert.equal(ref.boards['hosyond-esp32s3-2.8cap'].pins.TOUCH_SDA, ref.boards.ES3C28P.pins.TOUCH_SDA);
 	assert.equal(ref.boards['waveshare-esp32-s3-touch-lcd-1.28'].display.width, 240);
+	assert.deepEqual(ref.chips.esp32c6.cpuFrequenciesMHz, [80, 120, 160]);
+	assert.equal(ref.chips.esp32p4.name, 'ESP32-P4');
+	assert.deepEqual(ref.chips.imxrt1062.cpuFrequenciesMHz, [600]);
 	const root = await app(t);
 	await fs.writeFile(path.join(root, 'silicts.lock.json'), JSON.stringify({ engine: { version: ref.version }, target: 'ES3C28P' }));
 	const doc = await insights.projectMarkdown(root, ref);

@@ -67,8 +67,9 @@ export async function prepareFlashSegments(directory) {
 	const flashBytes = board.firmware.flashSizeMiB * 1024 * 1024;
 	if (manifest.flashSizeMiB !== board.firmware.flashSizeMiB) throw new Error('Firmware flash size disagrees with its board profile');
 	const layout = firmwareFlashLayout(manifest.flashLayout);
+	const bootOffset = firmwareCore(board.chip).build.bootloaderOffset;
 	const layouts = new Map([
-		[0, { name: 'bootloader', limit: 0x8000 }],
+		[bootOffset, { name: 'bootloader', limit: 0x8000 - bootOffset }],
 		[0x8000, { name: 'partition table', limit: 0x1000 }],
 		[layout.applicationOffset, { name: 'application', limit: layout.applicationBytes }],
 		[layout.assetsOffset, { name: 'assets', limit: layout.assetsBytes }],
@@ -87,7 +88,7 @@ export async function prepareFlashSegments(directory) {
 		if (offset + bytes.length > flashBytes || !merged.subarray(offset, offset + bytes.length).equals(bytes)) throw new Error(`Flash ${region.name} differs from the verified merged image; regenerate this firmware build before uploading`);
 		segments.push({ offset, file, bytes: bytes.length, name: region.name });
 	}
-	for (const offset of [0, 0x8000, 0x10000]) if (!seen.has(offset)) throw new Error('Bootloader, partition table and application are required');
+	for (const offset of [bootOffset, 0x8000, 0x10000]) if (!seen.has(offset)) throw new Error('Bootloader, partition table and application are required');
 	if (Boolean(manifest.externalAssetBytes) !== seen.has(layout.assetsOffset)) throw new Error('External asset manifest and flash segments disagree');
 	const assets = segments.find(segment => segment.offset === layout.assetsOffset);
 	if (assets && assets.bytes !== manifest.externalAssetBytes) throw new Error('External asset flash length disagrees with manifest');
@@ -142,6 +143,29 @@ export async function uploadFirmware(options, frozen) {
 		};
 		checkSelection(manifest);
 		const core = firmwareCore(firmwareBoard(format === 'silicts-reference-v1' ? manifest.target : manifest.hardware).chip);
+		if (core.build.backend === 'teensy') {
+			if (frozen || manifest.backend !== 'teensy') throw new Error('Expected a native Teensy build');
+			const { ensureTeensyTools } = await import('./setup-teensy.mjs');
+			const { verifyTeensy } = await import('./firmware-teensy.mjs');
+			const tools = options.tools ?? await ensureTeensyTools({ setup: false });
+			const verification = await verifyTeensy(directory, manifest, tools);
+			checkSelection(verification);
+			if (!tools.upload) throw new Error('Missing PJRC uploader. Repair the Teensy core before upload.');
+			const segments = [{ name: 'firmware.hex', bytes: verification.applicationBytes }];
+			const args = ['-file=firmware', '-path=' + directory, '-tools=' + dirname(tools.upload),
+				'-board=TEENSY41', '-reboot', '-port=' + options.port, '-portlabel=' + options.port, '-portprotocol=serial'];
+			if (options.dryRun) {
+				log('Dry run: no device opened. PJRC Loader command:', JSON.stringify([tools.upload, ...args]));
+				return { verification, segments, uploaded: false };
+			}
+			return await withDeviceLock({ python: tools.python, port: options.port }, async check => {
+				options.signal?.throwIfAborted();
+				check();
+				run(tools.upload, args, tools.env, options.quiet);
+				log('Sent image to Teensy Loader. Confirm completion in its progress window.');
+				return { verification, segments, board: verification.target, uploaded: true };
+			});
+		}
 		const tools = options.tools ?? await ensureEspTools({ core });
 		if (tools.coreId !== undefined && tools.coreId !== core.id) throw new Error('Firmware and toolchain chip mismatch');
 		const segments = await prepareFlashSegments(directory);

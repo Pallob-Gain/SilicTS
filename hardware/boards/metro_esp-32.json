@@ -1,0 +1,67 @@
+{
+	"format": "silicts-board-v1",
+	"id": "metro_esp-32",
+	"name": "Metro ESP-32",
+	"chip": "esp32",
+	"module": "metro_esp-32",
+	"revision": "1",
+	"arduino": {
+		"id": "metro_esp-32",
+		"version": "3.3.0",
+		"variant": "metro_esp-32",
+		"notes": [
+			"SilicTS omits the console UART because TX and RX could not both be confirmed."
+		],
+		"psramDefaultEnabled": false,
+		"flashMode": "dio",
+		"flashFrequency": "80m",
+		"partitions": "default",
+		"menu": {}
+	},
+	"memory": {
+		"flash": {
+			"sizeMiB": 4
+		}
+	},
+	"exposedPins": [
+		0,
+		2,
+		5,
+		12,
+		18,
+		19,
+		21,
+		22,
+		23
+	],
+	"reservedPins": {
+		"0": "Boot strapping pin",
+		"2": "Boot strapping pin",
+		"5": "Boot strapping pin",
+		"12": "Boot strapping pin"
+	},
+	"pins": {
+		"ADR": 12,
+		"BUILTIN_LED": 2,
+		"KEY_BUILTIN": 0,
+		"LED_BUILTIN": 2,
+		"MISO": 19,
+		"MOSI": 23,
+		"SCK": 18,
+		"SCL": 22,
+		"SDA": 21,
+		"SS": 5,
+		"I2C_SDA": 21,
+		"I2C_SCL": 22,
+		"STATUS_LED": 2,
+		"GPIO0": 0,
+		"GPIO2": 2,
+		"GPIO5": 5,
+		"GPIO12": 12,
+		"GPIO18": 18,
+		"GPIO19": 19,
+		"GPIO21": 21,
+		"GPIO22": 22,
+		"GPIO23": 23
+	}
+}

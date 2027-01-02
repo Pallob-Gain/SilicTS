@@ -1,0 +1,80 @@
+{
+	"format": "silicts-board-v1",
+	"id": "esp32-evb",
+	"name": "OLIMEX ESP32-EVB",
+	"chip": "esp32",
+	"module": "esp32-evb",
+	"revision": "1",
+	"arduino": {
+		"id": "esp32-evb",
+		"version": "3.3.0",
+		"variant": "esp32-evb",
+		"psramDefaultEnabled": false,
+		"flashMode": "dio",
+		"flashFrequency": "80m",
+		"partitions": "default",
+		"menu": {}
+	},
+	"memory": {
+		"flash": {
+			"sizeMiB": 4
+		}
+	},
+	"firmware": {
+		"consoleUart": {
+			"port": 0,
+			"tx": 1,
+			"rx": 3,
+			"baudRate": 115200
+		}
+	},
+	"exposedPins": [
+		1,
+		2,
+		3,
+		4,
+		13,
+		14,
+		15,
+		16,
+		17,
+		34,
+		36
+	],
+	"reservedPins": {
+		"2": "Boot strapping pin",
+		"13": "JTAG",
+		"14": "JTAG",
+		"15": "Boot strapping pin",
+		"16": "Reserved or unavailable on the chip reference profile",
+		"17": "Reserved or unavailable on the chip reference profile"
+	},
+	"pins": {
+		"KEY_BUILTIN": 34,
+		"MISO": 15,
+		"MOSI": 2,
+		"RX": 3,
+		"RX1": 36,
+		"SCK": 14,
+		"SCL": 16,
+		"SDA": 13,
+		"SS": 17,
+		"TX": 1,
+		"TX1": 4,
+		"UART_TX": 1,
+		"UART_RX": 3,
+		"I2C_SDA": 13,
+		"I2C_SCL": 16,
+		"GPIO1": 1,
+		"GPIO2": 2,
+		"GPIO3": 3,
+		"GPIO4": 4,
+		"GPIO13": 13,
+		"GPIO14": 14,
+		"GPIO15": 15,
+		"GPIO16": 16,
+		"GPIO17": 17,
+		"GPIO34": 34,
+		"GPIO36": 36
+	}
+}

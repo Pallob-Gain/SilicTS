@@ -1,0 +1,120 @@
+{
+	"format": "silicts-board-v1",
+	"id": "um_nanos3",
+	"name": "UM NanoS3",
+	"chip": "esp32s3",
+	"module": "um_nanos3",
+	"revision": "1",
+	"arduino": {
+		"id": "um_nanos3",
+		"version": "3.3.0",
+		"variant": "um_nanos3",
+		"notes": [
+			"SilicTS leaves PSRAM disabled because its size or interface is unspecified."
+		],
+		"psramDefaultEnabled": true,
+		"flashMode": "dio",
+		"flashFrequency": "80m",
+		"partitions": "default_8MB",
+		"menu": {
+			"CDCOnBoot": "cdc",
+			"UploadMode": "default",
+			"PSRAM": "enabled",
+			"FlashMode": "qio"
+		},
+		"psramInterface": "quad"
+	},
+	"memory": {
+		"flash": {
+			"sizeMiB": 8
+		}
+	},
+	"firmware": {
+		"consoleUart": {
+			"port": 0,
+			"tx": 43,
+			"rx": 44,
+			"baudRate": 115200
+		}
+	},
+	"exposedPins": [
+		1,
+		2,
+		3,
+		4,
+		5,
+		6,
+		7,
+		8,
+		9,
+		34,
+		35,
+		36,
+		37,
+		41,
+		42,
+		43,
+		44
+	],
+	"reservedPins": {
+		"3": "Boot strapping: reserved by the uVM reference profile",
+		"34": "Reserved or unavailable on the chip reference profile",
+		"35": "Octal PSRAM",
+		"36": "Octal PSRAM",
+		"37": "Octal PSRAM"
+	},
+	"pins": {
+		"A0": 1,
+		"A1": 2,
+		"A2": 3,
+		"A3": 4,
+		"A4": 5,
+		"A5": 6,
+		"A6": 7,
+		"A7": 8,
+		"A8": 9,
+		"MISO": 37,
+		"MOSI": 35,
+		"RGB_DATA": 41,
+		"RGB_PWR": 42,
+		"RX": 44,
+		"SCK": 36,
+		"SCL": 9,
+		"SDA": 8,
+		"SDI": 37,
+		"SDO": 35,
+		"SS": 34,
+		"T1": 1,
+		"T2": 2,
+		"T3": 3,
+		"T4": 4,
+		"T5": 5,
+		"T6": 6,
+		"T7": 7,
+		"T8": 8,
+		"T9": 9,
+		"TX": 43,
+		"PIN_RGB_LED": 41,
+		"UART_TX": 43,
+		"UART_RX": 44,
+		"I2C_SDA": 8,
+		"I2C_SCL": 9,
+		"GPIO1": 1,
+		"GPIO2": 2,
+		"GPIO3": 3,
+		"GPIO4": 4,
+		"GPIO5": 5,
+		"GPIO6": 6,
+		"GPIO7": 7,
+		"GPIO8": 8,
+		"GPIO9": 9,
+		"GPIO34": 34,
+		"GPIO35": 35,
+		"GPIO36": 36,
+		"GPIO37": 37,
+		"GPIO41": 41,
+		"GPIO42": 42,
+		"GPIO43": 43,
+		"GPIO44": 44
+	}
+}

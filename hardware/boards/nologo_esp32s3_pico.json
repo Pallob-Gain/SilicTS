@@ -1,0 +1,74 @@
+{
+	"format": "silicts-board-v1",
+	"id": "nologo_esp32s3_pico",
+	"name": "Nologo ESP32S3 Pico",
+	"chip": "esp32s3",
+	"module": "nologo_esp32s3_pico",
+	"revision": "1",
+	"arduino": {
+		"id": "nologo_esp32s3_pico",
+		"version": "3.3.0",
+		"variant": "nologo_esp32s3_pico",
+		"notes": [
+			"SilicTS omits the console UART because TX and RX could not both be confirmed."
+		],
+		"psramDefaultEnabled": false,
+		"flashMode": "dio",
+		"flashFrequency": "80m",
+		"partitions": "default",
+		"menu": {
+			"PSRAM": "disabled",
+			"FlashMode": "qio",
+			"FlashSize": "8M",
+			"CDCOnBoot": "default",
+			"UploadMode": "default"
+		}
+	},
+	"memory": {
+		"flash": {
+			"sizeMiB": 8
+		}
+	},
+	"exposedPins": [
+		1,
+		2,
+		3,
+		4,
+		5,
+		6,
+		7,
+		8,
+		9,
+		10,
+		21
+	],
+	"reservedPins": {
+		"3": "Boot strapping: reserved by the uVM reference profile"
+	},
+	"pins": {
+		"A0": 1,
+		"A1": 2,
+		"A2": 3,
+		"A3": 4,
+		"A4": 5,
+		"A5": 6,
+		"A6": 7,
+		"A7": 8,
+		"A8": 9,
+		"A9": 10,
+		"BUILTIN_LED": 21,
+		"LED_BUILTIN": 21,
+		"PIN_RGB_LED": 21,
+		"GPIO1": 1,
+		"GPIO2": 2,
+		"GPIO3": 3,
+		"GPIO4": 4,
+		"GPIO5": 5,
+		"GPIO6": 6,
+		"GPIO7": 7,
+		"GPIO8": 8,
+		"GPIO9": 9,
+		"GPIO10": 10,
+		"GPIO21": 21
+	}
+}

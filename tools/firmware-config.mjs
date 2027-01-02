@@ -1,4 +1,5 @@
 // SilicTS ESP-IDF configuration composition. Project license not yet selected.
+import { firmwareCore } from '../hardware/cores.mjs';
 import { resolveBoardMemory } from '../hardware/board-packages.mjs';
 import { CORE_DEBUG_LEVELS, resolveFirmwareOptions } from './firmware-options.mjs';
 const setting = line => /^(?:#\s*)?(CONFIG_[A-Z0-9_]+)(?:=|\s+is not set\s*$)/.exec(line.trim())?.[1];
@@ -8,19 +9,27 @@ const setting = line => /^(?:#\s*)?(CONFIG_[A-Z0-9_]+)(?:=|\s+is not set\s*$)/.e
 export function mergeFirmwareSdkconfig(base, overrides) {
 	if (!overrides.trim()) return base;
 	const keys = new Set(overrides.split(/\r?\n/).map(setting).filter(Boolean));
-	return base.split(/\r?\n/).filter(line => !keys.has(setting(line))).join('\n').trimEnd()
+	// Switching an existing configuration to internal RAM must also drop
+	// PSRAM sub-options (including the heap reserve and atomic workaround).
+	const internal = /^CONFIG_SPIRAM=n\s*$/m.test(overrides);
+	return base.split(/\r?\n/).filter(line => {
+		const key = setting(line);
+		return !keys.has(key) && !(internal && (key?.startsWith('CONFIG_SPIRAM_') || key === 'CONFIG_STDATOMIC_S32C1I_SPIRAM_WORKAROUND'));
+	}).join('\n').trimEnd()
 		+ '\n\n' + overrides.trimEnd() + '\n';
 }
 
 export function firmwareBoardSdkconfig(board, console, buildOptions = resolveFirmwareOptions({}, board)) {
 	const memory = resolveBoardMemory(board);
-	if (!memory.psram) throw new Error('ESP32-S3 firmware currently requires declared PSRAM');
+	const basic = !memory.psram;
+	if (memory.psram && !firmwareCore(board.chip).memory.supportsPsram)
+		throw new Error('This chip core supports internal RAM only');
 	const settings = {
 		CONFIG_ESPTOOLPY_FLASHSIZE_8MB: memory.flash?.sizeMiB === 8 ? 'y' : 'n',
 		CONFIG_ESPTOOLPY_FLASHSIZE_16MB: memory.flash?.sizeMiB === 16 ? 'y' : 'n',
 		CONFIG_SPIRAM: 'y',
-		CONFIG_SPIRAM_MODE_QUAD: memory.psram.interface === 'quad' ? 'y' : 'n',
-		CONFIG_SPIRAM_MODE_OCT: memory.psram.interface === 'octal' ? 'y' : 'n',
+		CONFIG_SPIRAM_MODE_QUAD: memory.psram?.interface === 'quad' ? 'y' : 'n',
+		CONFIG_SPIRAM_MODE_OCT: memory.psram?.interface === 'octal' ? 'y' : 'n',
 		CONFIG_SPIRAM_TYPE_AUTO: 'y',
 		CONFIG_SPIRAM_TYPE_ESPPSRAM16: 'n',
 		CONFIG_SPIRAM_TYPE_ESPPSRAM32: 'n',
@@ -38,6 +47,14 @@ export function firmwareBoardSdkconfig(board, console, buildOptions = resolveFir
 		CONFIG_ESP_CONSOLE_SECONDARY_USB_SERIAL_JTAG: 'n',
 		CONFIG_ESP_CONSOLE_SECONDARY_NONE: 'y',
 	};
+	if (basic) {
+		for (const key of Object.keys(settings)) if (key.startsWith('CONFIG_SPIRAM') || key.includes('S32C1I')) delete settings[key];
+		settings.CONFIG_IDF_TARGET = JSON.stringify(board.chip);
+		if (memory.flash.sizeMiB === 2) settings.CONFIG_ESPTOOLPY_FLASHSIZE_2MB = 'y';
+		settings.CONFIG_ESPTOOLPY_FLASHSIZE_4MB = memory.flash.sizeMiB === 4 ? 'y' : 'n';
+		settings.CONFIG_SPIRAM = 'n';
+	}
+	if (!basic && memory.flash.sizeMiB === 4) settings.CONFIG_ESPTOOLPY_FLASHSIZE_4MB = 'y';
 	if (console.transport === 'uart') Object.assign(settings, {
 		CONFIG_ESP_CONSOLE_UART_CUSTOM_NUM_0: 'y', CONFIG_ESP_CONSOLE_UART_CUSTOM_NUM_1: 'n',
 		CONFIG_ESP_CONSOLE_UART_TX_GPIO: console.tx, CONFIG_ESP_CONSOLE_UART_RX_GPIO: console.rx,
@@ -46,8 +63,8 @@ export function firmwareBoardSdkconfig(board, console, buildOptions = resolveFir
 	for (const level of CORE_DEBUG_LEVELS) settings[`CONFIG_LOG_DEFAULT_LEVEL_${level.toUpperCase()}`] = level === buildOptions.coreDebugLevel ? 'y' : 'n';
 	settings.CONFIG_LOG_MAXIMUM_EQUALS_DEFAULT = 'y';
 	for (const level of CORE_DEBUG_LEVELS.slice(1)) settings[`CONFIG_LOG_MAXIMUM_LEVEL_${level.toUpperCase()}`] = 'n';
-	for (const frequency of [80, 160, 240]) settings[`CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ_${frequency}`] = frequency === buildOptions.cpuFrequencyMHz ? 'y' : 'n';
-	if (buildOptions.performance) {
+	for (const frequency of basic ? [buildOptions.cpuFrequencyMHz] : [80, 160, 240]) settings[`CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ_${frequency}`] = frequency === buildOptions.cpuFrequencyMHz ? 'y' : 'n';
+	if (!basic && buildOptions.performance) {
 		for (const size of [16, 32]) {
 			settings['CONFIG_ESP32S3_INSTRUCTION_CACHE_' + size + 'KB'] = buildOptions.performance.instructionCacheKiB === size ? 'y' : 'n';
 		}
@@ -59,7 +76,14 @@ export function firmwareBoardSdkconfig(board, console, buildOptions = resolveFir
 /** Check resolved Kconfig, including hidden choice values, rather than defaults. */
 export function validateFirmwareMemoryConfig(config, board) {
 	const psram = board ? resolveBoardMemory(board).psram : { interface: 'octal' };
-	if (!psram) throw new Error('ESP32-S3 firmware currently requires declared PSRAM');
+	if (!psram) {
+		if (config.IDF_TARGET !== board.chip || ['SPIRAM', 'SPIRAM_USE_MALLOC', 'SPIRAM_BOOT_INIT',
+			'SPIRAM_MODE_OCT', 'SPIRAM_MODE_QUAD', 'SPIRAM_XIP_FROM_PSRAM'].some(key => config[key]))
+			throw new Error('Resolved chip or PSRAM settings disagree with the internal RAM only firmware target');
+		return;
+	}
+	if (board?.chip && !firmwareCore(board.chip).memory.supportsPsram)
+		throw new Error('This chip core supports internal RAM only');
 	const selected = psram.interface === 'quad' ? 'SPIRAM_MODE_QUAD' : 'SPIRAM_MODE_OCT';
 	const other = psram.interface === 'quad' ? 'SPIRAM_MODE_OCT' : 'SPIRAM_MODE_QUAD';
 	if (config.SPIRAM !== true || config[selected] !== true || config[other] === true || config.SPIRAM_USE_MALLOC !== true) {
@@ -119,10 +143,11 @@ export function validateFirmwareFilesystemConfig(config, features) {
 }
 
 export function validateFirmwareBuildConfig(config, board, console, buildOptions) {
+	const basic = board?.chip && !resolveBoardMemory(board).psram;
 	const primary = ['ESP_CONSOLE_UART_DEFAULT', 'ESP_CONSOLE_UART_CUSTOM', 'ESP_CONSOLE_USB_CDC', 'ESP_CONSOLE_USB_SERIAL_JTAG', 'ESP_CONSOLE_NONE'];
 	const selected = console.transport === 'uart' ? 'ESP_CONSOLE_UART_CUSTOM' : console.transport === 'usb' ? 'ESP_CONSOLE_USB_SERIAL_JTAG' : 'ESP_CONSOLE_NONE';
 	if (primary.some(key => Boolean(config[key]) !== (key === selected))
-		|| config.ESP_CONSOLE_SECONDARY_NONE !== true || config.ESP_CONSOLE_SECONDARY_USB_SERIAL_JTAG === true) {
+		|| (!basic && config.ESP_CONSOLE_SECONDARY_NONE !== true) || config.ESP_CONSOLE_SECONDARY_USB_SERIAL_JTAG === true) {
 		throw new Error('Generated ESP-IDF console configuration disagrees with the firmware manifest');
 	}
 	if (console.transport === 'uart' && (config.ESP_CONSOLE_UART_NUM !== console.port
@@ -135,7 +160,7 @@ export function validateFirmwareBuildConfig(config, board, console, buildOptions
 	}
 	if (buildOptions) {
 		const performance = buildOptions.performance;
-		if (performance) {
+		if (performance && !basic) {
 			const size = performance.instructionCacheKiB;
 			if (config.ESP32S3_INSTRUCTION_CACHE_SIZE !== size * 1024
 				|| [16, 32].some(kib => config['ESP32S3_INSTRUCTION_CACHE_' + kib + 'KB'] !== (kib === size))) {
@@ -156,10 +181,10 @@ export function validateFirmwareBuildConfig(config, board, console, buildOptions
 			throw new Error('Generated ESP-IDF core debug level disagrees with the firmware manifest');
 		}
 		if (config.ESP_DEFAULT_CPU_FREQ_MHZ !== buildOptions.cpuFrequencyMHz
-			|| [80, 160, 240].some(frequency => Boolean(config[`ESP_DEFAULT_CPU_FREQ_MHZ_${frequency}`]) !== (frequency === buildOptions.cpuFrequencyMHz))) {
+			|| !basic && [80, 160, 240].some(frequency => Boolean(config[`ESP_DEFAULT_CPU_FREQ_MHZ_${frequency}`]) !== (frequency === buildOptions.cpuFrequencyMHz))) {
 			throw new Error('Generated ESP-IDF CPU frequency disagrees with the firmware manifest');
 		}
-		if (config.SILICTS_USB_DFU_ON_BOOT !== buildOptions.usbDfuOnBoot) throw new Error('Generated ESP-IDF USB DFU setting disagrees with the firmware manifest');
+		if ((basic ? !!config.SILICTS_USB_DFU_ON_BOOT : config.SILICTS_USB_DFU_ON_BOOT) !== buildOptions.usbDfuOnBoot) throw new Error('Generated ESP-IDF USB DFU setting disagrees with the firmware manifest');
 		if (config.ARDUHAL_LOG_DEFAULT_LEVEL !== undefined && (config.ARDUHAL_LOG_DEFAULT_LEVEL !== level || config.ARDUHAL_ESP_LOG === true)) {
 			throw new Error('Generated Arduino core debug level disagrees with the firmware manifest');
 		}

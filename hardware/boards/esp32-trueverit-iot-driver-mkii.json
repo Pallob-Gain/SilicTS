@@ -1,0 +1,103 @@
+{
+	"format": "silicts-board-v1",
+	"id": "esp32-trueverit-iot-driver-mkii",
+	"name": "Trueverit ESP32 Universal IoT Driver MK II",
+	"chip": "esp32",
+	"module": "esp32-trueverit-iot-driver-mkii",
+	"revision": "1",
+	"arduino": {
+		"id": "esp32-trueverit-iot-driver-mkii",
+		"version": "3.3.0",
+		"variant": "esp32-trueverit-iot-driver-mkii",
+		"psramDefaultEnabled": false,
+		"flashMode": "dio",
+		"flashFrequency": "80m",
+		"partitions": "default",
+		"menu": {}
+	},
+	"memory": {
+		"flash": {
+			"sizeMiB": 4
+		}
+	},
+	"firmware": {
+		"consoleUart": {
+			"port": 0,
+			"tx": 1,
+			"rx": 3,
+			"baudRate": 115200
+		}
+	},
+	"exposedPins": [
+		1,
+		2,
+		3,
+		4,
+		5,
+		12,
+		13,
+		15,
+		18,
+		23,
+		32,
+		33,
+		34,
+		35,
+		36,
+		39
+	],
+	"reservedPins": {
+		"2": "Boot strapping pin",
+		"5": "Boot strapping pin",
+		"12": "Boot strapping pin",
+		"13": "JTAG",
+		"15": "Boot strapping pin"
+	},
+	"pins": {
+		"A0": 36,
+		"A3": 39,
+		"A4": 32,
+		"A5": 33,
+		"A6": 34,
+		"A7": 35,
+		"BUILTIN_LED": 18,
+		"LED_BUILTIN": 18,
+		"MISO": 32,
+		"MOSI": 23,
+		"RX": 3,
+		"RX1": 13,
+		"RX2": 39,
+		"SCK": 18,
+		"SCL": 4,
+		"SDA": 15,
+		"SS": 5,
+		"T0": 4,
+		"T2": 2,
+		"T8": 33,
+		"T9": 32,
+		"TX": 1,
+		"TX1": 12,
+		"TX2": 33,
+		"UART_TX": 1,
+		"UART_RX": 3,
+		"I2C_SDA": 15,
+		"I2C_SCL": 4,
+		"STATUS_LED": 18,
+		"GPIO1": 1,
+		"GPIO2": 2,
+		"GPIO3": 3,
+		"GPIO4": 4,
+		"GPIO5": 5,
+		"GPIO12": 12,
+		"GPIO13": 13,
+		"GPIO15": 15,
+		"GPIO18": 18,
+		"GPIO23": 23,
+		"GPIO32": 32,
+		"GPIO33": 33,
+		"GPIO34": 34,
+		"GPIO35": 35,
+		"GPIO36": 36,
+		"GPIO39": 39
+	}
+}

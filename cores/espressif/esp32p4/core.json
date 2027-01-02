@@ -1,0 +1,106 @@
+{
+	"format": "silicts-core-v1",
+	"id": "esp32p4",
+	"name": "ESP32-P4",
+	"vendor": "espressif",
+	"architecture": "riscv32",
+	"platform": "esp-idf",
+	"cpu": "esp32p4",
+	"toolchain": "esp32s3",
+	"driverPlatform": "esp32p4",
+	"platformSources": "platforms/esp32s3",
+	"romFile": "esp32p4_rev0_rom.elf",
+	"build": {
+		"backend": "esp-idf-basic",
+		"targetTriple": "riscv32-esp-elf",
+		"rustTarget": "riscv32imafc-esp-espidf",
+		"rustFlags": [],
+		"rustLibrary": "libuvm_esp32s3.a",
+		"gccPrefix": "riscv32-esp-elf",
+		"gccTool": "riscv32-esp-elf",
+		"elfMachine": 243,
+		"hardwareLoops": false,
+		"clangFlags": [
+			"-march=rv32imafc_zicsr_zifencei_xesppie",
+			"-mabi=ilp32f"
+		],
+		"imageChipId": 18,
+		"bootloaderOffset": 8192
+	},
+	"memory": {
+		"flashMiB": [
+			4,
+			8,
+			16
+		],
+		"requiresPsram": false,
+		"internal": {
+			"data": [
+				"0x4ff00000",
+				"0x4ffc0000"
+			],
+			"heapStarts": [
+				"_heap_start_low",
+				"_heap_start_high"
+			],
+			"heapAlignment": {
+				".dram0.heap_start_low": 16,
+				".dram1.heap_start_high": 16
+			},
+			"cacheSettings": [
+				"CACHE_L2_CACHE_SIZE"
+			],
+			"linkerLayouts": [
+				[
+					"sram_high 4ff40000 60000",
+					"sram_low 4ff00000 2cbd0"
+				],
+				[
+					"sram_high 4ff40000 40000",
+					"sram_low 4ff00000 2cbd0"
+				],
+				[
+					"sram_high 4ff40000 0",
+					"sram_low 4ff00000 2cbd0"
+				]
+			]
+		}
+	},
+	"console": {
+		"transports": [
+			"uart",
+			"none"
+		],
+		"uartPort": 0,
+		"baudRate": 115200
+	},
+	"features": {
+		"gpio": true,
+		"storage": false,
+		"audio": false
+	},
+	"decoders": {
+		"jpeg": [
+			"esp_driver_jpeg-hardware"
+		]
+	},
+	"numeric": {
+		"pointerBits": 32,
+		"softwareDouble": true
+	},
+	"ports": {
+		"spi": {
+			"SPI2": 2,
+			"SPI3": 3
+		},
+		"i2c": {
+			"I2C0": 0,
+			"I2C1": 1
+		},
+		"uart": {
+			"UART0": 0,
+			"UART1": 1,
+			"UART2": 2
+		}
+	}
+}

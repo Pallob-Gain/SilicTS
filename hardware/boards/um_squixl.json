@@ -1,0 +1,63 @@
+{
+	"format": "silicts-board-v1",
+	"id": "um_squixl",
+	"name": "UM SQUIXL",
+	"chip": "esp32s3",
+	"module": "um_squixl",
+	"revision": "1",
+	"arduino": {
+		"id": "um_squixl",
+		"version": "3.3.0",
+		"variant": "um_squixl",
+		"notes": [
+			"SilicTS leaves PSRAM disabled because its size or interface is unspecified.",
+			"SilicTS omits the console UART because TX and RX could not both be confirmed."
+		],
+		"psramDefaultEnabled": true,
+		"flashMode": "dio",
+		"flashFrequency": "80m",
+		"partitions": "default_16MB",
+		"menu": {
+			"CDCOnBoot": "cdc",
+			"UploadMode": "default",
+			"PSRAM": "opi",
+			"FlashMode": "qio"
+		},
+		"psramInterface": "octal"
+	},
+	"memory": {
+		"flash": {
+			"sizeMiB": 16
+		}
+	},
+	"exposedPins": [
+		1,
+		2,
+		41,
+		42,
+		45,
+		46
+	],
+	"reservedPins": {
+		"45": "Boot strapping: reserved by the uVM reference profile",
+		"46": "Boot strapping: reserved by the uVM reference profile"
+	},
+	"pins": {
+		"MISO": 41,
+		"MOSI": 46,
+		"SCK": 45,
+		"SCL": 2,
+		"SDA": 1,
+		"SDI": 41,
+		"SDO": 46,
+		"SS": 42,
+		"I2C_SDA": 1,
+		"I2C_SCL": 2,
+		"GPIO1": 1,
+		"GPIO2": 2,
+		"GPIO41": 41,
+		"GPIO42": 42,
+		"GPIO45": 45,
+		"GPIO46": 46
+	}
+}

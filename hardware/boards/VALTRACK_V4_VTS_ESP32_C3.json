@@ -1,0 +1,109 @@
+{
+	"format": "silicts-board-v1",
+	"id": "VALTRACK_V4_VTS_ESP32_C3",
+	"name": "VALTRACK_V4_VTS_ESP32_C3",
+	"chip": "esp32c3",
+	"module": "VALTRACK_V4_VTS_ESP32_C3",
+	"revision": "1",
+	"arduino": {
+		"id": "VALTRACK_V4_VTS_ESP32_C3",
+		"version": "3.3.0",
+		"variant": "VALTRACK_V4_VTS_ESP32_C3",
+		"psramDefaultEnabled": false,
+		"flashMode": "dio",
+		"flashFrequency": "80m",
+		"partitions": "default",
+		"menu": {
+			"CDCOnBoot": "default",
+			"FlashMode": "qio",
+			"FlashSize": "4M"
+		}
+	},
+	"memory": {
+		"flash": {
+			"sizeMiB": 4
+		}
+	},
+	"firmware": {
+		"consoleUart": {
+			"port": 0,
+			"tx": 21,
+			"rx": 20,
+			"baudRate": 115200
+		}
+	},
+	"exposedPins": [
+		0,
+		1,
+		2,
+		3,
+		4,
+		5,
+		6,
+		7,
+		8,
+		9,
+		10,
+		20,
+		21
+	],
+	"reservedPins": {
+		"2": "Boot strapping pin",
+		"8": "Boot strapping pin",
+		"9": "Boot strapping pin"
+	},
+	"pins": {
+		"A0": 2,
+		"A1": 3,
+		"A2": 4,
+		"A3": 5,
+		"D0": 2,
+		"D1": 3,
+		"D10": 10,
+		"D2": 4,
+		"D3": 5,
+		"D4": 6,
+		"D5": 7,
+		"D6": 21,
+		"D7": 20,
+		"D8": 8,
+		"D9": 9,
+		"GPIO_ANALOG_IN": 2,
+		"GPIO_CHG_IN": 4,
+		"GPIO_GSM_ENABLE": 10,
+		"GPIO_IIC_CLOCK": 6,
+		"GPIO_IIC_DATA": 5,
+		"GPIO_INT1": 3,
+		"GPIO_LED_SIGNAL": 8,
+		"GPIO_PWRKEY": 7,
+		"GPIO_SOS": 9,
+		"GPIO_TPS_ENABLE": 4,
+		"MISO": 9,
+		"MOSI": 10,
+		"RX": 20,
+		"RX1": 1,
+		"SCK": 8,
+		"SCL": 6,
+		"SDA": 5,
+		"SS": 20,
+		"TX": 21,
+		"TX1": 0,
+		"UART_TX": 21,
+		"UART_RX": 20,
+		"I2C_SDA": 5,
+		"I2C_SCL": 6,
+		"GPIO0": 0,
+		"GPIO1": 1,
+		"GPIO2": 2,
+		"GPIO3": 3,
+		"GPIO4": 4,
+		"GPIO5": 5,
+		"GPIO6": 6,
+		"GPIO7": 7,
+		"GPIO8": 8,
+		"GPIO9": 9,
+		"GPIO10": 10,
+		"GPIO20": 20,
+		"GPIO21": 21
+	}
+}

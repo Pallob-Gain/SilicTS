@@ -1,0 +1,95 @@
+{
+	"format": "silicts-board-v1",
+	"id": "esp32c5",
+	"name": "ESP32C5 Dev Module",
+	"chip": "esp32c5",
+	"module": "esp32c5",
+	"revision": "1",
+	"arduino": {
+		"id": "esp32c5",
+		"version": "3.3.0",
+		"variant": "esp32c5",
+		"psramDefaultEnabled": false,
+		"flashMode": "dio",
+		"flashFrequency": "80m",
+		"partitions": "default",
+		"menu": {
+			"PSRAM": "disabled",
+			"CDCOnBoot": "default",
+			"FlashMode": "qio",
+			"FlashSize": "4M"
+		}
+	},
+	"memory": {
+		"flash": {
+			"sizeMiB": 4
+		}
+	},
+	"firmware": {
+		"consoleUart": {
+			"port": 0,
+			"tx": 11,
+			"rx": 12,
+			"baudRate": 115200
+		}
+	},
+	"exposedPins": [
+		0,
+		1,
+		2,
+		3,
+		4,
+		5,
+		6,
+		8,
+		9,
+		10,
+		11,
+		12,
+		27
+	],
+	"reservedPins": {
+		"2": "Boot strapping pin",
+		"27": "Boot strapping pin"
+	},
+	"pins": {
+		"A0": 1,
+		"A1": 2,
+		"A2": 3,
+		"A3": 4,
+		"A4": 5,
+		"A5": 6,
+		"LP_RX": 4,
+		"LP_SCL": 3,
+		"LP_SDA": 2,
+		"LP_TX": 5,
+		"MISO": 9,
+		"MOSI": 8,
+		"PIN_RGB_LED": 27,
+		"RX": 12,
+		"SCK": 10,
+		"SCL": 1,
+		"SCL1": 3,
+		"SDA": 0,
+		"SDA1": 2,
+		"SS": 6,
+		"TX": 11,
+		"UART_TX": 11,
+		"UART_RX": 12,
+		"I2C_SDA": 0,
+		"I2C_SCL": 1,
+		"GPIO0": 0,
+		"GPIO1": 1,
+		"GPIO2": 2,
+		"GPIO3": 3,
+		"GPIO4": 4,
+		"GPIO5": 5,
+		"GPIO6": 6,
+		"GPIO8": 8,
+		"GPIO9": 9,
+		"GPIO10": 10,
+		"GPIO11": 11,
+		"GPIO12": 12,
+		"GPIO27": 27
+	}
+}

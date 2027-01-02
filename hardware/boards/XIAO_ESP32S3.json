@@ -1,0 +1,112 @@
+{
+	"format": "silicts-board-v1",
+	"id": "XIAO_ESP32S3",
+	"name": "XIAO_ESP32S3",
+	"chip": "esp32s3",
+	"module": "XIAO_ESP32S3",
+	"revision": "1",
+	"arduino": {
+		"id": "XIAO_ESP32S3",
+		"version": "3.3.0",
+		"variant": "XIAO_ESP32S3",
+		"psramDefaultEnabled": false,
+		"flashMode": "dio",
+		"flashFrequency": "80m",
+		"partitions": "default_8MB",
+		"menu": {
+			"PSRAM": "disabled",
+			"FlashMode": "qio",
+			"FlashSize": "8M",
+			"CDCOnBoot": "default",
+			"UploadMode": "default"
+		}
+	},
+	"memory": {
+		"flash": {
+			"sizeMiB": 8
+		}
+	},
+	"firmware": {
+		"consoleUart": {
+			"port": 0,
+			"tx": 43,
+			"rx": 44,
+			"baudRate": 115200
+		}
+	},
+	"exposedPins": [
+		1,
+		2,
+		3,
+		4,
+		5,
+		6,
+		7,
+		8,
+		9,
+		21,
+		43,
+		44
+	],
+	"reservedPins": {
+		"3": "Boot strapping: reserved by the uVM reference profile"
+	},
+	"pins": {
+		"A0": 1,
+		"A1": 2,
+		"A10": 9,
+		"A2": 3,
+		"A3": 4,
+		"A4": 5,
+		"A5": 6,
+		"A8": 7,
+		"A9": 8,
+		"BUILTIN_LED": 21,
+		"D0": 1,
+		"D1": 2,
+		"D10": 9,
+		"D2": 3,
+		"D3": 4,
+		"D4": 5,
+		"D5": 6,
+		"D6": 43,
+		"D7": 44,
+		"D8": 7,
+		"D9": 8,
+		"LED_BUILTIN": 21,
+		"MISO": 8,
+		"MOSI": 9,
+		"RX": 44,
+		"SCK": 7,
+		"SCL": 6,
+		"SDA": 5,
+		"SS": 44,
+		"T1": 1,
+		"T2": 2,
+		"T3": 3,
+		"T4": 4,
+		"T5": 5,
+		"T6": 6,
+		"T7": 7,
+		"T8": 8,
+		"T9": 9,
+		"TX": 43,
+		"UART_TX": 43,
+		"UART_RX": 44,
+		"I2C_SDA": 5,
+		"I2C_SCL": 6,
+		"STATUS_LED": 21,
+		"GPIO1": 1,
+		"GPIO2": 2,
+		"GPIO3": 3,
+		"GPIO4": 4,
+		"GPIO5": 5,
+		"GPIO6": 6,
+		"GPIO7": 7,
+		"GPIO8": 8,
+		"GPIO9": 9,
+		"GPIO21": 21,
+		"GPIO43": 43,
+		"GPIO44": 44
+	}
+}

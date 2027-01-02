@@ -9,7 +9,7 @@ const projectFields = {
 const firmwareFields = {
 	console: ['Console', 'uart', ['uart', 'usb', 'none']],
 	coreDebugLevel: ['Core log level', 'info', ['none', 'error', 'warn', 'info', 'debug', 'verbose']],
-	cpuFrequency: ['CPU frequency', 'highest', [80, 160, 240, 'highest']],
+	cpuFrequency: ['CPU frequency', 'highest', [48, 64, 80, 96, 120, 160, 240, 360, 600, 'highest']],
 	usbDfuOnBoot: ['USB DFU on boot', false, [false, true]],
 	performanceProfile: ['Performance profile', 'baseline', ['baseline', 'speed']],
 	icache: ['Instruction cache', undefined, ['16k', '32k']],
@@ -31,7 +31,7 @@ function display(key, value) {
 		aot: 'Native (AOT)', vm: 'Interpreter (VM)', '16k': '16 KiB', '32k': '32 KiB' })[value] ?? String(value);
 }
 
-async function pick(window, app) {
+async function pick(window, app, frequencies) {
 	let build = { ...app.build };
 	for (const key of Object.keys(projectFields)) if (Object.hasOwn(app, key)) build[key] = app[key];
 	for (;;) {
@@ -50,7 +50,9 @@ async function pick(window, app) {
 			continue;
 		}
 		if (choice.action === 'save') {
-			if (build.usbDfuOnBoot && build.console === 'usb')
+			if (build.cpuFrequency !== undefined && !frequencies.includes(build.cpuFrequency))
+				void window.showWarningMessage('Select a CPU frequency supported by ' + app.target + ' or use the highest supported clock.');
+			else if (build.usbDfuOnBoot && build.console === 'usb')
 				void window.showWarningMessage('USB DFU needs the UART console or no console. Change the console or disable USB DFU.');
 			else if (build.mode === 'vm' && build.panicSites === 'host')
 				void window.showWarningMessage('Host panic site lookup needs native (AOT) mode. Select AOT or use device lookup.');
@@ -58,7 +60,8 @@ async function pick(window, app) {
 			continue;
 		}
 		const { key, label } = choice;
-		const values = [undefined, ...fields[key][2]].map(value => ({
+		const choices = key === 'cpuFrequency' ? frequencies : fields[key][2];
+		const values = [undefined, ...choices].map(value => ({
 			value, label: value === undefined ? 'Use default (' + display(key, fallback(key)) + ')' : display(key, value),
 			description: value === build[key] ? 'Current' : '',
 			detail: key === 'assets' ? assetDetails[value ?? fallback(key)] : undefined,
@@ -107,7 +110,7 @@ function replaceSetting(text, key, setting) {
 	return text.slice(0, at) + ',' + (indent ? newline + indent : ' ') + '"' + key + '": ' + value + text.slice(at);
 }
 
-async function configureBuild(vscode, uri) {
+async function configureBuild(vscode, uri, cpuFrequenciesMHz) {
 	const { workspace, window } = vscode;
 	const file = vscode.Uri.joinPath(uri, 'silicts.json');
 	const doc = await workspace.openTextDocument(file);
@@ -118,7 +121,13 @@ async function configureBuild(vscode, uri) {
 	if (app?.schemaVersion !== 1 || app.kind !== 'app') throw new Error('Select a SilicTS application.');
 	if ('build' in app && (!app.build || typeof app.build !== 'object' || Array.isArray(app.build)))
 		throw new Error('Set build to an object in silicts.json.');
+	const frequencies = Array.isArray(cpuFrequenciesMHz) && cpuFrequenciesMHz.length &&
+		cpuFrequenciesMHz.every(value => Number.isSafeInteger(value) && value > 0)
+		? [...cpuFrequenciesMHz, 'highest'] : firmwareFields.cpuFrequency[2];
 	for (const [key, value] of Object.entries(app.build ?? {})) {
+		// A board switch may leave the old clock in the file. Let the user
+		// open the picker and correct it, but never save a mismatched value.
+		if (key === 'cpuFrequency' && frequencies.includes(value)) continue;
 		if (!Object.hasOwn(firmwareFields, key) || !firmwareFields[key][2].includes(value))
 			throw new Error('Check build.' + key + ' in silicts.json before changing build flags.');
 	}
@@ -126,7 +135,7 @@ async function configureBuild(vscode, uri) {
 		if (Object.hasOwn(app, key) && !field[2].includes(app[key]))
 			throw new Error('Check ' + key + ' in silicts.json before changing build flags.');
 	}
-	const flags = await pick(window, app);
+	const flags = await pick(window, app, frequencies);
 	if (!flags) return;
 	const { assets, warningsAsErrors, ...build } = flags;
 	let updated = text;

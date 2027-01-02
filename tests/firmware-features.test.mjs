@@ -384,6 +384,8 @@ test('a board with a built-in display does not make a headless package link GUI'
 	assert.equal(component.requires.some(name => /esp_lcd|esp_wifi|esp_http_server|lwip/.test(name)), false);
 	assert.deepEqual(component.cargoFeatures, []);
 	assert.ok(component.requires.includes('esp_psram'), 'headless programs still need the selected board PSRAM');
+	assert.ok(!firmwareComponents(features, { chip: 'esp32s3', psram: false }).requires.includes('esp_psram'));
+	assert.ok(!firmwareComponents(features, { chip: 'esp32c3' }).requires.includes('esp_psram'));
 	assert.equal(component.defines.includes('UVM_WITH_GUI'), false);
 });
 

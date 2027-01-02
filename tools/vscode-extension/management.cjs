@@ -258,7 +258,7 @@ function management(vscode, context, services, tools = releases, registry = cata
 			registry.install(entry, { project: current.uri.fsPath, offline: offline(), signal }));
 		if (!result) return;
 		if (entry.kind === 'board') return activateBoard(current, entry.id);
-		if (entry.kind === 'core' && entry.id === 'esp32s3') return activateCore(current, entry.id);
+		if (entry.kind === 'core') return activateCore(current, entry.id);
 		void window.showInformationMessage(result.hint || 'Added ' + entry.name + ' to ' + current.name);
 	}
 

@@ -6,7 +6,7 @@ import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { engineRoot, fail, outputPath } from './managed-project.mjs';
 import { firmwareCore } from '../hardware/cores.mjs';
-import { coreEnvironment, inspectCore } from './managed-core.mjs';
+import { coreEnvironment, ensureCoreTools, inspectCore } from './managed-core.mjs';
 import { withCoreUse } from './managed-maintenance.mjs';
 
 const hash = data => createHash('sha256').update(data).digest('hex');
@@ -103,8 +103,7 @@ async function compile(tools, { root, directory, packageFile, packageSha256, tar
 if (process.send && process.argv[1] && resolve(process.argv[1]) === worker) {
 	process.once('message', async input => {
 		try {
-			const { ensureEspTools } = await import('./setup-esp.mjs');
-			const tools = await ensureEspTools({ core: firmwareCore(input.coreId) });
+			const tools = await ensureCoreTools(firmwareCore(input.coreId));
 			process.send({ firmware: await withCoreUse(tools, () => compile(tools, input)) });
 		} catch (error) {
 			process.exitCode = 1;
@@ -120,12 +119,11 @@ export async function uploadBuild({ project, engine, entry, core, mode, packageS
 	if (!existsSync(join(directory, 'firmware.json')))
 		fail('SIL1505', 'No build found for this engine, board, entry and configuration.', 'Run silicts build first.');
 	const { uploadDevice } = await import('./managed-device-io.mjs');
-	const { ensureEspTools } = await import('./setup-esp.mjs');
 	// The verifier resolves the same emitter that produced the image.
 	const environment = deviceEnvironment(mode, true);
 	if (mode === 'preview') process.env.CARGO_TARGET_DIR = environment.CARGO_TARGET_DIR;
 	process.env.SILICTS_TOOLCHAIN = 'managed';
-	const tools = await ensureEspTools({ core: firmwareCore(core.id), environment });
+	const tools = await ensureCoreTools(firmwareCore(core.id), { environment });
 	if (!json) console.log('Checking firmware from', engineRoot);
 	return withCoreUse(tools, () => uploadDevice({ directory, target: project.target, packageSha256, port, dryRun, signal, json, tools }));
 }

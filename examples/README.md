@@ -6,7 +6,7 @@ Each example is an application. Open its directory in your editor or copy it int
 
 ## Try a copy
 
-Start with [Display](display/) for a touchscreen or [Buffer](buffer/) for a program without a screen. The following PowerShell commands export the committed Display project to a new folder without copying build output, local settings or credentials. Start in the checkout with the [Windows preview](../docs/portable-preview.md) on your terminal PATH.
+Try [Blink](core-blink/) for a headless LED, [Analog Read](../docs/chip-cores.md#start-without-a-display) for a sensor and serial console, or [Display](display/) for a touchscreen. The following PowerShell commands export the committed Display project to a new folder without copying build output, local settings or credentials. Start in the checkout with the [Windows preview](../docs/portable-preview.md) on your terminal PATH.
 
 ```powershell
 $sample = 'display'

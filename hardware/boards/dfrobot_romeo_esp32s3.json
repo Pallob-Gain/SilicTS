@@ -1,0 +1,74 @@
+{
+	"format": "silicts-board-v1",
+	"id": "dfrobot_romeo_esp32s3",
+	"name": "DFRobot Romeo ESP32-S3",
+	"chip": "esp32s3",
+	"module": "dfrobot_romeo_esp32s3",
+	"revision": "1",
+	"arduino": {
+		"id": "dfrobot_romeo_esp32s3",
+		"version": "3.3.0",
+		"variant": "dfrobot_romeo_esp32s3",
+		"notes": [
+			"SilicTS leaves PSRAM disabled because its size or interface is unspecified."
+		],
+		"psramDefaultEnabled": true,
+		"flashMode": "dio",
+		"flashFrequency": "80m",
+		"partitions": "app3M_fat9M_16MB",
+		"menu": {
+			"PSRAM": "opi",
+			"FlashMode": "qio",
+			"FlashSize": "16M",
+			"CDCOnBoot": "cdc",
+			"UploadMode": "default"
+		},
+		"psramInterface": "octal"
+	},
+	"memory": {
+		"flash": {
+			"sizeMiB": 16
+		}
+	},
+	"firmware": {
+		"consoleUart": {
+			"port": 0,
+			"tx": 43,
+			"rx": 44,
+			"baudRate": 115200
+		}
+	},
+	"exposedPins": [
+		1,
+		2,
+		15,
+		16,
+		17,
+		18,
+		43,
+		44
+	],
+	"reservedPins": {},
+	"pins": {
+		"MISO": 16,
+		"MOSI": 15,
+		"RX": 44,
+		"SCK": 17,
+		"SCL": 2,
+		"SDA": 1,
+		"SS": 18,
+		"TX": 43,
+		"UART_TX": 43,
+		"UART_RX": 44,
+		"I2C_SDA": 1,
+		"I2C_SCL": 2,
+		"GPIO1": 1,
+		"GPIO2": 2,
+		"GPIO15": 15,
+		"GPIO16": 16,
+		"GPIO17": 17,
+		"GPIO18": 18,
+		"GPIO43": 43,
+		"GPIO44": 44
+	}
+}

@@ -1,0 +1,88 @@
+{
+	"format": "silicts-board-v1",
+	"id": "uvm-esp32-reference",
+	"name": "uVM custom ESP32 reference (example wiring)",
+	"chip": "esp32",
+	"module": "ESP32 reference",
+	"revision": "1",
+	"memory": {
+		"flash": {
+			"sizeMiB": 4
+		}
+	},
+	"firmware": {
+		"consoleUart": {
+			"port": 0,
+			"tx": 1,
+			"rx": 3,
+			"baudRate": 115200
+		}
+	},
+	"exposedPins": [
+		0,
+		1,
+		2,
+		3,
+		4,
+		5,
+		12,
+		13,
+		14,
+		15,
+		18,
+		19,
+		20,
+		21,
+		22,
+		23,
+		25,
+		26,
+		27,
+		32,
+		33,
+		34,
+		35,
+		36,
+		39
+	],
+	"reservedPins": {
+		"0": "Boot strapping pin",
+		"2": "Boot strapping pin",
+		"5": "Boot strapping pin",
+		"12": "Boot strapping pin",
+		"13": "JTAG",
+		"14": "JTAG",
+		"15": "Boot strapping pin"
+	},
+	"pins": {
+		"STATUS_LED": 4,
+		"BUTTON": 18,
+		"UART_TX": 1,
+		"UART_RX": 3,
+		"GPIO0": 0,
+		"GPIO1": 1,
+		"GPIO2": 2,
+		"GPIO3": 3,
+		"GPIO4": 4,
+		"GPIO5": 5,
+		"GPIO12": 12,
+		"GPIO13": 13,
+		"GPIO14": 14,
+		"GPIO15": 15,
+		"GPIO18": 18,
+		"GPIO19": 19,
+		"GPIO20": 20,
+		"GPIO21": 21,
+		"GPIO22": 22,
+		"GPIO23": 23,
+		"GPIO25": 25,
+		"GPIO26": 26,
+		"GPIO27": 27,
+		"GPIO32": 32,
+		"GPIO33": 33,
+		"GPIO34": 34,
+		"GPIO35": 35,
+		"GPIO36": 36,
+		"GPIO39": 39
+	}
+}

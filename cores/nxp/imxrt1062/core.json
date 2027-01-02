@@ -1,0 +1,46 @@
+{
+	"format": "silicts-core-v1",
+	"id": "imxrt1062",
+	"name": "NXP i.MX RT1062",
+	"vendor": "nxp",
+	"architecture": "arm",
+	"platform": "teensy",
+	"cpu": "cortex-m7",
+	"toolchain": "teensy",
+	"driverPlatform": "imxrt1062",
+	"platformSources": "platforms/teensy",
+	"build": {
+		"backend": "teensy",
+		"targetTriple": "thumbv7em-none-eabihf",
+		"elfMachine": 40,
+		"hardwareLoops": false,
+		"applicationBytes": 8126464
+	},
+	"memory": {
+		"flashMiB": [
+			8
+		],
+		"requiresPsram": false
+	},
+	"console": {
+		"transports": [
+			"usb"
+		],
+		"default": "usb"
+	},
+	"features": {
+		"gpio": true,
+		"storage": false,
+		"audio": false
+	},
+	"decoders": {},
+	"numeric": {
+		"pointerBits": 32,
+		"softwareDouble": false
+	},
+	"ports": {
+		"spi": {},
+		"i2c": {},
+		"uart": {}
+	}
+}

@@ -11,9 +11,10 @@ const PROTOCOL: u64 = 1;
 const HELP: &str = "\
 SilicTS   TypeScript and TSX for embedded devices
 
-  silicts new <folder> [--template touch-counter|hello] [--target <board-id>]
+  silicts new <folder> [--template touch-counter|hello|blink|analog-read] [--target <board-id>] [--pin <GPIO>]
+                                Blink uses the board LED or --pin. Analog Read requires --pin.
   silicts init [folder]          Create the starter in an empty folder
-  silicts targets                List built-in and project boards and desktop
+  silicts targets [--all]        List boards and desktop. Include references and reasons with --all
   silicts registry search [query]
   silicts registry install library|board|core <id> [version]
   silicts registry list|verify|restore [--offline]
@@ -35,8 +36,8 @@ SilicTS   TypeScript and TSX for embedded devices
   silicts sim --smoke            Exercise a control and close the window
   silicts sim --simulator <path>  Use an absolute path to a trusted simulator executable
   silicts core list                       Show available chip cores
-  silicts core install esp32s3            Install or verify the shared ESP32-S3 tools
-  silicts core update|remove esp32s3 [--yes]   Review or apply core maintenance
+  silicts core install <chip-id>          Install or verify the selected toolchain
+  silicts core update|remove <chip-id> [--yes]   Review or apply core maintenance
   silicts cache clean [--yes]            Review or remove cached downloads
   silicts build                           Build and verify firmware for this project
   silicts upload --port <port> [--dry-run]    Verify and flash an existing build

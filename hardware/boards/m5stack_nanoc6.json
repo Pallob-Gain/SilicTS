@@ -1,0 +1,100 @@
+{
+	"format": "silicts-board-v1",
+	"id": "m5stack_nanoc6",
+	"name": "M5NanoC6",
+	"chip": "esp32c6",
+	"module": "m5stack_nanoc6",
+	"revision": "1",
+	"arduino": {
+		"id": "m5stack_nanoc6",
+		"version": "3.3.0",
+		"variant": "m5stack_nanoc6",
+		"psramDefaultEnabled": false,
+		"flashMode": "dio",
+		"flashFrequency": "80m",
+		"partitions": "default",
+		"menu": {
+			"CDCOnBoot": "cdc",
+			"FlashMode": "qio",
+			"FlashSize": "4M"
+		}
+	},
+	"memory": {
+		"flash": {
+			"sizeMiB": 4
+		}
+	},
+	"firmware": {
+		"consoleUart": {
+			"port": 0,
+			"tx": 16,
+			"rx": 17,
+			"baudRate": 115200
+		}
+	},
+	"exposedPins": [
+		1,
+		2,
+		3,
+		4,
+		5,
+		6,
+		7,
+		8,
+		9,
+		16,
+		17,
+		19,
+		20
+	],
+	"reservedPins": {
+		"4": "Boot strapping pin",
+		"5": "Boot strapping pin",
+		"8": "Boot strapping pin",
+		"9": "Boot strapping pin"
+	},
+	"pins": {
+		"A1": 1,
+		"A2": 2,
+		"A3": 3,
+		"BLUE_LED_PIN": 7,
+		"BTN_PIN": 9,
+		"BUILTIN_LED": 7,
+		"D1": 1,
+		"D2": 2,
+		"D3": 3,
+		"D4": 7,
+		"D5": 8,
+		"D6": 9,
+		"IR_TX_PIN": 3,
+		"LED_BUILTIN": 7,
+		"MISO": 6,
+		"MOSI": 5,
+		"RGB_LED_DATA_PIN": 20,
+		"RGB_LED_PWR_PIN": 19,
+		"RX": 17,
+		"SCK": 8,
+		"SCL": 1,
+		"SDA": 2,
+		"SS": 4,
+		"TX": 16,
+		"UART_TX": 16,
+		"UART_RX": 17,
+		"I2C_SDA": 2,
+		"I2C_SCL": 1,
+		"STATUS_LED": 7,
+		"GPIO1": 1,
+		"GPIO2": 2,
+		"GPIO3": 3,
+		"GPIO4": 4,
+		"GPIO5": 5,
+		"GPIO6": 6,
+		"GPIO7": 7,
+		"GPIO8": 8,
+		"GPIO9": 9,
+		"GPIO16": 16,
+		"GPIO17": 17,
+		"GPIO19": 19,
+		"GPIO20": 20
+	}
+}

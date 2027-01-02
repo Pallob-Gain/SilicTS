@@ -295,11 +295,31 @@ impl BoardPolicy {
     fn validate_policy(&self, hardware: &Hardware) -> Result<bool> {
         // These are platform backend limits, not board/controller name lists.
         // A new platform needs its native backend and matching validation here.
-        let desktop = match hardware.chip.as_str() {
-            "desktop" => true,
-            "esp32s3" => false,
+        let chip = hardware.chip.as_str();
+        let desktop = chip == "desktop";
+        let (gpio_mask, input_only, frequencies, flash): (u64, u64, &[usize], &[u8]) = match chip {
+            "desktop" => (u64::MAX, 0, &[80, 160, 240], &[0]),
+            "esp32s3" => ((1_u64 << 49) - 1 - (15 << 22), 0, &[80, 160, 240], &[4, 8, 16]),
+            // Additional cores use fixed AOT. Their verifier runs on the host.
+            #[cfg(not(target_os = "espidf"))]
+            "esp32" => (0xff0effffff, 0xfc00000000, &[80, 160, 240], &[2, 4, 8, 16]),
+            #[cfg(not(target_os = "espidf"))]
+            "esp32s2" => ((1_u64 << 47) - 1 - (15 << 22), 1 << 46, &[80, 160, 240], &[4, 8, 16]),
+            #[cfg(not(target_os = "espidf"))]
+            "esp32p4" => ((1 << 55) - 1, 0, &[360], &[4, 8, 16]),
+            #[cfg(not(target_os = "espidf"))]
+            "imxrt1062" => ((1 << 42) - 1, 0, &[600], &[8]),
+            // The basic C/H series share one peripheral controller profile.
+            #[cfg(not(target_os = "espidf"))]
+            _ => compact_esp_limits(chip)?,
+            #[cfg(target_os = "espidf")]
             _ => return Err("unsupported native platform for board policy".into()),
         };
+        let basic = !desktop && chip != "esp32s3";
+        if basic && (self.psram.is_some() || self.ledc_channels != 0
+            || self.pcnt_units != 0 || self.mcpwm_groups != 0 || self.rmt_tx_channels != 0) {
+            return Err("board policy exceeds core capabilities".into());
+        }
         if !matches!(self.version, 1 | 2 | 3)
             || (self.version == 1 && !self.i2s_ports.is_empty())
             || (self.version < 3 && self.psram.is_some())
@@ -314,15 +334,13 @@ impl BoardPolicy {
         }
         let mut pins = BTreeSet::new();
         for pin in &self.pins {
-            let physical = if desktop {
-                pin.number < 64
-            } else {
-                pin.number <= 21 || (26..=48).contains(&pin.number)
-            };
-            if !physical
+            let mask = 1u64.checked_shl(pin.number as u32).unwrap_or(0);
+            if gpio_mask & mask == 0
+                || (input_only & mask != 0 && pin.capabilities & (OUTPUT | PULL_UP | PULL_DOWN | 16) != 0)
+                || (basic && pin.capabilities & ADC != 0 && crate::peripherals::adc1_channel(chip, pin.number).is_none())
                 || !pins.insert(pin.number)
                 || pin.capabilities & !ALL_CAPABILITIES != 0
-                || (!desktop && pin.capabilities & ADC != 0 && !(1..=20).contains(&pin.number))
+                || (chip == "esp32s3" && pin.capabilities & ADC != 0 && !(1..=20).contains(&pin.number))
             {
                 return Err("board policy exceeds platform pin capabilities".into());
             }
@@ -335,9 +353,12 @@ impl BoardPolicy {
                 && values.iter().all(|p| allowed.contains(p))
                 && unique(values)
         }
-        if !ports(&self.spi_ports, &[2, 3])
-            || !ports(&self.i2c_ports, &[0, 1])
-            || !ports(&self.uart_ports, &[0, 1, 2])
+        let compact = cfg!(not(target_os = "espidf")) && matches!(chip, "esp32c2" | "esp32c3" | "esp32c5" | "esp32c6" | "esp32h2");
+        if (chip == "imxrt1062" && (!self.spi_ports.is_empty() || !self.i2c_ports.is_empty()
+            || !self.uart_ports.is_empty())) || (basic && !self.i2s_ports.is_empty())
+            || !ports(&self.spi_ports, if compact { &[2] } else { &[2, 3] })
+            || !ports(&self.i2c_ports, if compact { &[0] } else { &[0, 1] })
+            || !ports(&self.uart_ports, if compact || chip == "esp32s2" { &[0, 1] } else { &[0, 1, 2] })
             || self.i2s_ports.len() > 16
             || self.i2s_ports.iter().any(|port| *port > 15)
             || !unique(&self.i2s_ports)
@@ -348,14 +369,12 @@ impl BoardPolicy {
             || self
                 .cpu_frequencies_mhz
                 .iter()
-                .any(|v| ![80, 160, 240].contains(v))
+                .any(|v| !frequencies.contains(v))
             || !unique(&self.cpu_frequencies_mhz)
         {
             return Err("invalid platform CPU frequencies".into());
         }
-        if (desktop && self.flash_size_mib != 0)
-            || (!desktop && !matches!(self.flash_size_mib, 8 | 16))
-        {
+        if !flash.contains(&self.flash_size_mib) {
             return Err("unsupported platform flash size".into());
         }
         if let Some(psram) = &self.psram {
@@ -365,7 +384,7 @@ impl BoardPolicy {
         }
         if self.adc_pins.len() > 64
             || self.adc_pins.iter().any(|p| {
-                !(1..=10).contains(p)
+                crate::peripherals::adc1_channel(chip, *p as usize).is_none()
                     || self
                         .pins
                         .iter()
@@ -919,6 +938,22 @@ impl DriverPolicy {
         }
         Ok(())
     }
+}
+
+// The portable driver exposes SPI2, I2C0 and both HP UARTs on these parts.
+// Pin ranges and normal (non-FPGA) clocks follow each target's ESP-IDF
+// soc_caps.h and Kconfig.cpu. Never accept an unknown chip by default.
+#[cfg(not(target_os = "espidf"))]
+fn compact_esp_limits(chip: &str) -> Result<(u64, u64, &'static [usize], &'static [u8])> {
+    let (pins, clocks, flash): (u32, &[usize], &[u8]) = match chip {
+        "esp32c2" => (21, &[80, 120], &[2, 4, 8, 16]),
+        "esp32c3" => (22, &[80, 160], &[4, 8, 16]),
+        "esp32c5" => (29, &[80, 160, 240], &[2, 4, 8, 16]),
+        "esp32c6" => (31, &[80, 120, 160], &[4, 8, 16]),
+        "esp32h2" => (28, &[48, 64, 96], &[2, 4, 8, 16]),
+        _ => return Err("unsupported native platform for board policy".into()),
+    };
+    Ok(((1u64 << pins) - 1, 0, clocks, flash))
 }
 
 #[cfg(test)]

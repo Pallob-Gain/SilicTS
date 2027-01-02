@@ -47,6 +47,8 @@ test('ESP32-S3 retains the native ABI, PSRAM atomic flags and upload identity', 
 	assert.equal(core.build.elfMachine, 94);
 	const env = firmwareRustEnvironment({ RUSTFLAGS: '-Ctarget-feature=+s32c1i' }, { core });
 	assert.match(env.RUSTFLAGS, /-Ctarget-feature=-s32c1i$/);
+	const internal = firmwareRustEnvironment({}, { core, psram: false });
+	assert.doesNotMatch(internal.RUSTFLAGS, /-s32c1i/);
 	assert.equal(buildFlashArgs({ port: 'COM3', baud: 115200 }, [], core)[3], core.id);
 	for (const model of ['ESP32', 'ESP32-S2', 'ESP32-S3X', 'ESP32-S3-WRONG'])
 		assert.throws(() => validateConnectedBoard('Chip is ' + model + '\nDetected flash size: 16MB', 'ES3C28P'), /did not report/);

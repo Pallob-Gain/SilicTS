@@ -1,0 +1,113 @@
+{
+	"format": "silicts-board-v1",
+	"id": "tlora_pager",
+	"name": "LilyGo-T-LoRa-Pager",
+	"chip": "esp32s3",
+	"module": "lilygo_tlora_pager",
+	"revision": "1",
+	"arduino": {
+		"id": "tlora_pager",
+		"version": "3.3.0",
+		"variant": "lilygo_tlora_pager",
+		"notes": [
+			"SilicTS leaves PSRAM disabled because its size or interface is unspecified."
+		],
+		"psramDefaultEnabled": true,
+		"flashMode": "dio",
+		"flashFrequency": "80m",
+		"partitions": "app3M_fat9M_16MB",
+		"menu": {
+			"CDCOnBoot": "default",
+			"UploadMode": "default",
+			"Revision": "Radio_SX1262"
+		},
+		"psramInterface": "quad"
+	},
+	"memory": {
+		"flash": {
+			"sizeMiB": 16
+		}
+	},
+	"firmware": {
+		"consoleUart": {
+			"port": 0,
+			"tx": 43,
+			"rx": 44,
+			"baudRate": 115200
+		}
+	},
+	"exposedPins": [
+		2,
+		3,
+		4,
+		7,
+		11,
+		12,
+		14,
+		21,
+		33,
+		34,
+		35,
+		36,
+		38,
+		39,
+		43,
+		44,
+		47
+	],
+	"reservedPins": {
+		"3": "Boot strapping: reserved by the uVM reference profile",
+		"33": "Reserved or unavailable on the chip reference profile",
+		"34": "Reserved or unavailable on the chip reference profile",
+		"35": "Octal PSRAM",
+		"36": "Octal PSRAM"
+	},
+	"pins": {
+		"DISP_CS": 38,
+		"DISP_MISO": 33,
+		"DISP_MOSI": 34,
+		"DISP_SCK": 35,
+		"EXPANDS_GPS_RST": 7,
+		"EXPANDS_KB_RST": 2,
+		"GPS_RX": 4,
+		"GPS_TX": 12,
+		"I2S_SCK": 11,
+		"LORA_CS": 36,
+		"LORA_IRQ": 14,
+		"LORA_MISO": 33,
+		"LORA_MOSI": 34,
+		"LORA_RST": 47,
+		"LORA_SCK": 35,
+		"MISO": 33,
+		"MOSI": 34,
+		"NFC_CS": 39,
+		"RX": 44,
+		"SCK": 35,
+		"SCL": 2,
+		"SDA": 3,
+		"SD_CS": 21,
+		"SS": 21,
+		"TX": 43,
+		"UART_TX": 43,
+		"UART_RX": 44,
+		"I2C_SDA": 3,
+		"I2C_SCL": 2,
+		"GPIO2": 2,
+		"GPIO3": 3,
+		"GPIO4": 4,
+		"GPIO7": 7,
+		"GPIO11": 11,
+		"GPIO12": 12,
+		"GPIO14": 14,
+		"GPIO21": 21,
+		"GPIO33": 33,
+		"GPIO34": 34,
+		"GPIO35": 35,
+		"GPIO36": 36,
+		"GPIO38": 38,
+		"GPIO39": 39,
+		"GPIO43": 43,
+		"GPIO44": 44,
+		"GPIO47": 47
+	}
+}

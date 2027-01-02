@@ -1,0 +1,61 @@
+{
+	"format": "silicts-board-v1",
+	"id": "uvm-esp32c2-reference",
+	"name": "uVM custom ESP32-C2 reference (example wiring)",
+	"chip": "esp32c2",
+	"module": "ESP32-C2 reference",
+	"revision": "1",
+	"memory": {
+		"flash": {
+			"sizeMiB": 4
+		}
+	},
+	"firmware": {
+		"consoleUart": {
+			"port": 0,
+			"tx": 20,
+			"rx": 19,
+			"baudRate": 115200
+		}
+	},
+	"exposedPins": [
+		0,
+		1,
+		2,
+		3,
+		4,
+		5,
+		6,
+		7,
+		8,
+		9,
+		10,
+		18,
+		19,
+		20
+	],
+	"reservedPins": {
+		"8": "Boot strapping pin",
+		"9": "Boot strapping pin"
+	},
+	"pins": {
+		"STATUS_LED": 4,
+		"BUTTON": 3,
+		"UART_TX": 20,
+		"UART_RX": 19,
+		"GPIO0": 0,
+		"GPIO1": 1,
+		"GPIO2": 2,
+		"GPIO3": 3,
+		"GPIO4": 4,
+		"GPIO5": 5,
+		"GPIO6": 6,
+		"GPIO7": 7,
+		"GPIO8": 8,
+		"GPIO9": 9,
+		"GPIO10": 10,
+		"GPIO18": 18,
+		"GPIO19": 19,
+		"GPIO20": 20
+	}
+}

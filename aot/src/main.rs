@@ -12,6 +12,7 @@ use uvm_runtime::{AssetStorage, FontStorage, Package, MAX_PACKAGE_BYTES};
 #[path = "../../platforms/common/asset_files.rs"]
 mod asset_files;
 mod async_memory;
+mod freestanding;
 mod countdown;
 use uvm_aot::layout;
 mod registry;
@@ -559,6 +560,8 @@ fn run() -> Result<(), String> {
     }
     if options.async_memory {
         println!("{}", async_memory::describe(&package, &options.triple)?);
+    } else if options.describe && options.triple == "thumbv7em-none-eabihf" {
+        println!("{}", freestanding::describe(&package));
     } else if options.describe {
         println!("{}", package.description_json());
     }

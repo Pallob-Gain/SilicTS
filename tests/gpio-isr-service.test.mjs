@@ -18,7 +18,7 @@ function section(source, start, end) {
 const platform = readFileSync(join(root, 'platforms/esp32s3/main/uvm_platform.c'), 'utf8');
 const service = section(platform, 'static uint32_t gpio_isr_service_leases;', 'enum { UVM_GPIO_INPUT');
 const peripheral = readFileSync(join(root, 'platforms/esp32s3/main/uvm_peripherals.c'), 'utf8');
-const declarations = section(peripheral, 'typedef struct { uint32_t pin, level; uint64_t timestamp_us; } gpio_event;', '#endif');
+const declarations = section(peripheral, '#define NP SOC_GPIO_PIN_COUNT', '#if UVM_PERIPHERAL_GPIO_INTERRUPT') + section(peripheral, 'typedef struct { uint32_t pin, level; uint64_t timestamp_us; } gpio_event;', '#endif');
 const interrupts = section(peripheral, 'static void gpio_edge(', '#else');
 function compileAndRun(source, flags = [], execute = true) {
 	assert.ok(clang, missing);
@@ -61,6 +61,7 @@ typedef int BaseType_t;
 typedef unsigned UBaseType_t;
 typedef struct queue { unsigned count, capacity, size; unsigned char bytes[2048]; } *QueueHandle_t;
 #define GPIO_QUEUE_LENGTH 64
+#define SOC_GPIO_PIN_COUNT 55 /* ESP32-P4 */
 #define GPIO_INTR_ANYEDGE 3
 #define pdFALSE 0
 #define pdTRUE 1
@@ -73,9 +74,9 @@ static bool service_live, fail_queue;
 static unsigned installs, uninstalls, queue_creates, queue_deletes;
 static int install_error, setup_error, handler_error;
 static uint64_t handlers;
-static void (*callbacks[49])(void *);
-static void *arguments[49];
-static bool valid_pin(uint32_t pin) { return pin >= 4 && pin <= 10; }
+static void (*callbacks[SOC_GPIO_PIN_COUNT])(void *);
+static void *arguments[SOC_GPIO_PIN_COUNT];
+static bool valid_pin(uint32_t pin) { return (pin >= 4 && pin <= 10) || pin == 54; }
 static esp_err_t gpio_install_isr_service(int flags) {
     assert(flags == 0); ++installs;
     if (install_error) return install_error;
@@ -207,6 +208,12 @@ int main(void) {
     uvm_gpio_interrupt_close_all(); clean();
     assert(uvm_gpio_interrupt_open(6, 1) == ESP_OK); emit(6);
     assert(uvm_gpio_interrupt_next(&pin, &level, &timestamp) == 1);
+    uvm_gpio_interrupt_close_all(); clean();
+
+    /* GPIO54 is valid on P4. Neither the ISR table nor teardown can stop at GPIO48. */
+    assert(uvm_gpio_interrupt_open(54, 3) == ESP_OK);
+    emit(54);
+    assert(uvm_gpio_interrupt_next(&pin, &level, &timestamp) == 1 && pin == 54);
     uvm_gpio_interrupt_close_all(); clean();
     return 0;
 }

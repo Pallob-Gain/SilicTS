@@ -1,0 +1,85 @@
+{
+	"format": "silicts-board-v1",
+	"id": "esp32-poe",
+	"name": "OLIMEX ESP32-POE",
+	"chip": "esp32",
+	"module": "esp32-poe",
+	"revision": "1",
+	"arduino": {
+		"id": "esp32-poe",
+		"version": "3.3.0",
+		"variant": "esp32-poe",
+		"psramDefaultEnabled": false,
+		"flashMode": "dio",
+		"flashFrequency": "80m",
+		"partitions": "default",
+		"menu": {
+			"PSRAM": "disabled",
+			"FlashMode": "qio",
+			"FlashSize": "4M"
+		}
+	},
+	"memory": {
+		"flash": {
+			"sizeMiB": 4
+		}
+	},
+	"firmware": {
+		"consoleUart": {
+			"port": 0,
+			"tx": 1,
+			"rx": 3,
+			"baudRate": 115200
+		}
+	},
+	"exposedPins": [
+		1,
+		2,
+		3,
+		4,
+		5,
+		13,
+		14,
+		15,
+		33,
+		34,
+		35,
+		36
+	],
+	"reservedPins": {
+		"2": "Boot strapping pin",
+		"5": "Boot strapping pin",
+		"13": "JTAG",
+		"14": "JTAG",
+		"15": "Boot strapping pin"
+	},
+	"pins": {
+		"KEY_BUILTIN": 34,
+		"MISO": 15,
+		"MOSI": 2,
+		"RX": 3,
+		"RX1": 36,
+		"RX2": 35,
+		"SCK": 14,
+		"SDA": 13,
+		"SS": 5,
+		"TX": 1,
+		"TX1": 4,
+		"TX2": 33,
+		"UART_TX": 1,
+		"UART_RX": 3,
+		"I2C_SDA": 13,
+		"GPIO1": 1,
+		"GPIO2": 2,
+		"GPIO3": 3,
+		"GPIO4": 4,
+		"GPIO5": 5,
+		"GPIO13": 13,
+		"GPIO14": 14,
+		"GPIO15": 15,
+		"GPIO33": 33,
+		"GPIO34": 34,
+		"GPIO35": 35,
+		"GPIO36": 36
+	}
+}

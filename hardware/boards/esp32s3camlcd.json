@@ -1,0 +1,75 @@
+{
+	"format": "silicts-board-v1",
+	"id": "esp32s3camlcd",
+	"name": "ESP32S3 CAM LCD",
+	"chip": "esp32s3",
+	"module": "esp32s3camlcd",
+	"revision": "1",
+	"arduino": {
+		"id": "esp32s3camlcd",
+		"version": "3.3.0",
+		"variant": "esp32s3camlcd",
+		"notes": [
+			"SilicTS leaves PSRAM disabled because its size or interface is unspecified."
+		],
+		"psramDefaultEnabled": true,
+		"flashMode": "dout",
+		"flashFrequency": "80m",
+		"partitions": "default",
+		"menu": {}
+	},
+	"memory": {
+		"flash": {
+			"sizeMiB": 4
+		}
+	},
+	"firmware": {
+		"consoleUart": {
+			"port": 0,
+			"tx": 43,
+			"rx": 44,
+			"baudRate": 115200
+		}
+	},
+	"exposedPins": [
+		0,
+		9,
+		10,
+		11,
+		12,
+		13,
+		17,
+		18,
+		43,
+		44
+	],
+	"reservedPins": {
+		"0": "Boot strapping: reserved by the uVM reference profile"
+	},
+	"pins": {
+		"I2C_SCL": 18,
+		"I2C_SDA": 17,
+		"MIC_CLK": 0,
+		"MISO": 13,
+		"MOSI": 11,
+		"RX": 44,
+		"SCK": 12,
+		"SCL": 18,
+		"SDA": 17,
+		"SDMMC_CLK": 9,
+		"SS": 10,
+		"TX": 43,
+		"UART_TX": 43,
+		"UART_RX": 44,
+		"GPIO0": 0,
+		"GPIO9": 9,
+		"GPIO10": 10,
+		"GPIO11": 11,
+		"GPIO12": 12,
+		"GPIO13": 13,
+		"GPIO17": 17,
+		"GPIO18": 18,
+		"GPIO43": 43,
+		"GPIO44": 44
+	}
+}

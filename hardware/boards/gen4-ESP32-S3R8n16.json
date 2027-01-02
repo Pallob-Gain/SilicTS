@@ -1,0 +1,63 @@
+{
+	"format": "silicts-board-v1",
+	"id": "gen4-ESP32-S3R8n16",
+	"name": "4D Systems gen4-ESP32 16MB Modules (ESP32-S3R8n16)",
+	"chip": "esp32s3",
+	"module": "esp32_s3r8n16",
+	"revision": "1",
+	"arduino": {
+		"id": "gen4-ESP32-S3R8n16",
+		"version": "3.3.0",
+		"variant": "esp32_s3r8n16",
+		"psramDefaultEnabled": true,
+		"flashMode": "dio",
+		"flashFrequency": "80m",
+		"partitions": "default",
+		"menu": {
+			"PSRAM": "opi",
+			"FlashMode": "qio",
+			"FlashSize": "16M",
+			"CDCOnBoot": "cdc",
+			"UploadMode": "default"
+		},
+		"psramInterface": "octal"
+	},
+	"memory": {
+		"flash": {
+			"sizeMiB": 16
+		},
+		"psram": {
+			"sizeMiB": 8,
+			"interface": "octal"
+		}
+	},
+	"firmware": {
+		"consoleUart": {
+			"port": 0,
+			"tx": 43,
+			"rx": 44,
+			"baudRate": 115200
+		}
+	},
+	"exposedPins": [
+		17,
+		18,
+		43,
+		44
+	],
+	"reservedPins": {},
+	"pins": {
+		"RX": 44,
+		"SCL": 18,
+		"SDA": 17,
+		"TX": 43,
+		"UART_TX": 43,
+		"UART_RX": 44,
+		"I2C_SDA": 17,
+		"I2C_SCL": 18,
+		"GPIO17": 17,
+		"GPIO18": 18,
+		"GPIO43": 43,
+		"GPIO44": 44
+	}
+}

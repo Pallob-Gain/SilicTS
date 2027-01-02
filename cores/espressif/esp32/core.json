@@ -1,0 +1,92 @@
+{
+	"format": "silicts-core-v1",
+	"id": "esp32",
+	"name": "ESP32",
+	"vendor": "espressif",
+	"architecture": "xtensa",
+	"platform": "esp-idf",
+	"cpu": "esp32",
+	"toolchain": "esp32s3",
+	"driverPlatform": "esp32",
+	"platformSources": "platforms/esp32s3",
+	"romFile": "esp32_rev0_rom.elf",
+	"build": {
+		"backend": "esp-idf-basic",
+		"targetTriple": "xtensa-esp-elf",
+		"rustTarget": "xtensa-esp32-espidf",
+		"rustFlags": [],
+		"rustLibrary": "libuvm_esp32s3.a",
+		"gccPrefix": "xtensa-esp32-elf",
+		"gccTool": "xtensa-esp-elf",
+		"elfMachine": 94,
+		"hardwareLoops": false,
+		"clangFlags": [],
+		"imageChipId": 0,
+		"bootloaderOffset": 4096
+	},
+	"memory": {
+		"flashMiB": [
+			2,
+			4,
+			8,
+			16
+		],
+		"requiresPsram": false,
+		"internal": {
+			"data": [
+				"0x3ffae000",
+				"0x40000000"
+			],
+			"instruction": [
+				"0x40080000",
+				"0x400aa000"
+			],
+			"heapStarts": [
+				"_heap_low_start"
+			],
+			"linkerLayouts": [
+				[
+					"dram0_0_seg 3ffb0000 2c200",
+					"iram0_0_seg 40080000 20000"
+				],
+				[
+					"dram0_0_seg 3ffb0000 2c200",
+					"iram0_0_seg 40080000 2a000"
+				]
+			]
+		}
+	},
+	"console": {
+		"transports": [
+			"uart",
+			"none"
+		],
+		"uartPort": 0,
+		"baudRate": 115200
+	},
+	"features": {
+		"gpio": true,
+		"storage": false,
+		"audio": false
+	},
+	"decoders": {},
+	"numeric": {
+		"pointerBits": 32,
+		"softwareDouble": true
+	},
+	"ports": {
+		"spi": {
+			"SPI2": 2,
+			"SPI3": 3
+		},
+		"i2c": {
+			"I2C0": 0,
+			"I2C1": 1
+		},
+		"uart": {
+			"UART0": 0,
+			"UART1": 1,
+			"UART2": 2
+		}
+	}
+}

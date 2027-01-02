@@ -69,11 +69,11 @@ pub(super) fn validate(hardware: &Hardware, functions: usize) -> Result<()> {
         }
         let valid = match p.kind {
             0 => {
-                (1..=10).contains(&p.pin)
-                    && p.channel as usize == p.pin - 1
+                // The package cannot choose its own ADC channel assignment.
+                adc1_channel(&hardware.chip, p.pin) == Some(p.channel)
                     && p.frequency == 0
                     && p.resolution == 12
-                    && p.attenuation <= 3
+                    && valid_adc_attenuation(&hardware.chip, p.attenuation)
                     && p.filter_ns == 0
                     && p.initial_duty == 0.0
             }
@@ -1079,6 +1079,48 @@ impl Runtime {
     }
 }
 
+#[inline]
+fn valid_adc_attenuation(chip: &str, attenuation: u8) -> bool {
+    // Teensy has no ESP-style attenuation control. Only accept the package
+    // marker for the SDK default, never a request to alter its input range.
+    if cfg!(not(target_os = "espidf")) && chip == "imxrt1062" {
+        return attenuation == 3;
+    }
+    attenuation <= 3
+}
+
+// Verify fixed ADC1 routes against ESP-IDF soc/adc_channel.h and PJRC analog.c.
+// The additional targets use fixed AOT images, so those tables stay on the host.
+pub(super) fn adc1_channel(chip: &str, pin: usize) -> Option<u8> {
+    #[cfg(not(target_os = "espidf"))]
+    match chip {
+        "esp32" => {
+            let channels = [36, 37, 38, 39, 32, 33, 34, 35];
+            return channels.iter().position(|p| *p == pin).map(|n| n as u8);
+        }
+        // PJRC cores/teensy4/analog.c, ARDUINO_TEENSY41. Physical GPIOs
+        // only: 0..13 are aliases in analogRead, and 26/27/38/39 use ADC2.
+        "imxrt1062" => {
+            return match pin {
+                14..=25 => Some([7, 8, 12, 11, 6, 5, 15, 0, 13, 14, 1, 2][pin - 14]),
+                40 => Some(9),
+                41 => Some(10),
+                _ => None,
+            }
+        }
+        "esp32c2" | "esp32c3" if pin <= 4 => return Some(pin as u8),
+        "esp32c5" if (1..=6).contains(&pin) => return Some((pin - 1) as u8),
+        "esp32h2" if (1..=5).contains(&pin) => return Some((pin - 1) as u8),
+        "esp32c6" if pin <= 6 => return Some(pin as u8),
+        "esp32p4" if (16..=23).contains(&pin) => return Some((pin - 16) as u8),
+        "esp32s2" | "esp32s3" | "desktop" => {}
+        _ => return None,
+    }
+    #[cfg(target_os = "espidf")]
+    let _ = chip;
+    (1..=10).contains(&pin).then(|| (pin - 1) as u8)
+}
+
 // These tests drive peripherals through the simulator's injected inputs.
 #[cfg(all(test, feature = "simulation"))]
 mod tests {
@@ -1169,6 +1211,32 @@ mod tests {
             ],
         }
     }
+
+    #[test]
+    fn teensy_adc1_requires_physical_pins_matching_channels_and_default_attenuation() {
+        let mut hw = hardware();
+        hw.chip = "imxrt1062".into();
+        hw.peripherals.truncate(1);
+        hw.interrupts.clear();
+        hw.gpios.clear();
+        let channels = [7, 8, 12, 11, 6, 5, 15, 0, 13, 14, 1, 2, 9, 10];
+        for (pin, channel) in (14..=25).chain([40, 41]).zip(channels) {
+            hw.peripherals[0].pin = pin;
+            hw.peripherals[0].channel = channel;
+            validate(&hw, 0).unwrap();
+            hw.peripherals[0].channel ^= 1;
+            assert!(validate(&hw, 0).is_err());
+        }
+        for pin in (0..14).chain(26..40).chain([42, usize::MAX]) {
+            assert_eq!(adc1_channel(&hw.chip, pin), None);
+        }
+        hw.peripherals[0].channel = 10;
+        for attenuation in [0, 1, 2, 4, 255] {
+            hw.peripherals[0].attenuation = attenuation;
+            assert!(validate(&hw, 0).is_err());
+        }
+    }
+
     fn application() -> crate::Package {
         let mut package = fixture();
         package.constants = vec![Value::Null];

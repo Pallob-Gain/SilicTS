@@ -18,7 +18,7 @@ For example, an ES3C28P application can open `SPI2`. The ESP32-S3 core maps the 
 
 The compiler, editor and FFI use the same target word size. The peripheral resolver reserves explicit channels before assigning automatic requests, including adjacent channels for a synchronized encoder. GPIO exposure, signal capabilities and exclusive ownership are checked against the board and chip. The existing package carries the resolved configuration. The MCU does no core discovery or runtime dispatch through this registry.
 
-The firmware builder checks the package target before selecting native tools, sources and driver bindings. The verifier checks the resulting architecture, selected components and binary. The uploader checks the device model and flash capacity. A new board using the same toolchain reuses its installed dependencies.
+The firmware builder checks the package target before selecting native tools, sources and driver bindings. The verifier checks the resulting architecture, selected components and binary. The ESP uploader checks the device model and flash capacity. The Teensy backend verifies the boot image and passes the HEX file to PJRC Loader. A new board using the same toolchain reuses its installed dependencies.
 
 ## Adding support
 
@@ -27,7 +27,38 @@ The firmware builder checks the package target before selecting native tools, so
 - **New platform or CPU architecture** — supply its toolchain, native implementation, linker and memory rules, ABI, image verifier and uploader. Extend the package verifier and simulator for capabilities or layouts they cannot yet describe. ESP-IDF configuration, Xtensa instruction analysis and ESP image layout are specific to the current backend.
 - **Hardware decoding** — add a native adapter and verification for the chip, then list that provider before compatible software providers in the core. [Decoder selection](../hardware/decoders.mjs) checks the actual adapters for each reachable codec. The current ESP32-S3 build uses software codecs. A manifest entry alone cannot enable a decoder.
 
-ESP32-S3 is the only firmware core registered today. Other ESP32 chips and non-Espressif targets require their own verified ports.
+## Available cores
+
+| Core | Build path | Current scope |
+| --- | --- | --- |
+| `esp32s3` | Xtensa, ESP-IDF | Existing S3 driver packages. Flash-only headless boards use internal RAM. |
+| `esp32`, `esp32s2` | Xtensa, ESP-IDF | Headless GPIO, ADC1, buses, timers and serial |
+| `esp32c2`, `esp32c3`, `esp32c5`, `esp32c6`, `esp32h2`, `esp32p4` | RV32, ESP-IDF | Headless GPIO, ADC1, buses, timers and serial |
+| `imxrt1062` | Cortex-M7, PJRC Teensy 4.1 | GPIO, ADC1, boolean captures, serial messages with readings and fixed timer callbacks |
+
+The additional cores are development ports on Windows x64. Hardware validation is pending. The managed build and upload commands use Python 3 for exclusive access to tools and serial ports. Teensy uses the Windows serial monitor and does not require the Espressif toolchain. ESP cores share the installed ESP-IDF, Rust and LLVM packages. A RISC-V board adds the matching GCC tools. Teensy uses its own [PJRC core and compiler](https://www.pjrc.com/teensy/td_download.html) and produces a verified Intel HEX file. Its [native backend](../platforms/teensy/lowering.mjs) translates a supported subset of the verified program to C++ and rejects unsupported operations before linking. ESP-IDF, the interpreter and a runtime board registry are absent from that image.
+
+The P4 JPEG adapter has a separate native build check. Screen playback still needs a display adapter, appropriate memory and physical verification. The generic P4 reference is headless.
+
+## Start without a display
+
+```powershell
+silicts core install imxrt1062
+silicts new my-led --template blink --target teensy41
+cd my-led
+silicts build
+silicts upload --port COM8 --dry-run
+```
+
+Select the board's actual port and omit `--dry-run` when ready. Confirm the result in PJRC Loader. A board without a declared status LED needs an explicit `--pin` connected to an LED. For a sensor, create an Analog Read project with `silicts new my-sensor --template analog-read --target ES3C28P --pin 2`. Choose a free ADC input. Run `silicts monitor --port COM46` on the configured serial connection after upload.
+
+On Teensy 4.1, use physical pins 14–25, 40 or 41 for ADC1. For example, `silicts new my-sensor --target teensy41 --template analog-read --pin 14` samples A0. The default input range is fixed on this chip. Omit `attenuationDb`. On ESP targets, the same source uses the core’s default 12 dB attenuation. Both return raw 12-bit counts.
+
+## Board selection and memory
+
+The [board directory](../hardware/boards) includes all 346 named board definitions in the pinned [Arduino-ESP32 3.3.0 catalog](../hardware/boards/README.md). This count excludes the hidden family menu. Users do not need the Arduino IDE. Run `silicts targets --all` to see references that need a chip implementation or a verified pin map. Only usable targets appear in the default picker. Check your board's revision, flash, pinout and console wiring. Some product families ship multiple configurations under one name.
+
+A board can specify only flash in its `memory` block. The build then uses internal RAM and disables external RAM initialization. Confirm PSRAM capacity and interface before declaring them. The internal-only ESP-IDF profile runs headless AOT applications. It supports GPIO, ADC1, serial, hardware buses and timers. The current GUI, networking, storage, audio and threading integrations require a different memory profile. An incompatible application fails during the build. For 2 MiB targets, the partition table allows 1,536 KiB for the application and 448 KiB for external assets. The rest holds the bootloader, partition table and system data. An installation of a chip core does not confer support for every peripheral on that chip.
 
 ## Checking a migration
 

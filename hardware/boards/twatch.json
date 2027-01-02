@@ -1,0 +1,93 @@
+{
+	"format": "silicts-board-v1",
+	"id": "twatch",
+	"name": "TTGO T-Watch",
+	"chip": "esp32",
+	"module": "twatch",
+	"revision": "1",
+	"arduino": {
+		"id": "twatch",
+		"version": "3.3.0",
+		"variant": "twatch",
+		"notes": [
+			"SilicTS leaves PSRAM disabled because its size or interface is unspecified."
+		],
+		"psramDefaultEnabled": true,
+		"flashMode": "dio",
+		"flashFrequency": "80m",
+		"partitions": "default_16MB",
+		"menu": {
+			"Revision": "TWATCH_BASE",
+			"PSRAM": "enabled"
+		}
+	},
+	"memory": {
+		"flash": {
+			"sizeMiB": 16
+		}
+	},
+	"firmware": {
+		"consoleUart": {
+			"port": 0,
+			"tx": 1,
+			"rx": 3,
+			"baudRate": 115200
+		}
+	},
+	"exposedPins": [
+		1,
+		2,
+		3,
+		13,
+		14,
+		15,
+		21,
+		22,
+		23,
+		25,
+		26,
+		32,
+		33,
+		34
+	],
+	"reservedPins": {
+		"2": "Boot strapping pin",
+		"13": "JTAG",
+		"14": "JTAG",
+		"15": "Boot strapping pin"
+	},
+	"pins": {
+		"DAC1": 25,
+		"DAC2": 26,
+		"MISO": 2,
+		"MOSI": 15,
+		"RX": 3,
+		"RX1": 34,
+		"SCK": 14,
+		"SCL": 22,
+		"SDA": 21,
+		"SS": 13,
+		"TP_SCL": 32,
+		"TP_SDA": 23,
+		"TX": 1,
+		"TX1": 33,
+		"UART_TX": 1,
+		"UART_RX": 3,
+		"I2C_SDA": 21,
+		"I2C_SCL": 22,
+		"GPIO1": 1,
+		"GPIO2": 2,
+		"GPIO3": 3,
+		"GPIO13": 13,
+		"GPIO14": 14,
+		"GPIO15": 15,
+		"GPIO21": 21,
+		"GPIO22": 22,
+		"GPIO23": 23,
+		"GPIO25": 25,
+		"GPIO26": 26,
+		"GPIO32": 32,
+		"GPIO33": 33,
+		"GPIO34": 34
+	}
+}

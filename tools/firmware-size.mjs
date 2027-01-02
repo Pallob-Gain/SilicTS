@@ -34,34 +34,62 @@ export function staticInternalUsage(idfSize) {
 	return { ...usage(usedInternal, totalInternal), regions };
 }
 
-/** The linker map must describe this ELF: both name the same end of static data. */
-export function validateFirmwareMapEnd(map, symbols) {
-	const end = /^([\da-f]+) \w _heap_low_start$/im.exec(symbols), mapped = /^\s*0x([\da-f]+)\s+_heap_low_start\b/im.exec(map);
-	if (!end || !mapped || parseInt(end[1], 16) !== parseInt(mapped[1], 16)) throw new Error('Linker map disagrees with the firmware ELF');
+// These are the linker layouts from the pinned ESP-IDF memory.ld.in and
+// soc/soc.h. The two ESP32-S3 instruction-cache sizes share the same DRAM.
+const s3 = {
+	data: [0x3fc88000, 0x3fd00000], instruction: [0x40370000, 0x403e0000],
+	heapStarts: ['_heap_low_start'],
+	linkerLayouts: ['iram0_0_seg 40374000 57700', 'iram0_0_seg 40378000 53700']
+		.map(iram => ['dram0_0_seg 3fc88000 53700', iram]),
+};
+function internalLayout(core) {
+	const layout = core.id === defaultFirmwareCore.id ? s3 : core.memory?.internal;
+	if (!layout?.data || !layout.heapStarts?.length || !layout.linkerLayouts?.length)
+		throw new Error(`No verified internal RAM layout for ${core.id}`);
+	return layout;
 }
 
-// The internal RAM of the ESP32-S3 that a program can link. The larger instruction cache takes 16 KiB from the start of IRAM.
-const DRAM = 'dram0_0_seg 3fc88000 53700', IRAM = ['iram0_0_seg 40374000 57700', 'iram0_0_seg 40378000 53700'];
-const SOC_DRAM_LOW = 0x3fc88000, SOC_DRAM_HIGH = 0x3fd00000;
-const inRam = ({ address }) => address >= SOC_DRAM_LOW && address < SOC_DRAM_HIGH || address >= 0x40370000 && address < 0x403e0000;
+/** Each heap must begin at the same address in the map and its linked ELF. */
+export function validateFirmwareMapEnd(map, symbols, core = defaultFirmwareCore) {
+	for (const name of internalLayout(core).heapStarts) {
+		const end = new RegExp(`^([\\da-f]+) \\w ${name}$`, 'im').exec(symbols);
+		const mapped = new RegExp(`^\\s*0x([\\da-f]+)\\s+${name}\\b`, 'im').exec(map);
+		if (!end || !mapped || parseInt(end[1], 16) !== parseInt(mapped[1], 16)) throw new Error('Linker map disagrees with the firmware ELF');
+	}
+}
 
-// The pinned ESP32-S3 soc/soc.h defines the entire byte-accessible DRAM
-// window. The linker table omits some reclaimable space. Use the larger
-// physical ceiling for refusal, excluding IRAM-only sections entirely.
-export function esp32s3DataCeiling({ regions: { dram, diram } }) {
-	return SOC_DRAM_HIGH - SOC_DRAM_LOW - dram.usedBytes - diram.usedBytes;
+// For a proven impossibility use the physical byte-addressable window, not
+// just the static linker segments. Some bootloader SRAM is reclaimable.
+// Subtract dedicated cache reservations where configured. Count aliased
+// data/instructions only once, and exclude instruction-only RAM entirely.
+export function internalDataCeiling({ regions: { dram, diram } }, config, core = defaultFirmwareCore) {
+	const { data: [low, high], cacheSettings = [] } = internalLayout(core);
+	const cache = cacheSettings.reduce((sum, key) => sum + bytes(Number(config[key] ?? 0), key), 0);
+	return high - low - cache - dram.usedBytes - diram.usedBytes;
+}
+
+export function esp32s3DataCeiling(internal) {
+	return internalDataCeiling(internal, {}, defaultFirmwareCore);
 }
 
 const entry = (name, address, size) => ({ name, address: parseInt(address, 16), size: parseInt(size, 16) });
-const usedIn = sections => sections.filter(section => section.size && inRam(section));
-const elfSections = headers => usedIn([...headers.matchAll(/^\s*\d+\s+(\S+)\s+([\da-f]+)\s+([\da-f]+)/gm)].map(([, name, size, address]) => entry(name, address, size)));
+function internalAddress(core) {
+	const { data, instruction } = internalLayout(core);
+	return ({ address }) => (address >= data[0] && address < data[1]) ||
+		!!instruction && address >= instruction[0] && address < instruction[1];
+}
+const usedIn = (sections, inRam) => sections.filter(section => section.size && inRam(section));
+const elfSections = (headers, inRam) => usedIn([...headers.matchAll(/^\s*\d+\s+(\S+)\s+([\da-f]+)\s+([\da-f]+)/gm)]
+	.map(([, name, size, address]) => entry(name, address, size)), inRam);
 
 /** The figures come from the memory table and the sections in the map. The table never changes, and the sections must be those of this ELF, as `objdump -h` prints them. */
-export function validateFirmwareMapSections(map, headers) {
+export function validateFirmwareMapSections(map, headers, core = defaultFirmwareCore) {
+	const inRam = internalAddress(core);
 	const lines = map.split(/\r?\n/), at = title => lines.findIndex(line => line.trim() === title), start = at('Linker script and memory map');
 	const table = lines.slice(at('Memory Configuration') + 1, start).map(line => /^(\S+) +0x([\da-f]+) +0x([\da-f]+)/.exec(line)).filter(Boolean)
 		.map(([, ...item]) => entry(...item)).filter(inRam).map(({ name, address, size }) => [name, address.toString(16), size.toString(16)].join(' ')).sort();
-	if (start < 0 || !IRAM.some(iram => isDeepStrictEqual(table, [DRAM, iram]))) throw new Error('Linker map has another internal RAM than the ESP32-S3');
+	if (start < 0 || !internalLayout(core).linkerLayouts.some(layout => isDeepStrictEqual(table, layout)))
+		throw new Error(`Linker map has another internal RAM than the ${core.name}`);
 	// esp_idf_size reads every line with a name, an address and a size as a section when no file follows. A long name has its own line.
 	const mapped = [];
 	let name = '';
@@ -71,13 +99,34 @@ export function validateFirmwareMapSections(map, headers) {
 		if (section && section[1] !== '*fill*') mapped.push(entry(section[1] || name, section[2], section[3]));
 		if (alone) [, name] = alone; else if (/0x[\da-f]+\s*0x[\da-f]/.test(line)) name = '';
 	}
-	const linked = elfSections(headers), sorted = sections => sections.sort((a, b) => a.address - b.address || (a.name < b.name ? -1 : 1));
-	if (!linked.length || !isDeepStrictEqual(sorted(linked), sorted(usedIn(mapped)))) throw new Error('Linker map disagrees with the sections of the firmware ELF');
+	const linked = elfSections(headers, inRam), sorted = sections => sections.sort((a, b) => a.address - b.address || (a.name < b.name ? -1 : 1));
+	if (!linked.length || !isDeepStrictEqual(sorted(linked), sorted(usedIn(mapped, inRam)))) throw new Error('Linker map disagrees with the sections of the firmware ELF');
 }
 
 /** The size tool reads the map in its own way, so its sum must also be the sum of the ELF sections. It leaves out the padding sections. */
-export function validateFirmwareInternalBytes(measured, headers) {
-	const linked = elfSections(headers).filter(({ name }) => !/(?:dummy|\.text_end)$/.test(name)).reduce((total, { size }) => total + size, 0);
+export function validateFirmwareInternalBytes(measured, headers, core = defaultFirmwareCore) {
+	const sections = elfSections(headers, internalAddress(core));
+	const { iramReservation, heapAlignment, data, instruction } = internalLayout(core);
+	const linked = sections.reduce((total, { name, address, size }) => {
+		if (/(?:dummy|\.text_end)$/.test(name)) return total;
+		// Only a NOLOAD alignment gap before one of the declared heaps is padding.
+		if (heapAlignment && Object.hasOwn(heapAlignment, name)) {
+			const alignment = heapAlignment[name];
+			if (size >= alignment || (address + size) % alignment !== 0)
+				throw new Error('Invalid linker heap alignment padding');
+			return total;
+		}
+		if (name === iramReservation) {
+			// ESP-IDF reserves the same physical bytes in the data view of shared IRAM.
+			const vectors = sections.find(section => section.name === '.iram0.vectors');
+			const text = sections.find(section => section.name === '.iram0.text');
+			if (!vectors || !text || vectors.address - instruction[0] !== address - data[0] ||
+				text.address + text.size - vectors.address !== size)
+				throw new Error('The internal RAM reservation disagrees with the linked IRAM sections');
+			return total;
+		}
+		return total + size;
+	}, 0);
 	if (!linked || linked !== measured.usedBytes) throw new Error(`Linker map reports ${measured.usedBytes} bytes of internal RAM, but the firmware ELF has ${linked}`);
 }
 
@@ -132,6 +181,6 @@ export function formatFirmwareSizeReport(report) {
 		line('External assets', report.flash.assets),
 		line('Build flash payload', report.flash.buildPayload) + ' (upload files; excludes gaps and existing storage)',
 		line('Static internal RAM', report.ram.staticInternal) + ' (linker regions; runtime heap/stacks not measured)',
-		psram ? `PSRAM: ${count(psram.capacityBytes)} bytes declared (${psram.interface}); usage requires runtime measurement` : 'PSRAM: not declared',
+		psram ? `PSRAM: ${count(psram.capacityBytes)} bytes declared (${psram.interface}); usage requires runtime measurement` : 'PSRAM: not declared (internal RAM only)',
 	].join('\n');
 }

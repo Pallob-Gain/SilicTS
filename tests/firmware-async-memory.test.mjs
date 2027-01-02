@@ -92,6 +92,32 @@ test('sync programs need no async report and runtime input does not become a siz
 	assert.equal(report.heapPeakBytes, null);
 });
 
+test('internal-only images check a synchronous startup and its stack without creating an async report', () => {
+	const local = { ESP_MAIN_TASK_STACK_SIZE: 65536, SPIRAM: false };
+	const pkg = describe('const bytes = new Uint8Array(600000); console.log(bytes[0]);');
+	assert.equal(plan(pkg), undefined);
+	assert.throws(() => firmwareAsyncMemory(pkg, {}, internal, local), /requires at least 600000/);
+	assert.throws(() => plan(pkg, { ...config, SPIRAM: false }), /requires at least 600000/);
+	const guarded = describe('if (Date.now() > 0) { const bytes = new Uint8Array(600000); console.log(bytes[0]); }');
+	assert.equal(firmwareAsyncMemory(guarded, {}, internal, local), undefined);
+	assert.throws(() => plan(guarded, { ...local, ESP_MAIN_TASK_STACK_SIZE: 512000 }), /owner stack requires 512000/);
+	const impossible = { regions: { dram: { usedBytes: 600000 }, diram: { usedBytes: 0 } } };
+	assert.throws(() => firmwareAsyncMemory(guarded, {}, impossible, local), /Static allocations exceed/);
+});
+
+test('async planning charges actual RAM only and rejects a single buffer crossing a memory boundary', () => {
+	const pkg = describe('const bytes = new Uint8Array(1024); await Promise.resolve(0); console.log(bytes[0]);');
+	const report = firmwareAsyncMemory(pkg, {}, internal, { ...config, SPIRAM: false });
+	assert.equal(report.psramEligibleBytes, 0);
+	assert.equal(report.internalReserveBytes, 0);
+	assert.equal(report.generalCeilingBytes, report.internalCeilingBytes - report.ownerStackBytes);
+	const split = describe('const bytes = new Uint8Array(2200000); console.log(bytes[0]);');
+	assert.throws(() => plan(split), /2200000-byte buffer, exceeding the 1048576-byte buffer limit/);
+	// Simulate a core whose buffer limit exceeds its largest RAM region.
+	split.asyncInputs.bufferLimit = 4 * 1048576;
+	assert.throws(() => plan(split), /contiguous 2200000-byte/);
+});
+
 test('all typed widths, trailing mask words and the non-fixed description agree', () => {
 	const types = ['Int8', 'Uint8', 'Uint8Clamped', 'Int16', 'Uint16', 'Int32', 'Uint32', 'Float32', 'Float64'];
 	const source = types.map((type, i) => `const a${i} = new ${type}Array(100);`).join('\n') +

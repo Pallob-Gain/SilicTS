@@ -422,6 +422,11 @@ const widgetValue = /<uvm_runtime::widgets::Control>::value\b/;
 // inline load; RMW writers keep ESP-IDF's PSRAM-safe atomic helpers.
 const inlineLoadFunctions = ['uvm_aot_enter', 'uvm_aot_checkpoint', 'uvm_aot_await', '<uvm_runtime::execution::Machine>::checkpoint', '<uvm_runtime::Runtime>::poll_system'];
 
+// RISC-V objdump prints compressed word loads/stores as lw/sw by default.
+// A saved return address on the stack is not evidence of an instruction count.
+const riscvCounterStore = /\b(?:c\.)?sw\s+\w+,\s*-?\d+\((?!sp\)|x2\))\w+\)/;
+const riscvAcquire = /\b(?:c\.)?lw[ \t]+\w+,[ \t]*0\(\w+\)[^\n]*\n\s*(?:[\da-f]+:\s*)?fence\s+r,\s*rw\b/i;
+
 // `disassemble(name)` returns objdump text for a defined function, or
 // undefined when the linker kept no such symbol (it was inlined).
 export function validateFirmwareOwnerTurn(manifest, description, symbols, disassemble) {
@@ -445,11 +450,19 @@ export function validateFirmwareOwnerTurn(manifest, description, symbols, disass
 	// Countdown IR never calls the accounting helper, so it can be dropped.
 	// A reader still requires the linked 64-bit store.
 	const account = disassemble('uvm_aot_account');
-	if (/\bs32i(?:\.n)?\b/.test(account ?? '') !== turn.instructionCount)
+	const chip = description.application?.chip;
+	const riscv = (chip === undefined ? defaultFirmwareCore : firmwareCore(chip)).architecture === 'riscv32';
+	const counterStore = riscv ? riscvCounterStore : /\bs32i(?:\.n)?\b/;
+	if (counterStore.test(account ?? '') !== turn.instructionCount)
 		throw new Error(turn.instructionCount ? 'Firmware with a console reader must count instructions' : 'Fixed firmware without a reader must not count instructions');
 	for (const name of inlineLoadFunctions) {
-		if (/<__atomic_load_\d>/.test(disassemble(name) ?? ''))
+		const code = disassemble(name);
+		if (/<__atomic_load(?:_\d+)?(?:[+@>])/.test(code ?? ''))
 			throw new Error(`${name} must read control words with an inline load`);
+		// The exported AOT wrappers may delegate. The two actual observed
+		// control readers must retain the inline LW + acquire fence pair.
+		if (riscv && code !== undefined && name.startsWith('<uvm_runtime::') && !riscvAcquire.test(code))
+			throw new Error(`${name} must use an inline RISC-V acquire load`);
 	}
 	// The owner loop converts sleep timeouts with 64-bit arithmetic.
 	const owner = disassemble('uvm_firmware_main');
@@ -887,13 +900,13 @@ export function firmwareRustSelection({ mode = 'aot', features, videoDecoder, se
 	return env;
 }
 
-export function firmwareComponents(features, { chip = defaultFirmwareCore.id, arduino = false, usbDfu = false, nativeLibraries = [], nativeImports = [], lowering, nativeDataProof, valueOperations = [], languageFeatures = [], project, policies = [], audioDecoders, videoDecoder } = {}) {
+export function firmwareComponents(features, { chip = defaultFirmwareCore.id, psram = firmwareCore(chip).memory.supportsPsram, arduino = false, usbDfu = false, nativeLibraries = [], nativeImports = [], lowering, nativeDataProof, valueOperations = [], languageFeatures = [], project, policies = [], audioDecoders, videoDecoder } = {}) {
 	// The execution owner sleeps until woken: console, UART and GPIO interrupts,
 	// display transfers, touch, native completions and worker threads all wake it.
 	const sources = ['uvm_platform.c', 'uvm_peripherals.c', 'uvm_watchdog.c', 'uvm_console.c', 'uvm_usb_dfu.c', 'uvm_owner.c'];
-	// Both supported boards require PSRAM even for headless applications. Without
-	// this component, IDF silently drops the SPIRAM settings from sdkconfig.
-	const requires = ['esp_driver_gpio', 'esp_driver_i2c', 'esp_driver_spi', 'esp_driver_uart', 'esp_driver_usb_serial_jtag', 'esp_partition', 'esp_psram', 'esp_timer', 'pthread', 'vfs'];
+	// ESP-IDF only reads SPIRAM settings when the component is present.
+	// Keep its original link order for boards that actually use PSRAM.
+	const requires = ['esp_driver_gpio', 'esp_driver_i2c', 'esp_driver_spi', 'esp_driver_uart', 'esp_driver_usb_serial_jtag', 'esp_partition', ...(psram ? ['esp_psram'] : []), 'esp_timer', 'pthread', 'vfs'];
 	const selectedPeripherals = new Set(validatePeripheralDrivers(features.peripheralDrivers));
 	const defines = Object.keys(peripheralComponents).map(driver => `UVM_PERIPHERAL_${driver.toUpperCase().replaceAll('-', '_')}=${selectedPeripherals.has(driver) ? 1 : 0}`);
 	for (const driver of selectedPeripherals) requires.push(peripheralComponents[driver]);
@@ -974,10 +987,13 @@ export function firmwareComponents(features, { chip = defaultFirmwareCore.id, ar
 			defines.push('UVM_AUDIO_DECODE=1', ...codecs.map(codec => `UVM_AUDIO_${codec.toUpperCase()}=1`));
 		}
 	}
-	if (videoDecoder) validateVideoDecoderSelection(videoDecoder);
+	if (videoDecoder) validateVideoDecoderSelection(videoDecoder, chip);
 	if (videoDecoder?.jpeg || videoDecoder?.h264) {
 		if (!features.gui) throw new Error('Native video presentation requires a display');
-		sources.push('uvm_video.c');
+		if (videoDecoder.backend === 'esp_driver_jpeg-hardware') {
+			sources.push(fileURLToPath(new URL('../platforms/esp-idf/media/uvm_video_p4.c', import.meta.url)));
+			requires.push('esp_driver_jpeg');
+		} else sources.push('uvm_video.c');
 		defines.push('UVM_WITH_VIDEO=1');
 		if (videoDecoder.jpeg) defines.push('UVM_VIDEO_JPEG=1');
 		if (videoDecoder.h264) {

@@ -142,8 +142,23 @@ Install [SilicTS for VS Code](https://marketplace.visualstudio.com/items?itemNam
 | ESP32-S3 | [LCDWIKI ES3C28P](hardware/boards/ES3C28P.json) | `ES3C28P` | 2.8-inch touchscreen, speaker and microphone |
 | ESP32-S3 | [Reference development board](hardware/boards/uvm-esp32s3-reference.json) | `uvm-esp32s3-reference` | Example wiring for custom hardware |
 | ESP32-S3 | [Waveshare 1.28-inch round LCD](hardware/boards/waveshare-esp32-s3-touch-lcd-1.28/README.md) | `waveshare-esp32-s3-touch-lcd-1.28` | Display and touch drivers included. Hardware testing pending. |
+| ESP32, ESP32-S2 | Development boards | `uvm-esp32-reference`, `uvm-esp32s2-reference` | Experimental headless ESP-IDF firmware |
+| ESP32-C2, C3, C5, C6 | [Development boards](hardware/boards/) | `esp32c2`, `esp32c3`, `esp32c5`, `esp32c6` | Experimental headless RISC-V firmware |
+| ESP32-H2, ESP32-P4 | [Development boards](hardware/boards/) | `esp32h2`, `esp32p4` | Experimental headless RISC-V firmware |
+| NXP i.MX RT1062 | [Teensy 4.1](hardware/boards/teensy41.json) | `teensy41` | Experimental native GPIO, ADC1, timers and USB serial |
 
-Run `silicts targets` to list available targets. The Hosyond ID `hosyond-esp32s3-2.8cap` is an alias for `ES3C28P`. ESP32-S3 firmware uses ESP-IDF and FreeRTOS. The simulator uses the `desktop` target.
+The [board catalog](hardware/boards/README.md) includes 346 boards from Arduino-ESP32 3.3.0. Run `silicts targets` in a development build to see selectable boards. The Hosyond ID `hosyond-esp32s3-2.8cap` is an alias for `ES3C28P`. Check [core support and limitations](docs/chip-cores.md) before choosing a board. The new ports still need physical testing.
+
+### Start without a display
+
+Choose **Blink** or **Analog Read** when creating a project in VS Code. From the terminal, create an LED project or print a sensor reading every half second.
+
+```powershell
+silicts new my-led --template blink --target uvm-esp32s3-reference
+silicts new my-sensor --template analog-read --target ES3C28P --pin 2
+```
+
+Open either folder and run `silicts sim`. For a device, install its core and run `silicts build` inside the project. The new templates are available in development builds.
 
 ### Run Touch Counter on a board
 
@@ -178,6 +193,21 @@ Keep the driver you already use. SilicTS can generate typed functions and a nati
 | [Rotary encoder](examples/encoder) | [GPIO](docs/gpios-guide.md) · [Hardware counters](docs/encoder-guide.md) |
 
 Browse the **[full documentation](docs/README.md)** and [example projects](examples/README.md). Check [language support](docs/feature-status.md) before porting a TypeScript package.
+
+## How it builds
+
+The compiler checks the selected board's pins and peripherals and resolves drivers on your computer. Each [chip core](docs/chip-cores.md) supplies the target settings and tools for its device.
+
+```mermaid
+flowchart LR
+    TS["TypeScript / TSX"] --> Compiler["SilicTS compiler"]
+    Board["Board + chip core"] --> Compiler
+    Compiler --> Package["Verified .uvm"]
+    Package --> Simulator["Desktop simulator"]
+    Package --> Native["Native code generation"]
+    Native --> ESP["ESP-IDF firmware"]
+    Native --> PJRC["Teensy firmware"]
+```
 
 ## Contribute
 

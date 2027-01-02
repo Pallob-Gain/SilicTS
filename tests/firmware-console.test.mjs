@@ -95,7 +95,7 @@ test('production firmware reads no console input; only test and profiling builds
 	assert.match(driver, new RegExp(input.source + 'usb_serial_jtag_set_select_notif_callback\\(console_input\\)'));
 	assert.match(driver, new RegExp(input.source + 'uart_set_select_notif_callback\\(port, console_input\\)'));
 	assert.match(driver, /#ifdef UVM_CONSOLE_INPUT\r?\nint32_t uvm_console_read\(/);
-	assert.match(platform, /#ifdef UVM_CONSOLE_INPUT\r?\n\s*if \(console\) printf\("SilicTS ESP32-S3 firmware: %s console ready \(%s\)\\n", console, uvm_console_commands\(\)\);/);
+	assert.match(platform, /#ifdef UVM_CONSOLE_INPUT\r?\n\s*if \(console\) printf\("SilicTS " SILICTS_TARGET_NAME " firmware: %s console ready \(%s\)\\n", console, uvm_console_commands\(\)\);/);
 	// The builder selects the Cargo features and the C define from one helper.
 	for (const [options, sources, features] of [
 		[{}, [], []],

@@ -8,7 +8,10 @@ const pinnedLibrary = core => core.platform === 'esp-idf' && core.cpu === 'esp32
 const adapters = {
 	mp3: { 'esp_audio_codec-software': pinnedLibrary },
 	aac: { 'esp_audio_codec-software': pinnedLibrary },
-	jpeg: { 'esp_new_jpeg-software': pinnedLibrary },
+	jpeg: {
+		'esp_new_jpeg-software': pinnedLibrary,
+		'esp_driver_jpeg-hardware': core => core.platform === 'esp-idf' && core.cpu === 'esp32p4',
+	},
 	h264: { 'esp-h264': pinnedLibrary, openh264: core => core.platform === 'esp-idf' },
 };
 

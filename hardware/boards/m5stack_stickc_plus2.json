@@ -1,0 +1,108 @@
+{
+	"format": "silicts-board-v1",
+	"id": "m5stack_stickc_plus2",
+	"name": "M5StickCPlus2",
+	"chip": "esp32",
+	"module": "m5stack_stickc_plus2",
+	"revision": "1",
+	"arduino": {
+		"id": "m5stack_stickc_plus2",
+		"version": "3.3.0",
+		"variant": "m5stack_stickc_plus2",
+		"notes": [
+			"SilicTS leaves PSRAM disabled because its size or interface is unspecified."
+		],
+		"psramDefaultEnabled": true,
+		"flashMode": "dio",
+		"flashFrequency": "80m",
+		"partitions": "default_8MB",
+		"menu": {
+			"PSRAM": "enabled",
+			"FlashMode": "qio",
+			"FlashSize": "8M"
+		}
+	},
+	"memory": {
+		"flash": {
+			"sizeMiB": 8
+		}
+	},
+	"firmware": {
+		"consoleUart": {
+			"port": 0,
+			"tx": 1,
+			"rx": 3,
+			"baudRate": 115200
+		}
+	},
+	"exposedPins": [
+		0,
+		1,
+		3,
+		5,
+		9,
+		10,
+		13,
+		15,
+		25,
+		26,
+		32,
+		33,
+		35,
+		36,
+		37,
+		39
+	],
+	"reservedPins": {
+		"0": "Boot strapping pin",
+		"5": "Boot strapping pin",
+		"9": "Reserved or unavailable on the chip reference profile",
+		"10": "Reserved or unavailable on the chip reference profile",
+		"13": "JTAG",
+		"15": "Boot strapping pin",
+		"37": "Reserved or unavailable on the chip reference profile"
+	},
+	"pins": {
+		"ADC1": 35,
+		"ADC2": 36,
+		"DAC1": 25,
+		"DAC2": 26,
+		"G0": 0,
+		"G10": 10,
+		"G26": 26,
+		"G32": 32,
+		"G33": 33,
+		"G36": 36,
+		"G37": 37,
+		"G39": 39,
+		"G9": 9,
+		"MISO": 36,
+		"MOSI": 15,
+		"RX": 3,
+		"SCK": 13,
+		"SCL": 33,
+		"SDA": 32,
+		"SS": 5,
+		"TX": 1,
+		"UART_TX": 1,
+		"UART_RX": 3,
+		"I2C_SDA": 32,
+		"I2C_SCL": 33,
+		"GPIO0": 0,
+		"GPIO1": 1,
+		"GPIO3": 3,
+		"GPIO5": 5,
+		"GPIO9": 9,
+		"GPIO10": 10,
+		"GPIO13": 13,
+		"GPIO15": 15,
+		"GPIO25": 25,
+		"GPIO26": 26,
+		"GPIO32": 32,
+		"GPIO33": 33,
+		"GPIO35": 35,
+		"GPIO36": 36,
+		"GPIO37": 37,
+		"GPIO39": 39
+	}
+}

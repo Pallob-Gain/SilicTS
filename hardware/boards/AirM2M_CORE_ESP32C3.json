@@ -1,0 +1,88 @@
+{
+	"format": "silicts-board-v1",
+	"id": "AirM2M_CORE_ESP32C3",
+	"name": "AirM2M_CORE_ESP32C3",
+	"chip": "esp32c3",
+	"module": "AirM2M_CORE_ESP32C3",
+	"revision": "1",
+	"arduino": {
+		"id": "AirM2M_CORE_ESP32C3",
+		"version": "3.3.0",
+		"variant": "AirM2M_CORE_ESP32C3",
+		"psramDefaultEnabled": false,
+		"flashMode": "dio",
+		"flashFrequency": "80m",
+		"partitions": "default",
+		"menu": {
+			"CDCOnBoot": "default"
+		}
+	},
+	"memory": {
+		"flash": {
+			"sizeMiB": 4
+		}
+	},
+	"firmware": {
+		"consoleUart": {
+			"port": 0,
+			"tx": 21,
+			"rx": 20,
+			"baudRate": 115200
+		}
+	},
+	"exposedPins": [
+		0,
+		1,
+		2,
+		3,
+		4,
+		5,
+		7,
+		10,
+		12,
+		13,
+		20,
+		21
+	],
+	"reservedPins": {
+		"2": "Boot strapping pin",
+		"12": "Reserved or unavailable on the chip reference profile",
+		"13": "Reserved or unavailable on the chip reference profile"
+	},
+	"pins": {
+		"A0": 0,
+		"A1": 1,
+		"A2": 2,
+		"A3": 3,
+		"A4": 4,
+		"A5": 5,
+		"BUILTIN_LED": 12,
+		"LED_BUILTIN": 12,
+		"LED_BUILTIN_AUX": 13,
+		"MISO": 10,
+		"MOSI": 3,
+		"RX": 20,
+		"SCK": 2,
+		"SCL": 5,
+		"SDA": 4,
+		"SS": 7,
+		"TX": 21,
+		"UART_TX": 21,
+		"UART_RX": 20,
+		"I2C_SDA": 4,
+		"I2C_SCL": 5,
+		"STATUS_LED": 12,
+		"GPIO0": 0,
+		"GPIO1": 1,
+		"GPIO2": 2,
+		"GPIO3": 3,
+		"GPIO4": 4,
+		"GPIO5": 5,
+		"GPIO7": 7,
+		"GPIO10": 10,
+		"GPIO12": 12,
+		"GPIO13": 13,
+		"GPIO20": 20,
+		"GPIO21": 21
+	}
+}

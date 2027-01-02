@@ -39,7 +39,9 @@ pub fn describe(package: &Package, triple: &str) -> Result<String, String> {
     ).unwrap();
     let mut comma = "";
     for (id, function) in program.functions.iter().enumerate() {
-        if !function.is_async {
+        // A synchronous startup can also allocate a buffer before any
+        // application-controlled branch. Omit all other synchronous bodies.
+        if !function.is_async && Some(id) != package.aot_startup() {
             continue;
         }
         write!(output,

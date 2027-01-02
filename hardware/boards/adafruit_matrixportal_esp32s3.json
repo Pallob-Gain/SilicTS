@@ -1,0 +1,106 @@
+{
+	"format": "silicts-board-v1",
+	"id": "adafruit_matrixportal_esp32s3",
+	"name": "Adafruit MatrixPortal ESP32-S3",
+	"chip": "esp32s3",
+	"module": "adafruit_matrixportal_esp32s3",
+	"revision": "1",
+	"arduino": {
+		"id": "adafruit_matrixportal_esp32s3",
+		"version": "3.3.0",
+		"variant": "adafruit_matrixportal_esp32s3",
+		"notes": [
+			"SilicTS leaves PSRAM disabled because its size or interface is unspecified."
+		],
+		"psramDefaultEnabled": true,
+		"flashMode": "dio",
+		"flashFrequency": "80m",
+		"partitions": "tinyuf2-partitions-8MB",
+		"menu": {
+			"CDCOnBoot": "cdc",
+			"UploadMode": "cdc",
+			"PSRAM": "enabled",
+			"FlashMode": "qio",
+			"FlashSize": "8M"
+		},
+		"psramInterface": "quad"
+	},
+	"memory": {
+		"flash": {
+			"sizeMiB": 8
+		}
+	},
+	"firmware": {
+		"consoleUart": {
+			"port": 0,
+			"tx": 18,
+			"rx": 8,
+			"baudRate": 115200
+		}
+	},
+	"exposedPins": [
+		3,
+		4,
+		5,
+		6,
+		7,
+		8,
+		9,
+		10,
+		11,
+		12,
+		13,
+		16,
+		17,
+		18
+	],
+	"reservedPins": {
+		"3": "Boot strapping: reserved by the uVM reference profile"
+	},
+	"pins": {
+		"A0": 12,
+		"A1": 3,
+		"A2": 9,
+		"A3": 10,
+		"A4": 11,
+		"A5": 5,
+		"BUILTIN_LED": 13,
+		"LED_BUILTIN": 13,
+		"NEOPIXEL_PIN": 4,
+		"PIN_BUTTON_DOWN": 7,
+		"PIN_BUTTON_UP": 6,
+		"PIN_NEOPIXEL": 4,
+		"RX": 8,
+		"RX1": 8,
+		"SCL": 17,
+		"SDA": 16,
+		"T10": 10,
+		"T11": 11,
+		"T12": 12,
+		"T3": 3,
+		"T8": 8,
+		"T9": 9,
+		"TX": 18,
+		"TX1": 18,
+		"PIN_RGB_LED": 4,
+		"UART_TX": 18,
+		"UART_RX": 8,
+		"I2C_SDA": 16,
+		"I2C_SCL": 17,
+		"STATUS_LED": 13,
+		"GPIO3": 3,
+		"GPIO4": 4,
+		"GPIO5": 5,
+		"GPIO6": 6,
+		"GPIO7": 7,
+		"GPIO8": 8,
+		"GPIO9": 9,
+		"GPIO10": 10,
+		"GPIO11": 11,
+		"GPIO12": 12,
+		"GPIO13": 13,
+		"GPIO16": 16,
+		"GPIO17": 17,
+		"GPIO18": 18
+	}
+}

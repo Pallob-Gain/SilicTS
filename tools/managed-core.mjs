@@ -3,25 +3,43 @@ import { existsSync, readFileSync, statSync } from 'node:fs';
 import { delimiter, isAbsolute, join, relative, sep } from 'node:path';
 import { defaultFirmwareCore, firmwareCores } from '../hardware/cores.mjs';
 import { ensureEspTools, isImported, run, supportsEspTools, verifyEspTools } from './setup-esp.mjs';
+import {
+	ensureTeensyTools, supportsTeensyTools, teensyPaths, teensySupported,
+	teensyToolchainId, TEENSY_VERSIONS, verifyTeensyTools,
+} from './setup-teensy.mjs';
 import { ESP_VERSIONS, toolchainId, toolchainPaths } from './toolchain-paths.mjs';
-import { checkDirectory, cleanDownloads, freshCompilers, recordCompilers, removeCompilers } from './managed-maintenance.mjs';
+import { checkDirectory, cleanDownloads, coreDisabled, disableCore, enableCore, freshCompilers, recordCompilers, removeCompilers } from './managed-maintenance.mjs';
 
 // Inventory is limited to registered cores backed by this engine's pinned
 // provisioner. Adding a board cannot enable a toolchain or change its cache.
-const managedCores = firmwareCores.filter(supportsEspTools);
+const managedCores = firmwareCores.filter(core => supportsEspTools(core) || supportsTeensyTools(core));
+
+// Only trusted firmware descriptors reach this boundary.
+export function ensureCoreTools(core, options = {}) {
+	if (supportsTeensyTools(core)) return ensureTeensyTools(options);
+	return ensureEspTools({ ...options, core });
+}
 
 // The staging tool and the installed engine's doctor check the same files.
 // This list belongs to the engine, so older releases keep their own inventory.
 export function coreBundleFiles() {
-	return ['hardware/cores.mjs', 'hardware/host.mjs', 'hardware/decoders.mjs', ...firmwareCores.flatMap(({ vendor, id, platformSources }) => {
+	const files = new Set(['hardware/cores.mjs', 'hardware/host.mjs', 'hardware/decoders.mjs']);
+	for (const { vendor, id, platformSources, build } of firmwareCores) {
 		const base = 'cores/' + vendor + '/' + id;
-		return [base + '/core.json', base + '/peripherals.mjs', platformSources + '/Cargo.lock'];
-	})];
+		files.add(base + '/core.json');
+		files.add(base + '/peripherals.mjs');
+		if (build.backend === 'esp-idf-basic') files.add('cores/espressif/basic-peripherals.mjs');
+		if (build.backend === 'teensy') {
+			files.add('tools/setup-teensy.mjs');
+			files.add(platformSources + '/lowering.mjs');
+		} else files.add(platformSources + '/Cargo.lock');
+	}
+	return [...files];
 }
 
 const supported = process.platform === 'win32' && process.arch === 'x64';
 const installHint = id => 'Run silicts core install ' + id + ' with network access.';
-const recoveryHint = 'Check the shared ESP tools or select a separate absolute SILICTS_HOME and retry.';
+const recoveryHint = 'Check the shared tools or select a separate absolute SILICTS_HOME and retry.';
 
 function fail(diagnosticCode, message, hint) {
 	throw Object.assign(new Error(message), { diagnosticCode, hint });
@@ -39,8 +57,10 @@ export function coreEnvironment(environment = process.env) {
 function checkLocation(paths) {
 	// Never populate a package cache within a read-only engine.
 	const engine = join(import.meta.dirname, '..');
-	for (const folder of [paths.packages, paths.envRoot, paths.downloads, paths.build, paths.pip, paths.cargoHome, paths.temp,
-		join(paths.packages, 'rust', 'esp'), join(paths.llvm, 'esp-clang'), join(paths.packages, 'esp-idf')]) {
+	const folders = [paths.packages, paths.envRoot, paths.downloads, paths.build];
+	if (paths.llvm) folders.push(paths.pip, paths.cargoHome, paths.temp,
+		join(paths.packages, 'rust', 'esp'), join(paths.llvm, 'esp-clang'), join(paths.packages, 'esp-idf'));
+	for (const folder of folders) {
 		checkDirectory(folder);
 		const rel = relative(engine, folder);
 		if (!isAbsolute(rel) && rel !== '..' && !rel.startsWith('..' + sep))
@@ -63,21 +83,27 @@ function checkIdentity(paths) {
 // programs or contact a registry. Installation also probes executable versions.
 async function inspect(definition, environment) {
 	const { id, name } = definition;
-	const paths = toolchainPaths({ environment });
-	const core = { id, name, version: ESP_VERSIONS.idf, toolchainId, directory: paths.packages, supported, installed: false };
-	if (!supported) return { ...core, problem: 'The ' + name + ' preview core requires Windows x64.' };
+	const teensy = supportsTeensyTools(definition);
+	const paths = teensy ? teensyPaths(environment) : toolchainPaths({ environment });
+	const core = { id, name, directory: paths.packages, installed: false,
+		...(teensy ? { version: TEENSY_VERSIONS.sdk, toolchainId: teensyToolchainId, supported: teensySupported } :
+			{ version: ESP_VERSIONS.idf, toolchainId, supported }) };
+	if (!core.supported) return { ...core, problem: 'The ' + name + ' preview core requires Windows x64.' };
 	try {
 		checkLocation(paths);
-		checkIdentity(paths);
-		const tools = await ensureEspTools({ core: definition, environment, readOnly: true });
-		const markers = {
+		if (!teensy) checkIdentity(paths);
+		if (coreDisabled(paths, id)) core.disabled = true;
+		const tools = await ensureCoreTools(definition, { environment, readOnly: true });
+		const markers = teensy ? {} : {
 			'idf_tools.py': join(tools.idf, 'tools', 'idf_tools.py'),
 			'rust-src': join(paths.packages, 'rust', 'esp', 'lib', 'rustlib', 'src', 'rust', 'library', 'Cargo.toml'),
 			'esp-rom-elfs': join(tools.env.ESP_ROM_ELF_DIR, definition.romFile),
 		};
 		const missing = Object.keys(markers).filter(key => !statSync(markers[key], { throwIfNoEntry: false })?.isFile());
-		return missing.length ? { ...core, missing } : { ...core, installed: true };
+		if (missing.length) return { ...core, missing };
+		return core.disabled ? { ...core, missing: ['activation'], cached: true } : { ...core, installed: true };
 	} catch (error) {
+		if (error.code === 'TEENSY_TOOLS_MISSING') return { ...core, missing: ['PJRC SDK and ARM GCC'] };
 		return error.code === 'ESP_TOOLS_MISSING' ? { ...core, missing: error.missing } : { ...core, problem: error.message };
 	}
 }
@@ -97,7 +123,7 @@ async function requestedCore(requested, env, signal) {
 	if (!definition) fail('SIL1500', 'Unknown chip core ' + requested, 'Run silicts core list.');
 	signal?.throwIfAborted();
 	const core = await inspect(definition, env);
-	if (!supported) fail('SIL1503', core.problem);
+	if (!core.supported) fail('SIL1503', core.problem);
 	if (core.problem) fail('SIL1502', core.problem, recoveryHint);
 	return { definition, core };
 }
@@ -105,28 +131,45 @@ async function requestedCore(requested, env, signal) {
 export async function installCore(requested, { offline = false, signal, json = false, environment = process.env } = {}) {
 	const env = coreEnvironment(environment);
 	let { definition, core } = await requestedCore(requested, env, signal);
-	const reused = core.installed;
+	const reused = core.installed || core.cached === true;
 	if (!reused && offline) fail('SIL1501', 'The ' + core.name + ' core is unavailable offline. Missing ' + core.missing.join(', ') + '.', installHint(core.id));
 	try {
 		signal?.throwIfAborted();
+		if (supportsTeensyTools(definition)) {
+			const tools = await ensureTeensyTools({ setup: !reused, environment: env, signal });
+			const versions = await verifyTeensyTools(tools, { signal });
+			if (core.disabled) await enableCore(tools.paths, env, core.id, signal);
+			const active = await inspect(definition, env);
+			if (!active.installed) throw new Error(active.problem ?? 'Teensy core activation failed.');
+			return { ...active, reused, versions, ...(core.disabled && { activated: true }) };
+		}
 		const paths = toolchainPaths({ environment: env });
 		const fresh = !reused && freshCompilers(paths);
 		if (!reused) {
 			if (!json) console.log('Installing ' + core.name + ' tools in', core.directory);
 			// The existing provisioner owns the OS lock, archive checks and
 			// download cache. Isolate its stdout from the launcher's protocol.
-			await run(process.execPath, [join(import.meta.dirname, 'setup-esp.mjs'), '--install'], env, { signal, capture: json });
+			const args = [join(import.meta.dirname, 'setup-esp.mjs'), '--install'];
+			if (definition !== defaultFirmwareCore) args.push('--chip=' + definition.id);
+			await run(process.execPath, args, env, { signal, capture: json });
 			core = await inspect(definition, env);
-			if (!core.installed) throw new Error(core.problem || 'Missing ' + core.missing.join(', '));
+			if (!core.installed && !core.cached) throw new Error(core.problem || 'Missing ' + core.missing.join(', '));
 		}
 		if (!json) console.log('Checking ' + core.name + ' tool versions and Python dependencies');
 		const tools = await ensureEspTools({ core: definition, environment: env });
 		const versions = await verifyEspTools(tools, { signal });
 		if (fresh) await recordCompilers(paths, env, signal);
+		if (core.disabled) {
+			await enableCore(paths, env, core.id, signal);
+			core = await inspect(definition, env);
+			if (!core.installed) throw new Error('Shared toolchain changed during activation. Try again.');
+			return { ...core, reused, versions, activated: true };
+		}
 		return { ...core, reused, versions };
 	} catch (error) {
 		signal?.throwIfAborted();
 		fail('SIL1502', 'Could not ' + (reused ? 'verify' : 'install') + ' the ' + core.name + ' core. ' + error.message,
+			supportsTeensyTools(definition) ? 'Check your PJRC toolchain and available space. ' + installHint(core.id) :
 			reused ? recoveryHint : 'Check Python, Git and tar on PATH and the available disk space. ' + installHint(core.id));
 	}
 }
@@ -135,18 +178,35 @@ export async function updateCore(requested, options = {}) {
 	const { signal, environment, yes } = options;
 	const core = yes === true ? await installCore(requested, options) :
 		(await requestedCore(requested, coreEnvironment(environment), signal)).core;
-	const action = core.reused ? 'Verified' : 'Installed';
+	const action = core.activated ? 'Enabled' : core.reused ? 'Verified' : 'Installed';
 	const pin = core.name + ' ' + core.version + ' in ' + core.directory;
-	return { ...core, action: 'update', dryRun: yes !== true, changed: yes === true && !core.reused,
+	return { ...core, action: 'update', dryRun: yes !== true, changed: yes === true && (!core.reused || core.activated === true),
 		message: yes === true ? action + ' ' + pin + '.' :
 			'Would ' + (core.installed ? 'verify' : 'install') + ' the engine pin ' + pin + '. Repeat with --yes to proceed.' };
 }
 
 export async function removeCore(requested, { yes, signal, environment } = {}) {
 	const env = coreEnvironment(environment);
-	const { core } = await requestedCore(requested, env, signal);
+	const { definition, core } = await requestedCore(requested, env, signal);
 	try {
-		const report = await removeCompilers(toolchainPaths({ environment: env }), env, { yes: yes === true, signal });
+		if (!core.installed) return { ...core, action: 'remove', dryRun: yes !== true, changed: false,
+			bytes: 0, directories: [], message: core.name + ' is not installed.' };
+		if (supportsTeensyTools(definition)) {
+			if (yes === true) await disableCore(teensyPaths(env), env, core.id, signal);
+			return { ...core, action: 'remove', dryRun: yes !== true, changed: yes === true, installed: yes !== true,
+				bytes: 0, directories: [], message: (yes === true ? 'Disabled ' : 'Would disable ') + core.name +
+					'. Cached PJRC tools are retained for offline use.' + (yes === true ? '' : ' Repeat with --yes to proceed.') };
+		}
+		// Re-probe siblings under the same lock that protects physical removal.
+		const siblings = async () => {
+			const others = managedCores.filter(item => item.id !== core.id && item.toolchain === definition.toolchain);
+			const states = await Promise.all(others.map(item => inspect(item, env)));
+			const problem = states.find(item => item.problem);
+			if (problem) throw new Error(problem.problem);
+			return states.filter(item => item.installed).map(item => item.id);
+		};
+		const report = await removeCompilers(toolchainPaths({ environment: env }), env,
+			{ yes: yes === true, signal, id: core.id, siblings });
 		return { ...core, ...report, action: 'remove', dryRun: yes !== true, installed: !report.changed && core.installed };
 	} catch (error) {
 		signal?.throwIfAborted();
@@ -180,13 +240,27 @@ function setupPrograms(environment) {
 		git: find('git') ?? null, tar: find('tar') ?? null };
 }
 
-export async function deviceReadiness({ signal, environment } = {}) {
+export async function deviceReadiness({ chip = defaultFirmwareCore.id, signal, environment } = {}) {
 	signal?.throwIfAborted();
 	const env = coreEnvironment(environment);
-	const definition = defaultFirmwareCore;
+	const definition = managedCores.find(item => item.id === chip);
+	if (!definition) fail('SIL1503', 'No chip core for ' + chip + '.', 'Run silicts core list.');
 	const core = await inspect(definition, env);
 	if (core.problem) return { core, ready: false, message: core.problem, hint: supported ? recoveryHint : undefined };
 	const setup = setupPrograms(env);
+	if (supportsTeensyTools(definition)) {
+		delete setup.git;
+		if (!core.installed) return { core, setup, ready: false, message: core.name + ' core missing ' + core.missing.join(', ') + '.',
+			hint: installHint(core.id) };
+		try {
+			const tools = await ensureTeensyTools({ environment: env, readOnly: true, signal });
+			const versions = await verifyTeensyTools(tools, { signal });
+			return { core, setup, versions, ready: true, message: 'Verified ' + core.name + ' SDK and ARM GCC in ' + core.directory + '.' };
+		} catch (error) {
+			signal?.throwIfAborted();
+			return { core, setup, ready: false, message: core.name + ' verification failed. ' + error.message, hint: installHint(core.id) };
+		}
+	}
 	if (!core.installed) {
 		const missing = Object.keys(setup).filter(name => !setup[name]);
 		return { core, setup, ready: false, message: core.name + ' core missing ' + core.missing.join(', ') + '.',

@@ -23,8 +23,8 @@ function fixture(t) {
 	t.after(() => fs.rmSync(base, { recursive: true, force: true }));
 	const home = join(base, 'preview/engine');
 	fs.mkdirSync(join(home, 'tools'), { recursive: true });
-	for (const folder of ['compiler', 'hardware', 'cores', 'node_modules']) linkDirectory(join(engineRoot, folder), join(home, folder));
-	for (const file of ['package.json', 'tools/managed.mjs', 'tools/managed-project.mjs', 'tools/aot-lowering.mjs'])
+	for (const folder of ['compiler', 'hardware', 'cores', 'node_modules', 'sdk', 'docs', 'templates']) linkDirectory(join(engineRoot, folder), join(home, folder));
+	for (const file of ['package.json', 'LICENSE', 'tools/managed.mjs', 'tools/starter.mjs', 'tools/managed-project.mjs', 'tools/aot-lowering.mjs'])
 		fs.copyFileSync(join(engineRoot, file), join(home, file));
 	fs.writeFileSync(join(home, 'preview.json'), JSON.stringify({ ...engine, files: [] }));
 
@@ -54,7 +54,7 @@ function fixture(t) {
 		assert.equal(child.status, report.status === 'ok' ? 0 : 1, child.stderr);
 		return report;
 	}
-	return { root, manifest, lock, app, pinned, run, contents };
+	return { home, root, manifest, lock, app, pinned, run, contents };
 }
 
 test('the simulator override is a GUI-only executable argument, independent of the engine pin', t => {
@@ -84,16 +84,57 @@ test('the simulator override is a GUI-only executable argument, independent of t
 test('targets needs no app, includes desktop and advertises available display and touch defaults', t => {
 	const { run, manifest } = fixture(t);
 	const result = run(['targets'], { project: null });
-	assert.equal(result.status, 'ok');
+	assert.equal(result.status, 'ok', JSON.stringify(result.diagnostics));
 	assert.equal(result.command, 'targets');
 	const targets = new Map(result.targets.map(board => [board.id, board]));
 	assert.equal(targets.size, result.targets.length);
 	assert.equal(targets.get('desktop').chip, 'desktop');
+	assert.equal(targets.get('teensy41').starterPins.led, 13);
+	const chips = new Map(result.chips.map(profile => [profile.id, profile]));
+	assert.equal(chips.get('esp32c6').name, 'ESP32-C6');
+	assert.deepEqual(chips.get('esp32c6').cpuFrequenciesMHz, [80, 120, 160]);
+	assert.deepEqual(chips.get('esp32p4').cpuFrequenciesMHz, [360]);
+	assert.deepEqual(chips.get('imxrt1062').cpuFrequenciesMHz, [600]);
+	assert.deepEqual(targets.get('teensy41').starterPins.analog, [14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 40, 41]);
+	assert.ok(targets.get('ES3C28P').starterPins.analog.includes(2));
+	assert.ok(!targets.get('esp32c3').starterPins.outputs.includes(9));
 	assert.equal(targets.get('ES3C28P').touch, true);
 	assert.equal(targets.get('uvm-esp32s3-reference').touch, false);
 	assert.equal(targets.get('uvm-esp32s3-reference').display, true);
 	fs.writeFileSync(manifest, 'invalid');
 	assert.match(run(['targets'], { json: false }), /ES3C28P \(esp32s3\)/);
+});
+
+test('portable new and init pass checked GPIO selections through to the generated project', t => {
+	const { run, root } = fixture(t);
+	for (const [command, target, template, pin] of [['new', 'esp32c3', 'blink', '4'], ['init', 'ES3C28P', 'analog-read', '2']]) {
+		const folder = join(root, '..', template);
+		const result = run([command, folder, '--template', template, '--target', target, '--pin', pin], { project: null });
+		assert.equal(result.status, 'ok', JSON.stringify(result.diagnostics));
+		assert.ok(fs.readFileSync(join(folder, 'src/main.ts'), 'utf8').includes('target.pins.GPIO' + pin));
+		assert.ok(fs.existsSync(join(folder, 'silicts.lock.json')));
+	}
+});
+
+test('targets --all explains reference-only profiles without enabling them for builds', t => {
+	const { home, run, contents } = fixture(t);
+	const before = contents();
+	const selected = 'test-reference';
+	const reference = { id: selected, name: 'Test Reference', chip: 'esp32s3', referenceOnly: true,
+		referenceReasons: ['Missing PSRAM mode.', 'Verify the power pin.'] };
+	fs.mkdirSync(join(home, 'boards'));
+	fs.writeFileSync(join(home, 'boards', selected + '.json'), JSON.stringify(reference));
+	assert.equal(run(['targets']).targets.some(board => board.id === selected), false);
+	const rows = run(['targets', '--all']).targets;
+	assert.equal(new Set(rows.map(row => row.id)).size, rows.length);
+	const row = rows.find(board => board.id === selected);
+	assert.equal(row.referenceOnly, true);
+	assert.deepEqual(row.referenceReasons, reference.referenceReasons);
+	assert.equal(rows.find(board => board.id === 'teensy41').referenceOnly, false);
+	const rejected = run(['target', selected]);
+	assert.equal(rejected.diagnostics[0].code, 'SIL1106');
+	for (const reason of row.referenceReasons) assert.ok(rejected.diagnostics[0].message.includes(reason));
+	assert.deepEqual(contents(), before);
 });
 
 test('target changes both metadata files and preserves formatting, nested settings and pinned libraries', t => {

@@ -1,6 +1,6 @@
 // SilicTS standalone device actions. Project license not selected.
 import { spawn } from 'node:child_process';
-import { dirname, isAbsolute } from 'node:path';
+import { dirname, isAbsolute, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { withDeviceLock } from './device-lock.mjs';
 import { ensureEspTools } from './setup-esp.mjs';
@@ -34,14 +34,41 @@ export async function uploadDevice({ directory, target, packageSha256, port, dry
 		console: verification.console.transport, segments, board };
 }
 
-// The Python monitor writes only bytes read from the selected port. Keep
-// stdout free for the launcher's single JSON response during timed captures.
-function streamSerial({ python, env }, { port, baud, durationMs, json, signal }, check) {
+// PJRC's toolchain has no pyserial dependency. Use Windows' built-in
+// SerialPort for that backend. Parameters are data, never shell source.
+const windowsMonitor = [
+	"$ErrorActionPreference = 'Stop'",
+	"$port = [System.IO.Ports.SerialPort]::new($env:SILICTS_MONITOR_PORT, [int]$env:SILICTS_MONITOR_BAUD)",
+	'$port.DtrEnable = $false',
+	'$port.RtsEnable = $false',
+	'$port.ReadTimeout = 100',
+	'$output = [Console]::OpenStandardOutput()',
+	'$buffer = [byte[]]::new(4096)',
+	'$limit = [int]$env:SILICTS_MONITOR_MS',
+	'try {',
+	'  $port.Open()',
+	'  $timer = [Diagnostics.Stopwatch]::StartNew()',
+	'  while ($limit -eq 0 -or $timer.ElapsedMilliseconds -lt $limit) {',
+	'    try { $count = $port.Read($buffer, 0, $buffer.Length) } catch [TimeoutException] { continue }',
+	'    $output.Write($buffer, 0, $count)',
+	'    $output.Flush()',
+	'  }',
+	'} finally { $port.Dispose() }',
+].join('\n');
+
+// Keep stdout free for the launcher's single JSON response during timed captures.
+function streamSerial({ python, env, serialBackend }, { port, baud, durationMs, json, signal }, check) {
 	signal?.throwIfAborted();
 	check();
 	return new Promise((resolve, reject) => {
-		const child = spawn(python, ['-I', '-B', '-u', monitor, port, String(baud), String(durationMs ?? 0)], {
-			cwd: dirname(monitor), env, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'], signal,
+		const native = serialBackend === 'windows' && process.platform === 'win32';
+		const command = native ? join(process.env.SystemRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe') : python;
+		const args = native ? ['-NoLogo', '-NonInteractive', '-NoProfile', '-Command', windowsMonitor] :
+			['-I', '-B', '-u', monitor, port, String(baud), String(durationMs ?? 0)];
+		const child = spawn(command, args, {
+			cwd: dirname(monitor), windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'], signal,
+			env: native ? { ...env, SILICTS_MONITOR_PORT: port, SILICTS_MONITOR_BAUD: String(baud),
+				SILICTS_MONITOR_MS: String(durationMs ?? 0) } : env,
 		});
 		let reason, stderr = '', bytes = 0;
 		const capture = json ? Buffer.alloc(maxCapture) : undefined;

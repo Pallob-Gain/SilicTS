@@ -3,6 +3,17 @@ import { readFileSync } from 'node:fs';
 import { hostWordBits } from './host.mjs';
 import { resolvePeripherals } from '../cores/espressif/esp32s3/peripherals.mjs';
 
+import { resolvePeripherals as esp32c2Peripherals } from '../cores/espressif/esp32c2/peripherals.mjs';
+import { resolvePeripherals as esp32c5Peripherals } from '../cores/espressif/esp32c5/peripherals.mjs';
+import { resolvePeripherals as esp32h2Peripherals } from '../cores/espressif/esp32h2/peripherals.mjs';
+import { resolvePeripherals as esp32c3Peripherals } from '../cores/espressif/esp32c3/peripherals.mjs';
+import { resolvePeripherals as esp32c6Peripherals } from '../cores/espressif/esp32c6/peripherals.mjs';
+import { resolvePeripherals as esp32Peripherals } from '../cores/espressif/esp32/peripherals.mjs';
+import { resolvePeripherals as esp32s2Peripherals } from '../cores/espressif/esp32s2/peripherals.mjs';
+import { resolvePeripherals as esp32p4Peripherals } from '../cores/espressif/esp32p4/peripherals.mjs';
+
+import { resolvePeripherals as imxrt1062Peripherals } from '../cores/nxp/imxrt1062/peripherals.mjs';
+
 const peripherals = { resolvePeripherals };
 const identifier = /^[a-z][a-z0-9-]*$/;
 
@@ -32,15 +43,28 @@ function register(file, resolvers) {
 		file !== `../cores/${spec.vendor}/${spec.id}/core.json` || !/^platforms\/[a-z0-9-]+$/.test(spec.platformSources) ||
 		typeof resolvers.peripherals.resolvePeripherals !== 'function' || !validPorts(spec.ports) ||
 		![32, 64].includes(spec.numeric?.pointerBits) || typeof spec.numeric.softwareDouble !== 'boolean' ||
-		!Array.isArray(spec.build?.rustFlags) || !/^lib[a-z0-9_]+\.a$/.test(spec.build.rustLibrary) ||
-		!spec.build?.targetTriple || !spec.build.rustTarget || !Number.isInteger(spec.build.elfMachine) ||
+		!['esp-idf', 'esp-idf-basic', 'teensy'].includes(spec.build?.backend) ||
+		(spec.build.backend !== 'teensy' && (!spec.build.rustTarget ||
+			!Array.isArray(spec.build?.rustFlags) || !/^lib[a-z0-9_]+\.a$/.test(spec.build.rustLibrary))) ||
+		!spec.build?.targetTriple || !Number.isInteger(spec.build.elfMachine) ||
 		!spec.memory?.flashMiB?.length || !spec.console?.transports?.length)
 		throw new Error('Invalid SilicTS core registration: ' + file);
 	return freeze({ ...spec, ...resolvers });
 }
 
 const esp32s3 = register('../cores/espressif/esp32s3/core.json', { peripherals });
-export const firmwareCores = Object.freeze([esp32s3]);
+export const firmwareCores = Object.freeze([
+	esp32s3,
+	register('../cores/espressif/esp32c2/core.json', { peripherals: { resolvePeripherals: esp32c2Peripherals } }),
+	register('../cores/espressif/esp32c5/core.json', { peripherals: { resolvePeripherals: esp32c5Peripherals } }),
+	register('../cores/espressif/esp32h2/core.json', { peripherals: { resolvePeripherals: esp32h2Peripherals } }),
+	register('../cores/espressif/esp32c3/core.json', { peripherals: { resolvePeripherals: esp32c3Peripherals } }),
+	register('../cores/espressif/esp32c6/core.json', { peripherals: { resolvePeripherals: esp32c6Peripherals } }),
+	register('../cores/espressif/esp32/core.json', { peripherals: { resolvePeripherals: esp32Peripherals } }),
+	register('../cores/espressif/esp32s2/core.json', { peripherals: { resolvePeripherals: esp32s2Peripherals } }),
+	register('../cores/espressif/esp32p4/core.json', { peripherals: { resolvePeripherals: esp32p4Peripherals } }),
+	register('../cores/nxp/imxrt1062/core.json', { peripherals: { resolvePeripherals: imxrt1062Peripherals } }),
+]);
 
 // Default for standalone host helpers invoked without a project.
 export const defaultFirmwareCore = esp32s3;

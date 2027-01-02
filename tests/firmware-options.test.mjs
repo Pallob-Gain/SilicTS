@@ -43,7 +43,7 @@ test('firmware CLI rejects invalid, missing and duplicate build options', () => 
 		['--icache', '32k', ['16', '32KB', '64k', 'auto', '']],
 		['--opt', '2', ['4', 'fast', 'O2', '']],
 		['--core-debug-level', 'debug', ['DEBUG', 'warning', '4', '']],
-		['--cpu-frequency', 'highest', ['120', '240.0', '0240', '240MHz', 'fastest', '']],
+		['--cpu-frequency', 'highest', ['125', '240.0', '0240', '240MHz', 'fastest', '']],
 		['--usb-dfu-on-boot', 'enable', ['true', 'false', 'enabled', '1', '']],
 	]) {
 		for (const value of invalid) assert.throws(() => parseFirmware(['out/app.uvm', flag, value]), new RegExp(flag.slice(2)));

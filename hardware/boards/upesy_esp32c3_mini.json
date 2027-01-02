@@ -1,0 +1,76 @@
+{
+	"format": "silicts-board-v1",
+	"id": "upesy_esp32c3_mini",
+	"name": "uPesy ESP32C3 Mini",
+	"chip": "esp32c3",
+	"module": "uPesy_esp32c3_mini",
+	"revision": "1",
+	"arduino": {
+		"id": "upesy_esp32c3_mini",
+		"version": "3.3.0",
+		"variant": "uPesy_esp32c3_mini",
+		"psramDefaultEnabled": false,
+		"flashMode": "dio",
+		"flashFrequency": "80m",
+		"partitions": "default",
+		"menu": {
+			"CDCOnBoot": "default"
+		}
+	},
+	"memory": {
+		"flash": {
+			"sizeMiB": 4
+		}
+	},
+	"firmware": {
+		"consoleUart": {
+			"port": 0,
+			"tx": 21,
+			"rx": 20,
+			"baudRate": 115200
+		}
+	},
+	"exposedPins": [
+		0,
+		1,
+		3,
+		4,
+		5,
+		6,
+		7,
+		10,
+		20,
+		21
+	],
+	"reservedPins": {},
+	"pins": {
+		"A0": 0,
+		"A1": 1,
+		"A3": 3,
+		"A4": 4,
+		"A5": 5,
+		"MISO": 5,
+		"MOSI": 6,
+		"RX": 20,
+		"SCK": 4,
+		"SCL": 10,
+		"SDA": 3,
+		"SS": 7,
+		"TX": 21,
+		"VBAT_SENSE": 0,
+		"UART_TX": 21,
+		"UART_RX": 20,
+		"I2C_SDA": 3,
+		"I2C_SCL": 10,
+		"GPIO0": 0,
+		"GPIO1": 1,
+		"GPIO3": 3,
+		"GPIO4": 4,
+		"GPIO5": 5,
+		"GPIO6": 6,
+		"GPIO7": 7,
+		"GPIO10": 10,
+		"GPIO20": 20,
+		"GPIO21": 21
+	}
+}

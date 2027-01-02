@@ -14,11 +14,17 @@ export function firmwareVideoDecoder(description, decoder) {
 	const h264Provider = h264 ? resolveDecoder(chip, 'h264', decoder) : null;
 	return { version: 1, jpeg, backend, ...(h264 ? { h264: true } : {}), ...(h264Provider === 'openh264' ? { openh264: true } : {}) };
 }
-export function validateVideoDecoderSelection(selection) {
+export function validateVideoDecoderSelection(selection, chip) {
 	if (!selection || selection.version !== 1 || typeof selection.jpeg !== 'boolean'
 		|| (selection.h264 !== undefined && selection.h264 !== true)
 		|| (selection.openh264 !== undefined && (selection.h264 !== true || selection.openh264 !== true))
-		|| selection.backend !== (selection.jpeg ? 'esp_new_jpeg-software' : null)) throw new Error('Invalid native video decoder selection');
+		|| (selection.jpeg ? !['esp_new_jpeg-software', 'esp_driver_jpeg-hardware'].includes(selection.backend) : selection.backend !== null))
+		throw new Error('Invalid native video decoder selection');
+	if (chip !== undefined) {
+		if (selection.jpeg && selection.backend !== resolveDecoder(chip, 'jpeg'))
+			throw new Error('JPEG decoder disagrees with the selected core');
+		if (selection.h264) resolveDecoder(chip, 'h264', selection.openh264 ? 'openh264' : 'esp-h264');
+	}
 	return selection;
 }
 export function validateVideoDecoderManifest(manifest, description) {
@@ -27,7 +33,7 @@ export function validateVideoDecoderManifest(manifest, description) {
 	if (manifest.jpeg !== expected.jpeg || manifest.backend !== expected.backend
 		|| manifest.h264 !== expected.h264 || manifest.openh264 !== expected.openh264)
 		throw new Error('Video decoder disagrees with the verified package');
-	if (expected.jpeg) {
+	if (expected.backend === 'esp_new_jpeg-software') {
 		if (manifest.vendorVersion !== VIDEO_CODEC_VERSION || manifest.vendorSha256 !== VIDEO_CODEC_SHA256)
 			throw new Error('Video decoder dependency differs from the pinned version');
 	} else if (manifest.vendorVersion !== undefined || manifest.vendorSha256 !== undefined) throw new Error('Unused video decoder dependency');
@@ -43,11 +49,16 @@ export function validateVideoDecoderManifest(manifest, description) {
 }
 export function validateVideoDecoderSymbols(symbols, selection, { nativeLibraries = [] } = {}) {
 	validateVideoDecoderSelection(selection);
-	for (const name of ['jpeg_dec_open', 'jpeg_dec_process']) {
+	const providers = {
+		'esp_new_jpeg-software': ['jpeg_dec_open', 'jpeg_dec_process'],
+		'esp_driver_jpeg-hardware': ['jpeg_new_decoder_engine', 'jpeg_alloc_decoder_mem', 'jpeg_decoder_process', 'jpeg_del_decoder_engine'],
+	};
+	for (const [backend, names] of Object.entries(providers)) for (const name of names) {
+		const selected = selection.backend === backend;
 		const present = new RegExp(`\\b[Tt] ${name}\\b`).test(symbols);
-		if ((selection.jpeg && !present) || (!selection.jpeg && !nativeLibraries.length && present)) throw new Error(`Native video decoder selection disagrees with linked ${name}`);
+		if ((selected && !present) || (!selected && !nativeLibraries.length && present)) throw new Error(`Native video decoder selection disagrees with linked ${name}`);
 	}
-	if (!nativeLibraries.length && /\b[Tt] jpeg_enc_\w+\b/.test(symbols)) throw new Error('Unused native JPEG encoder was linked');
+	if (!nativeLibraries.length && /\b[Tt] jpeg_(?:enc_\w+|encoder_process|new_encoder_engine)\b/.test(symbols)) throw new Error('Unused native JPEG encoder was linked');
 	const h264 = /\b[Tt] esp_h264_dec_process\b/.test(symbols);
 	const openh264 = /\b[Tt] WelsCreateDecoder\b/.test(symbols);
 	if ((selection.openh264 && !openh264) || (!selection.openh264 && openh264 && !nativeLibraries.length))

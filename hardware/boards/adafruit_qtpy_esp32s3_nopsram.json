@@ -1,0 +1,106 @@
+{
+	"format": "silicts-board-v1",
+	"id": "adafruit_qtpy_esp32s3_nopsram",
+	"name": "Adafruit QT Py ESP32-S3 No PSRAM",
+	"chip": "esp32s3",
+	"module": "adafruit_qtpy_esp32s3_nopsram",
+	"revision": "1",
+	"arduino": {
+		"id": "adafruit_qtpy_esp32s3_nopsram",
+		"version": "3.3.0",
+		"variant": "adafruit_qtpy_esp32s3_nopsram",
+		"psramDefaultEnabled": false,
+		"flashMode": "dio",
+		"flashFrequency": "80m",
+		"partitions": "tinyuf2-partitions-8MB",
+		"menu": {
+			"CDCOnBoot": "cdc",
+			"UploadMode": "cdc",
+			"FlashMode": "qio",
+			"FlashSize": "8M"
+		}
+	},
+	"memory": {
+		"flash": {
+			"sizeMiB": 8
+		}
+	},
+	"firmware": {
+		"consoleUart": {
+			"port": 0,
+			"tx": 5,
+			"rx": 16,
+			"baudRate": 115200
+		}
+	},
+	"exposedPins": [
+		5,
+		6,
+		7,
+		8,
+		9,
+		16,
+		17,
+		18,
+		35,
+		36,
+		37,
+		39,
+		40,
+		41,
+		42
+	],
+	"reservedPins": {
+		"35": "Octal PSRAM",
+		"36": "Octal PSRAM",
+		"37": "Octal PSRAM"
+	},
+	"pins": {
+		"A0": 18,
+		"A1": 17,
+		"A2": 9,
+		"A3": 8,
+		"A4": 7,
+		"A5": 6,
+		"A6": 5,
+		"A7": 16,
+		"MISO": 37,
+		"MOSI": 35,
+		"PIN_NEOPIXEL": 39,
+		"RX": 16,
+		"RX1": 16,
+		"SCK": 36,
+		"SCL": 6,
+		"SCL1": 40,
+		"SDA": 7,
+		"SDA1": 41,
+		"SS": 42,
+		"T5": 5,
+		"T6": 6,
+		"T7": 7,
+		"T8": 8,
+		"T9": 9,
+		"TX": 5,
+		"TX1": 5,
+		"PIN_RGB_LED": 39,
+		"UART_TX": 5,
+		"UART_RX": 16,
+		"I2C_SDA": 7,
+		"I2C_SCL": 6,
+		"GPIO5": 5,
+		"GPIO6": 6,
+		"GPIO7": 7,
+		"GPIO8": 8,
+		"GPIO9": 9,
+		"GPIO16": 16,
+		"GPIO17": 17,
+		"GPIO18": 18,
+		"GPIO35": 35,
+		"GPIO36": 36,
+		"GPIO37": 37,
+		"GPIO39": 39,
+		"GPIO40": 40,
+		"GPIO41": 41,
+		"GPIO42": 42
+	}
+}

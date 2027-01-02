@@ -4,13 +4,25 @@ import { validatePeripherals } from './peripherals.mjs';
 import { resolveDrives } from './storage.mjs';
 import { resolveAudio } from './audio.mjs';
 import { resolveGuiDefaults, resolveDisplayDefaults, resolveDisplayOrientation } from './gui-defaults.mjs';
-import { descriptionCatalog, loadBoard, chipForBoard, boardOrigin } from './board-packages.mjs';
+import { descriptionCatalog, freezeDescription, loadBoard, chipForBoard, boardOrigin } from './board-packages.mjs';
 import { resolveDriver } from './drivers.mjs';
 import { createPolicy, resolveHardwareBoard, resolveHardwareChip } from './board-policy.mjs';
 export { resolveHardwareBoard, resolveHardwareChip } from './board-policy.mjs';
 
 export const CHIP_PROFILES = descriptionCatalog('chips');
-export const BOARD_PROFILES = descriptionCatalog('boards');
+const references = Object.create(null);
+export const BOARD_PROFILES = descriptionCatalog('boards', process.cwd(), references);
+export const BOARD_REFERENCES = freezeDescription(references);
+
+export function listTargets({ all = false, registered = {} } = {}) {
+	const boards = { ...BOARD_PROFILES };
+	for (const [id, item] of Object.entries(registered)) boards[id] = item.board;
+	if (all) for (const [id, board] of Object.entries(BOARD_REFERENCES)) boards[id] ??= board;
+	return Object.values(boards).map(({ id, name, chip, defaultDisplay, defaultTouch, referenceOnly, referenceReasons }) => ({
+		id, name, chip, display: Boolean(defaultDisplay), touch: Boolean(defaultTouch),
+		...(all && { referenceOnly: !!referenceOnly, referenceReasons: referenceReasons ?? [] }),
+	}));
+}
 export function resolveTarget(id = 'desktop') { return loadBoard(id); }
 const selectedDrivers = new WeakMap();
 export function createBoardPolicy(board, hardware) {

@@ -18,7 +18,7 @@ import { ensureEspTools } from './setup-esp.mjs';
 import { crc32 } from '../compiler/bytecode.mjs';
 import { firmwareFlashLayout, validateFirmwarePartitionLayout, validateFirmwareFlashSelection } from './firmware-layout.mjs';
 import { assertFirmwareOutputPath, validateFirmwareHardware } from './firmware-validation.mjs';
-import { firmwareBoard, firmwareConsole } from './firmware-boards.mjs';
+import { firmwareBoard, firmwareConsole, validateEspMemoryProfile } from './firmware-boards.mjs';
 import { validateFirmwareHeapCommands, validateFirmwareBuildConfig, validateFirmwareMemoryConfig, validateFirmwareProtocolConfig } from './firmware-config.mjs';
 import { validateFirmwareOptions } from './firmware-options.mjs';
 import { USB_DFU_COMPONENT } from './setup-usb-dfu.mjs';
@@ -200,6 +200,10 @@ export async function verifyFirmware(directory,tools) {
 	directory=resolve(directory);
 	const manifest=JSON.parse(await readFile(join(directory,'firmware.json'),'utf8'));
 	check(manifest.format==='uvm-firmware-v1','Unknown firmware manifest');
+	if (manifest.backend === 'teensy') {
+		const { verifyTeensy } = await import('./firmware-teensy.mjs');
+		return verifyTeensy(directory, manifest, tools);
+	}
 	validateFirmwareBaseRecords(manifest);
 	check(Array.isArray(manifest.nativeLibraries)&&manifest.nativeLibraries.every(id=>typeof id==='string'),'Invalid firmware native library list');
 	// Only project libraries relax component selection and unused-symbol checks.
@@ -213,6 +217,7 @@ export async function verifyFirmware(directory,tools) {
 	check(board.id===manifest.target,'Frozen board identity disagrees with firmware target');
 	check(manifest.flashSizeMiB===board.firmware.flashSizeMiB,'Firmware flash size disagrees with board profile');
 	check(JSON.stringify(manifest.memory)===JSON.stringify(resolveBoardMemory(board)),'Firmware memory disagrees with the frozen board profile');
+	check(Array.isArray(manifest.platformComponents)&&manifest.platformComponents.includes('esp_psram')===Boolean(manifest.memory.psram),'Firmware PSRAM component disagrees with the board memory');
 	const buildOptions=validateFirmwareOptions(manifest.buildOptions,board,manifest.console);
 	const expectedConsole=firmwareConsole(manifest.console?.transport,board);
 	check(Object.keys(manifest.console).length===Object.keys(expectedConsole).length&&Object.entries(expectedConsole).every(([key,value])=>manifest.console[key]===value),'Invalid firmware console descriptor');
@@ -226,6 +231,7 @@ export async function verifyFirmware(directory,tools) {
 	const [elf,image,merged,packageBytes]=await Promise.all(['firmware.elf','firmware.bin','firmware-merged.bin','application.uvm'].map(name=>readFile(join(directory,name))));
 	check(elf.subarray(0,4).equals(Buffer.from([127,69,76,70]))&&elf[4]===1&&elf[5]===1&&elf.readUInt16LE(18)===core.build.elfMachine,`Expected a little-endian 32-bit ${core.architecture} ELF`);
 	check(image[0]===0xe9,'Expected an ESP firmware image');
+	check(image.length>=24&&image.readUInt16LE(12)===core.build.imageChipId,'ESP image chip ID disagrees with board');
 	check(image.length<=layout.applicationBytes,'Application exceeds selected reference flash layout');
 	const partitions=manifest.flashFiles.find(entry=>Number(entry.offset)===0x8000);
 	check(partitions,'Missing firmware partition table');
@@ -272,6 +278,7 @@ export async function verifyFirmware(directory,tools) {
 		videoDecoder=validateVideoDecoderManifest(manifest.videoDecoder,description);
 		driverSnapshots=validateDriverSnapshots(manifest.driverPackages,description.application.boardPolicy.drivers,board.chip);
 		features=validateFirmwareFeatures(manifest.features,description);
+		validateEspMemoryProfile(board, features, { mode: manifest.mode, usbDfuOnBoot: buildOptions.usbDfuOnBoot });
 		validateFirmwareAudioSelection(manifest.audioSelection??null,description,{mode:manifest.mode,nativeLibraries:manifest.nativeLibraries,nativeLibraryNeeds:libraryNeeds,arduino:manifest.arduino!=null},
 			features.audio?await readFile(await assertFirmwareOutputPath(directory,join(directory,'project/main/uvm_audio_config.h')),'utf8'):undefined,driverSnapshots);
 		if(features.audio)validateFirmwareAudioDriverDefines(description.application.audio,manifest.audioSelection,
@@ -310,13 +317,13 @@ export async function verifyFirmware(directory,tools) {
 	// Measure the static internal RAM again. Do not trust the recorded figures.
 	const mapFile=await assertFirmwareOutputPath(directory,join(directory,'build/uvm_firmware.map'));
 	const linkerMap=await readFile(mapFile,'utf8');
-	validateFirmwareMapEnd(linkerMap,symbols);
+	validateFirmwareMapEnd(linkerMap,symbols,core);
 	const sections=run(objdump,['-h',join(directory,'firmware.elf')],tools.env);
-	validateFirmwareMapSections(linkerMap,sections);
+	validateFirmwareMapSections(linkerMap,sections,core);
 	const staticInternal=staticInternalUsage(readEspIdfSize({core,python:tools.python,env:tools.env,mapFile}));
-	validateFirmwareInternalBytes(staticInternal,sections);
+	validateFirmwareInternalBytes(staticInternal,sections,core);
 	validateFirmwareStaticInternal(manifest.sizeReport,staticInternal);
-	validateFirmwareAsyncMemory(manifest,{asyncInputs,startup:description.startup,ownerTurn:description.ownerTurn},staticInternal,resolvedConfig);
+	validateFirmwareAsyncMemory(manifest,{asyncInputs,startup:description.startup,ownerTurn:description.ownerTurn},staticInternal,resolvedConfig,core);
 	const hot=manifest.asyncHotPath;
 	check((hot!==undefined)===/\b_uvm_async_hot_(?:start|end)\b/.test(symbols),'Await group metadata disagrees with linked sections');
 	if(hot!==undefined) {
@@ -420,7 +427,7 @@ export async function verifyFirmware(directory,tools) {
 	const audioDriver=driverSnapshots?.find(item=>item.kind==='audio');
 	if(features.audio)check(audioDriver&&symbols.includes(` T ${nativeDriverPlatform(audioDriver.manifest,board.chip).factory}`),'Missing selected audio driver factory');
 	else check(!/\b[ Tt] (?:uvm_audio_|es8311_codec_new)/.test(symbols),'Unused native audio implementation was linked');
-	validateFirmwareFlashSelection(layout.name,features,{audioDecoders,videoDecoder});
+	validateFirmwareFlashSelection(layout.name,features,{audioDecoders,videoDecoder,flashSizeMiB:board.firmware.flashSizeMiB});
 	if(layout.name==='network-4m')check(networkingLinked,'Missing linked ESP networking backend');
 	// Firmware reads compiled widget records and typed native results, so
 	// neither JSON parser may be linked.

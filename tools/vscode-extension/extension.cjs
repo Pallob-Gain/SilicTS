@@ -7,7 +7,6 @@ const host = require('./host.cjs');
 const development = require('./development.cjs');
 const preview = require('./preview.cjs');
 
-const chipLabel = id => ({ desktop: 'Desktop simulator', esp32s3: 'ESP32-S3' })[id] ?? id;
 const portKey = folder => 'uploadPort:' + folder.uri.toString();
 const local = folder => folder?.uri.scheme === 'file';
 
@@ -141,11 +140,15 @@ function register(vscode, context, cli = host) {
 
 	async function buildFlags() {
 		const current = await project();
-		if (current) await require('./build-settings.cjs').configureBuild(vscode, current.uri);
+		if (!current) return;
+		const profile = profiles.get(chips.get(current.target)) ?? await insights.boardChip?.(current.target);
+		await require('./build-settings.cjs').configureBuild(vscode, current.uri, profile?.cpuFrequenciesMHz);
 	}
 
 	let generation = 0;
 	const chips = new Map(context.globalState.get('boardChips') || []);
+	const profiles = new Map(context.globalState.get('chipProfiles') || []);
+	const chipLabel = id => id === 'desktop' ? 'Desktop simulator' : profiles.get(id)?.name || id;
 	async function refresh() {
 		const turn = ++generation;
 		const scope = folder();
@@ -187,9 +190,11 @@ function register(vscode, context, cli = host) {
 	async function catalog(exe, current, prefix = []) {
 		const locked = current && await fs.stat(path.join(current.uri.fsPath, 'silicts.registry.lock.json'))
 			.then(file => file.isFile(), error => { if (error.code !== 'ENOENT') throw error; });
-		const { targets } = await cli.run(exe, [...prefix, 'targets', ...(locked ? ['--project', current.uri.fsPath] : [])]);
+		const { targets, chips: metadata } = await cli.run(exe, [...prefix, 'targets', ...(locked ? ['--project', current.uri.fsPath] : [])]);
 		if (!Array.isArray(targets) || !targets.length) throw new Error('The selected installation has no board definitions.');
 		chips.clear();
+		profiles.clear();
+		for (const chip of metadata ?? []) profiles.set(chip.id, chip);
 		for (const board of targets) chips.set(board.id, board.chip);
 		return targets;
 	}
@@ -278,6 +283,7 @@ function register(vscode, context, cli = host) {
 		if (release && version.engine.version !== release.version) throw new Error('Unexpected SilicTS version.');
 		await catalog(exe);
 		await context.globalState.update('boardChips', [...chips]);
+		await context.globalState.update('chipProfiles', [...profiles]);
 		await context.globalState.update('silictsRelease', release && { ...release, exe });
 		await context.globalState.update('manager', exe);
 		insights.reset();
@@ -331,14 +337,30 @@ function register(vscode, context, cli = host) {
 		if (!exe) return;
 		const board = await pickBoard(exe, true);
 		if (!board) return;
-		let template = 'hello';
-		if (board.touch && board.display) {
-			const choice = await window.showQuickPick([
-				{ label: 'Touch Counter', description: 'TSX with display and touch', id: 'touch-counter' },
-				{ label: 'Hello', description: 'TypeScript with console output', id: 'hello' },
-			], { title: 'Select Starter' });
-			if (!choice) return;
-			template = choice.id;
+		const starters = [{ label: 'Hello', description: 'TypeScript with console output', id: 'hello' }];
+		if (board.touch && board.display)
+			starters.unshift({ label: 'Touch Counter', description: 'TSX with display and touch', id: 'touch-counter' });
+		const pins = board.starterPins;
+		if (pins?.outputs?.length)
+			starters.push({ label: 'Blink', description: 'Toggle an LED every half second', id: 'blink' });
+		if (pins?.analog?.length)
+			starters.push({ label: 'Analog Read', description: 'Print raw ADC samples to the console', id: 'analog-read' });
+		const starter = starters.length === 1 ? starters[0] : await window.showQuickPick(starters, { title: 'Select Starter' });
+		if (!starter) return;
+		const template = starter.id;
+		const pinArgs = [];
+		if (template === 'blink' || template === 'analog-read') {
+			const blink = template === 'blink';
+			const options = (blink ? pins.outputs : pins.analog).map(pin => ({ label: 'GPIO' + pin, pin }));
+			if (blink && Number.isInteger(pins.led)) {
+				options.unshift({ label: 'Board LED', description: pins.ledAlias + ' · GPIO' + pins.led, useAlias: true });
+			}
+			const selected = await window.showQuickPick(options, {
+				title: blink ? 'Select LED Output' : 'Select Analog Input',
+				placeHolder: 'Choose a physical GPIO that matches your wiring on ' + board.id,
+			});
+			if (!selected) return;
+			if (!selected.useAlias) pinArgs.push('--pin', String(selected.pin));
 		}
 		const [parent] = await window.showOpenDialog({
 			title: 'Choose the parent folder for the new project', canSelectFiles: false, canSelectFolders: true, canSelectMany: false,
@@ -348,7 +370,7 @@ function register(vscode, context, cli = host) {
 			value: 'my-project', validateInput: validateName });
 		if (!name) return;
 		const root = path.join(parent.fsPath, name);
-		await cli.run(exe, ['new', root, '--target', board.id, '--template', template]);
+		await cli.run(exe, ['new', root, '--target', board.id, '--template', template, ...pinArgs]);
 		// Reuse the Development Host so the unpackaged extension remains active.
 		const development = vscode.ExtensionMode && context.extensionMode === vscode.ExtensionMode.Development;
 		await commands.executeCommand('vscode.openFolder', vscode.Uri.file(root),
@@ -414,13 +436,14 @@ function register(vscode, context, cli = host) {
 	}
 
 	async function confirmInstall(exe, core, retry = '', prefix = []) {
+		const label = core.name || chipLabel(core.id);
 		if (core.problem || core.supported === false)
-			throw new Error(core.problem || chipLabel(core.id) + ' is unavailable on this computer.');
+			throw new Error(core.problem || label + ' is unavailable on this computer.');
 		if (core.installed) {
-			void window.showInformationMessage(chipLabel(core.id) + ' is already installed.');
+			void window.showInformationMessage(label + ' is already installed.');
 			return;
 		}
-		const yes = await window.showInformationMessage('Install the ' + chipLabel(core.id) + ' chip core?', {
+		const yes = await window.showInformationMessage('Install the ' + label + ' chip core?', {
 			modal: true, detail: (offline()
 				? 'Offline mode only uses installed components. Disable silicts.offline to download missing tools.'
 				: 'SilicTS may download and run development tools. Firmware builds may also download project dependencies such as LVGL or Arduino.') + retry,
@@ -433,7 +456,7 @@ function register(vscode, context, cli = host) {
 		if (!exe) return;
 		const cores = await coreList(exe);
 		const options = cores.map(core => ({
-			label: chipLabel(core.id), detail: core.problem, core,
+			label: core.name || chipLabel(core.id), detail: core.problem, core,
 			description: core.problem || core.supported === false ? 'Unavailable' : core.installed ? 'Installed' : 'Available',
 		}));
 		const choice = await window.showQuickPick(options, { title: 'Install Chip Core' });
@@ -528,7 +551,7 @@ function register(vscode, context, cli = host) {
 			const exe = await manager(current);
 			if (!exe) return;
 			const core = (await coreList(exe)).find(item => item.id === id);
-			if (!core) throw new Error('Core profile saved. A compatible SilicTS toolchain is required for ' + id + '.');
+			if (!core) return window.showInformationMessage('Chip profile saved. A compatible SilicTS toolchain is required for ' + id + '.');
 			return confirmInstall(exe, core);
 		},
 	});

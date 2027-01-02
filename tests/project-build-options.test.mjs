@@ -32,10 +32,24 @@ test('app build defaults and editor schema accept the same typed options', t => 
 	for (const [key, settings] of Object.entries(buildSchema.properties)) {
 		for (const value of settings.enum ?? [true, false]) {
 			const build = { [key]: value };
-			const project = write({ ...app, build });
+			const target = key === 'cpuFrequency' && ({ 48: 'uvm-esp32h2-reference', 64: 'uvm-esp32h2-reference', 96: 'uvm-esp32h2-reference', 120: 'uvm-esp32c6-reference', 360: 'uvm-esp32p4-reference', 600: 'teensy41' })[value];
+			const project = write({ ...app, target: target || app.target, build });
 			assert.deepEqual(project.diagnostics, []);
 			assert.deepEqual(project.build, build);
 			assert.equal(parse()[key], typeof value === 'number' ? String(value) : value);
+		}
+	}
+});
+
+test('project clocks match the selected board rather than the union of supported frequencies', t => {
+	const { write } = fixture(t);
+	for (const [target, allowed] of [['uvm-esp32c6-reference', [80, 120, 160]], ['uvm-esp32p4-reference', [360]],
+		['uvm-esp32h2-reference', [48, 64, 96]], ['uvm-esp32c2-reference', [80, 120]],
+		['uvm-esp32c5-reference', [80, 160, 240]], ['teensy41', [600]], ['ES3C28P', [80, 160, 240]]]) {
+		for (const cpuFrequency of [48, 64, 80, 96, 120, 160, 240, 360, 600, 'highest']) {
+			const project = write({ ...app, target, build: { cpuFrequency } });
+			if (allowed.includes(cpuFrequency) || cpuFrequency === 'highest') assert.deepEqual(project.diagnostics, []);
+			else assert.match(project.diagnostics[0].messageText, /build\.cpuFrequency must be one of/);
 		}
 	}
 });

@@ -3,6 +3,7 @@ import { mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import ts from 'typescript';
+import { firmwareCores } from '../hardware/cores.mjs';
 import { chipForBoard, descriptionCatalog } from '../hardware/board-packages.mjs';
 import { driverManifests } from '../hardware/drivers.mjs';
 import insights from './vscode-extension/insights.cjs';
@@ -120,8 +121,9 @@ export function editorReference() {
 	const hardware = path.join(root, 'hardware');
 	for (const [id, profile] of Object.entries(descriptionCatalog('boards', hardware))) {
 		const { chip, name, pins, reservedPins, defaultDisplay: display, defaultTouch, defaultAudio, drives } = profile;
-		const { spiPorts, i2cPorts, uartPorts, i2sPorts, peripherals, pins: gpio } = chipForBoard(profile);
+		const { cpuFrequenciesMHz, spiPorts, i2cPorts, uartPorts, i2sPorts, peripherals, pins: gpio } = chipForBoard(profile);
 		chips[chip] = {
+			name: firmwareCores.find(core => core.id === chip)?.name, cpuFrequenciesMHz,
 			spiPorts, i2cPorts, uartPorts, i2sPorts, peripherals,
 			capabilities: Object.fromEntries(gpio.map(p => [p.number, p.capabilities])),
 		};

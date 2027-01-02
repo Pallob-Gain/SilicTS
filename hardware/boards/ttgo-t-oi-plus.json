@@ -1,0 +1,82 @@
+{
+	"format": "silicts-board-v1",
+	"id": "ttgo-t-oi-plus",
+	"name": "TTGO T-OI PLUS RISC-V ESP32-C3",
+	"chip": "esp32c3",
+	"module": "ttgo-t-oi-plus",
+	"revision": "1",
+	"arduino": {
+		"id": "ttgo-t-oi-plus",
+		"version": "3.3.0",
+		"variant": "ttgo-t-oi-plus",
+		"psramDefaultEnabled": false,
+		"flashMode": "dio",
+		"flashFrequency": "80m",
+		"partitions": "default",
+		"menu": {
+			"FlashMode": "qio",
+			"FlashSize": "4M"
+		}
+	},
+	"memory": {
+		"flash": {
+			"sizeMiB": 4
+		}
+	},
+	"firmware": {
+		"consoleUart": {
+			"port": 0,
+			"tx": 21,
+			"rx": 20,
+			"baudRate": 115200
+		}
+	},
+	"exposedPins": [
+		2,
+		3,
+		4,
+		5,
+		6,
+		7,
+		18,
+		19,
+		20,
+		21
+	],
+	"reservedPins": {
+		"2": "Boot strapping pin",
+		"18": "USB Serial/JTAG",
+		"19": "USB Serial/JTAG"
+	},
+	"pins": {
+		"A1": 2,
+		"A2": 4,
+		"A3": 5,
+		"BAT_ADC_PIN": 2,
+		"BUILTIN_LED": 3,
+		"LED_BUILTIN": 3,
+		"MISO": 5,
+		"MOSI": 6,
+		"RX": 20,
+		"SCK": 4,
+		"SCL": 18,
+		"SDA": 19,
+		"SS": 7,
+		"TX": 21,
+		"UART_TX": 21,
+		"UART_RX": 20,
+		"I2C_SDA": 19,
+		"I2C_SCL": 18,
+		"STATUS_LED": 3,
+		"GPIO2": 2,
+		"GPIO3": 3,
+		"GPIO4": 4,
+		"GPIO5": 5,
+		"GPIO6": 6,
+		"GPIO7": 7,
+		"GPIO18": 18,
+		"GPIO19": 19,
+		"GPIO20": 20,
+		"GPIO21": 21
+	}
+}

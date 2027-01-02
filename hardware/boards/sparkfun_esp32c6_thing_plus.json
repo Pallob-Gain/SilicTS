@@ -1,0 +1,91 @@
+{
+	"format": "silicts-board-v1",
+	"id": "sparkfun_esp32c6_thing_plus",
+	"name": "SparkFun ESP32-C6 Thing Plus",
+	"chip": "esp32c6",
+	"module": "sparkfun_esp32c6_thing_plus",
+	"revision": "1",
+	"arduino": {
+		"id": "sparkfun_esp32c6_thing_plus",
+		"version": "3.3.0",
+		"variant": "sparkfun_esp32c6_thing_plus",
+		"psramDefaultEnabled": false,
+		"flashMode": "dio",
+		"flashFrequency": "80m",
+		"partitions": "default",
+		"menu": {
+			"CDCOnBoot": "default",
+			"FlashMode": "qio",
+			"FlashSize": "4M"
+		}
+	},
+	"memory": {
+		"flash": {
+			"sizeMiB": 4
+		}
+	},
+	"firmware": {
+		"consoleUart": {
+			"port": 0,
+			"tx": 16,
+			"rx": 17,
+			"baudRate": 115200
+		}
+	},
+	"exposedPins": [
+		0,
+		1,
+		2,
+		3,
+		4,
+		5,
+		6,
+		7,
+		16,
+		17,
+		19,
+		20,
+		21,
+		23
+	],
+	"reservedPins": {
+		"4": "Boot strapping pin",
+		"5": "Boot strapping pin"
+	},
+	"pins": {
+		"A0": 0,
+		"A1": 1,
+		"A2": 2,
+		"A3": 3,
+		"A4": 4,
+		"A5": 5,
+		"A6": 6,
+		"MISO": 21,
+		"MOSI": 20,
+		"PIN_RGB_LED": 23,
+		"RX": 17,
+		"SCK": 19,
+		"SCL": 7,
+		"SDA": 6,
+		"SS": 5,
+		"TX": 16,
+		"UART_TX": 16,
+		"UART_RX": 17,
+		"I2C_SDA": 6,
+		"I2C_SCL": 7,
+		"GPIO0": 0,
+		"GPIO1": 1,
+		"GPIO2": 2,
+		"GPIO3": 3,
+		"GPIO4": 4,
+		"GPIO5": 5,
+		"GPIO6": 6,
+		"GPIO7": 7,
+		"GPIO16": 16,
+		"GPIO17": 17,
+		"GPIO19": 19,
+		"GPIO20": 20,
+		"GPIO21": 21,
+		"GPIO23": 23
+	}
+}

@@ -294,6 +294,10 @@ function register(vscode, context, options) {
 	const reset = watch(vscode, context, { ...options, onPublish });
 	return {
 		reset,
+		async boardChip(target) {
+			const ref = await load();
+			if (Object.hasOwn(ref.boards, target)) return ref.chips[ref.boards[target].chip];
+		},
 		async sdkDocs() {
 			const ref = await load();
 			const choice = await window.showQuickPick(choices(ref), {

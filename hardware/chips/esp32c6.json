@@ -1,0 +1,478 @@
+{
+	"format": "silicts-chip-v1",
+	"id": "esp32c6",
+	"cpuFrequenciesMHz": [
+		80,
+		120,
+		160
+	],
+	"pins": [
+		{
+			"number": 0,
+			"capabilities": [
+				"input",
+				"output",
+				"pull-up",
+				"pull-down",
+				"open-drain",
+				"interrupt",
+				"spi",
+				"i2c",
+				"uart",
+				"adc"
+			]
+		},
+		{
+			"number": 1,
+			"capabilities": [
+				"input",
+				"output",
+				"pull-up",
+				"pull-down",
+				"open-drain",
+				"interrupt",
+				"spi",
+				"i2c",
+				"uart",
+				"adc"
+			]
+		},
+		{
+			"number": 2,
+			"capabilities": [
+				"input",
+				"output",
+				"pull-up",
+				"pull-down",
+				"open-drain",
+				"interrupt",
+				"spi",
+				"i2c",
+				"uart",
+				"adc"
+			]
+		},
+		{
+			"number": 3,
+			"capabilities": [
+				"input",
+				"output",
+				"pull-up",
+				"pull-down",
+				"open-drain",
+				"interrupt",
+				"spi",
+				"i2c",
+				"uart",
+				"adc"
+			]
+		},
+		{
+			"number": 4,
+			"capabilities": [
+				"input",
+				"output",
+				"pull-up",
+				"pull-down",
+				"open-drain",
+				"interrupt",
+				"spi",
+				"i2c",
+				"uart",
+				"adc"
+			]
+		},
+		{
+			"number": 5,
+			"capabilities": [
+				"input",
+				"output",
+				"pull-up",
+				"pull-down",
+				"open-drain",
+				"interrupt",
+				"spi",
+				"i2c",
+				"uart",
+				"adc"
+			]
+		},
+		{
+			"number": 6,
+			"capabilities": [
+				"input",
+				"output",
+				"pull-up",
+				"pull-down",
+				"open-drain",
+				"interrupt",
+				"spi",
+				"i2c",
+				"uart",
+				"adc"
+			]
+		},
+		{
+			"number": 7,
+			"capabilities": [
+				"input",
+				"output",
+				"pull-up",
+				"pull-down",
+				"open-drain",
+				"interrupt",
+				"spi",
+				"i2c",
+				"uart"
+			]
+		},
+		{
+			"number": 8,
+			"capabilities": [
+				"input",
+				"output",
+				"pull-up",
+				"pull-down",
+				"open-drain",
+				"interrupt",
+				"spi",
+				"i2c",
+				"uart"
+			]
+		},
+		{
+			"number": 9,
+			"capabilities": [
+				"input",
+				"output",
+				"pull-up",
+				"pull-down",
+				"open-drain",
+				"interrupt",
+				"spi",
+				"i2c",
+				"uart"
+			]
+		},
+		{
+			"number": 10,
+			"capabilities": [
+				"input",
+				"output",
+				"pull-up",
+				"pull-down",
+				"open-drain",
+				"interrupt",
+				"spi",
+				"i2c",
+				"uart"
+			]
+		},
+		{
+			"number": 11,
+			"capabilities": [
+				"input",
+				"output",
+				"pull-up",
+				"pull-down",
+				"open-drain",
+				"interrupt",
+				"spi",
+				"i2c",
+				"uart"
+			]
+		},
+		{
+			"number": 12,
+			"capabilities": [
+				"input",
+				"output",
+				"pull-up",
+				"pull-down",
+				"open-drain",
+				"interrupt",
+				"spi",
+				"i2c",
+				"uart"
+			]
+		},
+		{
+			"number": 13,
+			"capabilities": [
+				"input",
+				"output",
+				"pull-up",
+				"pull-down",
+				"open-drain",
+				"interrupt",
+				"spi",
+				"i2c",
+				"uart"
+			]
+		},
+		{
+			"number": 14,
+			"capabilities": [
+				"input",
+				"output",
+				"pull-up",
+				"pull-down",
+				"open-drain",
+				"interrupt",
+				"spi",
+				"i2c",
+				"uart"
+			]
+		},
+		{
+			"number": 15,
+			"capabilities": [
+				"input",
+				"output",
+				"pull-up",
+				"pull-down",
+				"open-drain",
+				"interrupt",
+				"spi",
+				"i2c",
+				"uart"
+			]
+		},
+		{
+			"number": 16,
+			"capabilities": [
+				"input",
+				"output",
+				"pull-up",
+				"pull-down",
+				"open-drain",
+				"interrupt",
+				"spi",
+				"i2c",
+				"uart"
+			]
+		},
+		{
+			"number": 17,
+			"capabilities": [
+				"input",
+				"output",
+				"pull-up",
+				"pull-down",
+				"open-drain",
+				"interrupt",
+				"spi",
+				"i2c",
+				"uart"
+			]
+		},
+		{
+			"number": 18,
+			"capabilities": [
+				"input",
+				"output",
+				"pull-up",
+				"pull-down",
+				"open-drain",
+				"interrupt",
+				"spi",
+				"i2c",
+				"uart"
+			]
+		},
+		{
+			"number": 19,
+			"capabilities": [
+				"input",
+				"output",
+				"pull-up",
+				"pull-down",
+				"open-drain",
+				"interrupt",
+				"spi",
+				"i2c",
+				"uart"
+			]
+		},
+		{
+			"number": 20,
+			"capabilities": [
+				"input",
+				"output",
+				"pull-up",
+				"pull-down",
+				"open-drain",
+				"interrupt",
+				"spi",
+				"i2c",
+				"uart"
+			]
+		},
+		{
+			"number": 21,
+			"capabilities": [
+				"input",
+				"output",
+				"pull-up",
+				"pull-down",
+				"open-drain",
+				"interrupt",
+				"spi",
+				"i2c",
+				"uart"
+			]
+		},
+		{
+			"number": 22,
+			"capabilities": [
+				"input",
+				"output",
+				"pull-up",
+				"pull-down",
+				"open-drain",
+				"interrupt",
+				"spi",
+				"i2c",
+				"uart"
+			]
+		},
+		{
+			"number": 23,
+			"capabilities": [
+				"input",
+				"output",
+				"pull-up",
+				"pull-down",
+				"open-drain",
+				"interrupt",
+				"spi",
+				"i2c",
+				"uart"
+			]
+		},
+		{
+			"number": 24,
+			"capabilities": [
+				"input",
+				"output",
+				"pull-up",
+				"pull-down",
+				"open-drain",
+				"interrupt",
+				"spi",
+				"i2c",
+				"uart"
+			]
+		},
+		{
+			"number": 25,
+			"capabilities": [
+				"input",
+				"output",
+				"pull-up",
+				"pull-down",
+				"open-drain",
+				"interrupt",
+				"spi",
+				"i2c",
+				"uart"
+			]
+		},
+		{
+			"number": 26,
+			"capabilities": [
+				"input",
+				"output",
+				"pull-up",
+				"pull-down",
+				"open-drain",
+				"interrupt",
+				"spi",
+				"i2c",
+				"uart"
+			]
+		},
+		{
+			"number": 27,
+			"capabilities": [
+				"input",
+				"output",
+				"pull-up",
+				"pull-down",
+				"open-drain",
+				"interrupt",
+				"spi",
+				"i2c",
+				"uart"
+			]
+		},
+		{
+			"number": 28,
+			"capabilities": [
+				"input",
+				"output",
+				"pull-up",
+				"pull-down",
+				"open-drain",
+				"interrupt",
+				"spi",
+				"i2c",
+				"uart"
+			]
+		},
+		{
+			"number": 29,
+			"capabilities": [
+				"input",
+				"output",
+				"pull-up",
+				"pull-down",
+				"open-drain",
+				"interrupt",
+				"spi",
+				"i2c",
+				"uart"
+			]
+		},
+		{
+			"number": 30,
+			"capabilities": [
+				"input",
+				"output",
+				"pull-up",
+				"pull-down",
+				"open-drain",
+				"interrupt",
+				"spi",
+				"i2c",
+				"uart"
+			]
+		}
+	],
+	"spiPorts": [
+		2
+	],
+	"i2cPorts": [
+		0
+	],
+	"peripherals": {
+		"adcPins": [
+			0,
+			1,
+			2,
+			3,
+			4,
+			5,
+			6
+		],
+		"ledcChannels": 0,
+		"pcntUnits": 0,
+		"mcpwmGroups": 0,
+		"rmtTxChannels": 0
+	},
+	"uartPorts": [
+		0,
+		1
+	],
+	"i2sPorts": []
+}

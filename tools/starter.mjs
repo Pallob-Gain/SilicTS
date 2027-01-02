@@ -1,4 +1,6 @@
-// SilicTS Touch Counter starter and offline editor setup.
+// SilicTS project starters and offline editor setup.
+import { chipForBoard } from '../hardware/board-packages.mjs';
+import { resolveCore } from '../hardware/cores.mjs';
 import { randomUUID } from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
@@ -105,23 +107,70 @@ export async function prepareEditor(directoryPath, {
 	});
 }
 
+/** Pin choices are computed once from the same board and chip definitions used by the compiler. */
+export function starterPins(board) {
+	const chip = chipForBoard(board);
+	const uart = board.firmware?.consoleUart;
+	const outputs = [], analog = [];
+	const adcPins = chip.peripherals?.adcPins ?? [];
+	const busy = new Set([uart?.tx, uart?.rx]), inputOnly = new Set();
+	for (const [key, pin] of Object.entries(board.pins)) {
+		if (/^(?:BATTERY_ADC|BAT_ADC_PIN|BAT_MEASURE|BUTTON|BUTTON_BUILTIN|BUILTIN_BUTTON|KEY_BUILTIN|SW\d+|VBAT|VBUS_SENSE|VBAT_SENSE)$/.test(key)) inputOnly.add(pin);
+		if (/^(?:DISPLAY|TOUCH|AUDIO|SD)_/.test(key) || /^(?:PIN_DAC_MUTE|IMUSD)$/.test(key) ||
+			/^(?:RGB_LED|RGB_BUILTIN|RGB_DATA|RGB_LED_PIN|PIN_RGB_LED|PIN_NEOPIXEL|NEOPIXEL_PIN|NEOPIXEL_DATA|PIXEL_BUILTIN)$/.test(key))
+			busy.add(pin);
+	}
+	const transport = starterConsole(board);
+	for (const { number, capabilities } of chip.pins) {
+		if (!board.exposedPins.includes(number) || Object.hasOwn(board.reservedPins, number) || busy.has(number)) continue;
+		if (capabilities.includes('output') && !inputOnly.has(number)) outputs.push(number);
+		if (transport !== 'none' && capabilities.includes('adc') && adcPins.includes(number)) analog.push(number);
+	}
+	const led = ['STATUS_LED', 'LED_BUILTIN', 'BUILTIN_LED'].find(key => outputs.includes(board.pins[key]));
+	return { outputs, analog, ...(led && { led: board.pins[led], ledAlias: led }) };
+}
+
+function starterConsole(board) {
+	if (board.chip === 'desktop') return undefined;
+	return resolveCore(board.chip).console.default ?? (board.firmware?.consoleUart ? 'uart' : 'none');
+}
+
+function pinSource(main, template, board, pin) {
+	if (!board) throw new Error('Choose a supported board for the ' + template + ' starter.');
+	const choices = starterPins(board);
+	const blink = template === 'blink';
+	const pins = blink ? choices.outputs : choices.analog;
+	if (!pins.length) throw new Error(board.id + (blink ? ' has no available output pin.' : ' needs an available ADC input and console for Analog Read.'));
+	const token = blink ? 'target.pins.STATUS_LED' : 'target.pins.GPIO1';
+	if (!main.includes(token)) throw new Error('Invalid template pin for ' + template);
+	if (pin === undefined && blink && choices.ledAlias)
+		return main.replace(token, 'target.pins.' + choices.ledAlias);
+	if (!/^(?:0|[1-9][0-9]?)$/.test(String(pin)) || !pins.includes(Number(pin))) {
+		const purpose = blink ? 'an LED output' : 'an ADC input';
+		throw new Error('Select ' + purpose + ' for ' + board.id + ' with --pin <GPIO>. Available GPIOs: ' + pins.join(', '));
+	}
+	if (board.pins['GPIO' + pin] === Number(pin)) return main.replace(token, 'target.pins.GPIO' + pin);
+	return main.replace(/^import \{ target \} from '@silicts\/target';\r?\n/m, '').replace(token, String(pin));
+}
+
 export async function createStarter(directoryPath, {
 	target = 'desktop', name = path.basename(path.resolve(directoryPath)),
-	engineRoot = moduleRoot, template,
+	engineRoot = moduleRoot, template, pin,
 } = {}) {
-	if (template === undefined) {
-		const { BOARD_PROFILES } = await import('../hardware/catalog.mjs');
-		const board = BOARD_PROFILES[target];
-		template = board && (!board.defaultDisplay || !board.defaultTouch) ? 'hello' : 'touch-counter';
-	}
-	if (template !== 'touch-counter' && template !== 'hello')
-		throw new Error('Unknown template. Use touch-counter or hello.');
+	const { BOARD_PROFILES } = await import('../hardware/catalog.mjs');
+	const board = BOARD_PROFILES[target];
+	template ??= board && (!board.defaultDisplay || !board.defaultTouch) ? 'hello' : 'touch-counter';
+	const usesPin = template === 'blink' || template === 'analog-read';
+	if (!usesPin && template !== 'touch-counter' && template !== 'hello')
+		throw new Error('Unknown template. Use touch-counter, hello, blink or analog-read.');
+	if (!usesPin && pin !== undefined) throw new Error('--pin requires the blink or analog-read template.');
 	if (typeof name !== 'string' || !name.trim()) throw new Error('A SilicTS project requires a name.');
 	if (typeof target !== 'string' || !target.trim()) throw new Error('Set a board target or use desktop.');
 	const root = path.resolve(directoryPath);
 	const source = path.join(engineRoot, 'templates', template, 'src');
 	const license = await fs.readFile(path.join(engineRoot, 'LICENSE'));
-	const main = await fs.readFile(path.join(source, 'main.ts'));
+	const code = await fs.readFile(path.join(source, 'main.ts'), 'utf8');
+	const main = usesPin ? pinSource(code, template, board, pin) : code;
 	const app = template === 'touch-counter' && await fs.readFile(path.join(source, 'app.tsx'));
 	await directory(root);
 	if ((await fs.readdir(root)).length) throw new Error('Choose a new or empty directory. Found files in ' + root);
@@ -131,6 +180,7 @@ export async function createStarter(directoryPath, {
 	const build = Object.fromEntries(Object.entries(schema.$defs.build.properties)
 		.filter(([, field]) => Object.hasOwn(field, 'default'))
 		.map(([key, field]) => [key, field.default]));
+	if (board && board.chip !== 'desktop') build.console = starterConsole(board);
 	const manifest = path.join(root, 'silicts.json');
 	await fs.mkdir(path.join(root, 'src'));
 	await fs.mkdir(path.join(root, 'assets'));

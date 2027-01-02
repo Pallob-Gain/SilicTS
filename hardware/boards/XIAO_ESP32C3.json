@@ -1,0 +1,92 @@
+{
+	"format": "silicts-board-v1",
+	"id": "XIAO_ESP32C3",
+	"name": "XIAO_ESP32C3",
+	"chip": "esp32c3",
+	"module": "XIAO_ESP32C3",
+	"revision": "1",
+	"arduino": {
+		"id": "XIAO_ESP32C3",
+		"version": "3.3.0",
+		"variant": "XIAO_ESP32C3",
+		"psramDefaultEnabled": false,
+		"flashMode": "dio",
+		"flashFrequency": "80m",
+		"partitions": "default",
+		"menu": {
+			"CDCOnBoot": "default",
+			"FlashMode": "qio",
+			"FlashSize": "4M"
+		}
+	},
+	"memory": {
+		"flash": {
+			"sizeMiB": 4
+		}
+	},
+	"firmware": {
+		"consoleUart": {
+			"port": 0,
+			"tx": 21,
+			"rx": 20,
+			"baudRate": 115200
+		}
+	},
+	"exposedPins": [
+		2,
+		3,
+		4,
+		5,
+		6,
+		7,
+		8,
+		9,
+		10,
+		20,
+		21
+	],
+	"reservedPins": {
+		"2": "Boot strapping pin",
+		"8": "Boot strapping pin",
+		"9": "Boot strapping pin"
+	},
+	"pins": {
+		"A0": 2,
+		"A1": 3,
+		"A2": 4,
+		"D0": 2,
+		"D1": 3,
+		"D10": 10,
+		"D2": 4,
+		"D3": 5,
+		"D4": 6,
+		"D5": 7,
+		"D6": 21,
+		"D7": 20,
+		"D8": 8,
+		"D9": 9,
+		"MISO": 9,
+		"MOSI": 10,
+		"RX": 20,
+		"SCK": 8,
+		"SCL": 7,
+		"SDA": 6,
+		"SS": 20,
+		"TX": 21,
+		"UART_TX": 21,
+		"UART_RX": 20,
+		"I2C_SDA": 6,
+		"I2C_SCL": 7,
+		"GPIO2": 2,
+		"GPIO3": 3,
+		"GPIO4": 4,
+		"GPIO5": 5,
+		"GPIO6": 6,
+		"GPIO7": 7,
+		"GPIO8": 8,
+		"GPIO9": 9,
+		"GPIO10": 10,
+		"GPIO20": 20,
+		"GPIO21": 21
+	}
+}

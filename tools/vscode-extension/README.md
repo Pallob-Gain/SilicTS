@@ -15,6 +15,8 @@ You need Windows x64, the [Microsoft Visual C++ x64 runtime](https://aka.ms/vc14
 2. Run **SilicTS: New Project**. Choose **Desktop simulator**, **desktop** and **Touch Counter**. Select a parent folder and enter a name.
 3. Click **Simulate**. Try **Tap here** and **Reset**. Close the simulator, change `taps.value++` in `src/app.tsx` to `taps.value += 2`, save and simulate again.
 
+To start without a display, choose **Blink** or **Analog Read** in **SilicTS: New Project**. Blink can toggle the board LED when the board declares a usable one, or you can choose an output GPIO for an external LED. Analog Read samples the selected ADC input every 500 ms. Open **Monitor** for board output. The installed CLI advertises the available starters and pins for each board.
+
 The installer downloads a verified [Windows release](https://github.com/Pallob-Gain/SilicTS/releases) and GTK simulator dependencies. An existing verified release in the default folder is reused. No separate Node.js or Rust setup is required.
 
 ## Work in the editor

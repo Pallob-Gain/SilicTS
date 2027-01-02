@@ -1,0 +1,76 @@
+{
+	"format": "silicts-board-v1",
+	"id": "dfrobot_beetle_esp32c6",
+	"name": "DFRobot Beetle ESP32-C6",
+	"chip": "esp32c6",
+	"module": "dfrobot_beetle_esp32c6",
+	"revision": "1",
+	"arduino": {
+		"id": "dfrobot_beetle_esp32c6",
+		"version": "3.3.0",
+		"variant": "dfrobot_beetle_esp32c6",
+		"psramDefaultEnabled": false,
+		"flashMode": "dio",
+		"flashFrequency": "80m",
+		"partitions": "default",
+		"menu": {
+			"CDCOnBoot": "default",
+			"FlashMode": "qio",
+			"FlashSize": "4M"
+		}
+	},
+	"memory": {
+		"flash": {
+			"sizeMiB": 4
+		}
+	},
+	"firmware": {
+		"consoleUart": {
+			"port": 0,
+			"tx": 16,
+			"rx": 17,
+			"baudRate": 115200
+		}
+	},
+	"exposedPins": [
+		4,
+		15,
+		16,
+		17,
+		19,
+		20,
+		21,
+		22,
+		23
+	],
+	"reservedPins": {
+		"4": "Boot strapping pin",
+		"15": "Boot strapping pin"
+	},
+	"pins": {
+		"BUILTIN_LED": 15,
+		"LED_BUILTIN": 15,
+		"MISO": 21,
+		"MOSI": 22,
+		"RX": 17,
+		"SCK": 23,
+		"SCL": 20,
+		"SDA": 19,
+		"SS": 4,
+		"TX": 16,
+		"UART_TX": 16,
+		"UART_RX": 17,
+		"I2C_SDA": 19,
+		"I2C_SCL": 20,
+		"STATUS_LED": 15,
+		"GPIO4": 4,
+		"GPIO15": 15,
+		"GPIO16": 16,
+		"GPIO17": 17,
+		"GPIO19": 19,
+		"GPIO20": 20,
+		"GPIO21": 21,
+		"GPIO22": 22,
+		"GPIO23": 23
+	}
+}

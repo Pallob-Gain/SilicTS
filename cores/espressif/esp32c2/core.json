@@ -1,0 +1,91 @@
+{
+	"format": "silicts-core-v1",
+	"id": "esp32c2",
+	"name": "ESP32-C2",
+	"vendor": "espressif",
+	"architecture": "riscv32",
+	"platform": "esp-idf",
+	"cpu": "esp32c2",
+	"toolchain": "esp32s3",
+	"driverPlatform": "esp32c2",
+	"platformSources": "platforms/esp32s3",
+	"romFile": "esp32c2_rev100_rom.elf",
+	"build": {
+		"backend": "esp-idf-basic",
+		"targetTriple": "riscv32-esp-elf",
+		"rustTarget": "riscv32imc-esp-espidf",
+		"rustFlags": [],
+		"rustLibrary": "libuvm_esp32s3.a",
+		"gccPrefix": "riscv32-esp-elf",
+		"gccTool": "riscv32-esp-elf",
+		"elfMachine": 243,
+		"hardwareLoops": false,
+		"clangFlags": [
+			"-march=rv32imc_zicsr_zifencei",
+			"-mabi=ilp32"
+		],
+		"imageChipId": 12,
+		"bootloaderOffset": 0
+	},
+	"memory": {
+		"flashMiB": [
+			2,
+			4,
+			8,
+			16
+		],
+		"requiresPsram": false,
+		"internal": {
+			"data": [
+				"0x3fca0000",
+				"0x3fce0000"
+			],
+			"instruction": [
+				"0x4037c000",
+				"0x403c0000"
+			],
+			"linkerLayouts": [
+				[
+					"dram0_0_seg 3fca0000 2eb70",
+					"iram0_0_seg 40380000 2eb70"
+				]
+			],
+			"heapStarts": [
+				"_heap_start"
+			],
+			"heapAlignment": {
+				".dram0.heap_start": 16
+			}
+		}
+	},
+	"console": {
+		"transports": [
+			"uart",
+			"none"
+		],
+		"uartPort": 0,
+		"baudRate": 115200
+	},
+	"features": {
+		"gpio": true,
+		"storage": false,
+		"audio": false
+	},
+	"decoders": {},
+	"numeric": {
+		"pointerBits": 32,
+		"softwareDouble": true
+	},
+	"ports": {
+		"spi": {
+			"SPI2": 2
+		},
+		"i2c": {
+			"I2C0": 0
+		},
+		"uart": {
+			"UART0": 0,
+			"UART1": 1
+		}
+	}
+}

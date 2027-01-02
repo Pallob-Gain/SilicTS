@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// uVM portable ESP32-S3 toolchain provisioning. Project license not selected.
+// SilicTS shared ESP-IDF toolchain provisioning. MIT licensed.
 import { firmwareCore, defaultFirmwareCore } from '../hardware/cores.mjs';
 import fs from 'node:fs';
 import { mkdir, open, rename, unlink } from 'node:fs/promises';
@@ -54,6 +54,23 @@ function idfTool(paths, name, relative, core = defaultFirmwareCore) {
 	}
 	if (!fs.existsSync(directory)) return undefined;
 	return firstFile(fs.readdirSync(directory).sort((a, b) => b.localeCompare(a, undefined, { numeric: true })).map(version => path.join(directory, version, relative)));
+}
+// ESP-IDF ships one GCC package per architecture family. Several chips
+// select different executable prefixes in the same Xtensa installation.
+function installedIdfTools(env, paths, core) {
+	const { gccTool, gccPrefix } = core.build;
+	const gcc = gccPrefix + '-gcc' + suffix;
+	return {
+		gcc: firstFile([env.UVM_ESP_GCC, path.join(paths.llvm, gccTool, 'bin', gcc),
+			idfTool(paths, gccTool, path.join(gccTool, 'bin', gcc), core)]),
+		python: firstFile([env.UVM_ESP_PYTHON, pythonEnvironment(paths.envRoot)]),
+		cmake: firstFile([env.UVM_ESP_CMAKE, idfTool(paths, 'cmake', 'bin/cmake' + suffix),
+			idfTool(paths, 'cmake', 'cmake-3.30.2-windows-x86_64/bin/cmake' + suffix)]),
+		ninja: firstFile([env.UVM_ESP_NINJA, idfTool(paths, 'ninja', 'ninja' + suffix)]),
+	};
+}
+function romDirectory(env) {
+	return env.UVM_ESP_ROM_ELF_DIR ?? path.join(env.IDF_TOOLS_PATH, 'tools', 'esp-rom-elfs', '20241011');
 }
 export function pythonEnvironment(cacheDirectory) {
 	const directory = path.join(cacheDirectory, 'tools', 'python_env');
@@ -116,13 +133,14 @@ async function install(env, arduino, paths, core) {
 	env.IDF_PATH = idf;
 	const python = env.UVM_PYTHON ?? 'python';
 	const idfTools = path.join(idf, 'tools', 'idf_tools.py');
-	const needed = ['cmake', 'ninja', 'esp-rom-elfs'];
-	if (!firstFile([env.UVM_ESP_GCC, path.join(paths.llvm, core.build.gccTool, 'bin', core.build.gccPrefix + '-gcc.exe')])) needed.push(core.build.gccTool);
-	if (!isImported(paths, 'idf') || !pythonEnvironment(paths.envRoot) ||
-		needed.some(name => !fs.existsSync(path.join(env.IDF_TOOLS_PATH, 'tools', name)))) {
-		await run(python, [idfTools, '--non-interactive', 'install', ...needed], env);
-		await run(python, [idfTools, '--non-interactive', 'install-python-env', '--features=core'], env);
-	}
+	// Recheck under the shared setup lock. Installing the first RISC-V core
+	// beside an Xtensa one must not reinstall Python, CMake, or another GCC.
+	const installed = installedIdfTools(env, paths, core);
+	const needed = ['cmake', 'ninja'].filter(name => !installed[name]);
+	if (!firstFile([path.join(romDirectory(env), core.romFile)])) needed.push('esp-rom-elfs');
+	if (!installed.gcc) needed.push(core.build.gccTool);
+	if (needed.length) await run(python, [idfTools, '--non-interactive', 'install', ...needed], env);
+	if (!installed.python) await run(python, [idfTools, '--non-interactive', 'install-python-env', '--features=core'], env);
 	const rustc = path.join(cacheDirectory, 'rust', 'esp', 'bin', 'rustc.exe');
 	if (!fs.existsSync(rustc)) {
 		const archive = path.join(paths.downloads, 'rust-1.97.0.0.zip');
@@ -143,7 +161,9 @@ async function install(env, arduino, paths, core) {
 
 /** Return a process-scoped toolchain. No rustup, global install or PATH mutation. */
 export function supportsEspTools(core) {
-	return core?.platform === 'esp-idf' && core.toolchain === 'esp32s3';
+	// The historical shared pin identifies a toolchain, not an individual chip.
+	return core?.platform === 'esp-idf' && core.toolchain === defaultFirmwareCore.toolchain &&
+		['xtensa-esp-elf', 'riscv32-esp-elf'].includes(core.build?.gccTool);
 }
 
 export async function ensureEspTools({ core = defaultFirmwareCore, setup = false, arduino = false, readOnly = false, environment = process.env, cacheDirectory } = {}) {
@@ -171,11 +191,8 @@ export async function ensureEspTools({ core = defaultFirmwareCore, setup = false
 		idf: path.resolve(env.UVM_ESP_IDF ?? path.join(cacheDirectory, 'esp-idf')),
 		rustc: firstFile([env.UVM_ESP_RUSTC, path.join(cacheDirectory, 'rust', 'esp', 'bin', `rustc${suffix}`)]),
 		cargo: firstFile([env.UVM_ESP_CARGO, path.join(cacheDirectory, 'rust', 'esp', 'bin', `cargo${suffix}`)]),
-		gcc: firstFile([env.UVM_ESP_GCC, path.join(paths.llvm, core.build.gccTool, 'bin', `${core.build.gccPrefix}-gcc${suffix}`), idfTool(paths, core.build.gccTool, `${core.build.gccTool}/bin/${core.build.gccPrefix}-gcc${suffix}`, core)]),
+		...installedIdfTools(env, paths, core),
 		clang: firstFile([env.UVM_ESP_CLANG, path.join(paths.llvm, 'esp-clang', 'bin', `clang${suffix}`)]),
-		python: firstFile([env.UVM_ESP_PYTHON, pythonEnvironment(paths.envRoot)]),
-		cmake: firstFile([env.UVM_ESP_CMAKE, idfTool(paths, 'cmake', `bin/cmake${suffix}`), idfTool(paths, 'cmake', `cmake-3.30.2-windows-x86_64/bin/cmake${suffix}`)]),
-		ninja: firstFile([env.UVM_ESP_NINJA, idfTool(paths, 'ninja', `ninja${suffix}`)]),
 		arduino: path.resolve(env.UVM_ESP_ARDUINO ?? path.join(cacheDirectory, 'arduino-esp32')),
 	};
 	const missing = Object.entries(tools).filter(([name, value]) => (name !== 'arduino' || arduino) && (!value || !fs.existsSync(value))).map(([name]) => name);
@@ -187,7 +204,7 @@ export async function ensureEspTools({ core = defaultFirmwareCore, setup = false
 	if (paths.managed) isImported(paths, 'idf'); // Also reject a colliding or mismatched import receipt on normal builds.
 	env.IDF_PATH = tools.idf;
 	env.IDF_PYTHON_ENV_PATH = path.dirname(path.dirname(tools.python));
-	env.ESP_ROM_ELF_DIR = env.UVM_ESP_ROM_ELF_DIR ?? path.join(env.IDF_TOOLS_PATH, 'tools', 'esp-rom-elfs', '20241011');
+	env.ESP_ROM_ELF_DIR = romDirectory(env);
 	env.RUSTC = tools.rustc;
 	env.PATH = [...new Set([tools.rustc, tools.cargo, tools.gcc, tools.clang, tools.python, tools.cmake, tools.ninja].map(file => path.dirname(file)))].join(path.delimiter) + path.delimiter + env.PATH;
 	return { ...tools, paths, env, coreId: core.id };
@@ -217,9 +234,12 @@ export async function verifyEspTools(tools, { signal } = {}) {
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
-	if (process.argv.slice(2).some(argument => !['--install', '--arduino'].includes(argument))) {
-		console.error('Usage: node tools/setup-esp.mjs [--install] [--arduino]'); process.exitCode = 1;
-	} else ensureEspTools({ setup: process.argv.includes('--install'), arduino: process.argv.includes('--arduino') })
+	const args = process.argv.slice(2);
+	const chips = args.filter(argument => argument.startsWith('--chip='));
+	if (chips.length > 1 || args.some(argument => !['--install', '--arduino', ...chips].includes(argument))) {
+		console.error('Usage: node tools/setup-esp.mjs [--install] [--arduino] [--chip=<chip-id>]'); process.exitCode = 1;
+	} else ensureEspTools({ core: chips.length ? { id: chips[0].slice('--chip='.length) } : defaultFirmwareCore,
+		setup: args.includes('--install'), arduino: args.includes('--arduino') })
 		.then(({ env, ...tools }) => console.log(JSON.stringify({ versions: ESP_VERSIONS, ...tools }, null, '\t')))
 		.catch(error => { console.error(error.message); process.exitCode = 1; });
 }

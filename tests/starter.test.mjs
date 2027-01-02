@@ -160,6 +160,54 @@ test('editor setup refuses linked output directories', async t => {
 	}
 });
 
+test('Blink and Analog Read compile with checked physical GPIOs and no GUI source', async t => {
+	const root = fixture(t);
+	for (const [target, template, pin, selected] of [
+		['teensy41', 'blink', undefined, 'STATUS_LED'],
+		['teensy41', 'analog-read', '14', 'GPIO14'],
+		['uvm-esp32c2-reference', 'analog-read', '0', 'GPIO0'],
+		['uvm-esp32c5-reference', 'analog-read', '4', 'GPIO4'],
+		['uvm-esp32h2-reference', 'analog-read', '1', 'GPIO1'],
+		['uvm-esp32p4-reference', 'blink', undefined, 'STATUS_LED'],
+		['esp32', 'blink', '4', 'GPIO4'],
+		['esp32c3', 'blink', '0', 'GPIO0'],
+		['esp32s3', 'blink', '2', 'GPIO2'],
+		['esp32', 'analog-read', '36', 'GPIO36'],
+		['esp32s2', 'analog-read', '1', 'GPIO1'],
+		['esp32c3', 'analog-read', '0', 'GPIO0'],
+		['esp32c6', 'analog-read', '6', 'GPIO6'],
+		['esp32p4', 'analog-read', '16', 'GPIO16'],
+		['ES3C28P', 'analog-read', '2', 'GPIO2'],
+		['desktop', 'analog-read', '1', 'GPIO1'],
+	]) {
+		const app = path.join(root, template + '-' + target);
+		const manifest = JSON.parse(fs.readFileSync(await createStarter(app, { target, template, pin }), 'utf8'));
+		if (target === 'teensy41') assert.equal(manifest.build.console, 'usb');
+		const file = path.join(app, 'src/main.ts');
+		const code = fs.readFileSync(file, 'utf8');
+		assert.ok(code.includes('target.pins.' + selected), target);
+		assert.match(code, /LICENSE-SilicTS\.txt/);
+		assert.ok(!fs.existsSync(path.join(app, 'src/app.tsx')));
+		const artifact = compileFileArtifact(file, { projectRoot: app, libraryRoot: app, target });
+		assert.deepEqual(artifact.warnings, [], target);
+		assert.ok(artifact.binary.length > 0);
+	}
+});
+
+test('starter pin validation rejects unavailable resources before creating files', async t => {
+	const app = path.join(fixture(t), 'invalid');
+	for (const [target, template, pin] of [
+		['nologo_esp32s3_pico', 'blink'], ['esp32s3', 'blink', '48'],
+		['esp32', 'blink'], ['esp32', 'blink', '1'], ['esp32', 'blink', '34'], ['esp32c3', 'blink', '9'],
+		['ES3C28P', 'blink', '1'], ['desktop', 'hello', '2'], ['teensy41', 'analog-read', '1'],
+		['esp32s3', 'analog-read'], ['esp32s3', 'analog-read', '3'], ['ES3C28P', 'analog-read', '21'],
+		['desktop', 'blink', '1 + 2'],
+	]) {
+		await assert.rejects(createStarter(app, { target, template, pin }), /--pin|ADC input/);
+		assert.ok(!fs.existsSync(app));
+	}
+});
+
 test('the default project works without onboard touch or display and rejects unknown templates', async t => {
 	const app = fixture(t);
 	const target = 'uvm-esp32s3-reference';

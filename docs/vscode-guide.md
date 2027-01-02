@@ -94,6 +94,8 @@ For a hardware board, the buttons after the port are **Build**, **Upload**, **Si
 
 Choose **Assets → Embedded** to include images, fonts and public resources in the application package. Choose **Assets → External** to build separate files for those resources. The simulator loads them alongside the package. For hardware, the firmware builder packs the resources into `assets.bin`. Rebuild after changing the setting.
 
+Choose **CPU frequency → Highest supported** to follow the selected board. For a fixed clock, the menu lists the MHz values reported by the selected toolchain or the bundled SDK reference. After switching to a chip with different clock options, open **Build Flags** and choose a compatible clock or reset the default.
+
 **Save** writes `assets` and `warningsAsErrors` at the top level of `silicts.json`. Firmware options such as `console` and `cpuFrequency` go inside `build`. **Reset all to defaults** removes the overrides when you save. **Cancel** or Escape discards pending changes.
 
 Save your source files and click **Build** first. After the build succeeds, click **Upload** and confirm the board and port. **Simulate** opens the desktop simulator. **Monitor** opens the selected serial port. Stop the monitor task before uploading again.

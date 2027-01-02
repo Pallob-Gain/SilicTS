@@ -129,7 +129,7 @@ The `--project` argument accepts an app directory or its `silicts.json` file. In
 | --- | --- |
 | `console` | `"uart"`, `"usb"`, `"none"` |
 | `coreDebugLevel` | `"none"`, `"error"`, `"warn"`, `"info"`, `"debug"`, `"verbose"` |
-| `cpuFrequency` | `80`, `160`, `240` (MHz), `"highest"` |
+| `cpuFrequency` | `"highest"` or a clock in MHz supported by the target chip. See the clock table below. |
 | `usbDfuOnBoot` | `true`, `false` |
 | `performanceProfile` | `"baseline"`, `"speed"` |
 | `icache` | `"16k"`, `"32k"` |
@@ -137,6 +137,18 @@ The `--project` argument accepts an app directory or its `silicts.json` file. In
 | `opt` | `0`, `1`, `2`, `3`, `"s"`, `"z"` |
 | `panicSites` | `"device"`, `"host"` |
 | `h264Decoder` | `"esp-h264"`, `"openh264"` |
+
+Use `"highest"` if you switch boards regularly. For an explicit clock, use a JSON number in MHz. The compiler checks it against the selected chip profile.
+
+| Chip | Available CPU clocks (MHz) |
+| --- | --- |
+| ESP32, ESP32-S2, ESP32-S3, ESP32-C5 | 80, 160, 240 |
+| ESP32-C2 | 80, 120 |
+| ESP32-C3 | 80, 160 |
+| ESP32-C6 | 80, 120, 160 |
+| ESP32-H2 | 48, 64, 96 |
+| ESP32-P4 | 360 |
+| NXP i.MX RT1062 (Teensy 4.1) | 600 |
 
 Explicit CLI options take precedence over project settings, followed by the builder defaults. Normal compatibility checks apply to the merged options. For instance, the internal USB console and USB DFU cannot both use the same PHY. The [schema](spec/silicts.schema.json) describes the available fields. Raw command strings, install actions, output paths, test and profiling switches and machine-specific serial ports stay outside the shared build configuration.
 
@@ -158,7 +170,7 @@ node tools/upload-firmware.mjs --directory out/gpios-device --port COM45 --dry-r
 | `--mode aot` | Default native build. `--mode vm` selects interpreter firmware. |
 | `--console uart` | Default UART0 at 115200 baud. Use `usb` for native USB Serial/JTAG or `none` to disable the application console. Both alternatives release UART0. |
 | `--core-debug-level info` | Default core logging. Also accepts `none`, `error`, `warn`, `debug` or `verbose`. |
-| `--cpu-frequency highest` | Default 240 MHz on ESP32-S3. Explicit values are `80`, `160` and `240`. |
+| `--cpu-frequency highest` | Use the highest clock in the selected chip profile. For a fixed clock, pass its MHz value, such as `--cpu-frequency 120` on ESP32-C6. |
 | `--usb-dfu-on-boot enable` | Disabled by default. Requires UART or no console and excludes Arduino builds. |
 | `--performance-profile speed` | Trades internal RAM for a larger instruction cache and changes optimization settings. Check [profile tradeoffs](firmware-guide.md#firmware-performance-profiles) before switching from `baseline`. |
 

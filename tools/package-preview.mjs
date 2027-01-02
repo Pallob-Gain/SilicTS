@@ -65,7 +65,7 @@ async function stage(stageDir, options) {
 	const firmware = file => engine(file, 'firmware');
 	for (const file of ['ownership-audit.mjs', 'aot-layout.mjs', 'aot-integer-loops.mjs',
 		'verify-firmware.mjs', 'upload-firmware.mjs', 'device-lock.mjs', 'host-lock.mjs', 'host_lock.py',
-		'managed-monitor.py', 'setup-esp.mjs', 'setup-lvgl.mjs', 'setup-usb-dfu.mjs',
+		'managed-monitor.py', 'setup-esp.mjs', 'setup-teensy.mjs', 'setup-lvgl.mjs', 'setup-usb-dfu.mjs',
 		'audio-codec.mjs', 'h264-codec.mjs', 'openh264-codec.mjs', 'video-codec.mjs']) firmware('tools/' + file);
 	for (const file of readdirSync(join(root, 'tools'))) {
 		if (/^firmware(?:-[\w-]+)?\.mjs$/.test(file)) firmware('tools/' + file);
@@ -74,8 +74,9 @@ async function stage(stageDir, options) {
 		'runtime/Cargo.toml', 'platforms/lvgl/Cargo.toml', 'platforms/lvgl/build.rs',
 		'platforms/lvgl/prepare_tiny_ttf.py', 'platforms/lvgl/setup.py', 'platforms/lvgl/vendor.json',
 		'platforms/lvgl/THIRD_PARTY_NOTICES.md']) firmware(file);
-	const sources = ['runtime/src', 'platforms/lvgl/native', 'platforms/lvgl/src', 'platforms/common'];
-	for (const base of new Set(firmwareCores.map(core => core.platformSources))) {
+	const sources = ['runtime/src', 'platforms/lvgl/native', 'platforms/lvgl/src', 'platforms/common', 'platforms/esp-idf/media'];
+	for (const core of firmwareCores) if (core.build.backend === 'teensy') firmware(core.platformSources + '/lowering.mjs');
+	for (const base of new Set(firmwareCores.filter(core => core.platform === 'esp-idf').map(core => core.platformSources))) {
 		for (const file of ['Cargo.toml', 'Cargo.lock', 'build.rs']) firmware(base + '/' + file);
 		for (const file of readdirSync(join(root, base))) {
 			if (/^(sdkconfig(?:\.[\w-]+)?\.defaults|partitions(?:-[\w-]+)?\.csv)$/.test(file)) firmware(base + '/' + file);
@@ -103,7 +104,8 @@ async function stage(stageDir, options) {
 	});
 
 	for (const file of ['package.json', 'docs/spec/silicts.schema.json', 'templates/touch-counter/src/main.ts',
-		'templates/touch-counter/src/app.tsx', 'templates/hello/src/main.ts', 'tools/starter.mjs', 'tools/managed.mjs', 'tools/managed-sim.mjs',
+		'templates/touch-counter/src/app.tsx', 'templates/hello/src/main.ts', 'templates/blink/src/main.ts',
+		'templates/analog-read/src/main.ts', 'tools/starter.mjs', 'tools/managed.mjs', 'tools/managed-sim.mjs',
 		'tools/managed-artifacts.mjs', 'tools/managed-project.mjs', 'tools/toolchain-paths.mjs', 'tools/aot-debug.mjs', 'tools/aot-lowering.mjs',
 		'tools/protocol.mjs', 'tools/libraries.mjs', 'tools/native-host.mjs', 'tools/native-numerics.mjs',
 		'tools/native-snapshot.mjs', 'tools/arduino-sources.mjs', 'tools/bindgen.mjs', 'tools/clang.mjs',

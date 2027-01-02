@@ -10,8 +10,23 @@ export function firmwareBoard(target) {
 	const core = firmwareCore(board.chip);
 	if (target?.chip !== undefined && board.chip !== target.chip) throw new Error('Firmware chip does not match board');
 	if (!core.memory.flashMiB.includes(board.firmware?.flashSizeMiB)) throw new Error(`Unsupported firmware target: requires an ${core.name} board with ${core.memory.flashMiB.join(' or ')} MiB flash`);
-	if (core.memory.requiresPsram && !resolveBoardMemory(board).psram) throw new Error(core.name + ' firmware currently requires declared PSRAM');
+	const { psram } = resolveBoardMemory(board);
+	if (core.memory.requiresPsram && !psram) throw new Error(core.name + ' firmware currently requires declared PSRAM');
+	if (psram && !core.memory.supportsPsram) throw new Error(core.name + ' firmware supports internal RAM only. Verify the board memory configuration.');
 	return board;
+}
+
+// Check the reachable features both before linking and during independent verification.
+export function validateEspMemoryProfile(board, features, { mode, usbDfuOnBoot, icache } = {}) {
+	if (resolveBoardMemory(board).psram) return;
+	const unavailable = ['gui', 'network', 'audio', 'filesystem', 'threading'].filter(key => features[key]);
+	if (mode && mode !== 'aot') unavailable.push('interpreter mode');
+	if (usbDfuOnBoot) unavailable.push('USB DFU on boot');
+	if (icache) unavailable.push('custom instruction cache');
+	if (unavailable.length) {
+		throw new Error(board.id + ' uses internal RAM only. The headless AOT profile does not support ' +
+			unavailable.join(', ') + '. Choose a compatible board or remove these features.');
+	}
 }
 
 export function firmwareConsole(mode, board) {

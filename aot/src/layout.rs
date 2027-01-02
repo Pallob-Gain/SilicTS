@@ -9,7 +9,7 @@ pub fn select(package: &Package, triple: &str) -> Result<Layout10, String> {
 
 pub(crate) fn for_target(triple: &str, bigint: bool) -> Result<Layout10, String> {
     match triple.split('-').next() {
-        Some("xtensa") => Ok(abi10(4, if bigint { BIGINT } else { 0 })),
+        Some("xtensa" | "riscv32") => Ok(abi10(4, if bigint { BIGINT } else { 0 })),
         Some("aarch64" | "x86_64") if !triple.contains("ilp32") && !triple.ends_with("x32") => {
             Ok(abi10(8, BIGINT))
         }

@@ -1,0 +1,83 @@
+{
+	"format": "silicts-board-v1",
+	"id": "lolin_c3_pico",
+	"name": "LOLIN C3 Pico",
+	"chip": "esp32c3",
+	"module": "lolin_c3_pico",
+	"revision": "1",
+	"arduino": {
+		"id": "lolin_c3_pico",
+		"version": "3.3.0",
+		"variant": "lolin_c3_pico",
+		"psramDefaultEnabled": false,
+		"flashMode": "dio",
+		"flashFrequency": "80m",
+		"partitions": "default",
+		"menu": {
+			"CDCOnBoot": "default"
+		}
+	},
+	"memory": {
+		"flash": {
+			"sizeMiB": 4
+		}
+	},
+	"firmware": {
+		"consoleUart": {
+			"port": 0,
+			"tx": 21,
+			"rx": 20,
+			"baudRate": 115200
+		}
+	},
+	"exposedPins": [
+		0,
+		1,
+		2,
+		3,
+		4,
+		5,
+		7,
+		8,
+		10,
+		20,
+		21
+	],
+	"reservedPins": {
+		"2": "Boot strapping pin",
+		"8": "Boot strapping pin"
+	},
+	"pins": {
+		"A0": 0,
+		"A1": 1,
+		"A2": 2,
+		"A3": 3,
+		"A4": 4,
+		"A5": 5,
+		"MISO": 0,
+		"MOSI": 4,
+		"PIN_RGB_LED": 7,
+		"RX": 20,
+		"SCK": 1,
+		"SCL": 10,
+		"SDA": 8,
+		"SS": 5,
+		"TX": 21,
+		"VBAT": 3,
+		"UART_TX": 21,
+		"UART_RX": 20,
+		"I2C_SDA": 8,
+		"I2C_SCL": 10,
+		"GPIO0": 0,
+		"GPIO1": 1,
+		"GPIO2": 2,
+		"GPIO3": 3,
+		"GPIO4": 4,
+		"GPIO5": 5,
+		"GPIO7": 7,
+		"GPIO8": 8,
+		"GPIO10": 10,
+		"GPIO20": 20,
+		"GPIO21": 21
+	}
+}

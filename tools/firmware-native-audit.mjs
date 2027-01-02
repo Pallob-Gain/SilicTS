@@ -5,6 +5,7 @@ import { emittedFunction } from './aot-lowering.mjs';
 import { gapReason, gapReasons } from './firmware-gap-reasons.mjs';
 import { linkedHardwareLoops } from './firmware-hardware-loops.mjs';
 import { checkHardwareLoops, collectTransfers } from './firmware-xtensa-transfers.mjs';
+import { collectRiscvTransfers } from './firmware-riscv-transfers.mjs';
 import { createHash } from 'node:crypto';
 import { mkdtempSync, rmSync, rmdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -135,7 +136,8 @@ function unionBytes(ranges) {
 // Bounded objdump requests avoid reading the entire IDF image or overflowing
 // the host tool's output buffer. Resolve indirect windowed calls only
 // when every incoming path proves the same target.
-function inspectCalls(owners, targets, dump, linked, loopFunctions) {
+function inspectCalls(owners, targets, dump, linked, loopFunctions, riscv) {
+	const transfers = riscv ? collectRiscvTransfers : collectTransfers;
 	const ranges = [...owners.values()].sort((a, b) => a.start - b.start);
 	for (let i = 0; i < ranges.length;) {
 		let next = i + 1;
@@ -145,7 +147,11 @@ function inspectCalls(owners, targets, dump, linked, loopFunctions) {
 			stop = Math.max(stop, ranges[next++].stop);
 		const lines = new Map();
 		let index = i;
-		for (const line of dump(start, stop).split(/\r?\n/)) {
+		const text = dump(start, stop);
+		const architecture = /file format elf32-(littleriscv|xtensa-le)\b/.exec(text)?.[1];
+		if (architecture && (architecture === 'littleriscv') !== riscv)
+			throw new Error('Linked application architecture disagrees with the LLVM target');
+		for (const line of text.split(/\r?\n/)) {
 			const ins = /^\s*([\da-f]+):/i.exec(line);
 			if (!ins) continue;
 			const at = parseInt(ins[1], 16);
@@ -156,9 +162,9 @@ function inspectCalls(owners, targets, dump, linked, loopFunctions) {
 		}
 		for (let j = i; j < next; j++) {
 			const range = ranges[j], { symbol } = range;
-			if (!loopFunctions.has(symbol) && checkHardwareLoops(lines.get(j) ?? [], symbol))
+			if (!riscv && !loopFunctions.has(symbol) && checkHardwareLoops(lines.get(j) ?? [], symbol))
 				throw new Error('Unrecorded hardware loop in ' + symbol);
-			for (const { at, dest } of collectTransfers(lines.get(j) ?? [], range.start, range.stop)) {
+			for (const { at, dest } of transfers(lines.get(j) ?? [], range.start, range.stop)) {
 				const targetsAt = targets.get(dest);
 				for (const body of range.bodies) {
 					if (!targetsAt || targetsAt.size !== 1) {
@@ -207,7 +213,9 @@ export function firmwareNativeAudit(llvm, symbols, dump, loopFunctions) {
 		if (!owner.bodies.includes(body)) owner.bodies.push(body);
 	}
 	if (!owners.size) throw new Error('No linked AOT bodies for native helper audit');
-	inspectCalls(owners, targets, dump, linked, new Set(loopFunctions));
+	const riscv = /^target triple = "riscv32-/m.test(llvm);
+	if (riscv && loopFunctions?.length) throw new Error('Xtensa hardware loops cannot target RISC-V');
+	inspectCalls(owners, targets, dump, linked, new Set(loopFunctions), riscv);
 	const totals = { generatedBytes: unionBytes([...owners.values()]), helperBytes: unionBytes(retained),
 		rustRuntimeBytes: unionBytes(runtime), irGapSites: 0, unexplainedIrSites: 0, linkedGapSites: 0, unexplainedGapSites: 0, unresolvedTransfers: 0 };
 	const reasons = {}, unexplained = {};
@@ -240,7 +248,7 @@ export function firmwareNativeAudit(llvm, symbols, dump, loopFunctions) {
 	return { version: 3, totals, irReasons: Object.fromEntries(Object.keys(gapReasons).filter(code => reasons[code]).map(code => [code, reasons[code]])), unexplained, ...(loopFunctions && { hardwareLoops: linkedHardwareLoops(loopFunctions, symbols, dump) }), helpers, bodies };
 }
 
-// The host invokes the same Xtensa tools during construction and verification.
+// The host invokes the same target tools during construction and verification.
 export function inspectNativeAudit(llvm, elf, inspect, loopFunctions) {
 	const symbols = inspect('nm', ['-C', '-S', '--defined-only', elf]);
 	const audit = file => firmwareNativeAudit(llvm, symbols, (start, stop) => inspect('objdump', [
@@ -250,7 +258,7 @@ export function inspectNativeAudit(llvm, elf, inspect, loopFunctions) {
 	try {
 		return audit(elf);
 	} catch (error) {
-		if (error.message !== 'Missing linked application disassembly') throw error;
+		if (error.message !== 'Missing linked application disassembly' || /^target triple = "riscv32-/m.test(llvm)) throw error;
 	}
 	// Some mixed ESP-IDF/LLVM links mark application code as literal data
 	// in .xt.prop. GNU objdump then prints addresses with no instructions,

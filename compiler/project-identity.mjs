@@ -1,6 +1,7 @@
 // SilicTS project identity and metadata-only member discovery. Project license not selected.
 import fs from 'node:fs';
 import path from 'node:path';
+import { chipForBoard, loadBoard } from '../hardware/board-packages.mjs';
 
 const generated = new Set(['.git', '.cache', '.silicts', '.uvm', 'node_modules', 'target', 'out', 'dist', 'build']);
 const packages = ['library', 'board', 'driver', 'core'];
@@ -15,7 +16,7 @@ const nonempty = value => typeof value === 'string' && value.trim().length > 0;
 const buildValues = {
 	console: ['uart', 'usb', 'none'],
 	coreDebugLevel: ['none', 'error', 'warn', 'info', 'debug', 'verbose'],
-	cpuFrequency: [80, 160, 240, 'highest'],
+	cpuFrequency: [48, 64, 80, 96, 120, 160, 240, 360, 600, 'highest'],
 	usbDfuOnBoot: [false, true],
 	performanceProfile: ['baseline', 'speed'],
 	icache: ['16k', '32k'],
@@ -25,7 +26,20 @@ const buildValues = {
 	h264Decoder: ['esp-h264', 'openh264'],
 };
 
-function buildOptions(value, node, report) {
+// Metadata discovery does not follow a project-supplied target path. Unknown
+// targets and registry packages receive their final check against the verified
+// board at build time. Only a numeric override needs to resolve a chip here.
+function frequencyOptions(target, directory) {
+	if (typeof target === 'string' && /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/.test(target) && !/\.(json|ts)$/.test(target)) {
+		try {
+			const chip = chipForBoard(loadBoard(target, { project: directory }));
+			if (chip.cpuFrequenciesMHz?.length) return [...chip.cpuFrequenciesMHz, 'highest'];
+		} catch { /* Board lookup belongs to the target resolver. */ }
+	}
+	return buildValues.cpuFrequency;
+}
+
+function buildOptions(value, node, report, target, directory) {
 	if (!value || typeof value !== 'object' || Array.isArray(value)) {
 		report('build must be an object of firmware defaults', node);
 		return;
@@ -36,9 +50,10 @@ function buildOptions(value, node, report) {
 		const key = property.name.text;
 		if (seen.has(key)) report('Repeated configuration key build.' + key, property.name);
 		seen.add(key);
+		const choices = key === 'cpuFrequency' && typeof value[key] === 'number' ? frequencyOptions(target, directory) : buildValues[key];
 		if (!Object.hasOwn(buildValues, key)) report('Unknown build setting ' + key, property.name);
-		else if (!buildValues[key].includes(value[key]))
-			report('build.' + key + ' must be one of ' + buildValues[key].map(v => JSON.stringify(v)).join(', '), property.initializer);
+		else if (!choices.includes(value[key]))
+			report('build.' + key + ' must be one of ' + choices.map(v => JSON.stringify(v)).join(', '), property.initializer);
 		else result[key] = value[key];
 	}
 	return result;
@@ -113,7 +128,7 @@ export function projectIdentity(settings, directory, positions, report) {
 			Array.isArray(settings.dependencies) || !Object.entries(settings.dependencies).every(([id, version]) => nonempty(id) &&
 				(nonempty(version) || version && ['local', 'global', 'arduino'].includes(version.provider) && nonempty(version.version)))))
 			error('dependencies', 'dependencies must map names to versions or native library specifications');
-		if (positions.has('build')) project.build = buildOptions(settings.build, positions.get('build').initializer, report);
+		if (positions.has('build')) project.build = buildOptions(settings.build, positions.get('build').initializer, report, settings.target, directory);
 		project.assets = settings.assets ?? 'embedded';
 		project.dependencies = settings.dependencies ?? {};
 	} else if (!validPath(directory, settings.manifest)) error('manifest', 'manifest must be a relative path inside this project');

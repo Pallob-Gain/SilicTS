@@ -1,0 +1,112 @@
+{
+	"format": "silicts-board-v1",
+	"id": "lilygo_t_eth_lite",
+	"name": "LilyGo T-ETH-Lite",
+	"chip": "esp32s3",
+	"module": "lilygo_t_eth_lite",
+	"revision": "1",
+	"arduino": {
+		"id": "lilygo_t_eth_lite",
+		"version": "3.3.0",
+		"variant": "lilygo_t_eth_lite",
+		"psramDefaultEnabled": false,
+		"flashMode": "dio",
+		"flashFrequency": "80m",
+		"partitions": "app3M_fat9M_16MB",
+		"menu": {
+			"CDCOnBoot": "default",
+			"UploadMode": "default"
+		}
+	},
+	"memory": {
+		"flash": {
+			"sizeMiB": 16
+		}
+	},
+	"firmware": {
+		"consoleUart": {
+			"port": 0,
+			"tx": 43,
+			"rx": 44,
+			"baudRate": 115200
+		}
+	},
+	"exposedPins": [
+		1,
+		2,
+		3,
+		4,
+		5,
+		6,
+		7,
+		8,
+		9,
+		10,
+		11,
+		12,
+		13,
+		14,
+		15,
+		16,
+		42,
+		43,
+		44
+	],
+	"reservedPins": {
+		"3": "Boot strapping: reserved by the uVM reference profile"
+	},
+	"pins": {
+		"A2": 3,
+		"A3": 4,
+		"A4": 5,
+		"A5": 6,
+		"A6": 7,
+		"A7": 8,
+		"ETH_PHY_CS": 9,
+		"ETH_PHY_IRQ": 13,
+		"ETH_PHY_RST": 14,
+		"ETH_PHY_SPI_MISO": 11,
+		"ETH_PHY_SPI_MOSI": 12,
+		"ETH_PHY_SPI_SCK": 10,
+		"MISO": 5,
+		"MOSI": 6,
+		"RX": 44,
+		"SCK": 7,
+		"SCL": 16,
+		"SDA": 15,
+		"SD_SS": 42,
+		"SS": 4,
+		"T1": 1,
+		"T2": 2,
+		"T3": 3,
+		"T4": 4,
+		"T5": 5,
+		"T6": 6,
+		"T7": 7,
+		"T8": 8,
+		"TX": 43,
+		"UART_TX": 43,
+		"UART_RX": 44,
+		"I2C_SDA": 15,
+		"I2C_SCL": 16,
+		"GPIO1": 1,
+		"GPIO2": 2,
+		"GPIO3": 3,
+		"GPIO4": 4,
+		"GPIO5": 5,
+		"GPIO6": 6,
+		"GPIO7": 7,
+		"GPIO8": 8,
+		"GPIO9": 9,
+		"GPIO10": 10,
+		"GPIO11": 11,
+		"GPIO12": 12,
+		"GPIO13": 13,
+		"GPIO14": 14,
+		"GPIO15": 15,
+		"GPIO16": 16,
+		"GPIO42": 42,
+		"GPIO43": 43,
+		"GPIO44": 44
+	}
+}

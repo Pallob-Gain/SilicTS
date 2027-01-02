@@ -174,11 +174,12 @@ export function loadChip(name, options) {
 	return freezeDescription(chip);
 }
 function boardDescription(file, options, seen = new Set()) {
-	const identity = fs.realpathSync(file);
-	if (seen.has(identity) || seen.size >= 8) throw new Error('Cyclic or excessively nested board alias');
-	seen.add(identity);
+	if (seen.size >= 8) throw new Error('Cyclic or excessively nested board alias');
 	const board = readDescription(file);
 	if (board.format !== 'silicts-board-alias-v1') return { board, file };
+	const identity = fs.realpathSync(file);
+	if (seen.has(identity)) throw new Error('Cyclic or excessively nested board alias');
+	seen.add(identity);
 	if (!identifier.test(board.id) || typeof board.target !== 'string' || !board.target.length ||
 		Object.keys(board).some(key => !['format', 'id', 'target'].includes(key))) throw new Error('Invalid board alias');
 	const selected = locate('boards', board.target, { ...options, baseDir: path.dirname(file) });
@@ -188,9 +189,31 @@ function boardDescription(file, options, seen = new Set()) {
 	return { board: { ...resolved.board, id: board.id }, file: resolved.file };
 }
 export function loadBoard(name = 'desktop', options = {}) {
-	const selectionFile = locate('boards', name, options);
+	return readBoard(locate('boards', name, options), options);
+}
+function readBoard(selectionFile, options, catalog) {
 	const { board, file } = boardDescription(selectionFile, options);
-	const chip = loadChip(board.chipDefinition ?? board.chip, { ...options, baseDir: path.dirname(file) });
+	if (board.referenceOnly === true) {
+		if (catalog) {
+			const { id, name, chip, referenceReasons = ['Verify the chip and memory configuration before building.'] } = board;
+			if (typeof id !== 'string' || !identifier.test(id) || typeof name !== 'string' || typeof chip !== 'string' || !identifier.test(chip) ||
+				!Array.isArray(referenceReasons) || !referenceReasons.length ||
+				referenceReasons.some(reason => typeof reason !== 'string' || !reason.trim()))
+				throw new Error('Invalid reference-only board description: ' + file);
+			if (catalog.references) catalog.references[id] ??= { id, name, chip, referenceOnly: true, referenceReasons };
+			return null;
+		}
+		throw new Error(`Board ${board.id} is reference only. ${board.referenceReasons?.join(' ') ?? 'Verify the chip and memory configuration before building.'}`);
+	}
+	// One immutable chip per ID per catalog scan. Explicit definition paths
+	// remain relative to their board and normal builds always read fresh data.
+	const chips = board.chipDefinition === undefined && identifier.test(board.chip) && !/\.(json|ts)$/.test(board.chip)
+		? catalog?.chips : undefined;
+	let chip = chips?.get(board.chip);
+	if (!chip) {
+		chip = loadChip(board.chipDefinition ?? board.chip, { ...options, baseDir: path.dirname(file) });
+		chips?.set(board.chip, chip);
+	}
 	validateBoard(board, chip);
 	// Retain the build-tool compatibility alias without mutating already validated/frozen boards.
 	if (board.memory !== undefined) board.firmware = { ...board.firmware, flashSizeMiB: resolveBoardMemory(board).flash.sizeMiB };
@@ -202,15 +225,17 @@ export function chipForBoard(board) { return origins.get(board)?.chip ?? loadChi
 export function retainBoardChip(board, chip) { origins.set(board, { chip }); return board; }
 
 /** JSON directory discovery has no source-code-maintained list of board IDs. */
-export function descriptionCatalog(kind, project = process.cwd()) {
+export function descriptionCatalog(kind, project = process.cwd(), references) {
 	const result = Object.create(null);
+	const catalog = { chips: new Map(), references };
 	for (const directory of directories(kind, project)) {
 		if (!fs.existsSync(directory)) continue;
 		for (const entry of fs.readdirSync(directory, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
 			const file = entry.isFile() && entry.name.endsWith('.json') ? path.join(directory, entry.name) :
 				entry.isDirectory() ? path.join(directory, entry.name, kind === 'boards' ? 'board.json' : 'chip.json') : null;
-			if (!file || !fs.existsSync(file)) continue;
-			const description = kind === 'boards' ? loadBoard(file, { project }) : loadChip(file, { project });
+			if (!file || (entry.isDirectory() && !fs.existsSync(file))) continue;
+			const description = kind === 'boards' ? readBoard(file, { project }, catalog) : loadChip(file, { project });
+			if (!description) continue;
 			if (!Object.hasOwn(result, description.id)) result[description.id] = description;
 		}
 	}

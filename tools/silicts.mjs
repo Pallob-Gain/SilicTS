@@ -16,7 +16,7 @@ const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 function help() {
 	console.log(`SilicTS embedded application tools
 
-  node tools/silicts.mjs targets
+  node tools/silicts.mjs targets [--all] [--json]
   node tools/silicts.mjs build SOURCE.ts [--target PROFILE] [--assets embedded|external] [--public-dir DIR] [--no-prune] [--package-version ${CURRENT_PACKAGE_VERSION}] [--warning CATEGORY=warn|error|off] [--warnings-as-errors] [-o OUTPUT.uvm]
   node tools/silicts.mjs aot PACKAGE.uvm [-o OUTPUT.exe] [--clang PATH] [--opt 0|1|2|3|s|z] [--emit-ir OUTPUT.ll] [--fixed-shape]
                          [--integer-loops on|off] [--loop-report OUTPUT.json]
@@ -26,7 +26,7 @@ function help() {
                          [--async-hot-path flash|iram] [--hardware-loops on|off] [--flash-lists on|off]
                          [--core-debug-level none|error|warn|info|debug|verbose]
                          [--h264-decoder esp-h264|openh264]
-                         [--cpu-frequency highest|80|160|240] [--usb-dfu-on-boot enable|disable]
+                         [--cpu-frequency highest|MHz] [--usb-dfu-on-boot enable|disable]
   node tools/silicts.mjs add arduino TFT_eSPI [--global|-g]
   node tools/silicts.mjs library list [--global|-g]
   node tools/silicts.mjs library use NAME [--version VERSION]
@@ -121,8 +121,9 @@ function parse(argv) {
 	if (command === "aot") return parseAot(rest);
 	if (["firmware", "add", "bind", "library", "remove", "restore", "debug"].includes(command)) return { command, args: rest };
 	if (command === "targets") {
-		if (rest.length) throw new Error("targets does not accept arguments");
-		return { command };
+		if (rest.some(arg => !["--all", "--json"].includes(arg)) || new Set(rest).size !== rest.length)
+			throw new Error("Usage: targets [--all] [--json]");
+		return { command, all: rest.includes("--all"), json: rest.includes("--json") };
 	}
 	if (!["build", "run", "inspect"].includes(command)) throw new Error(`Unknown command: ${command}`);
 	const options = { command, clicks: [], serial: [] };
@@ -343,8 +344,11 @@ async function main() {
 		return libraryCommand([options.command, ...options.args], process.cwd());
 	}
 	if (options.command === "targets") {
-		const { BOARD_PROFILES } = await import("../hardware/catalog.mjs");
-		for (const board of Object.values(BOARD_PROFILES)) console.log(`${board.id}\t${board.name}`);
+		const { listTargets } = await import("../hardware/catalog.mjs");
+		const targets = listTargets(options);
+		if (options.json) console.log(JSON.stringify({ targets }));
+		else for (const board of targets) console.log(board.id + "\t" + board.name +
+			(board.referenceOnly ? " [reference only] " + board.referenceReasons.join(" ") : ""));
 		return;
 	}
 	if (options.command === "build") {

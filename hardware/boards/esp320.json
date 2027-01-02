@@ -1,0 +1,77 @@
+{
+	"format": "silicts-board-v1",
+	"id": "esp320",
+	"name": "Electronic SweetPeas - ESP320",
+	"chip": "esp32",
+	"module": "esp320",
+	"revision": "1",
+	"arduino": {
+		"id": "esp320",
+		"version": "3.3.0",
+		"variant": "esp320",
+		"notes": [
+			"Only the UART console pins are available. Use the Hello starter."
+		],
+		"psramDefaultEnabled": false,
+		"flashMode": "qio",
+		"flashFrequency": "80m",
+		"partitions": "default",
+		"menu": {}
+	},
+	"memory": {
+		"flash": {
+			"sizeMiB": 4
+		}
+	},
+	"firmware": {
+		"consoleUart": {
+			"port": 0,
+			"tx": 1,
+			"rx": 3,
+			"baudRate": 115200
+		}
+	},
+	"exposedPins": [
+		1,
+		2,
+		3,
+		5,
+		12,
+		13,
+		14,
+		15
+	],
+	"reservedPins": {
+		"2": "Boot strapping pin",
+		"5": "Boot strapping pin",
+		"12": "Boot strapping pin",
+		"13": "JTAG",
+		"14": "JTAG",
+		"15": "Boot strapping pin"
+	},
+	"pins": {
+		"BUILTIN_LED": 5,
+		"LED_BUILTIN": 5,
+		"MISO": 12,
+		"MOSI": 13,
+		"RX": 3,
+		"SCK": 14,
+		"SCL": 14,
+		"SDA": 2,
+		"SS": 15,
+		"TX": 1,
+		"UART_TX": 1,
+		"UART_RX": 3,
+		"I2C_SDA": 2,
+		"I2C_SCL": 14,
+		"STATUS_LED": 5,
+		"GPIO1": 1,
+		"GPIO2": 2,
+		"GPIO3": 3,
+		"GPIO5": 5,
+		"GPIO12": 12,
+		"GPIO13": 13,
+		"GPIO14": 14,
+		"GPIO15": 15
+	}
+}

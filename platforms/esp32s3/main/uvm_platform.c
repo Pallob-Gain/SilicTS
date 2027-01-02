@@ -18,7 +18,7 @@
 #include "driver/uart.h"
 #include "driver/uart_select.h"
 #include "esp_attr.h"
-#include "driver/spi_master.h"
+#include "uvm_spi_hosts.h"
 #include "driver/i2c_master.h"
 #include "esp_heap_caps.h"
 #ifdef UVM_WITH_GUI
@@ -323,7 +323,7 @@ static int32_t bus_transaction_result(esp_err_t error) {
 int32_t uvm_spi_transfer(uint32_t port, int32_t sck, int32_t mosi, int32_t miso, uint32_t hz, uint32_t mode, const uint8_t *tx, uint8_t *rx, uint32_t length) {
     if ((port != 2 && port != 3) || !valid_pin(sck) || !valid_pin(mosi) || (miso >= 0 && !valid_pin(miso)) || hz < 100000 || hz > 40000000 || mode > 3 || !tx || !rx || length == 0 || length > 4096) return ESP_ERR_INVALID_ARG;
     const unsigned index = port - 2;
-    spi_host_device_t host = port == 2 ? SPI2_HOST : SPI3_HOST;
+    spi_host_device_t host = port == 2 ? SPI2_HOST : UVM_SPI_3;
 #ifdef UVM_WITH_GUI
     if (panel_bus == host) {
         if (panel_pins[0] != sck || panel_pins[1] != mosi || panel_pins[2] != miso) return ESP_ERR_INVALID_STATE;
@@ -407,7 +407,7 @@ void uvm_buses_close(void) {
         }
 #endif
 #ifndef UVM_OMIT_SPI_REGISTRY
-        if (generic_spi_owned[i]) { spi_bus_free(i == 0 ? SPI2_HOST : SPI3_HOST); generic_spi_owned[i] = false; }
+        if (generic_spi_owned[i]) { spi_bus_free(i == 0 ? SPI2_HOST : UVM_SPI_3); generic_spi_owned[i] = false; }
         for (unsigned j=0; j<3; j++) {
             if (generic_spi_pins[i][j] >= 0) gpio_reset_pin((gpio_num_t)generic_spi_pins[i][j]);
             generic_spi_pins[i][j] = -1;
@@ -549,7 +549,7 @@ int32_t uvm_display_open(uint32_t driver, uint32_t port, uint32_t width, uint32_
     }
     int pins[6] = {sck, mosi, miso, cs, dc, reset};
     memcpy(panel_pins, pins, sizeof(pins));
-    spi_host_device_t host = port == 2 ? SPI2_HOST : SPI3_HOST;
+    spi_host_device_t host = port == 2 ? SPI2_HOST : UVM_SPI_3;
     transfer_capacity = width * 32 * 2;
     panel_width = width; panel_height = height;
     transfer_pixels = heap_caps_malloc(transfer_capacity, MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL);
@@ -686,10 +686,10 @@ void app_main(void) {
 #endif
     const char *console = uvm_console_name();
 #ifdef UVM_CONSOLE_INPUT
-    if (console) printf("SilicTS ESP32-S3 firmware: %s console ready (%s)\n", console, uvm_console_commands());
+    if (console) printf("SilicTS " SILICTS_TARGET_NAME " firmware: %s console ready (%s)\n", console, uvm_console_commands());
 #else
     /* Production firmware reads no console input: the console is output only. */
-    if (console) printf("SilicTS ESP32-S3 firmware: %s console output\n", console);
+    if (console) printf("SilicTS " SILICTS_TARGET_NAME " firmware: %s console output\n", console);
 #endif
     uvm_firmware_main();
     puts("SilicTS firmware initialization failed; reset the board to retry");

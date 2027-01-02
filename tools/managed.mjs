@@ -36,7 +36,7 @@ function options() {
 	}
 	const allowed = {
 		build: ['entry'], upload: ['entry', 'port', 'dry-run'], monitor: ['port', 'baud', 'duration-ms'],
-		new: ['template', 'target'], init: ['template', 'target'], targets: [], target: [], doctor: ['device'], version: [],
+		new: ['template', 'target', 'pin'], init: ['template', 'target', 'pin'], targets: ['all'], target: [], doctor: ['device'], version: [],
 		restore: ['locked', 'yes'], check: ['target', 'entry'], sim: ['target', 'entry', 'smoke', 'headless', 'click', 'simulator'],
 	};
 	if (!Object.hasOwn(allowed, command)) fail('SIL1005', 'Unknown command ' + command, 'Run silicts --help.');
@@ -54,7 +54,7 @@ function options() {
 		const key = token.slice(2);
 		if (!token.startsWith('--') || !allowed[command].includes(key) || Object.hasOwn(flags, key))
 			fail('SIL1005', 'Unexpected argument ' + token + ' for ' + command, 'Run silicts --help.');
-		if (['locked', 'yes', 'headless', 'smoke', 'dry-run', 'device'].includes(key)) flags[key] = true;
+		if (['locked', 'yes', 'headless', 'smoke', 'dry-run', 'device', 'all'].includes(key)) flags[key] = true;
 		else {
 			const value = rest[++i];
 			if (!value || value.startsWith('-')) fail('SIL1005', 'Missing value for ' + token);
@@ -116,7 +116,10 @@ async function readRegistry(root, restore = false) {
 
 async function validateTarget(target) {
 	if (Object.hasOwn(registered, target)) return target;
-	const { BOARD_PROFILES } = await import('../hardware/catalog.mjs');
+	const { BOARD_PROFILES, BOARD_REFERENCES } = await import('../hardware/catalog.mjs');
+	if (!Object.hasOwn(BOARD_PROFILES, target) && Object.hasOwn(BOARD_REFERENCES, target))
+		fail('SIL1106', 'Board ' + target + ' is reference only. ' + BOARD_REFERENCES[target].referenceReasons.join(' '),
+			'Run silicts targets to choose a buildable board.');
 	if (!Object.hasOwn(BOARD_PROFILES, target))
 		fail('SIL1106', 'Unknown preview target ' + target, 'Choose one of ' + Object.keys(BOARD_PROFILES).join(', '));
 	return target;
@@ -141,9 +144,11 @@ async function run() {
 		return;
 	}
 	if (command === 'doctor' && mode === 'preview') result.installation = await inspectBundle();
-	if (command === 'doctor' && flags.device) {
+	async function checkDevice(target) {
+		if (!flags.device) return;
 		const { deviceReadiness } = await import('./managed-core.mjs');
-		result.device = await deviceReadiness({ offline, signal, json });
+		const board = target && (registered[target]?.board ?? (await import('../hardware/catalog.mjs')).BOARD_PROFILES[target]);
+		result.device = await deviceReadiness({ chip: board?.chip === 'desktop' ? undefined : board?.chip, signal });
 		if (!result.device.ready) fail('SIL1503', result.device.message, result.device.hint);
 	}
 	if (flags.registry?.[0] === 'search') {
@@ -164,13 +169,18 @@ async function run() {
 		return;
 	}
 	if (command === 'targets') {
-		const { BOARD_PROFILES } = await import('../hardware/catalog.mjs');
+		const { listTargets, BOARD_PROFILES, CHIP_PROFILES } = await import('../hardware/catalog.mjs');
 		if (request.project) await readRegistry(projectFolder(path.dirname(request.project), mode));
-		const boards = { ...BOARD_PROFILES };
-		for (const [id, item] of Object.entries(registered)) boards[id] = item.board;
-		result.targets = Object.values(boards).map(({ id, name, chip, defaultDisplay, defaultTouch }) => ({
-			id, name, chip, display: Boolean(defaultDisplay), touch: Boolean(defaultTouch),
-		}));
+		result.targets = listTargets({ all: flags.all, registered });
+		if (json) {
+			const { starterPins } = await import('./starter.mjs');
+			const { firmwareCores } = await import('../hardware/cores.mjs');
+			result.chips = firmwareCores.map(({ id, name }) => ({ id, name, cpuFrequenciesMHz: CHIP_PROFILES[id]?.cpuFrequenciesMHz }));
+			for (const target of result.targets) {
+				if (!target.referenceOnly && !Object.hasOwn(registered, target.id))
+					target.starterPins = starterPins(BOARD_PROFILES[target.id]);
+			}
+		}
 		return;
 	}
 	async function libraries(root, args) {
@@ -193,12 +203,12 @@ async function run() {
 		const root = result.projectRoot = projectFolder(path.resolve(cwd, flags.folder || '.'), mode);
 		const target = result.target = await validateTarget(flags.target || 'desktop');
 		const { createStarter } = await import('./starter.mjs');
-		await createStarter(root, { engineRoot, target, template: flags.template });
+		await createStarter(root, { engineRoot, target, template: flags.template, pin: flags.pin });
 		result.lock = checkLock({ root, target }, engine, true);
 		return;
 	}
 	if (!request.project) {
-		if (command === 'doctor') return;
+		if (command === 'doctor') return checkDevice(result.target);
 		fail('SIL1107', 'No silicts.json found in this folder or its parents.', 'Run silicts new my-project or pass --project <folder>.');
 	}
 	const root = result.projectRoot = projectFolder(path.dirname(request.project), mode);
@@ -210,7 +220,7 @@ async function run() {
 	result.project = { kind: project.kind, name: project.name };
 	if (project.kind === 'workspace') {
 		result.members = listWorkspaceMembers(project).map(relative);
-		if (command === 'doctor') return;
+		if (command === 'doctor') return checkDevice(result.target);
 		fail('SIL1108', 'Choose a workspace member.', 'Use --project with one of ' + result.members.join(', '));
 	}
 	if (project.kind !== 'app') fail('SIL1108', 'Expected a schema v1 application in silicts.json.');
@@ -234,7 +244,7 @@ async function run() {
 	}
 	if (mode === 'preview') result.lock = checkLock(project, engine, command === 'restore' && !flags.locked, command === 'restore');
 	else result.lock = 'source-override';
-	if (command === 'doctor') return;
+	if (command === 'doctor') return checkDevice(result.target);
 	if (flags.libraries || command === 'restore') {
 		if (flags.libraries) {
 			await libraries(root, flags.libraries);
@@ -251,9 +261,9 @@ async function run() {
 		result.core = await selectCore(result.target, registered[result.target]?.board.chip);
 		if (command === 'monitor') {
 			const { monitorDevice } = await import('./managed-device-io.mjs');
-			const { ensureEspTools } = await import('./setup-esp.mjs');
+			const { ensureCoreTools } = await import('./managed-core.mjs');
 			const { firmwareCore } = await import('../hardware/cores.mjs');
-			const tools = await ensureEspTools({ core: firmwareCore(result.core.id), environment: deviceEnvironment(mode, true) });
+			const tools = await ensureCoreTools(firmwareCore(result.core.id), { environment: deviceEnvironment(mode, true) });
 			result.monitor = await monitorDevice({ port: flags.port, baud: flags.baud,
 				durationMs: flags['duration-ms'], signal, json, tools });
 			return;
@@ -358,7 +368,8 @@ function print() {
 		if (result.members) console.log('Workspace members', ...result.members);
 	}
 	if (command === 'targets') {
-		for (const board of result.targets) console.log(board.id, '(' + board.chip + ')', board.name);
+		for (const board of result.targets) console.log(board.id, '(' + board.chip + ')', board.name +
+			(board.referenceOnly ? ' [reference only] ' + board.referenceReasons.join(' ') : ''));
 		return;
 	}
 	if (command === 'target') {

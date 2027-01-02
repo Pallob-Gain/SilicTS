@@ -129,7 +129,10 @@ export function validateFirmwareHardware(description,native={},consoleMode='uart
 	if(validated.display)for(const name of ['cs','dc','reset']){const pin=validated.display.connection?.[name];if(pin!==null&&pin!==undefined)pins.add(pin);}
 	if(validated.touch)for(const name of ['reset','interrupt']){const pin=validated.touch.connection?.[name];if(pin!==null&&pin!==undefined)pins.add(pin);}
 	if(console.transport==='uart') {
-		if((validated.uarts??[]).some(uart=>uart.port===console.port)||pins.has(console.tx)||pins.has(console.rx))throw new Error('Application hardware conflicts with the UART0 console; use --console usb or --console none');
+		if((validated.uarts??[]).some(uart=>uart.port===console.port)||pins.has(console.tx)||pins.has(console.rx)) {
+			const alternatives = firmwareCore(board.chip).console.transports.includes('usb') ? '--console usb or --console none' : '--console none';
+			throw new Error('Application hardware conflicts with the UART0 console. Use ' + alternatives);
+		}
 		pins.add(console.tx);pins.add(console.rx);
 	}
 	const onboard=usesOnboardDisplay(board,validated.display,validated.buses);

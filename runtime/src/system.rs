@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 /// Acquire-load a 32-bit flag or counter word without an atomic libcall.
 ///
-/// ESP-IDF firmware compiles Rust with `-s32c1i`, which turns every atomic
+/// Xtensa ESP-IDF builds use `-s32c1i`, which turns every atomic
 /// operation, even a load, into an `__atomic_*_N` call to ESP-IDF's
 /// address-aware helpers. A naturally aligned 32-bit `l32i` is single-copy
 /// atomic in internal RAM and PSRAM alike, and `memw` after it orders the
@@ -33,7 +33,7 @@ pub(crate) fn acquire_word(word: &AtomicU32) -> u32 {
         value
     }
     #[cfg(not(target_arch = "xtensa"))]
-    word.load(Ordering::Acquire)
+    acquire_portable_word(word)
 }
 
 const CANCELLED: u32 = 1;
@@ -482,4 +482,28 @@ mod tests {
         std::thread::sleep(Duration::from_millis(110));
         assert!(native.system.control.failure().is_none());
     }
+}
+
+#[cfg(not(target_arch = "xtensa"))]
+#[inline(always)]
+fn acquire_portable_word(word: &AtomicU32) -> u32 {
+    #[cfg(all(target_arch = "riscv32", target_os = "espidf"))]
+    // SAFETY: AtomicU32 supplies a live, naturally aligned word in ordinary
+    // shared memory. RV32 guarantees a single-copy atomic aligned LW even
+    // without the A extension. FENCE R,RW gives the acquire ordering across
+    // harts, and omitting nomem/readonly also barriers compiler memory access.
+    // Keep release updates and all read-modify-write operations atomic.
+    unsafe {
+        let value: u32;
+        core::arch::asm!(
+            "lw {0}, 0({1})",
+            "fence r, rw",
+            out(reg) value,
+            in(reg) word.as_ptr(),
+            options(nostack),
+        );
+        value
+    }
+    #[cfg(not(all(target_arch = "riscv32", target_os = "espidf")))]
+    word.load(Ordering::Acquire)
 }

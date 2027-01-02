@@ -7,6 +7,19 @@ import { resolve, join, dirname } from 'node:path';
 import { parseUpload, prepareFlashSegments, buildFlashArgs, validateConnectedBoard } from '../tools/upload-firmware.mjs';
 import { firmwareFlashLayout, validateFirmwarePartitionLayout, selectFirmwareFlashLayout, validateFirmwareFlashSelection } from '../tools/firmware-layout.mjs';
 
+test('small internal-RAM targets fit application and assets within physical flash', () => {
+	for (const [flashSizeMiB, name] of [[2, 'compact-1536k'], [4, 'compact-3m']]) {
+		const layout = selectFirmwareFlashLayout({}, { flashSizeMiB });
+		assert.equal(layout.name, name);
+		const bytes = flashSizeMiB * 1048576;
+		assert.equal(layout.applicationOffset + layout.applicationBytes, layout.assetsOffset);
+		assert.equal(layout.assetsOffset + layout.assetsBytes, bytes);
+		validateFirmwarePartitionLayout(partitionTable(name), name, [], bytes);
+		assert.throws(() => validateFirmwarePartitionLayout(partitionTable(name), name, [], bytes - 4096), /flash capacity/);
+		assert.throws(() => selectFirmwareFlashLayout({ network: true }, { flashSizeMiB }), /require more/);
+	}
+});
+
 test('reference layouts reject unknown identities and mismatched or overlapping partition tables',()=>{
 	for(const name of ['reference-3m','network-4m','media-6m'])assert.doesNotThrow(()=>validateFirmwarePartitionLayout(partitionTable(name),name));
 	for(const name of [undefined,'unknown','__proto__',null,{}])assert.throws(()=>firmwareFlashLayout(name),/Unknown/);

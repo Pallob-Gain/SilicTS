@@ -170,14 +170,14 @@ test('registry changes require consent and core and board selection use separate
 		actions.push('Add to Project');
 		await m.browse();
 	}
-	settings.id = 'esp32s3';
+	settings.id = 'esp32c6';
 	actions.push('Add to Project');
 	await m.browse();
 	actions.push('Restore Packages');
 	await m.packages(true);
 	assert.deepEqual(logs, [
 		['add', 'library', true], ['add', 'board', true], ['board', 'demo'], ['add', 'core', true],
-		['add', 'core', true], ['core', 'esp32s3'], ['restore', root], ['verify', root],
+		['core', 'demo'], ['add', 'core', true], ['core', 'esp32c6'], ['restore', root], ['verify', root],
 	]);
 });
 

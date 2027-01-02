@@ -1,0 +1,87 @@
+{
+	"format": "silicts-board-v1",
+	"id": "sparkfun_esp32c6_qwiic_pocket",
+	"name": "SparkFun ESP32-C6 Qwiic Pocket",
+	"chip": "esp32c6",
+	"module": "sparkfun_esp32c6_qwiic_pocket",
+	"revision": "1",
+	"arduino": {
+		"id": "sparkfun_esp32c6_qwiic_pocket",
+		"version": "3.3.0",
+		"variant": "sparkfun_esp32c6_qwiic_pocket",
+		"psramDefaultEnabled": false,
+		"flashMode": "dio",
+		"flashFrequency": "80m",
+		"partitions": "default",
+		"menu": {
+			"CDCOnBoot": "default",
+			"FlashMode": "qio",
+			"FlashSize": "4M"
+		}
+	},
+	"memory": {
+		"flash": {
+			"sizeMiB": 4
+		}
+	},
+	"firmware": {
+		"consoleUart": {
+			"port": 0,
+			"tx": 16,
+			"rx": 17,
+			"baudRate": 115200
+		}
+	},
+	"exposedPins": [
+		0,
+		1,
+		2,
+		3,
+		4,
+		5,
+		6,
+		7,
+		16,
+		17,
+		23
+	],
+	"reservedPins": {
+		"4": "Boot strapping pin",
+		"5": "Boot strapping pin"
+	},
+	"pins": {
+		"A0": 0,
+		"A1": 1,
+		"A2": 2,
+		"A3": 3,
+		"A4": 4,
+		"A5": 5,
+		"A6": 6,
+		"BUILTIN_LED": 23,
+		"LED_BUILTIN": 23,
+		"MISO": 4,
+		"MOSI": 3,
+		"RX": 17,
+		"SCK": 5,
+		"SCL": 7,
+		"SDA": 6,
+		"SS": 2,
+		"TX": 16,
+		"UART_TX": 16,
+		"UART_RX": 17,
+		"I2C_SDA": 6,
+		"I2C_SCL": 7,
+		"STATUS_LED": 23,
+		"GPIO0": 0,
+		"GPIO1": 1,
+		"GPIO2": 2,
+		"GPIO3": 3,
+		"GPIO4": 4,
+		"GPIO5": 5,
+		"GPIO6": 6,
+		"GPIO7": 7,
+		"GPIO16": 16,
+		"GPIO17": 17,
+		"GPIO23": 23
+	}
+}

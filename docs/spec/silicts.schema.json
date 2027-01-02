@@ -23,8 +23,8 @@
 					"default": "info"
 				},
 				"cpuFrequency": {
-					"description": "CPU clock in MHz or the highest frequency supported by the board.",
-					"enum": [80, 160, 240, "highest"],
+					"description": "CPU clock in MHz. Choose a frequency advertised by the target chip or highest to follow the selected board.",
+					"enum": [48, 64, 80, 96, 120, 160, 240, 360, 600, "highest"],
 					"default": "highest"
 				},
 				"usbDfuOnBoot": {

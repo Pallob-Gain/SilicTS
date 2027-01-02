@@ -1,0 +1,88 @@
+{
+	"format": "silicts-board-v1",
+	"id": "sparklemotion",
+	"name": "Adafruit Sparkle Motion (ESP32)",
+	"chip": "esp32",
+	"module": "adafruit_sparklemotion_esp32",
+	"revision": "1",
+	"arduino": {
+		"id": "sparklemotion",
+		"version": "3.3.0",
+		"variant": "adafruit_sparklemotion_esp32",
+		"notes": [
+			"SilicTS omits the console UART because TX and RX could not both be confirmed."
+		],
+		"psramDefaultEnabled": false,
+		"flashMode": "dio",
+		"flashFrequency": "80m",
+		"partitions": "default",
+		"menu": {
+			"FlashSize": "4M"
+		}
+	},
+	"memory": {
+		"flash": {
+			"sizeMiB": 4
+		}
+	},
+	"exposedPins": [
+		0,
+		2,
+		4,
+		9,
+		10,
+		13,
+		14,
+		18,
+		23,
+		25,
+		26,
+		27
+	],
+	"reservedPins": {
+		"0": "Boot strapping pin",
+		"2": "Boot strapping pin",
+		"9": "Reserved or unavailable on the chip reference profile",
+		"10": "Reserved or unavailable on the chip reference profile",
+		"13": "JTAG",
+		"14": "JTAG"
+	},
+	"pins": {
+		"A0": 27,
+		"BUILTIN_LED": 4,
+		"BUTTON": 0,
+		"DAC1": 25,
+		"DAC2": 26,
+		"LED_BUILTIN": 4,
+		"MISO": 10,
+		"MOSI": 9,
+		"PIN_NEOPIXEL": 2,
+		"RX": 10,
+		"RX1": 10,
+		"SCK": 18,
+		"SCL": 13,
+		"SDA": 14,
+		"SS": 23,
+		"T0": 27,
+		"TX": 9,
+		"TX1": 9,
+		"PIN_RGB_LED": 2,
+		"UART_TX": 9,
+		"UART_RX": 10,
+		"I2C_SDA": 14,
+		"I2C_SCL": 13,
+		"STATUS_LED": 4,
+		"GPIO0": 0,
+		"GPIO2": 2,
+		"GPIO4": 4,
+		"GPIO9": 9,
+		"GPIO10": 10,
+		"GPIO13": 13,
+		"GPIO14": 14,
+		"GPIO18": 18,
+		"GPIO23": 23,
+		"GPIO25": 25,
+		"GPIO26": 26,
+		"GPIO27": 27
+	}
+}

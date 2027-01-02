@@ -1,0 +1,92 @@
+{
+	"format": "silicts-board-v1",
+	"id": "dfrobot_lorawan_esp32s3",
+	"name": "DFRobot LoRaWAN ESP32-S3",
+	"chip": "esp32s3",
+	"module": "dfrobot_lorawan_esp32s3",
+	"revision": "1",
+	"arduino": {
+		"id": "dfrobot_lorawan_esp32s3",
+		"version": "3.3.0",
+		"variant": "dfrobot_lorawan_esp32s3",
+		"psramDefaultEnabled": false,
+		"flashMode": "dio",
+		"flashFrequency": "80m",
+		"partitions": "default",
+		"menu": {
+			"FlashMode": "qio",
+			"FlashSize": "4M",
+			"CDCOnBoot": "default",
+			"UploadMode": "default"
+		}
+	},
+	"memory": {
+		"flash": {
+			"sizeMiB": 4
+		}
+	},
+	"firmware": {
+		"consoleUart": {
+			"port": 0,
+			"tx": 43,
+			"rx": 44,
+			"baudRate": 115200
+		}
+	},
+	"exposedPins": [
+		5,
+		6,
+		7,
+		8,
+		9,
+		10,
+		11,
+		12,
+		13,
+		15,
+		17,
+		21,
+		41,
+		43,
+		44
+	],
+	"reservedPins": {},
+	"pins": {
+		"LED_BUILTIN": 21,
+		"LORA_MISO": 5,
+		"LORA_MOSI": 6,
+		"LORA_RST": 41,
+		"LORA_SCK": 7,
+		"LORA_SS": 10,
+		"MISO": 13,
+		"MOSI": 11,
+		"RX": 44,
+		"SCK": 12,
+		"SCL": 9,
+		"SDA": 8,
+		"SS": 17,
+		"TFT_CS": 17,
+		"TFT_RST": 15,
+		"TX": 43,
+		"UART_TX": 43,
+		"UART_RX": 44,
+		"I2C_SDA": 8,
+		"I2C_SCL": 9,
+		"STATUS_LED": 21,
+		"GPIO5": 5,
+		"GPIO6": 6,
+		"GPIO7": 7,
+		"GPIO8": 8,
+		"GPIO9": 9,
+		"GPIO10": 10,
+		"GPIO11": 11,
+		"GPIO12": 12,
+		"GPIO13": 13,
+		"GPIO15": 15,
+		"GPIO17": 17,
+		"GPIO21": 21,
+		"GPIO41": 41,
+		"GPIO43": 43,
+		"GPIO44": 44
+	}
+}

@@ -1,0 +1,87 @@
+{
+	"format": "silicts-board-v1",
+	"id": "sparklemotionmini",
+	"name": "Adafruit Sparkle Motion Mini (ESP32)",
+	"chip": "esp32",
+	"module": "adafruit_sparklemotionmini_esp32",
+	"revision": "1",
+	"arduino": {
+		"id": "sparklemotionmini",
+		"version": "3.3.0",
+		"variant": "adafruit_sparklemotionmini_esp32",
+		"psramDefaultEnabled": false,
+		"flashMode": "dio",
+		"flashFrequency": "80m",
+		"partitions": "default",
+		"menu": {
+			"FlashSize": "4M"
+		}
+	},
+	"memory": {
+		"flash": {
+			"sizeMiB": 4
+		}
+	},
+	"firmware": {
+		"consoleUart": {
+			"port": 0,
+			"tx": 25,
+			"rx": 26,
+			"baudRate": 115200
+		}
+	},
+	"exposedPins": [
+		0,
+		12,
+		13,
+		14,
+		18,
+		19,
+		22,
+		25,
+		26,
+		27
+	],
+	"reservedPins": {
+		"0": "Boot strapping pin",
+		"12": "Boot strapping pin",
+		"13": "JTAG",
+		"14": "JTAG"
+	},
+	"pins": {
+		"A0": 13,
+		"BUILTIN_LED": 12,
+		"BUTTON": 0,
+		"DAC1": 25,
+		"DAC2": 26,
+		"LED_BUILTIN": 12,
+		"MISO": 26,
+		"MOSI": 25,
+		"PIN_NEOPIXEL": 18,
+		"RX": 26,
+		"RX1": 26,
+		"SCK": 27,
+		"SCL": 22,
+		"SDA": 19,
+		"SS": 14,
+		"T0": 13,
+		"TX": 25,
+		"TX1": 25,
+		"PIN_RGB_LED": 18,
+		"UART_TX": 25,
+		"UART_RX": 26,
+		"I2C_SDA": 19,
+		"I2C_SCL": 22,
+		"STATUS_LED": 12,
+		"GPIO0": 0,
+		"GPIO12": 12,
+		"GPIO13": 13,
+		"GPIO14": 14,
+		"GPIO18": 18,
+		"GPIO19": 19,
+		"GPIO22": 22,
+		"GPIO25": 25,
+		"GPIO26": 26,
+		"GPIO27": 27
+	}
+}

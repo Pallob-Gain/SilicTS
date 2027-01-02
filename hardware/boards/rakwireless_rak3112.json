@@ -1,0 +1,114 @@
+{
+	"format": "silicts-board-v1",
+	"id": "rakwireless_rak3112",
+	"name": "RAKwireless RAK3112",
+	"chip": "esp32s3",
+	"module": "rakwireless_rak3112",
+	"revision": "1",
+	"arduino": {
+		"id": "rakwireless_rak3112",
+		"version": "3.3.0",
+		"variant": "rakwireless_rak3112",
+		"notes": [
+			"SilicTS leaves PSRAM disabled because its size or interface is unspecified."
+		],
+		"psramDefaultEnabled": true,
+		"flashMode": "dio",
+		"flashFrequency": "80m",
+		"partitions": "default_16MB",
+		"menu": {
+			"PSRAM": "enabled",
+			"CDCOnBoot": "default",
+			"UploadMode": "default",
+			"FlashMode": "qio"
+		},
+		"psramInterface": "octal"
+	},
+	"memory": {
+		"flash": {
+			"sizeMiB": 16
+		}
+	},
+	"firmware": {
+		"consoleUart": {
+			"port": 0,
+			"tx": 43,
+			"rx": 44,
+			"baudRate": 115200
+		}
+	},
+	"exposedPins": [
+		3,
+		5,
+		6,
+		7,
+		8,
+		9,
+		10,
+		11,
+		12,
+		13,
+		17,
+		18,
+		21,
+		40,
+		43,
+		44,
+		45,
+		46,
+		47
+	],
+	"reservedPins": {
+		"3": "Boot strapping: reserved by the uVM reference profile",
+		"45": "Boot strapping: reserved by the uVM reference profile",
+		"46": "Boot strapping: reserved by the uVM reference profile"
+	},
+	"pins": {
+		"BAT_VOLT": 21,
+		"BUILTIN_LED": 46,
+		"LED_BLUE": 45,
+		"LED_BUILTIN": 46,
+		"LED_GREEN": 46,
+		"LORA_CS": 7,
+		"LORA_IRQ": 47,
+		"LORA_MISO": 3,
+		"LORA_MOSI": 6,
+		"LORA_RST": 8,
+		"LORA_SCK": 5,
+		"MISO": 10,
+		"MOSI": 11,
+		"RX": 44,
+		"SCK": 13,
+		"SCL": 40,
+		"SCL1": 18,
+		"SDA": 9,
+		"SDA1": 17,
+		"SS": 12,
+		"TX": 43,
+		"WB_CS": 12,
+		"UART_TX": 43,
+		"UART_RX": 44,
+		"I2C_SDA": 9,
+		"I2C_SCL": 40,
+		"STATUS_LED": 46,
+		"GPIO3": 3,
+		"GPIO5": 5,
+		"GPIO6": 6,
+		"GPIO7": 7,
+		"GPIO8": 8,
+		"GPIO9": 9,
+		"GPIO10": 10,
+		"GPIO11": 11,
+		"GPIO12": 12,
+		"GPIO13": 13,
+		"GPIO17": 17,
+		"GPIO18": 18,
+		"GPIO21": 21,
+		"GPIO40": 40,
+		"GPIO43": 43,
+		"GPIO44": 44,
+		"GPIO45": 45,
+		"GPIO46": 46,
+		"GPIO47": 47
+	}
+}

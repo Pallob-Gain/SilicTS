@@ -173,8 +173,7 @@ function describe(root, p) {
 	const hint = {
 		library: 'Import from ../vendor/silicts/libraries/' + id + '/index in src/main.ts.',
 		board: 'Select with silicts target ' + id + '. Custom boards require a registry-aware CLI.',
-		core: id === 'esp32s3' ? 'For ESP32-S3 firmware, run silicts core install esp32s3.'
-			: 'Chip profile installed. A compatible backend and vendor tools are required for firmware.',
+		core: 'Chip profile installed. If silicts core list includes ' + id + ', run silicts core install ' + id + '.',
 	};
 	return { kind, id, version, directory: directory(root, p), hint: hint[kind] };
 }

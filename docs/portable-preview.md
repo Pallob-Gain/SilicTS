@@ -139,6 +139,23 @@ List installed boards with `silicts targets`. To change a project permanently, r
 
 To start in an existing empty folder, use `silicts init --template touch-counter`. To create a project pinned to a different built-in board, use `silicts new my-board-app --target ES3C28P`.
 
+## Create a project without a display
+
+Run one of these commands from the parent folder where you want the new project. The examples use a board LED, an external LED on GPIO4 and an ADC input on GPIO2.
+
+```powershell
+silicts new on-board --target teensy41 --template blink
+silicts new external-led --target esp32c3 --template blink --pin 4
+silicts new sensor --target ES3C28P --template analog-read --pin 2
+silicts new usb-sensor --target teensy41 --template analog-read --pin 14
+```
+
+**Blink** toggles the LED every 500 ms. Without `--pin`, it requires a usable, ordinary board LED. On a board with only an addressable RGB LED, select a separate GPIO and connect an external LED with a suitable series resistor. Verify the wiring against your board's pinout before uploading.
+
+**Analog Read** samples the chosen ADC input every 500 ms. Open the serial monitor to see raw counts from 0 to 4095. On Teensy 4.1, select physical GPIO14 for A0 and use the USB serial port. Choose an ADC-capable GPIO and keep the input within the board's specified range. To try the template without a board, use `--target desktop --template analog-read --pin 1` and change the simulated ADC input in the Peripherals panel.
+
+Use the physical GPIO number for `--pin`. SilicTS checks the pin before creating any files. To see the choices in VS Code, run **SilicTS: New Project**, choose a chip and board, then select the starter and pin. From the CLI, `silicts targets --json` includes each board's `starterPins` with available outputs, analog inputs and the board LED when known. The selected pin appears in `src/main.ts`. Recheck it if you switch boards.
+
 ## Build and flash a device
 
 The optional ESP32-S3 core provides ESP-IDF, the cross compiler and device tools. The preview includes the matching SilicTS AOT compiler and platform sources. The CLI uses the same firmware generator, optimization defaults, driver selection and verifier as the checkout. There is no additional code on the microcontroller for installation or project management.

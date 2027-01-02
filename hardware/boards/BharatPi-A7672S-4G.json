@@ -1,0 +1,103 @@
+{
+	"format": "silicts-board-v1",
+	"id": "BharatPi-A7672S-4G",
+	"name": "BharatPi A7672S 4G Module",
+	"chip": "esp32",
+	"module": "BharatPi-A7672S-4G",
+	"revision": "1",
+	"arduino": {
+		"id": "BharatPi-A7672S-4G",
+		"version": "3.3.0",
+		"variant": "BharatPi-A7672S-4G",
+		"psramDefaultEnabled": false,
+		"flashMode": "dio",
+		"flashFrequency": "80m",
+		"partitions": "default",
+		"menu": {
+			"FlashMode": "qio",
+			"FlashSize": "4M"
+		}
+	},
+	"memory": {
+		"flash": {
+			"sizeMiB": 4
+		}
+	},
+	"firmware": {
+		"consoleUart": {
+			"port": 0,
+			"tx": 1,
+			"rx": 3,
+			"baudRate": 115200
+		}
+	},
+	"exposedPins": [
+		0,
+		1,
+		2,
+		3,
+		4,
+		5,
+		12,
+		13,
+		14,
+		16,
+		17,
+		18,
+		19,
+		21,
+		22,
+		23
+	],
+	"reservedPins": {
+		"0": "Boot strapping pin",
+		"2": "Boot strapping pin",
+		"5": "Boot strapping pin",
+		"12": "Boot strapping pin",
+		"13": "JTAG",
+		"14": "JTAG",
+		"16": "Reserved or unavailable on the chip reference profile",
+		"17": "Reserved or unavailable on the chip reference profile"
+	},
+	"pins": {
+		"A0": 14,
+		"A1": 13,
+		"A2": 12,
+		"A3": 4,
+		"A4": 2,
+		"A5": 0,
+		"BUILTIN_LED": 2,
+		"LED_BUILTIN": 2,
+		"MISO": 19,
+		"MOSI": 23,
+		"RX": 3,
+		"RX_4G": 16,
+		"SCK": 18,
+		"SCL": 22,
+		"SDA": 21,
+		"SS": 5,
+		"TX": 1,
+		"TX_4G": 17,
+		"UART_TX": 1,
+		"UART_RX": 3,
+		"I2C_SDA": 21,
+		"I2C_SCL": 22,
+		"STATUS_LED": 2,
+		"GPIO0": 0,
+		"GPIO1": 1,
+		"GPIO2": 2,
+		"GPIO3": 3,
+		"GPIO4": 4,
+		"GPIO5": 5,
+		"GPIO12": 12,
+		"GPIO13": 13,
+		"GPIO14": 14,
+		"GPIO16": 16,
+		"GPIO17": 17,
+		"GPIO18": 18,
+		"GPIO19": 19,
+		"GPIO21": 21,
+		"GPIO22": 22,
+		"GPIO23": 23
+	}
+}

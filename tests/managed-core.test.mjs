@@ -9,6 +9,9 @@ import { tmpdir } from 'node:os';
 import { basename, dirname, join, resolve, sep } from 'node:path';
 import test from 'node:test';
 import { cleanCache, coreEnvironment, deviceReadiness, installCore, listCores, removeCore, updateCore } from '../tools/managed-core.mjs';
+import { firmwareCore } from '../hardware/cores.mjs';
+import { ensureTeensyTools, teensyPaths, TEENSY_VERSIONS, teensyToolchainId } from '../tools/setup-teensy.mjs';
+import { ensureEspTools } from '../tools/setup-esp.mjs';
 import { withCoreUse } from '../tools/managed-maintenance.mjs';
 import { ESP_ARCHIVES, ESP_VERSIONS, toolchainId, toolchainPaths } from '../tools/toolchain-paths.mjs';
 
@@ -43,6 +46,7 @@ function fakeProcesses(t, handler) {
 	const mock = t.mock.method(childProcess, 'spawn', (command, args, options) => {
 		const child = new EventEmitter();
 		child.stdout = new EventEmitter();
+		child.stderr = new EventEmitter();
 		if (args[1]?.endsWith('host_lock.py')) {
 			const lock = args[2];
 			child.exitCode = child.signalCode = null;
@@ -72,6 +76,7 @@ function fakeProcesses(t, handler) {
 
 function version(command, args) {
 	const name = basename(command, '.exe');
+	if (name === 'riscv32-esp-elf-gcc') return args[0] === '-dumpmachine' ? 'riscv32-esp-elf' : ESP_VERSIONS.gcc;
 	if (name === 'xtensa-esp32s3-elf-gcc') return args[0] === '-dumpmachine' ? 'xtensa-esp-elf' : ESP_VERSIONS.gcc;
 	if (name === 'python') return args[0].endsWith('idf.py') ? 'ESP-IDF ' + ESP_VERSIONS.idf : 'OK';
 	return { clang: ESP_VERSIONS.clang, rustc: ESP_VERSIONS.rust, cargo: ESP_VERSIONS.rust, cmake: '3.30.2', ninja: '1.12.1' }[name];
@@ -129,6 +134,113 @@ test('fresh installation calls the existing managed provisioner once and verifie
 	assert.equal((await installCore('esp32s3', options)).reused, false);
 	assert.equal((await installCore('esp32s3', options)).reused, true);
 	assert.equal(installs, 1);
+});
+
+function compilerFile(paths, chip) {
+	const { gccTool, gccPrefix } = firmwareCore(chip).build;
+	return join(paths.envRoot, 'tools/tools', gccTool, 'esp-' + ESP_VERSIONS.gcc, gccTool, 'bin', gccPrefix + '-gcc.exe');
+}
+
+test('adding RISC-V requests only its pinned GCC, then all six chips probe the shared compiler families', { skip: !windows }, async t => {
+	const options = fixture(t), { paths } = options;
+	installed(paths);
+	const environment = coreEnvironment(options.environment);
+	const chips = ['esp32', 'esp32s2', 'esp32s3', 'esp32c3', 'esp32c6', 'esp32p4'];
+	for (const id of chips) file(join(paths.envRoot, 'tools/tools/esp-rom-elfs/20241011', firmwareCore(id).romFile));
+	for (const id of ['esp32', 'esp32s2']) file(compilerFile(paths, id));
+	let installs = 0;
+	fakeProcesses(t, (command, args, { env }) => {
+		assert.equal(command, 'python');
+		assert.equal(env.IDF_TOOLS_PATH, join(paths.envRoot, 'tools'));
+		assert.deepEqual(args, [join(paths.packages, 'esp-idf/tools/idf_tools.py'), '--non-interactive', 'install', 'riscv32-esp-elf']);
+		file(compilerFile(paths, 'esp32c3'));
+		installs++;
+		return 'installed';
+	});
+	const probe = (id, setup = false) => ensureEspTools({ core: firmwareCore(id), setup, environment });
+	const s3 = await probe('esp32s3');
+	await assert.rejects(probe('esp32c3'), { code: 'ESP_TOOLS_MISSING', missing: ['gcc'] });
+	await probe('esp32c3', true);
+	await probe('esp32c6', true);
+	for (const chip of chips) {
+		const tools = await probe(chip);
+		assert.equal(tools.gcc, compilerFile(paths, chip));
+		for (const key of ['idf', 'python', 'rustc', 'cargo', 'clang', 'cmake', 'ninja']) assert.equal(tools[key], s3[key]);
+		assert.deepEqual(tools.paths, s3.paths);
+	}
+	assert.equal(installs, 1);
+	assert.deepEqual((await listCores(options)).filter(core => core.installed).map(core => core.id).sort(), chips.sort());
+});
+
+test('removing one core retains its siblings and cached reactivation is offline', { skip: !windows }, async t => {
+	const options = fixture(t), { paths } = options;
+	let installs = 0;
+	fakeProcesses(t, (command, args) => {
+		if (command !== process.execPath) return version(command, args);
+		assert.deepEqual(args.slice(1), ['--install', '--chip=esp32c3']);
+		installed(paths, false);
+		file(compilerFile(paths, 'esp32c3'));
+		file(join(paths.envRoot, 'tools/tools/esp-rom-elfs/20241011', firmwareCore('esp32c3').romFile));
+		installs++;
+		return 'installed';
+	});
+	await installCore('esp32c3', options);
+	const current = async id => (await listCores(options)).find(c => c.id === id);
+	const plan = await removeCore('esp32c3', options);
+	assert.deepEqual(plan.shared, ['esp32s3']);
+	assert.equal(plan.bytes, 0);
+	assert.equal((await current('esp32c3')).installed, true);
+	const removal = await removeCore('esp32c3', { ...options, yes: true });
+	assert.equal(removal.changed, true);
+	assert.equal((await current('esp32c3')).installed, false);
+	assert.equal((await current('esp32s3')).installed, true);
+	assert.equal((await removeCore('esp32c3', { ...options, yes: true })).changed, false);
+	const restored = await installCore('esp32c3', { ...options, offline: true });
+	assert.equal(restored.reused, true);
+	assert.equal(restored.activated, true);
+	assert.equal((await current('esp32c3')).installed, true);
+	assert.equal(installs, 1);
+});
+
+test('Teensy is standalone, checked before extraction, and can be reenabled offline', { skip: !windows }, async t => {
+	const options = fixture(t);
+	const paths = teensyPaths(options.environment);
+	const calls = fakeProcesses(t, (command, args) => {
+		assert.equal(command, join(paths.packages, 'tools/arm/bin/arm-none-eabi-gcc.exe'));
+		return args[0] === '-dumpmachine' ? 'arm-none-eabi' : TEENSY_VERSIONS.gcc;
+	});
+	const nxp = async () => (await listCores(options)).find(core => core.id === 'imxrt1062');
+	assert.equal((await nxp()).installed, false);
+	assert.notEqual((await nxp()).toolchainId, toolchainId);
+	await assert.rejects(installCore('imxrt1062', { ...options, offline: true }), { diagnosticCode: 'SIL1501' });
+	assert.equal(existsSync(options.environment.SILICTS_HOME), false);
+	file(join(paths.downloads, 'teensy-package-' + TEENSY_VERSIONS.sdk + '.tar.zst'), 'not a PJRC archive');
+	await assert.rejects(installCore('imxrt1062', options), /Invalid PJRC archive size/);
+	assert.equal(existsSync(paths.packages), false);
+	assert.equal(calls.callCount(), 0);
+	file(join(paths.packages, '.silicts-teensy.json'), JSON.stringify({ toolchainId: teensyToolchainId, versions: TEENSY_VERSIONS }) + '\n');
+	for (const name of ['gcc', 'g++', 'gcc-ar', 'objcopy', 'objdump', 'nm', 'size'])
+		file(join(paths.packages, 'tools/arm/bin/arm-none-eabi-' + name + '.exe'));
+	for (const name of ['Arduino.h', 'startup.c', 'imxrt1062_t41.ld'])
+		file(join(paths.packages, 'avr/cores/teensy4', name));
+	const tools = await ensureTeensyTools({ ...options, readOnly: true });
+	assert.equal(tools.upload, undefined);
+	assert.equal(tools.serialBackend, 'windows');
+	assert.equal((await nxp()).installed, true);
+	assert.equal(calls.callCount(), 0);
+	const doctor = await deviceReadiness({ ...options, chip: 'imxrt1062' });
+	assert.equal(doctor.ready, true, doctor.message);
+	assert.equal((await removeCore('imxrt1062', options)).dryRun, true);
+	assert.equal((await nxp()).installed, true);
+	assert.equal((await removeCore('imxrt1062', { ...options, yes: true })).changed, true);
+	assert.equal((await nxp()).installed, false);
+	assert.equal(existsSync(tools.gcc), true);
+	assert.equal((await installCore('imxrt1062', { ...options, offline: true })).activated, true);
+	assert.equal((await nxp()).installed, true);
+	assert.equal(existsSync(options.paths.packages), false);
+	assert.equal(existsSync(options.paths.envRoot), false);
+	file(join(paths.packages, '.silicts-teensy.json'), 'wrong');
+	await assert.rejects(installCore('imxrt1062', options), /Unexpected Teensy package identity/);
 });
 
 test('a wrong receipt, IDF commit or compiler pin is never repaired by overwriting it', { skip: !windows }, async t => {

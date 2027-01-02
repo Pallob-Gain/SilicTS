@@ -1,0 +1,91 @@
+{
+	"format": "silicts-board-v1",
+	"id": "esp32h2",
+	"name": "ESP32H2 Dev Module",
+	"chip": "esp32h2",
+	"module": "esp32h2",
+	"revision": "1",
+	"arduino": {
+		"id": "esp32h2",
+		"version": "3.3.0",
+		"variant": "esp32h2",
+		"psramDefaultEnabled": false,
+		"flashMode": "dio",
+		"flashFrequency": "64m",
+		"partitions": "default",
+		"menu": {
+			"CDCOnBoot": "default",
+			"FlashMode": "qio",
+			"FlashSize": "4M"
+		}
+	},
+	"memory": {
+		"flash": {
+			"sizeMiB": 4
+		}
+	},
+	"firmware": {
+		"consoleUart": {
+			"port": 0,
+			"tx": 24,
+			"rx": 23,
+			"baudRate": 115200
+		}
+	},
+	"exposedPins": [
+		0,
+		1,
+		2,
+		3,
+		4,
+		5,
+		8,
+		10,
+		11,
+		12,
+		22,
+		23,
+		24,
+		25
+	],
+	"reservedPins": {
+		"2": "Boot strapping pin",
+		"3": "Boot strapping pin",
+		"8": "Boot strapping pin",
+		"25": "Boot strapping pin"
+	},
+	"pins": {
+		"A0": 1,
+		"A1": 2,
+		"A2": 3,
+		"A3": 4,
+		"A4": 5,
+		"MISO": 11,
+		"MOSI": 25,
+		"PIN_RGB_LED": 8,
+		"RX": 23,
+		"SCK": 10,
+		"SCL": 22,
+		"SDA": 12,
+		"SS": 0,
+		"TX": 24,
+		"UART_TX": 24,
+		"UART_RX": 23,
+		"I2C_SDA": 12,
+		"I2C_SCL": 22,
+		"GPIO0": 0,
+		"GPIO1": 1,
+		"GPIO2": 2,
+		"GPIO3": 3,
+		"GPIO4": 4,
+		"GPIO5": 5,
+		"GPIO8": 8,
+		"GPIO10": 10,
+		"GPIO11": 11,
+		"GPIO12": 12,
+		"GPIO22": 22,
+		"GPIO23": 23,
+		"GPIO24": 24,
+		"GPIO25": 25
+	}
+}

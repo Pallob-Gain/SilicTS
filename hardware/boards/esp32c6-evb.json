@@ -1,0 +1,102 @@
+{
+	"format": "silicts-board-v1",
+	"id": "esp32c6-evb",
+	"name": "OLIMEX ESP32-C6-EVB",
+	"chip": "esp32c6",
+	"module": "esp32c6-evb",
+	"revision": "1",
+	"arduino": {
+		"id": "esp32c6-evb",
+		"version": "3.3.0",
+		"variant": "esp32c6-evb",
+		"psramDefaultEnabled": false,
+		"flashMode": "dio",
+		"flashFrequency": "80m",
+		"partitions": "default",
+		"menu": {
+			"CDCOnBoot": "default",
+			"FlashMode": "qio",
+			"FlashSize": "4M"
+		}
+	},
+	"memory": {
+		"flash": {
+			"sizeMiB": 4
+		}
+	},
+	"firmware": {
+		"consoleUart": {
+			"port": 0,
+			"tx": 16,
+			"rx": 17,
+			"baudRate": 115200
+		}
+	},
+	"exposedPins": [
+		0,
+		1,
+		2,
+		3,
+		4,
+		5,
+		6,
+		7,
+		8,
+		9,
+		16,
+		17,
+		18,
+		19,
+		20,
+		21
+	],
+	"reservedPins": {
+		"4": "Boot strapping pin",
+		"5": "Boot strapping pin",
+		"8": "Boot strapping pin",
+		"9": "Boot strapping pin"
+	},
+	"pins": {
+		"A0": 0,
+		"A1": 1,
+		"A2": 2,
+		"A3": 3,
+		"A4": 4,
+		"A5": 5,
+		"A6": 6,
+		"BUILTIN_LED": 8,
+		"BUT_BUILTIN": 9,
+		"LED_BUILTIN": 8,
+		"MISO": 20,
+		"MOSI": 18,
+		"RX": 17,
+		"RX1": 4,
+		"SCK": 19,
+		"SCL": 7,
+		"SDA": 6,
+		"SS": 21,
+		"TX": 16,
+		"TX1": 5,
+		"UART_TX": 16,
+		"UART_RX": 17,
+		"I2C_SDA": 6,
+		"I2C_SCL": 7,
+		"STATUS_LED": 8,
+		"GPIO0": 0,
+		"GPIO1": 1,
+		"GPIO2": 2,
+		"GPIO3": 3,
+		"GPIO4": 4,
+		"GPIO5": 5,
+		"GPIO6": 6,
+		"GPIO7": 7,
+		"GPIO8": 8,
+		"GPIO9": 9,
+		"GPIO16": 16,
+		"GPIO17": 17,
+		"GPIO18": 18,
+		"GPIO19": 19,
+		"GPIO20": 20,
+		"GPIO21": 21
+	}
+}

@@ -23,7 +23,7 @@
 #include "driver/rmt_tx.h"
 #endif
 #if UVM_PERIPHERAL_ADC
-#include "esp_adc/adc_oneshot.h"
+#include "uvm_adc_config.h"
 #endif
 #include "esp_err.h"
 #include "esp_timer.h"
@@ -102,11 +102,11 @@ static bool motor_groups[2];
 #if UVM_PERIPHERAL_GPIO_INTERRUPT || UVM_PERIPHERAL_PCNT
 static portMUX_TYPE event_lock = portMUX_INITIALIZER_UNLOCKED;
 #endif
-
+#define NP SOC_GPIO_PIN_COUNT /* Keep S3 source columns stable in the ELF debug line table. */
 #if UVM_PERIPHERAL_GPIO_INTERRUPT
 typedef struct { uint32_t pin, level; uint64_t timestamp_us; } gpio_event;
 static QueueHandle_t gpio_events;
-static bool interrupt_pins[49];
+static bool interrupt_pins[NP];
 static bool gpio_service_acquired;
 static volatile bool gpio_overflow;
 #endif
@@ -139,7 +139,7 @@ static void gpio_edge(void *argument) {
 }
 
 int32_t uvm_gpio_interrupt_open(uint32_t pin, uint32_t edge) {
-    if (!valid_pin(pin) || pin >= 49 || edge < 1 || edge > 3 || interrupt_pins[pin]) return ESP_ERR_INVALID_ARG;
+    if (!valid_pin(pin) || pin >= NP || edge < 1 || edge > 3 || interrupt_pins[pin]) return ESP_ERR_INVALID_ARG;
     if (!gpio_events) {
         gpio_events = xQueueCreate(GPIO_QUEUE_LENGTH, sizeof(gpio_event));
         if (!gpio_events) return ESP_ERR_NO_MEM;
@@ -168,7 +168,7 @@ int32_t uvm_gpio_interrupt_open(uint32_t pin, uint32_t edge) {
 }
 
 int32_t uvm_gpio_interrupt_remove(uint32_t pin) {
-    if (!valid_pin(pin) || pin >= 49) return ESP_ERR_INVALID_ARG;
+    if (!valid_pin(pin) || pin >= NP) return ESP_ERR_INVALID_ARG;
     if (!interrupt_pins[pin]) return ESP_OK;
     /* An in-flight ISR on another core must not enqueue after this point.
      * The shared queue/service stays alive for remaining inputs until shutdown. */
@@ -203,7 +203,7 @@ int32_t uvm_gpio_interrupt_next(uint32_t *pin, uint32_t *level, uint64_t *timest
 }
 
 void uvm_gpio_interrupt_close_all(void) {
-    for (uint32_t pin = 0; pin < 49; pin++) if (interrupt_pins[pin]) {
+    for (uint32_t pin = 0; pin < NP; pin++) if (interrupt_pins[pin]) {
         uvm_gpio_interrupt_remove(pin);
     }
     portENTER_CRITICAL(&event_lock);
@@ -221,16 +221,16 @@ void uvm_gpio_interrupt_close_all(void) {
 }
 #else
 int32_t uvm_gpio_interrupt_open(uint32_t pin, uint32_t edge) { return ESP_ERR_NOT_SUPPORTED; }
-int32_t uvm_gpio_interrupt_remove(uint32_t pin) { return valid_pin(pin) && pin < 49 ? ESP_OK : ESP_ERR_INVALID_ARG; }
+int32_t uvm_gpio_interrupt_remove(uint32_t pin) { return valid_pin(pin) && pin < NP ? ESP_OK : ESP_ERR_INVALID_ARG; }
 int32_t uvm_gpio_interrupt_next(uint32_t *pin, uint32_t *level, uint64_t *timestamp_us) {
     return pin && level && timestamp_us ? 0 : -1;
 }
 void uvm_gpio_interrupt_close_all(void) {}
 #endif
-
+#undef NP
 #if UVM_PERIPHERAL_ADC
 int32_t uvm_adc_open(uint32_t id, uint32_t pin, uint32_t attenuation) {
-    if (!valid_slot(id, pin) || pin > 10 || attenuation > 3) return ESP_ERR_INVALID_ARG;
+    if (!valid_slot(id, pin) || pin > AP || attenuation > 3) return ESP_ERR_INVALID_ARG;
     adc_unit_t unit;
     adc_channel_t channel;
     esp_err_t error = adc_oneshot_io_to_channel((int)pin, &unit, &channel);
@@ -240,7 +240,7 @@ int32_t uvm_adc_open(uint32_t id, uint32_t pin, uint32_t attenuation) {
         error = adc_oneshot_new_unit(&config, &adc_unit);
         if (error != ESP_OK) return error;
     }
-    adc_oneshot_chan_cfg_t config = { .atten = (adc_atten_t)attenuation, .bitwidth = ADC_BITWIDTH_12 };
+    adc_oneshot_chan_cfg_t config = { .atten = (adc_atten_t)attenuation, .bitwidth = UVM_ADC_NATIVE_WIDTH };
     error = adc_oneshot_config_channel(adc_unit, channel, &config);
     if (error != ESP_OK) return error;
     resources[id].kind = ADC; resources[id].pin = pin; resources[id].data.adc.channel = channel;
@@ -251,7 +251,7 @@ int32_t uvm_adc_read(uint32_t id, uint32_t *raw) {
     if (id >= MAX_RESOURCES || resources[id].kind != ADC || !raw) return ESP_ERR_INVALID_ARG;
     int value = 0;
     esp_err_t error = adc_oneshot_read(adc_unit, resources[id].data.adc.channel, &value);
-    if (error == ESP_OK) *raw = (uint32_t)value;
+    if (error == ESP_OK) *raw = UVM_ADC_SAMPLE(value);
     return error;
 }
 #else

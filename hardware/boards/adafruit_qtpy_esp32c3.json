@@ -1,0 +1,90 @@
+{
+	"format": "silicts-board-v1",
+	"id": "adafruit_qtpy_esp32c3",
+	"name": "Adafruit QT Py ESP32-C3",
+	"chip": "esp32c3",
+	"module": "adafruit_qtpy_esp32c3",
+	"revision": "1",
+	"arduino": {
+		"id": "adafruit_qtpy_esp32c3",
+		"version": "3.3.0",
+		"variant": "adafruit_qtpy_esp32c3",
+		"psramDefaultEnabled": false,
+		"flashMode": "dio",
+		"flashFrequency": "80m",
+		"partitions": "default",
+		"menu": {
+			"CDCOnBoot": "cdc",
+			"FlashMode": "qio",
+			"FlashSize": "4M"
+		}
+	},
+	"memory": {
+		"flash": {
+			"sizeMiB": 4
+		}
+	},
+	"firmware": {
+		"consoleUart": {
+			"port": 0,
+			"tx": 21,
+			"rx": 20,
+			"baudRate": 115200
+		}
+	},
+	"exposedPins": [
+		0,
+		1,
+		2,
+		3,
+		4,
+		5,
+		6,
+		7,
+		8,
+		9,
+		10,
+		20,
+		21
+	],
+	"reservedPins": {
+		"2": "Boot strapping pin",
+		"8": "Boot strapping pin",
+		"9": "Boot strapping pin"
+	},
+	"pins": {
+		"A0": 4,
+		"A1": 3,
+		"A2": 1,
+		"A3": 0,
+		"A4": 5,
+		"BUTTON": 9,
+		"MISO": 8,
+		"MOSI": 7,
+		"PIN_NEOPIXEL": 2,
+		"RX": 20,
+		"SCK": 10,
+		"SCL": 6,
+		"SDA": 5,
+		"SS": 6,
+		"TX": 21,
+		"PIN_RGB_LED": 2,
+		"UART_TX": 21,
+		"UART_RX": 20,
+		"I2C_SDA": 5,
+		"I2C_SCL": 6,
+		"GPIO0": 0,
+		"GPIO1": 1,
+		"GPIO2": 2,
+		"GPIO3": 3,
+		"GPIO4": 4,
+		"GPIO5": 5,
+		"GPIO6": 6,
+		"GPIO7": 7,
+		"GPIO8": 8,
+		"GPIO9": 9,
+		"GPIO10": 10,
+		"GPIO20": 20,
+		"GPIO21": 21
+	}
+}

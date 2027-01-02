@@ -1,0 +1,61 @@
+{
+	"format": "silicts-board-v1",
+	"id": "alfredo-nou3",
+	"name": "Alfredo NoU3",
+	"chip": "esp32s3",
+	"module": "alfredo-nou3",
+	"revision": "1",
+	"arduino": {
+		"id": "alfredo-nou3",
+		"version": "3.3.0",
+		"variant": "alfredo-nou3",
+		"notes": [
+			"SilicTS omits the console UART because TX and RX could not both be confirmed."
+		],
+		"psramDefaultEnabled": false,
+		"flashMode": "dio",
+		"flashFrequency": "80m",
+		"partitions": "default_8MB",
+		"menu": {
+			"CDCOnBoot": "cdc",
+			"UploadMode": "cdc",
+			"FlashMode": "qio",
+			"FlashSize": "8M"
+		}
+	},
+	"memory": {
+		"flash": {
+			"sizeMiB": 8
+		}
+	},
+	"exposedPins": [
+		4,
+		5,
+		6,
+		7,
+		8,
+		9,
+		45
+	],
+	"reservedPins": {
+		"45": "Boot strapping: reserved by the uVM reference profile"
+	},
+	"pins": {
+		"BUILTIN_LED": 45,
+		"LED_BUILTIN": 45,
+		"S1": 4,
+		"S2": 5,
+		"S3": 6,
+		"S4": 7,
+		"G8": 8,
+		"G9": 9,
+		"STATUS_LED": 45,
+		"GPIO4": 4,
+		"GPIO5": 5,
+		"GPIO6": 6,
+		"GPIO7": 7,
+		"GPIO8": 8,
+		"GPIO9": 9,
+		"GPIO45": 45
+	}
+}

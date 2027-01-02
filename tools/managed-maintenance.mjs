@@ -41,15 +41,15 @@ async function digest(file, signal) {
 // two cannot race and independent builds can still run concurrently.
 export function withCoreUse(tools, action) {
 	const path = join(tools.paths.envRoot, 'use-' + randomUUID() + '.lock');
-	return withHostLock({ python: tools.python, path, label: 'ESP32-S3 tools', waitSec: 0 }, () => {
-		if (stat(join(tools.paths.envRoot, 'setup.lock'))) throw new Error('ESP tool maintenance in progress. Try again later.');
+	return withHostLock({ python: tools.python, path, label: 'Core tools', waitSec: 0 }, () => {
+		if (stat(join(tools.paths.envRoot, 'setup.lock'))) throw new Error('Core tool maintenance in progress. Try again later.');
 		return action();
 	});
 }
 
 function checkIdle(paths) {
 	if (readdirSync(paths.envRoot).some(name => /^use-.*\.lock$/i.test(name)))
-		throw new Error('ESP32-S3 tools are in use. Wait for the device command to finish.');
+		throw new Error('Core tools are in use. Wait for the device command to finish.');
 	const builds = dirname(paths.build);
 	if (!stat(builds)) return;
 	for (const name of readdirSync(builds)) {
@@ -63,7 +63,7 @@ function checkIdle(paths) {
 function underSetupLock(paths, environment, action) {
 	mkdirSync(paths.envRoot, { recursive: true });
 	return withHostLock({ python: environment.UVM_PYTHON ?? 'python', path: join(paths.envRoot, 'setup.lock'),
-		label: 'ESP toolchain', waitSec: 0 }, action);
+		label: 'Core toolchain', waitSec: 0 }, action);
 }
 
 // Only take ownership of both compiler trees when neither existed before
@@ -155,19 +155,67 @@ function assertUnchanged(file, info) {
 		throw new Error('File changed during maintenance. Try again when it is idle. ' + file);
 }
 
-export async function removeCompilers(paths, environment, { yes, signal }) {
+// A GCC install can make several chips available at once. Removing one
+// hides only that chip while other installed targets still need this pin.
+// A marker is per environment, never part of the imported compiler trees.
+function marker(paths, id) {
+	if (!/^[a-z][a-z0-9-]*$/.test(id)) throw new Error('Invalid core identifier');
+	return join(paths.envRoot, '.silicts-disabled-' + id);
+}
+const markerContents = (paths, id) => JSON.stringify({ toolchainId: paths.toolchainId ?? toolchainId, id });
+
+export function coreDisabled(paths, id) {
+	const file = marker(paths, id);
+	const info = regular(file);
+	if (!info) return false;
+	if (info.size > 512 || readFileSync(file, 'utf8') !== markerContents(paths, id))
+		throw new Error('Unrecognized core marker at ' + file);
+	return true;
+}
+
+export async function enableCore(paths, environment, id, signal) {
+	return underSetupLock(paths, environment, check => {
+		if (!coreDisabled(paths, id)) return;
+		signal?.throwIfAborted();
+		check();
+		unlinkSync(marker(paths, id));
+	});
+}
+
+export async function disableCore(paths, environment, id, signal) {
+	return underSetupLock(paths, environment, check => {
+		if (coreDisabled(paths, id)) return;
+		checkIdle(paths);
+		signal?.throwIfAborted();
+		check();
+		writeFileSync(marker(paths, id), markerContents(paths, id), { flag: 'wx' });
+	});
+}
+
+export async function removeCompilers(paths, environment, { yes, signal, id, siblings }) {
 	const directories = compilers(paths);
 	const file = receipt(paths);
 	if (!regular(file) && directories.every(directory => !stat(directory)))
-		return { changed: false, bytes: 0, directories: [], message: 'No ESP32-S3 compilers to remove.' };
+		return { changed: false, bytes: 0, directories: [], message: 'No ESP compilers to remove.' };
 	const remove = async check => {
+		if (yes) checkIdle(paths);
+		const shared = await siblings();
+		if (shared.length) {
+			if (yes && !coreDisabled(paths, id)) {
+				signal?.throwIfAborted();
+				check();
+				writeFileSync(marker(paths, id), markerContents(paths, id), { flag: 'wx' });
+			}
+			return { changed: yes, bytes: 0, directories: [], shared,
+				message: (yes ? 'Disabled ' : 'Would disable ') + id + '. Shared tools retained for ' + shared.join(', ') + '.' +
+					(yes ? '' : ' Repeat with --yes to proceed.') };
+		}
 		if (stat(paths.selection) || stat(join(paths.packages, 'import.json')))
 			throw new Error('Refusing to remove imported tools or tools activated by a development checkout.');
 		const info = regular(file);
 		if (!info || info.size > 512) throw new Error('No installation receipt for these compilers. Existing tools were left unchanged.');
 		const record = JSON.parse(readFileSync(file, 'utf8'));
 		if (record.toolchainId !== toolchainId) throw new Error('Unexpected compiler receipt identity.');
-		if (yes) checkIdle(paths);
 		const tree = await inventory(paths, signal);
 		if (tree.sha256 !== record.sha256) throw new Error('Compiler files have changed since installation. Existing tools were left unchanged.');
 		if (yes) {
@@ -179,7 +227,7 @@ export async function removeCompilers(paths, environment, { yes, signal }) {
 			retireCompilers(paths, tree);
 		}
 		return { directories, bytes: tree.bytes, changed: yes,
-			message: (yes ? 'Removed' : 'Would remove') + ' shared ESP32-S3 Rust and Clang compilers (' + tree.bytes +
+			message: (yes ? 'Removed' : 'Would remove') + ' shared ESP Rust and Clang compilers (' + tree.bytes +
 				' bytes) from ' + paths.packages + '. This affects all checkouts using this pin.' +
 				(yes ? '' : ' Stop all builds and repeat with --yes to remove them.') };
 	};

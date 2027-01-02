@@ -3756,3 +3756,12 @@ generator_operation!(uvm_aot_generator_call, 61);
 generator_operation!(uvm_aot_generator_start, 62);
 generator_operation!(uvm_aot_generator_yield, 63);
 generator_operation!(uvm_aot_generator_resume, 64);
+
+#[cfg(not(target_os = "espidf"))]
+impl Package {
+    /// The host needs the entry point for startup memory analysis even if
+    /// it is synchronous and only other functions contain await sites.
+    pub fn aot_startup(&self) -> Option<usize> {
+        self.startup
+    }
+}

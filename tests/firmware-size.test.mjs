@@ -65,7 +65,7 @@ test('zero external assets and undeclared PSRAM have distinct meanings', () => {
 	assert.equal(report.flash.assets.percent, 0);
 	assert.equal(report.flash.assets.usedBytes, 0);
 	assert.equal(report.ram.psram, null);
-	assert.match(formatFirmwareSizeReport(report), /PSRAM: not declared/);
+	assert.match(formatFirmwareSizeReport(report), /PSRAM: not declared \(internal RAM only\)/);
 });
 
 test('same payload written to separate addresses consumes both ranges', () => {

@@ -2,7 +2,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
-import { firmwareBoard, firmwareConsole } from '../tools/firmware-boards.mjs';
+import { firmwareBoard, firmwareConsole, validateEspMemoryProfile } from '../tools/firmware-boards.mjs';
 import { firmwareBoardSdkconfig, mergeFirmwareSdkconfig, validateFirmwareMemoryConfig } from '../tools/firmware-config.mjs';
 import { resolveBoardMemory } from '../hardware/board-packages.mjs';
 
@@ -80,10 +80,44 @@ test('existing board memory and legacy firmware descriptions retain octal 8 MiB'
 	}
 });
 
-test('explicit boards without PSRAM do not silently get legacy octal defaults', () => {
+test('explicit boards without PSRAM use the internal heap and clear stale PSRAM choices', async () => {
 	const selected = board('quad');
 	delete selected.memory.psram;
 	assert.equal(resolveBoardMemory(selected).psram, null);
-	assert.throws(() => config(selected), /requires declared PSRAM/);
-	assert.throws(() => validateFirmwareMemoryConfig(resolved('octal'), selected), /requires declared PSRAM/);
+	const base = await readFile(new URL('../platforms/esp32s3/sdkconfig.basic.defaults', import.meta.url), 'utf8');
+	const previous = await readFile(new URL('../platforms/esp32s3/sdkconfig.defaults', import.meta.url), 'utf8');
+	for (const defaults of [base, previous, config(board('quad'))]) {
+		const settings = new Map(rows(mergeFirmwareSdkconfig(defaults, config(selected))));
+		assert.equal(settings.get('CONFIG_SPIRAM'), 'n');
+		assert.equal(settings.get('CONFIG_IDF_TARGET'), '"esp32s3"');
+		assert.equal(settings.get('CONFIG_ESPTOOLPY_FLASHSIZE_16MB'), 'y');
+		assert.ok(![...settings.keys()].some(key => key.startsWith('CONFIG_SPIRAM_') || key.includes('S32C1I')));
+	}
+	const good = { IDF_TARGET: 'esp32s3', SPIRAM: false };
+	validateFirmwareMemoryConfig(good, selected);
+	validateFirmwareMemoryConfig({ IDF_TARGET: 'esp32s3' }, selected);
+	for (const patch of [{ IDF_TARGET: 'esp32' }, { SPIRAM_USE_MALLOC: true }, { SPIRAM_BOOT_INIT: true }, resolved('octal')])
+		assert.throws(() => validateFirmwareMemoryConfig({ ...good, ...patch }, selected), /internal RAM only/);
+});
+
+test('internal-only builds identify incompatible reachable features and keep simple GPIO and ADC applications available', () => {
+	const small = firmwareBoard('esp32c2');
+	validateEspMemoryProfile(small, { gpio: true, peripherals: true }, { mode: 'aot' });
+	assert.throws(() => validateEspMemoryProfile(small, { gui: true, network: true }), /esp32c2 uses internal RAM only.*gui, network/);
+	assert.throws(() => validateEspMemoryProfile(small, {}, { mode: 'vm' }), /interpreter mode/);
+	validateEspMemoryProfile(firmwareBoard('ES3C28P'), { gui: true, network: true });
+});
+
+test('ESP-IDF cores without PSRAM support keep their selected chip, flash and internal memory', () => {
+	for (const chip of ['esp32', 'esp32s2', 'esp32c2', 'esp32c3', 'esp32c5', 'esp32c6', 'esp32h2', 'esp32p4']) {
+		const selected = structuredClone(firmwareBoard('uvm-' + chip + '-reference'));
+		const settings = new Map(rows(config(selected)));
+		assert.equal(settings.get('CONFIG_SPIRAM'), 'n');
+		assert.equal(settings.get('CONFIG_IDF_TARGET'), JSON.stringify(chip));
+		assert.equal(settings.get('CONFIG_ESPTOOLPY_FLASHSIZE_' + selected.memory.flash.sizeMiB + 'MB'), 'y');
+		validateFirmwareMemoryConfig({ IDF_TARGET: chip }, selected);
+		selected.memory.psram = { sizeMiB: 2, interface: 'quad' };
+		assert.throws(() => config(selected), /internal RAM only/);
+		assert.throws(() => validateFirmwareMemoryConfig(resolved('quad'), selected), /internal RAM only/);
+	}
 });

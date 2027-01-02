@@ -1,0 +1,79 @@
+{
+	"format": "silicts-board-v1",
+	"id": "waveshare_esp32s3_touch_lcd_128",
+	"name": "Waveshare ESP32S3 Touch LCD 128",
+	"chip": "esp32s3",
+	"module": "waveshare_esp32s3_touch_lcd_128",
+	"revision": "1",
+	"arduino": {
+		"id": "waveshare_esp32s3_touch_lcd_128",
+		"version": "3.3.0",
+		"variant": "waveshare_esp32s3_touch_lcd_128",
+		"psramDefaultEnabled": false,
+		"flashMode": "dio",
+		"flashFrequency": "80m",
+		"partitions": "default",
+		"menu": {
+			"PSRAM": "disabled",
+			"FlashMode": "qio",
+			"FlashSize": "16M"
+		}
+	},
+	"memory": {
+		"flash": {
+			"sizeMiB": 16
+		}
+	},
+	"firmware": {
+		"consoleUart": {
+			"port": 0,
+			"tx": 43,
+			"rx": 44,
+			"baudRate": 115200
+		}
+	},
+	"exposedPins": [
+		1,
+		6,
+		7,
+		9,
+		10,
+		11,
+		12,
+		13,
+		14,
+		43,
+		44
+	],
+	"reservedPins": {},
+	"pins": {
+		"A0": 1,
+		"LCD_RST": 14,
+		"MISO": 12,
+		"MOSI": 11,
+		"RX": 44,
+		"RX1": 44,
+		"SCK": 10,
+		"SCL": 7,
+		"SDA": 6,
+		"SS": 9,
+		"TP_RST": 13,
+		"TX": 43,
+		"TX1": 43,
+		"UART_TX": 43,
+		"UART_RX": 44,
+		"I2C_SDA": 6,
+		"I2C_SCL": 7,
+		"GPIO1": 1,
+		"GPIO6": 6,
+		"GPIO7": 7,
+		"GPIO9": 9,
+		"GPIO10": 10,
+		"GPIO11": 11,
+		"GPIO12": 12,
+		"GPIO13": 13,
+		"GPIO14": 14,
+		"GPIO43": 43,
+		"GPIO44": 44
+	}
+}

@@ -95,6 +95,21 @@ test('picker choices and defaults match the firmware schema, including profile-d
 	assert.equal(doc.edits, 0);
 });
 
+test('the CPU picker uses the selected chip clocks and can repair an incompatible previous selection', async () => {
+	for (const [target, allowed] of [['uvm-esp32h2-reference', [48, 64, 96]], ['uvm-esp32c6-reference', [80, 120, 160]], ['uvm-esp32p4-reference', [360]], ['teensy41', [600]]]) {
+		const { doc, picks, vscode, warnings } = editor(JSON.stringify({ ...app, target, build: { cpuFrequency: 240 } }));
+		picks.push('save', 'cpuFrequency', ([initial, ...items]) => {
+			assert.equal(initial.value, undefined);
+			assert.deepEqual(items.map(i => i.value), [...allowed, 'highest']);
+			return items.find(i => i.value === allowed[0]);
+		}, 'save');
+		await settings.configureBuild(vscode, folder, allowed);
+		assert.equal(warnings.length, 1);
+		assert.match(warnings[0], /CPU frequency/);
+		assert.equal(JSON.parse(doc.disk).build.cpuFrequency, allowed[0]);
+	}
+});
+
 test('append, change and reset preserve unrelated JSON, escapes, BOM and CRLF', async () => {
 	const before = '\uFEFF{\r\n  "dependencies": {"build":"} {"},\r\n  ' + JSON.stringify(app).slice(1, -1) + '\r\n}\r\n';
 	const { run, doc, picks } = editor(before);

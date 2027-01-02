@@ -1,0 +1,100 @@
+{
+	"format": "silicts-board-v1",
+	"id": "esp32s3usbotg",
+	"name": "ESP32-S3-USB-OTG",
+	"chip": "esp32s3",
+	"module": "esp32s3usbotg",
+	"revision": "1",
+	"arduino": {
+		"id": "esp32s3usbotg",
+		"version": "3.3.0",
+		"variant": "esp32s3usbotg",
+		"psramDefaultEnabled": false,
+		"flashMode": "dio",
+		"flashFrequency": "80m",
+		"partitions": "default",
+		"menu": {
+			"UploadMode": "default"
+		}
+	},
+	"memory": {
+		"flash": {
+			"sizeMiB": 8
+		}
+	},
+	"firmware": {
+		"consoleUart": {
+			"port": 0,
+			"tx": 43,
+			"rx": 44,
+			"baudRate": 115200
+		}
+	},
+	"exposedPins": [
+		1,
+		2,
+		3,
+		5,
+		6,
+		7,
+		8,
+		15,
+		34,
+		35,
+		36,
+		37,
+		43,
+		44,
+		45,
+		46
+	],
+	"reservedPins": {
+		"3": "Boot strapping: reserved by the uVM reference profile",
+		"34": "Reserved or unavailable on the chip reference profile",
+		"35": "Octal PSRAM",
+		"36": "Octal PSRAM",
+		"37": "Octal PSRAM",
+		"45": "Boot strapping: reserved by the uVM reference profile",
+		"46": "Boot strapping: reserved by the uVM reference profile"
+	},
+	"pins": {
+		"A0": 1,
+		"A1": 2,
+		"A2": 3,
+		"LCD_CLK": 6,
+		"LCD_CS": 5,
+		"LCD_MOSI": 7,
+		"LCD_RST": 8,
+		"LED_GREEN": 15,
+		"MISO": 37,
+		"MOSI": 35,
+		"RX": 44,
+		"SCK": 36,
+		"SCL": 46,
+		"SDA": 45,
+		"SDMMC_CLK": 36,
+		"SS": 34,
+		"T3": 3,
+		"TX": 43,
+		"UART_TX": 43,
+		"UART_RX": 44,
+		"I2C_SDA": 45,
+		"I2C_SCL": 46,
+		"GPIO1": 1,
+		"GPIO2": 2,
+		"GPIO3": 3,
+		"GPIO5": 5,
+		"GPIO6": 6,
+		"GPIO7": 7,
+		"GPIO8": 8,
+		"GPIO15": 15,
+		"GPIO34": 34,
+		"GPIO35": 35,
+		"GPIO36": 36,
+		"GPIO37": 37,
+		"GPIO43": 43,
+		"GPIO44": 44,
+		"GPIO45": 45,
+		"GPIO46": 46
+	}
+}

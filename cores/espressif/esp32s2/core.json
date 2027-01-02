@@ -1,0 +1,103 @@
+{
+	"format": "silicts-core-v1",
+	"id": "esp32s2",
+	"name": "ESP32-S2",
+	"vendor": "espressif",
+	"architecture": "xtensa",
+	"platform": "esp-idf",
+	"cpu": "esp32s2",
+	"toolchain": "esp32s3",
+	"driverPlatform": "esp32s2",
+	"platformSources": "platforms/esp32s3",
+	"romFile": "esp32s2_rev0_rom.elf",
+	"build": {
+		"backend": "esp-idf-basic",
+		"targetTriple": "xtensa-esp-elf",
+		"rustTarget": "xtensa-esp32s2-espidf",
+		"rustFlags": [],
+		"rustLibrary": "libuvm_esp32s3.a",
+		"gccPrefix": "xtensa-esp32s2-elf",
+		"gccTool": "xtensa-esp-elf",
+		"elfMachine": 94,
+		"hardwareLoops": false,
+		"clangFlags": [],
+		"imageChipId": 2,
+		"bootloaderOffset": 4096
+	},
+	"memory": {
+		"flashMiB": [
+			4,
+			8,
+			16
+		],
+		"requiresPsram": false,
+		"internal": {
+			"data": [
+				"0x3ffb0000",
+				"0x40000000"
+			],
+			"instruction": [
+				"0x40020000",
+				"0x40070000"
+			],
+			"heapStarts": [
+				"_heap_low_start"
+			],
+			"iramReservation": ".dram0_reserved_for_iram",
+			"cacheSettings": [
+				"ESP32S2_INSTRUCTION_CACHE_SIZE",
+				"ESP32S2_DATA_CACHE_SIZE"
+			],
+			"linkerLayouts": [
+				[
+					"dram0_0_seg 3ffb2000 2c000",
+					"iram0_0_seg 40022000 2c000"
+				],
+				[
+					"dram0_0_seg 3ffb4000 2a000",
+					"iram0_0_seg 40024000 2a000"
+				],
+				[
+					"dram0_0_seg 3ffb6000 28000",
+					"iram0_0_seg 40026000 28000"
+				],
+				[
+					"dram0_0_seg 3ffb8000 26000",
+					"iram0_0_seg 40028000 26000"
+				]
+			]
+		}
+	},
+	"console": {
+		"transports": [
+			"uart",
+			"none"
+		],
+		"uartPort": 0,
+		"baudRate": 115200
+	},
+	"features": {
+		"gpio": true,
+		"storage": false,
+		"audio": false
+	},
+	"decoders": {},
+	"numeric": {
+		"pointerBits": 32,
+		"softwareDouble": true
+	},
+	"ports": {
+		"spi": {
+			"SPI2": 2,
+			"SPI3": 3
+		},
+		"i2c": {
+			"I2C0": 0,
+			"I2C1": 1
+		},
+		"uart": {
+			"UART0": 0,
+			"UART1": 1
+		}
+	}
+}

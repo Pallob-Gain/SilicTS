@@ -521,7 +521,7 @@ impl PlatformHardware for Hardware {
         let board = unsafe { std::ffi::CStr::from_ptr(uvm_board_id()) }
             .to_str()
             .map_err(|_| "Invalid firmware board identity")?;
-        if hardware.target != board || hardware.chip != "esp32s3" {
+        if hardware.target != board || hardware.chip != option_env!("UVM_FIRMWARE_CHIP").unwrap_or("esp32s3") {
             return Err(format!("Firmware requires the {board} target"));
         }
         #[cfg(all(feature = "gui", not(uvm_touch)))]

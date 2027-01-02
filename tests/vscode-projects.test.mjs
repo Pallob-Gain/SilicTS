@@ -120,6 +120,29 @@ test('setup, chip-filtered board selection and opening a new project use separat
 	assert.deepEqual(events.at(-2), ['new', project, '--target', 'basic-b', '--template', 'hello']);
 });
 
+test('new project uses advertised GPIOs, honors a board LED, and cancels before writing a project', async t => {
+	const { exe, command, context, cli, events, picks, errors, root } = await fixture(t);
+	context.globalState.update('manager', exe);
+	const board = { ...boards[2], starterPins: { outputs: [0, 4], led: 4, ledAlias: 'STATUS_LED', analog: [1, 2] } };
+	const run = cli.run;
+	cli.run = async (manager, args) => args[0] === 'targets' ? { targets: [board] } : run(manager, args);
+	const project = path.join(root, 'Sample project');
+	for (const [label, selected, expected] of [['Blink', 'Board LED', ['blink']], ['Blink', 'GPIO0', ['blink', '--pin', '0']],
+		['Analog Read', 'GPIO2', ['analog-read', '--pin', '2']]]) {
+		picks.push('chip-b', 'basic-b', label, selected);
+		await command('newProject');
+		assert.deepEqual(errors, []);
+		assert.deepEqual(events.at(-2), ['new', project, '--target', 'basic-b', '--template', ...expected]);
+	}
+	const before = events.length;
+	picks.push('chip-b', 'basic-b', 'Analog Read', options => {
+		assert.deepEqual(options.map(option => option.label), ['GPIO1', 'GPIO2']);
+	});
+	await command('newProject');
+	assert.deepEqual(errors, []);
+	assert.equal(events.length, before);
+});
+
 test('port is local, refreshed before task use, and cleared on changing the board', async t => {
 	const { exe, command, context, cli, file, root, events, picks, tasks, errors } = await fixture(t);
 	context.globalState.update('manager', exe);
@@ -430,6 +453,23 @@ test('the closest application owns its buttons, task directory and port in a mul
 	await listeners.editor();
 	assert.match(items['silicts.board'].text, /panel-a/);
 	assert.doesNotMatch(items['silicts.port'].text, /COM46/);
+});
+
+test('chip and installation choices use names from the selected engine, including unfamiliar chip IDs', async t => {
+	const { cli, command, picks, items, errors } = await hardware(t);
+	const profile = { id: 'chip-a', name: 'Custom Chip', cpuFrequenciesMHz: [125, 250] };
+	cli.cores[0].name = profile.name;
+	const run = cli.run;
+	cli.run = async (exe, args) => args[0] === 'targets' ? { targets: boards, chips: [profile] } : run(exe, args);
+	picks.push('Custom Chip', 'panel-a');
+	await command('selectChip');
+	assert.equal(items['silicts.chip'].text, '$(circuit-board) Custom Chip');
+	picks.push(options => {
+		assert.equal(options[0].label, profile.name);
+		return options[0];
+	});
+	await command('installCore');
+	assert.deepEqual(errors, []);
 });
 
 test('installing a core is explicit, works before opening a project and never starts a build', async t => {

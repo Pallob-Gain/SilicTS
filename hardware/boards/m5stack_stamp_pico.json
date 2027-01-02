@@ -1,0 +1,89 @@
+{
+	"format": "silicts-board-v1",
+	"id": "m5stack_stamp_pico",
+	"name": "M5StampPico",
+	"chip": "esp32",
+	"module": "m5stack_stamp_pico",
+	"revision": "1",
+	"arduino": {
+		"id": "m5stack_stamp_pico",
+		"version": "3.3.0",
+		"variant": "m5stack_stamp_pico",
+		"psramDefaultEnabled": false,
+		"flashMode": "dio",
+		"flashFrequency": "80m",
+		"partitions": "default",
+		"menu": {
+			"FlashMode": "qio",
+			"FlashSize": "4M"
+		}
+	},
+	"memory": {
+		"flash": {
+			"sizeMiB": 4
+		}
+	},
+	"firmware": {
+		"consoleUart": {
+			"port": 0,
+			"tx": 1,
+			"rx": 3,
+			"baudRate": 115200
+		}
+	},
+	"exposedPins": [
+		0,
+		1,
+		3,
+		18,
+		19,
+		21,
+		22,
+		25,
+		26,
+		32,
+		33,
+		36
+	],
+	"reservedPins": {
+		"0": "Boot strapping pin"
+	},
+	"pins": {
+		"G0": 0,
+		"G1": 1,
+		"G18": 18,
+		"G19": 19,
+		"G21": 21,
+		"G22": 22,
+		"G25": 25,
+		"G26": 26,
+		"G3": 3,
+		"G32": 32,
+		"G33": 33,
+		"G36": 36,
+		"MISO": 36,
+		"MOSI": 26,
+		"RX": 3,
+		"SCK": 18,
+		"SCL": 22,
+		"SDA": 21,
+		"SS": 19,
+		"TX": 1,
+		"UART_TX": 1,
+		"UART_RX": 3,
+		"I2C_SDA": 21,
+		"I2C_SCL": 22,
+		"GPIO0": 0,
+		"GPIO1": 1,
+		"GPIO3": 3,
+		"GPIO18": 18,
+		"GPIO19": 19,
+		"GPIO21": 21,
+		"GPIO22": 22,
+		"GPIO25": 25,
+		"GPIO26": 26,
+		"GPIO32": 32,
+		"GPIO33": 33,
+		"GPIO36": 36
+	}
+}

@@ -1,0 +1,84 @@
+{
+	"format": "silicts-board-v1",
+	"id": "heltec_wireless_bridge",
+	"name": "Heltec Wireless Bridge",
+	"chip": "esp32",
+	"module": "heltec_wireless_bridge",
+	"revision": "1",
+	"arduino": {
+		"id": "heltec_wireless_bridge",
+		"version": "3.3.0",
+		"variant": "heltec_wireless_bridge",
+		"notes": [
+			"SilicTS omits the console UART because TX and RX could not both be confirmed."
+		],
+		"psramDefaultEnabled": false,
+		"flashMode": "dio",
+		"flashFrequency": "80m",
+		"partitions": "default_8MB",
+		"menu": {
+			"PSRAM": "disabled"
+		}
+	},
+	"memory": {
+		"flash": {
+			"sizeMiB": 8
+		}
+	},
+	"exposedPins": [
+		0,
+		5,
+		14,
+		18,
+		19,
+		21,
+		22,
+		23,
+		25,
+		26,
+		27,
+		34,
+		35
+	],
+	"reservedPins": {
+		"0": "Boot strapping pin",
+		"5": "Boot strapping pin",
+		"14": "JTAG"
+	},
+	"pins": {
+		"BLE_LED": 25,
+		"BUILTIN_LED": 25,
+		"DIO0": 26,
+		"DIO1": 35,
+		"DIO2": 34,
+		"KEY_BUILTIN": 0,
+		"LED": 25,
+		"LED_BUILTIN": 25,
+		"LoRa_LED": 22,
+		"MISO": 19,
+		"MOSI": 27,
+		"RST_LoRa": 14,
+		"SCK": 5,
+		"SCL": 22,
+		"SDA": 21,
+		"SS": 18,
+		"Vext": 21,
+		"WIFI_LED": 23,
+		"I2C_SDA": 21,
+		"I2C_SCL": 22,
+		"STATUS_LED": 25,
+		"GPIO0": 0,
+		"GPIO5": 5,
+		"GPIO14": 14,
+		"GPIO18": 18,
+		"GPIO19": 19,
+		"GPIO21": 21,
+		"GPIO22": 22,
+		"GPIO23": 23,
+		"GPIO25": 25,
+		"GPIO26": 26,
+		"GPIO27": 27,
+		"GPIO34": 34,
+		"GPIO35": 35
+	}
+}

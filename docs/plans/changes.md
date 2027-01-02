@@ -2,6 +2,13 @@
 
 # Change log: native-performance work
 
+## Chip core development branch
+
+- The [chip core guide](../chip-cores.md) covers nine ESP-IDF chip targets and the experimental Teensy 4.1 backend. Board memory determines which ESP-IDF profile is linked. Internal-only builds use the system heap and omit PSRAM initialization. GPIO and ADC channel selection happens on the host.
+- Imported the [Arduino-ESP32 3.3.0 board profiles](../../hardware/boards/README.md) and added headless Blink and Analog Read projects to the CLI and VS Code.
+- The GPIO, Display and Buffer builds on ESP32-S3 matched the original development checkout byte for byte, including the merged firmware. The internal-only ESP32-C2 and NINA-W10 Analog Read builds fit their 2 MiB flash layouts. The ARM build reads ADC1 with the native PJRC API.
+- Verification used compiled packages, firmware links and upload dry runs. New board wiring, playback, peak runtime memory and performance still need physical testing. No hardware performance result follows from these build checks.
+
 ## Windows 0.1.1 and VS Code 0.1.2
 
 The [Windows release](https://github.com/Pallob-Gain/SilicTS/releases/tag/v0.1.1) was built from `bf3b5ec3ec87b0e163881a90f4115ece7d3146bd`. The terminal setup instructions and extension installer use the verified 0.1.1 release. Version 0.1.0 remains available for existing applications.

@@ -17,7 +17,8 @@ test('standalone core inventory includes the registry, descriptors, resolvers an
 		const base = 'cores/' + core.vendor + '/' + core.id;
 		assert.ok(inventory.has(base + '/core.json'));
 		assert.ok(inventory.has(base + '/peripherals.mjs'));
-		assert.ok(inventory.has(core.platformSources + '/Cargo.lock'));
+		if (core.build.backend === 'teensy') assert.ok(inventory.has(core.platformSources + '/lowering.mjs'));
+		assert.ok(inventory.has(core.build.backend === 'teensy' ? 'tools/setup-teensy.mjs' : core.platformSources + '/Cargo.lock'));
 	}
 	for (const path of inventory) assert.ok(existsSync(join(import.meta.dirname, '..', path)), path);
 });
@@ -36,7 +37,7 @@ test('registered firmware has one managed inventory entry per chip and retains t
 
 test('desktop targets and unregistered chips cannot select or probe a toolchain', async () => {
 	const environment = { SILICTS_HOME: 'invalid-relative-cache' };
-	for (const chip of ['desktop', 'esp32c3', '../esp32s3', 'constructor', '__proto__']) {
+	for (const chip of ['desktop', 'unregistered-chip', '../esp32s3', 'constructor', '__proto__']) {
 		assert.equal(await inspectCore(chip, { environment }), undefined);
 		await assert.rejects(selectCore('ES3C28P', chip), { diagnosticCode: 'SIL1503' });
 	}

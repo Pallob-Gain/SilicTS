@@ -14,7 +14,7 @@ const pinNumber = pin => integer(pin, 255, 'Peripheral pin');
 
 export function configureAdc(value) {
 	configuration(value, ['pin', 'attenuationDb'], ['pin']);
-	return { kind: 'adc', pin: pinNumber(value.pin), attenuationDb: value.attenuationDb ?? 12 };
+	return { kind: 'adc', pin: pinNumber(value.pin), attenuationDb: value.attenuationDb };
 }
 export function configurePwm(value) {
 	configuration(value, ['pin', 'frequencyHz', 'channel', 'resolutionBits', 'initialDuty'], ['pin', 'frequencyHz']);
