@@ -111,9 +111,9 @@ function watch(vscode, context, { selected, cli, resolveProject, delay = 550, on
 				if (entry && !entry.startsWith('-')) args.push('--entry', entry);
 			}
 			try {
-				const manager = resolveProject ? await resolveProject(root) : exe;
-				if (!manager || exe !== selected() || !current()) return;
-				const reply = await cli.run(manager, args, { signal: job.controller.signal, diagnostics: true });
+				const tool = resolveProject ? await resolveProject(root) : { exe };
+				if (!tool?.exe || exe !== selected() || !current()) return;
+				const reply = await cli.run(tool.exe, [...(tool.prefix || []), ...args], { signal: job.controller.signal, diagnostics: true });
 				if (exe === selected() && current()) {
 					job.files = publish(vscode, collection, root, reply.diagnostics);
 					onPublish?.(job.files);

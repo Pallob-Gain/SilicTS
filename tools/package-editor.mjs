@@ -11,7 +11,7 @@ const out = fileURLToPath(new URL('../out/', import.meta.url));
 const manifest = JSON.parse(readFileSync(join(source, 'package.json'), 'utf8'));
 // The checkout-only language server plugin imports the compiler by relative
 // path. Installed apps already have the SDK declarations and CLI checker.
-manifest.files = ['extension.cjs', 'build-settings.cjs', 'host.cjs', 'preview.cjs', 'management.cjs',
+manifest.files = ['extension.cjs', 'build-settings.cjs', 'host.cjs', 'development.cjs', 'preview.cjs', 'management.cjs',
 	'toolchain.cjs', 'release-feed.cjs', 'insights.cjs', 'live.cjs', 'catalog.cjs', 'packages.cjs', 'first-app.md', 'CHANGELOG.md'];
 delete manifest.private;
 delete manifest.dependencies;

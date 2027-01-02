@@ -4,11 +4,10 @@ import { realpath } from 'node:fs/promises';
 import { basename, dirname, isAbsolute, join, relative, sep } from 'node:path';
 import { decodeOutput, MAX_PAYLOAD } from './protocol.mjs';
 
-// The source checkout uses its own development GTK. Only the bundled Windows
-// host should look for GTK data, loaders and native libraries in the engine.
-function hostEnvironment({ engineRoot, outputDir }, executable) {
-	if (process.platform === 'win32' && engineRoot &&
-		relative(join(engineRoot, 'bin', 'uvm-simulator.exe'), executable) === '') {
+// The source checkout uses its development GTK. A Windows preview supplies
+// its private GTK even when the user selects a different simulator executable.
+function hostEnvironment({ engineRoot, outputDir, mode, simulator }, executable) {
+	if (process.platform === 'win32' && mode === 'preview' && executable === simulator) {
 		const windows = process.env.SystemRoot;
 		const share = join(engineRoot, 'share');
 		return {

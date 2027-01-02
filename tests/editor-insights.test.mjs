@@ -58,7 +58,7 @@ async function fixture(t, options = {}) {
 }
 
 test('saved diagnostics use the selected entry and locked SDK, preserving the CLI range, code and hint', async t => {
-	const f = await fixture(t, { resolveProject: async root => { assert.equal(root, nested); return 'locked'; } });
+	const f = await fixture(t, { resolveProject: async root => { assert.equal(root, nested); return { exe: 'locked' }; } });
 	const nested = path.join(f.root, 'nested');
 	await fs.mkdir(nested);
 	await fs.writeFile(path.join(nested, 'silicts.json'), JSON.stringify({ kind: 'app', entries: ['src/a.ts', 'src/b.ts'] }));
@@ -86,13 +86,22 @@ test('saved diagnostics use the selected entry and locked SDK, preserving the CL
 	assert.equal(f.documents.size, 0);
 });
 
+test('offline checks on save run with the development checkout and source launcher', async t => {
+	const prefix = ['--from-source', 'SilicTS checkout'];
+	const f = await fixture(t, { resolveProject: async () => ({ exe: 'source launcher', prefix }) });
+	await f.save('src/main.ts');
+	await sleep(30);
+	assert.equal(f.logs[0][0], 'source launcher');
+	assert.deepEqual(f.logs[0][1], [...prefix, 'check', '--project', f.root, '--offline']);
+});
+
 test('an edit, manager change or explicit task supersedes the background check', async t => {
 	let release;
 	const f = await fixture(t, { resolveProject: () => new Promise(resolve => { release = resolve; }) });
 	await f.save('src/main.ts');
 	await sleep(20);
 	f.reset();
-	release('old');
+	release({ exe: 'old' });
 	await sleep(10);
 	assert.equal(f.logs.length, 0);
 	let signal;
@@ -102,7 +111,7 @@ test('an edit, manager change or explicit task supersedes the background check',
 	};
 	await f.save('src/main.ts');
 	await sleep(20);
-	release('current');
+	release({ exe: 'current' });
 	await sleep(10);
 	f.listeners.task({ execution: { task: { definition: { type: 'silicts', project: f.root } } } });
 	assert.equal(signal.aborted, true);

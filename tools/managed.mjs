@@ -37,7 +37,7 @@ function options() {
 	const allowed = {
 		build: ['entry'], upload: ['entry', 'port', 'dry-run'], monitor: ['port', 'baud', 'duration-ms'],
 		new: ['template', 'target'], init: ['template', 'target'], targets: [], target: [], doctor: ['device'], version: [],
-		restore: ['locked', 'yes'], check: ['target', 'entry'], sim: ['target', 'entry', 'smoke', 'headless', 'click'],
+		restore: ['locked', 'yes'], check: ['target', 'entry'], sim: ['target', 'entry', 'smoke', 'headless', 'click', 'simulator'],
 	};
 	if (!Object.hasOwn(allowed, command)) fail('SIL1005', 'Unknown command ' + command, 'Run silicts --help.');
 	const flags = {};
@@ -65,6 +65,22 @@ function options() {
 	if (command === 'target' && !flags.board) fail('SIL1005', 'Choose a board ID.', 'Run silicts targets.');
 	if (['upload', 'monitor'].includes(command) && !flags.port) fail('SIL1005', 'Choose a serial port with --port.');
 	if (flags.headless && flags.smoke) fail('SIL1005', 'Choose --headless or --smoke.');
+	if (flags.simulator !== undefined) {
+		if (flags.headless) fail('SIL1005', '--simulator requires a graphical simulation. Remove --headless.');
+		const file = flags.simulator;
+		// Reject drive-relative paths such as \bin\app.exe on Windows.
+		if (!path.isAbsolute(file) || (process.platform === 'win32' && path.parse(file).root.length === 1))
+			fail('SIL1005', 'Supply an absolute path to --simulator.');
+		try {
+			const exe = fs.realpathSync(file);
+			if (!fs.statSync(exe).isFile() || (process.platform === 'win32' && path.extname(exe).toLowerCase() !== '.exe'))
+				throw new Error();
+			fs.accessSync(exe, fs.constants.X_OK);
+			flags.simulator = exe;
+		} catch {
+			fail('SIL1005', 'Choose an existing executable file for --simulator. Check ' + file);
+		}
+	}
 	if (flags.click !== undefined) {
 		if (!flags.headless || !/^\d+$/.test(flags.click) || Number(flags.click) > 4095)
 			fail('SIL1005', 'Use --headless --click with a widget ID from 0 to 4095.');
@@ -120,7 +136,10 @@ async function run() {
 		if (result.toolchain?.forwarded) process.exitCode = result.toolchain.code;
 		if (result.toolchain) return;
 	}
-	if (command === 'version') return;
+	if (command === 'version') {
+		result.capabilities = { simulatorPath: true };
+		return;
+	}
 	if (command === 'doctor' && flags.device) {
 		const { deviceReadiness } = await import('./managed-core.mjs');
 		result.device = await deviceReadiness({ offline, signal, json });
@@ -264,11 +283,12 @@ async function run() {
 		result.upload = await uploadBuild({ ...device, port: flags.port, dryRun: !!flags['dry-run'] });
 		return;
 	}
-	const hosts = await hostPrograms(mode, command === 'sim' && !flags.headless, signal);
+	// Keep the matching verifier even when a prebuilt GUI replaces the debug simulator.
+	const hosts = await hostPrograms(mode, command === 'sim' && !flags.headless && !flags.simulator, signal);
 	const outputDir = outputFolder(project, engine, target, result.entry);
 	const packageFile = path.join(outputDir, 'app.uvm');
 	await publishArtifact(packageFile, artifact);
-	const host = { ...hosts, projectRoot: root, engineRoot, packageFile, outputDir, signal, json };
+	const host = { ...hosts, projectRoot: root, engineRoot, mode, packageFile, outputDir, signal, json };
 	const libraryRoot = projectDirectory(entry, mode === 'preview' ? root : undefined);
 	if (mode === 'preview' && !native) host.signatures = path.join(engineRoot, 'bin/sdk-signatures.tsv');
 	else {

@@ -73,6 +73,24 @@ test('a fresh profile requires explicit installation and cancellation runs nothi
 	assert.equal(context.subscriptions.length, 0);
 });
 
+test('a fresh profile finds managed releases offline and verifies a chosen copy without reinstalling', async t => {
+	const { m, b, settings, logs, services, tools, workspace } = await fixture(t);
+	settings.offline = true;
+	tools.refresh = async options => {
+		assert.deepEqual(options, { offline: true });
+		return tools.latest;
+	};
+	const [copy] = await m.installedReleases();
+	assert.deepEqual(copy, b);
+	assert.deepEqual(logs, []);
+	await m.useInstalled(copy, undefined);
+	assert.deepEqual(logs, [['verify', b.version], ['use', b.version]]);
+	assert.equal(services.selected(), b.exe);
+	assert.deepEqual(m.activeRelease(), { ...b, hold: false });
+	workspace.isTrusted = false;
+	assert.deepEqual(await m.installedReleases(), []);
+});
+
 test('automatic upgrades are opt-in, side by side and respect project locks after a switch', async t => {
 	const { m, actions, a, b, logs, settings, select, services, root, prompts } = await fixture(t);
 	select(a);

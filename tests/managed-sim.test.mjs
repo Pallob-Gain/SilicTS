@@ -50,6 +50,22 @@ test('headless startup terminates with a live interval and supports cancellation
 	finally { clearTimeout(timer); }
 });
 
+test('a custom GUI gets the normal package, native registry and preview GTK environment', async t => {
+	const request = await fixture(t);
+	const packageFile = join(request.outputDir, 'host probe.cjs');
+	const registry = join(request.outputDir, 'native registry.tsv');
+	await writeFile(packageFile, `
+		console.log(JSON.stringify({
+			ok: true, gtkSignalsVerified: true, resetVerified: true,
+			args: process.argv.slice(1), gtk: process.env.GTK_DATA_PREFIX,
+		}));
+	`);
+	const report = await runSimulation({ ...request, packageFile, registry, simulator: process.execPath,
+		mode: 'preview', headless: false, smoke: true });
+	assert.deepEqual(report.args, [packageFile, '--gui', '--smoke-test', '--native-registry', registry]);
+	if (process.platform === 'win32') assert.equal(report.gtk, engineRoot);
+});
+
 test('managed hosts reject missing tools, invalid modes, corrupt packages and misplaced output', async t => {
 	const request = await fixture(t);
 	await writeFile(request.packageFile, 'bad package');

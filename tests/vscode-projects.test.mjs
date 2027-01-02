@@ -39,7 +39,7 @@ async function fixture(t, target = 'desktop') {
 		createFileSystemWatcher: () => ({
 			onDidCreate: listen('create'), onDidChange: listen('change'), onDidDelete: listen('delete'),
 		}),
-		onDidChangeWorkspaceFolders: listen('folders') };
+		onDidChangeConfiguration: listen('config'), onDidChangeWorkspaceFolders: listen('folders') };
 	const window = {
 		createStatusBarItem(id, alignment, priority) {
 			return items[id] = { alignment, priority, show() { this.visible = true; }, hide() { this.visible = false; } };
@@ -167,6 +167,141 @@ async function hardware(t) {
 }
 
 const deviceBar = ['selectChip', 'selectBoard', 'selectPort', 'build', 'buildFlags', 'upload', 'sim', 'monitor'];
+
+async function developmentFixture(t) {
+	const app = await hardware(t);
+	const { workspace, vscode, window, root, listeners } = app;
+	const values = {};
+	const binary = path.join(root, 'custom GUI.exe');
+	await fs.writeFile(binary, '', { mode: 0o755 });
+	vscode.ConfigurationTarget = { Global: 1 };
+	vscode.ProgressLocation = { Notification: 15 };
+	window.withProgress = (_, run) => run({}, { onCancellationRequested: () => ({ dispose() {} }) });
+	window.showOpenDialog = options => [{ scheme: 'file', fsPath: options.canSelectFiles ? binary : root }];
+	workspace.getConfiguration = () => ({
+		get: (key, fallback) => values[key] ?? fallback,
+		inspect: key => ({ globalValue: values[key], workspaceValue: 'untrusted workspace override' }),
+		update(key, value, scope) {
+			assert.equal(scope, vscode.ConfigurationTarget.Global);
+			values[key] = value;
+			return listeners.config({ affectsConfiguration: name => name === 'silicts.' + key });
+		},
+	});
+	return { ...app, values, binary };
+}
+
+test('setup selects and clears only the GUI without changing other actions or reading project overrides', async t => {
+	const { picks, command, values, tasks, errors, cli, binary, root, items, exe } = await developmentFixture(t);
+	const run = cli.run;
+	cli.run = async (...args) => ({ ...await run(...args), capabilities: { simulatorPath: true } });
+	await command('sim');
+	assert.deepEqual(tasks.pop().args, ['sim', '--project', root]);
+	picks.push('Select Simulator Executable…');
+	await command('setup');
+	assert.equal(values.simulatorPath, binary);
+	assert.ok(items['silicts.sim'].tooltip.includes(binary));
+	await command('sim');
+	assert.equal(tasks.at(-1).program, exe);
+	assert.deepEqual(tasks.pop().args, ['sim', '--project', root, '--simulator', binary]);
+	for (const action of ['build', 'check']) {
+		await command(action);
+		assert.deepEqual(tasks.pop().args, [action, '--project', root]);
+	}
+	picks.push('Use Default Simulator');
+	await command('setup');
+	assert.equal(values.simulatorPath, undefined);
+	await command('sim');
+	assert.deepEqual(tasks.pop().args, ['sim', '--project', root]);
+	assert.deepEqual(errors, []);
+});
+
+test('old preview checks the app before launching a custom GUI and refuses native or misplaced output', async t => {
+	const { command, tasks, values, cli, binary, errors, root } = await developmentFixture(t);
+	const folder = path.join(root, 'out', 'preview', 'desktop');
+	await fs.mkdir(folder, { recursive: true });
+	const artifacts = { packageFile: path.join(folder, 'app.uvm') };
+	await fs.writeFile(artifacts.packageFile, '');
+	values.simulatorPath = binary;
+	values.offline = true;
+	cli.run = async (_, args) => {
+		if (args[0] === '--version') return {};
+		assert.deepEqual(args, ['check', '--project', root, '--offline']);
+		return { artifacts };
+	};
+	await command('sim');
+	assert.deepEqual(errors, []);
+	const task = tasks.pop();
+	assert.equal(task.options.cwd, folder);
+	assert.equal(task.program, binary);
+	assert.deepEqual(task.args, [artifacts.packageFile, '--gui']);
+	artifacts.imports = ['native.local'];
+	await command('sim');
+	assert.match(errors.pop(), /native libraries/);
+	delete artifacts.imports;
+	artifacts.packageFile = path.join(root, 'app.uvm');
+	await fs.writeFile(artifacts.packageFile, '');
+	await command('sim');
+	assert.match(errors.pop(), /verified app/);
+	assert.deepEqual(tasks, []);
+});
+
+test('source selection uses the checkout launcher across check, sim and device tasks and preserves installed setup', async t => {
+	const { picks, command, tasks, cli, errors, root, binary, exe, window, context, values } = await developmentFixture(t);
+	const launcher = path.join(root, 'target', 'debug', host.launcher);
+	for (const file of ['Cargo.toml', 'tools/managed.mjs', 'compiler/index.mjs', launcher]) {
+		const name = path.resolve(root, file);
+		await fs.mkdir(path.dirname(name), { recursive: true });
+		await fs.writeFile(name, '');
+	}
+	const prefix = ['--from-source', root];
+	const run = cli.run;
+	cli.run = async (program, args) => {
+		if (program === exe) return run(program, args);
+		assert.equal(program, launcher);
+		assert.deepEqual(args.slice(0, 2), prefix);
+		if (args[2] === '--version') return { mode: 'source' };
+		return run(exe, args.slice(2));
+	};
+	picks.push('Select Development Checkout…', 'Select Simulator Executable…', 'COM46');
+	await command('setup');
+	await command('setup');
+	assert.equal(values.sourcePath, root);
+	assert.equal(context.globalState.get('manager'), exe);
+	window.showWarningMessage = (_msg, _options, yes) => yes;
+	for (const action of ['check', 'sim', 'build', 'upload', 'monitor']) {
+		await command(action);
+		assert.deepEqual(errors, []);
+		const extra = action === 'sim' ? ['--simulator', binary] : ['upload', 'monitor'].includes(action) ? ['--port', 'COM46'] : [];
+		assert.equal(tasks.at(-1).program, launcher);
+		assert.deepEqual(tasks.pop().args, [...prefix, action, '--project', root, ...extra]);
+	}
+	picks.push('Use Installed Toolchain');
+	await command('setup');
+	assert.equal(values.sourcePath, undefined);
+	assert.equal(values.simulatorPath, binary);
+	await command('check');
+	assert.equal(tasks.at(-1).program, exe);
+	assert.deepEqual(tasks.pop().args, ['check', '--project', root]);
+	assert.deepEqual(errors, []);
+});
+
+test('cancelled setup and invalid development paths never run an unintended executable', async t => {
+	const { command, values, picks, window, binary, events, errors, tasks, root } = await developmentFixture(t);
+	window.showInformationMessage = () => undefined;
+	picks.push('Select Simulator Executable…');
+	await command('setup');
+	assert.deepEqual(values, {});
+	for (const pathName of ['relative.exe', binary + '.missing.exe', path.join(root, '${workspaceFolder}.exe')]) {
+		values.simulatorPath = pathName;
+		await command('sim');
+		assert.match(errors.pop(), /simulator/i);
+	}
+	values.sourcePath = root;
+	await command('check');
+	assert.match(errors.pop(), /Invalid SilicTS checkout/);
+	assert.deepEqual(tasks, []);
+	assert.deepEqual(events, []);
+});
 
 test('a saved application shows the four status bar actions beside its selected port', async t => {
 	const { items, bar, picks, tasks, window, click, root, errors } = await hardware(t);

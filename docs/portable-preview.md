@@ -234,6 +234,8 @@ silicts --from-source 'E:\Work\SilicTS' sim
 silicts --from-source 'E:\Work\SilicTS' build --offline
 ```
 
+To try a prebuilt GUI with a development checkout that supports the option, run `silicts --from-source 'E:\Work\SilicTS' sim --simulator 'E:\Work\SilicTS\target\release\uvm-simulator.exe'`. Supply an absolute executable path. This still builds and runs the matching verifier and prepares native imports. The option works with `--smoke` and requires GUI mode. See [VS Code development settings](vscode-guide.md#choose-a-development-simulator-or-checkout) to save these choices.
+
 To compare two verified AOT builds from the checkout, run `node tools/compare-device-builds.mjs <source-directory> <preview-directory>`. Pass the directories containing `firmware.json`. The tool compares application objects without debug information, package bytes, assets, device configuration and static RAM. It prints the SHA-256 hashes and size difference, and fails if either `firmware.bin` or `firmware-merged.bin` differs.
 
 For a reproducible comparison, keep the SilicTS revision, chip core, toolchain, project sources, dependencies, assets and flags identical. Use the same `SOURCE_DATE_EPOCH` (the default is zero). A custom native library can still embed its own paths or timestamps. See the [Touch Counter comparison](plans/changes.md#reproducible-device-builds).

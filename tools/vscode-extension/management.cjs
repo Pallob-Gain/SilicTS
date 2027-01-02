@@ -96,11 +96,18 @@ function management(vscode, context, services, tools = releases, registry = cata
 		return use(result.exe, { version: result.version, hold: !!(repair && active?.hold) });
 	}
 
+	// Discovery reads only local receipts and filenames. Verify the complete
+	// release after the user selects it, before probing or saving a launcher.
+	async function installedReleases() {
+		if (!supported || !trusted()) return [];
+		latest = await tools.refresh?.({ offline: true }) ?? latest;
+		return tools.listInstalled();
+	}
+
 	async function switchVersion() {
 		const before = selected();
 		if (!trusted()) return;
-		latest = await tools.refresh?.({ offline: true }) ?? latest;
-		const versions = (await tools.listInstalled()).filter(item => item.exe !== before);
+		const versions = (await installedReleases()).filter(item => item.exe !== before);
 		if (!versions.length) {
 			void window.showInformationMessage('No other installed release was found. Use Set Up SilicTS to locate a trusted local installation.');
 			return;
@@ -109,14 +116,19 @@ function management(vscode, context, services, tools = releases, registry = cata
 			label: 'SilicTS ' + item.version, detail: item.exe, item,
 		})), { title: 'Switch Toolchain Version', placeHolder: 'Keep the current installation and switch VS Code to another verified copy' });
 		if (!choice) return;
-		const { exe, version } = choice.item;
+		return useInstalled(choice.item, before);
+	}
+
+	async function useInstalled({ exe, version }, before) {
+		if (!trusted() || selected() !== before) return;
 		const ok = await progress('Verifying SilicTS ' + version, async signal => {
 			await tools.verifyInstalled(exe, version, signal);
 			return true;
 		});
 		if (!ok || !trusted() || before !== selected()) return;
 		// A deliberate rollback must survive a window reload, even in automatic mode.
-		return use(exe, { version, hold: tools.isNewer(latest.version, version) });
+		const hold = before === exe && activeRelease() ? activeRelease().hold : tools.isNewer(latest.version, version);
+		return use(exe, { version, hold: !!hold });
 	}
 
 	async function updates(manual = true) {
@@ -276,7 +288,7 @@ function management(vscode, context, services, tools = releases, registry = cata
 		if (ok) void window.showInformationMessage('Verified the registry packages in ' + current.name + '.');
 	}
 
-	return { supported, get latest() { return latest; }, managePackages, forProject, startup, activeRelease, verifyProject, recover, download, switchVersion, updates, browse, packages };
+	return { supported, installedReleases, useInstalled, get latest() { return latest; }, managePackages, forProject, startup, activeRelease, verifyProject, recover, download, switchVersion, updates, browse, packages };
 }
 
 module.exports = { management };

@@ -4,6 +4,7 @@
 const fs = require('node:fs/promises');
 const path = require('node:path');
 const host = require('./host.cjs');
+const development = require('./development.cjs');
 const preview = require('./preview.cjs');
 
 const chipLabel = id => ({ desktop: 'Desktop simulator', esp32s3: 'ESP32-S3' })[id] ?? id;
@@ -32,8 +33,15 @@ function register(vscode, context, cli = host) {
 	const { commands, window, workspace } = vscode;
 	const state = context.workspaceState;
 	const selected = () => context.globalState.get('manager');
+	const paths = () => development.paths(workspace);
 	const insights = require('./insights.cjs').register(vscode, context, {
-		selected, cli, resolveProject: root => tools.forProject(root, { prompt: false }),
+		selected: () => paths().sourcePath || selected(), cli,
+		resolveProject: async root => {
+			const { sourcePath } = paths();
+			return sourcePath
+				? { exe: await development.sourceManager(sourcePath, selected()), prefix: ['--from-source', sourcePath] }
+				: { exe: await tools.forProject(root, { prompt: false }) };
+		},
 	});
 	const offline = () => workspace.getConfiguration('silicts').get('offline', false);
 	const items = {};
@@ -159,9 +167,15 @@ function register(vscode, context, cli = host) {
 		else items.setup.show();
 		items.chip.show();
 		items.board.show();
+		const { simulatorPath, sourcePath } = paths();
+		items.sim.tooltip = ['Run the desktop simulator', simulatorPath, sourcePath && 'Checkout: ' + sourcePath].filter(Boolean).join('\n');
 		items.sim.show();
 		deviceButton('build', 'Build', current, desktop);
 		deviceButton('upload', 'Upload', current, desktop);
+		if (sourcePath) {
+			for (const key of ['build', 'upload'])
+				if (items[key].command === idle[key].command) items[key].tooltip += '\nCheckout: ' + sourcePath;
+		}
 		items.buildFlags.text = desktop ? '$(settings-gear) Build Flags' : '$(chevron-down)';
 		items.buildFlags.show();
 		for (const item of [items.port, items.monitor]) {
@@ -170,10 +184,10 @@ function register(vscode, context, cli = host) {
 		}
 	}
 
-	async function catalog(exe, current) {
+	async function catalog(exe, current, prefix = []) {
 		const locked = current && await fs.stat(path.join(current.uri.fsPath, 'silicts.registry.lock.json'))
 			.then(file => file.isFile(), error => { if (error.code !== 'ENOENT') throw error; });
-		const { targets } = await cli.run(exe, locked ? ['targets', '--project', current.uri.fsPath] : ['targets']);
+		const { targets } = await cli.run(exe, [...prefix, 'targets', ...(locked ? ['--project', current.uri.fsPath] : [])]);
 		if (!Array.isArray(targets) || !targets.length) throw new Error('The selected installation has no board definitions.');
 		chips.clear();
 		for (const board of targets) chips.set(board.id, board.chip);
@@ -197,8 +211,14 @@ function register(vscode, context, cli = host) {
 	}
 
 	async function setup() {
-		const found = await cli.findManagers(process.env.PATH || '', selected());
-		const options = found.map(file => ({ label: 'Use ' + file, file }));
+		const before = selected();
+		const found = await cli.findManagers(process.env.PATH || '', before);
+		const installed = await tools.installedReleases().catch(error => {
+			void window.showWarningMessage('Could not list installed SilicTS releases. ' + error.message);
+			return [];
+		});
+		const releaseFor = file => installed.find(item => !path.relative(item.exe, file));
+		const options = found.filter(file => !releaseFor(file)).map(file => ({ label: 'Use ' + file, file }));
 		options.push({ label: 'Locate SilicTS…', description: 'Choose an existing ' + cli.launcher });
 		if (process.platform === 'win32' && process.arch === 'x64' && process.env.LOCALAPPDATA)
 			options.push({ label: 'Install Local Preview…', description: 'Copy a trusted unpacked build to your user account', install: true });
@@ -209,10 +229,19 @@ function register(vscode, context, cli = host) {
 			if (found.length || tools.supported) options.push(guide);
 			else options.unshift(guide);
 		}
+		options.unshift(...installed.map(({ version, exe }) => ({
+			label: 'Use installed SilicTS ' + version, description: exe === before ? 'Selected' : 'Already installed',
+			detail: exe, file: exe,
+		})));
 		if (tools.supported) options.push({ label: 'Switch Toolchain Version…',
 			description: 'Verify and select another installed release offline', switchVersion: true });
+		options.push(...development.choices(workspace));
 		const choice = await window.showQuickPick(options, { title: 'Set Up SilicTS', placeHolder: 'Choose a local installation or view setup options' });
 		if (!choice) return;
+		if (choice.development) {
+			await development.configure(vscode, cli, selected(), choice);
+			return;
+		}
 		if (choice.switchVersion) return tools.switchVersion();
 		if (choice.download) return tools.download();
 		if (choice.guide) {
@@ -235,6 +264,8 @@ function register(vscode, context, cli = host) {
 			if (!confirm) return;
 		}
 		if (exe) {
+			const installedCopy = releaseFor(exe);
+			if (installedCopy) return tools.useInstalled(installedCopy, before);
 			const active = tools.activeRelease();
 			if (active && !path.relative(active.exe, exe)) return use(exe, active);
 			return use(exe);
@@ -366,21 +397,23 @@ function register(vscode, context, cli = host) {
 		}
 	}
 
-	function runTask(exe, action, args, current) {
-		if (offline() && ['installCore', 'build', 'check', 'sim'].includes(action)) args = [...args, '--offline'];
-		const execution = new vscode.ProcessExecution(exe, args, { cwd: current?.uri.fsPath ?? path.dirname(exe), env: { SILICTS_EXACT_ENGINE: '1' } });
+	function runTask(exe, action, args, current, simulatorCwd) {
+		if (!simulatorCwd && offline() && ['installCore', 'build', 'check', 'sim'].includes(action)) args = [...args, '--offline'];
+		const execution = new vscode.ProcessExecution(exe, args, {
+			cwd: simulatorCwd ?? current?.uri.fsPath ?? path.dirname(exe), env: { SILICTS_EXACT_ENGINE: '1' },
+		});
 		const definition = { type: 'silicts', action, project: current?.uri.toString() };
 		const task = new vscode.Task(definition, current?.scope ?? vscode.TaskScope.Global, action, 'SilicTS', execution);
 		return vscode.tasks.executeTask(task);
 	}
 
-	async function coreList(exe) {
-		const { cores } = await cli.run(exe, ['core', 'list']);
+	async function coreList(exe, prefix = []) {
+		const { cores } = await cli.run(exe, [...prefix, 'core', 'list']);
 		if (!Array.isArray(cores) || !cores.length) throw new Error('The selected installation has no chip cores.');
 		return cores;
 	}
 
-	async function confirmInstall(exe, core, retry = '') {
+	async function confirmInstall(exe, core, retry = '', prefix = []) {
 		if (core.problem || core.supported === false)
 			throw new Error(core.problem || chipLabel(core.id) + ' is unavailable on this computer.');
 		if (core.installed) {
@@ -392,7 +425,7 @@ function register(vscode, context, cli = host) {
 				? 'Offline mode only uses installed components. Disable silicts.offline to download missing tools.'
 				: 'SilicTS may download and run development tools. Firmware builds may also download project dependencies such as LVGL or Arduino.') + retry,
 		}, 'Install Chip Core');
-		if (yes === 'Install Chip Core') await runTask(exe, 'installCore', ['core', 'install', core.id]);
+		if (yes === 'Install Chip Core') await runTask(exe, 'installCore', [...prefix, 'core', 'install', core.id]);
 	}
 
 	async function installCore() {
@@ -414,15 +447,39 @@ function register(vscode, context, cli = host) {
 		return (await readApp(current.uri)).target;
 	}
 
+	async function simulateWith(exe, current, args, sourcePath, simulatorPath) {
+		const binary = await development.simulator(simulatorPath);
+		if (sourcePath || (await cli.run(exe, ['--version'])).capabilities?.simulatorPath) {
+			return runTask(exe, 'sim', [...args, '--simulator', binary], current);
+		}
+		const app = await window.withProgress({
+			location: vscode.ProgressLocation.Notification, title: 'Checking SilicTS project for simulation', cancellable: true,
+		}, async (_, token) => {
+			const controller = new AbortController();
+			const cancel = token.onCancellationRequested(() => controller.abort());
+			try {
+				return await development.verifiedPackage(cli, exe, current.uri.fsPath, offline(), controller.signal);
+			} catch (error) {
+				if (!token.isCancellationRequested) throw error;
+			} finally { cancel.dispose(); }
+		});
+		if (app && workspace.isTrusted && paths().simulatorPath === binary && !paths().sourcePath)
+			return runTask(binary, 'sim', [app, '--gui'], current, path.dirname(app));
+	}
+
 	async function task(action) {
 		const current = await project();
 		if (!current) return;
-		const exe = await manager(current);
+		const { sourcePath, simulatorPath } = paths();
+		const prefix = sourcePath ? ['--from-source', sourcePath] : [];
+		const exe = sourcePath ? await development.sourceManager(sourcePath, selected()) : await manager(current);
 		if (!exe) return;
 		// Also enforce registry pins for the original Windows CLI, which
 		// predates the registry. A serial monitor never reads project code.
 		if (action !== 'monitor') await tools.verifyProject(current);
-		const args = [action, '--project', current.uri.fsPath];
+		const args = [...prefix, action, '--project', current.uri.fsPath];
+		if (action === 'sim' && simulatorPath)
+			return simulateWith(exe, current, args, sourcePath, simulatorPath);
 		if (action === 'check' || action === 'sim') {
 			await runTask(exe, action, args, current);
 			return;
@@ -430,12 +487,12 @@ function register(vscode, context, cli = host) {
 
 		if (activeTask(action, current)) throw new Error('This ' + action + ' is already running for ' + current.name + '.');
 		const target = await savedTarget(current);
-		const board = (await catalog(exe, current)).find(item => item.id === target);
+		const board = (await catalog(exe, current, prefix)).find(item => item.id === target);
 		if (!board || board.chip === 'desktop') throw new Error('Select a hardware board with SilicTS: Select Board.');
-		const core = (await coreList(exe)).find(item => item.id === board.chip);
+		const core = (await coreList(exe, prefix)).find(item => item.id === board.chip);
 		if (!core) throw new Error('No chip core is available for ' + target + ' in this installation.');
 		if (!core.installed) {
-			await confirmInstall(exe, core, ' Run the command again when installation finishes.');
+			await confirmInstall(exe, core, ' Run the command again when installation finishes.', prefix);
 			return;
 		}
 		if (action === 'upload' || action === 'monitor') {
@@ -444,7 +501,8 @@ function register(vscode, context, cli = host) {
 			if (action === 'upload') {
 				const yes = await window.showWarningMessage('Upload firmware to ' + target + ' on ' + selectedPort + '?', {
 					modal: true, detail: 'This replaces the firmware on the connected device with the last verified build of ' +
-						current.uri.fsPath + '. Run Build Firmware first to include source changes.',
+						current.uri.fsPath + '. Run Build Firmware first to include source changes.' +
+						(sourcePath ? '\nDevelopment checkout: ' + sourcePath : ''),
 				}, 'Upload Firmware');
 				if (yes !== 'Upload Firmware') return;
 			}
@@ -452,6 +510,7 @@ function register(vscode, context, cli = host) {
 				throw new Error('The serial port changed. Select the connected board and try again.');
 			args.push('--port', selectedPort);
 		}
+		if (sourcePath !== paths().sourcePath) throw new Error('The development checkout changed. Run the task again.');
 		if (await savedTarget(current) !== target) throw new Error('The project target changed. Check the board and try again.');
 		await runTask(exe, action, args, current);
 	}
@@ -498,6 +557,11 @@ function register(vscode, context, cli = host) {
 		return refresh();
 	}), vscode.tasks.onDidEndTask(({ execution }) => {
 		if (running.delete(execution)) return refresh();
+	}));
+	context.subscriptions.push(workspace.onDidChangeConfiguration(event => {
+		const sourceChanged = event.affectsConfiguration('silicts.sourcePath');
+		if (sourceChanged) insights.reset();
+		if (sourceChanged || event.affectsConfiguration('silicts.simulatorPath')) return refresh();
 	}));
 	const watch = workspace.createFileSystemWatcher('**/silicts.json');
 	context.subscriptions.push(watch, watch.onDidCreate(refresh), watch.onDidChange(refresh), watch.onDidDelete(refresh),

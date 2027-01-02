@@ -6,6 +6,8 @@ async function run() {
 	const extension = vscode.extensions.getExtension('silicts.silicts-typescript');
 	assert.ok(extension, 'Missing SilicTS extension');
 	await extension.activate();
+	const config = vscode.workspace.getConfiguration('silicts');
+	for (const key of ['sourcePath', 'simulatorPath']) assert.equal(config.inspect(key)?.defaultValue, '', 'Missing setting ' + key);
 	const installed = await vscode.commands.getCommands(true);
 	for (const key of ['setup', 'newProject', 'selectChip', 'selectBoard', 'selectPort', 'uploadPort', 'check', 'sim',
 		'installCore', 'build', 'buildFlags', 'cancelBuild', 'upload', 'cancelUpload', 'monitor',

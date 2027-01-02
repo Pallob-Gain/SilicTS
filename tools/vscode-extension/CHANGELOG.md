@@ -1,5 +1,10 @@
 # SilicTS for VS Code
 
+## 0.1.3
+
+- Find installed Windows releases in **Set Up SilicTS** even when the CLI is missing from PATH. Verify and reuse the selected copy offline.
+- Choose a local simulator executable or a trusted development checkout in **Set Up SilicTS**. Reset either choice independently. Hover over **Simulate** to see the active paths.
+
 ## 0.1.2
 
 - Get SDK examples, TSX prop help and board pin completions while editing. Review pin capabilities and peripheral limits in the offline reference or the read-only project summary for AI.

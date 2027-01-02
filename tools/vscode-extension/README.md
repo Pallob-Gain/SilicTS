@@ -64,6 +64,8 @@ The extension checks for verified toolchain releases on GitHub. By default it as
 
 For your own build, run **Set Up SilicTS** and locate `bin/silicts.exe` or choose **Install Local Preview**. Only select a build you trust. [Installation options](https://github.com/Pallob-Gain/SilicTS/blob/main/docs/vscode-guide.md)
 
+To test a local build, run **SilicTS: Set Up SilicTS** and choose **Select Simulator Executable…** or **Select Development Checkout…**. Hover over **Simulate** to see which paths are active. These [development settings](https://github.com/Pallob-Gain/SilicTS/blob/main/docs/vscode-guide.md#choose-a-development-simulator-or-checkout) apply to your local VS Code profile and leave project locks unchanged.
+
 ## Help and license
 
 [VS Code guide](https://github.com/Pallob-Gain/SilicTS/blob/main/docs/vscode-guide.md) · [Examples](https://github.com/Pallob-Gain/SilicTS/tree/main/examples) · [Report an issue](https://github.com/Pallob-Gain/SilicTS/issues)

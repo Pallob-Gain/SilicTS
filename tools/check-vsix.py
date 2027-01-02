@@ -32,7 +32,7 @@ def check(path):
             raise ValueError('Refresh the development logo with npm run build:editor -- --update-icon')
 
         files = {'LICENSE.txt': ROOT / 'LICENSE'}
-        for name in ('extension.cjs', 'build-settings.cjs', 'host.cjs',
+        for name in ('extension.cjs', 'build-settings.cjs', 'host.cjs', 'development.cjs',
                      'preview.cjs', 'management.cjs', 'toolchain.cjs', 'release-feed.cjs',
                      'insights.cjs', 'live.cjs', 'catalog.cjs', 'packages.cjs', 'first-app.md'):
             files[name] = SOURCE / name

@@ -18,15 +18,36 @@ You can test the extension locally in two ways. Use **F5** while editing the ext
 4. Run **SilicTS: New Project**. Choose **Desktop simulator** and **desktop** or **ESP32-S3** and a board such as **ES3C28P**. Select **Touch Counter**, choose a parent folder outside the preview and enter an unused project name. With a board that lacks a built-in touchscreen, the default starter is **Hello**.
 5. Run **SilicTS: Check Project**, then **SilicTS: Run Simulator**. Press **Tap here** twice and **Reset**. Save an edit to `src/app.tsx` and run it again. Stop the simulator by closing the window or terminating its task.
 
-For extension changes, save the JavaScript and run **Developer: Reload Window** in the second window. Restart F5 after changing activation or contribution metadata. You can set breakpoints in [extension.cjs](../tools/vscode-extension/extension.cjs). Changes to the bundled CLI, compiler, templates or SDK require a new preview build. The project lock pins the exact engine. Use a fresh test project when switching builds.
+For extension changes, save the JavaScript and run **Developer: Reload Window** in the second window. Restart F5 after changing activation or contribution metadata. You can set breakpoints in [extension.cjs](../tools/vscode-extension/extension.cjs). Use the development settings below to test the simulator or compiler from a checkout. Rebuild the preview to test bundled templates and installation changes.
 
 See [VS Code's development workflow](https://code.visualstudio.com/api/get-started/your-first-extension) and [command-line isolation options](https://code.visualstudio.com/docs/configure/command-line).
+
+## Choose a development simulator or checkout
+
+Press **Ctrl+Shift+P** and run **SilicTS: Set Up SilicTS** in the window where you want to test. Each selection is independent. Hover over **Simulate** to check the active paths. Close the current simulator and click **Simulate** to start the next run.
+
+- **Select Simulator Executable…** picks a GUI binary for **Simulate** only. For a local debug build, run `npm run build:simulator` from the checkout and choose `target/debug/uvm-simulator.exe`. Use `target/release/uvm-simulator.exe` for an optimized build. Rebuild in place to test changes without repackaging the toolchain.
+- **Select Development Checkout…** picks the SilicTS repository root. Prepare the [development environment](shared-toolchain.md), run `npm ci` and build the launcher with `cargo build --locked -p silicts-cli`. The extension prefers `target/debug/silicts.exe` and can use a matching installed launcher if the local one is absent. The source compiler, SDK and verifier run for **Check**, checks on save, **Simulate**, **Build**, **Upload** and **Monitor** as applicable. The default source simulator is a debug build. Select a separate executable to skip building that GUI.
+- **Use Default Simulator** clears the custom executable. **Use Installed Toolchain** clears the checkout. Clear both to restore the original configuration. These commands appear when the corresponding path is set.
+
+These are machine settings in the current VS Code profile. Select only trusted files. The checkout can run code on save. You can also edit **User Settings (JSON)** directly.
+
+```json
+{
+  "silicts.sourcePath": "E:/Work/SilicTS",
+  "silicts.simulatorPath": "E:/Work/SilicTS/target/release/uvm-simulator.exe"
+}
+```
+
+Source tasks keep their own output and leave the project's release lock unchanged. Build again before uploading after a switch. New projects, target changes, package management and the toolchain terminal continue to use the installed CLI. Live hints and the offline reference come from the extension.
+
+On CLI versions 0.1.0 and 0.1.1, a custom GUI alone can open apps such as Touch Counter using the package verified by `check`. It needs the local GTK dependencies. Apps with native imports also require a checkout or a CLI that supports `sim --simulator` to load the correct native libraries.
 
 ## Use a local package
 
 Both local and Marketplace builds render the [SilicTS logo](assets/silicts.svg) as a 256 × 256 PNG. After changing the SVG, run `npm run build:editor -- --update-icon` and commit the refreshed `tools/vscode-extension/icon.png` for the Extension Development Host. CI checks that this copy matches the packaged logo.
 
-Run `npm run build:editor` from the checkout. It uses Microsoft's [VSIX packaging tool](https://code.visualstudio.com/api/working-with-extensions/publishing-extension) via npm. The first run requires an internet connection. The output is `out/silicts-local-0.1.2.vsix`. In a test profile, run **Extensions: Install from VSIX…** and select the file.
+Run `npm run build:editor` from the checkout. It uses Microsoft's [VSIX packaging tool](https://code.visualstudio.com/api/working-with-extensions/publishing-extension) via npm. The first run requires an internet connection. The output is `out/silicts-local-0.1.3.vsix`. In a test profile, run **Extensions: Install from VSIX…** and select the file.
 
 The VSIX contains the project commands. It uses a separate installation of the compiler, SDK and simulator. The [VS Code Marketplace workflow](https://github.com/Pallob-Gain/SilicTS/actions/workflows/vscode-marketplace.yml) also produces a `silicts-vscode` artifact on branches that contain the workflow. Download the ZIP from the trusted run and extract the VSIX before installing.
 
@@ -37,8 +58,11 @@ The VSIX contains the project commands. It uses a separate installation of the c
 | Install SilicTS from GitHub Releases | Check for a reusable release, then download verified Windows tools if needed. Hidden offline. |
 | Switch Toolchain Version | Choose another installed release by version and directory. Works offline. |
 | Get SilicTS | Opens the setup guide in your browser. This option is hidden in offline mode. |
+| Use installed SilicTS | Find releases in the standard Windows installation folder even when absent from PATH. Verify and reuse a copy offline. |
 | Use an existing CLI | Shows the previously selected executable and matches on PATH. Confirms the path before running it. |
 | Locate SilicTS | Select the `bin/silicts.exe` inside your trusted portable folder. |
+| Select Simulator Executable | Pick a local simulator for the next GUI run. |
+| Select Development Checkout | Use a local source tree for checking, simulation and device tasks. |
 | Install Local Preview | Choose an unpacked Windows x64 build. Review its size and destination. Confirm to copy the inventoried files into `%LOCALAPPDATA%\Programs\SilicTS\previews\<digest-prefix>`. |
 
 The local installer checks every copied file and refuses to replace an existing version. A checksum detects damage. Only install builds whose origin you trust. Review the [Windows verification instructions](plans/managed/github-delivery.md#verify-a-windows-candidate-with-sigstore) for a signed build. The extension remembers the selected executable, without changing your system PATH. To use the same copy from a terminal, add its `bin` directory to the terminal PATH. For public downloads see [GitHub Releases](https://github.com/Pallob-Gain/SilicTS/releases).

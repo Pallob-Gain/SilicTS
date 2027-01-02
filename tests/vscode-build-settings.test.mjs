@@ -57,6 +57,7 @@ test('the actual Build Flags command edits the selected app without running a to
 		tasks: { taskExecutions: [], onDidStartTask: noop, onDidEndTask: noop }, env: {}, StatusBarAlignment: { Left: 1 },
 	});
 	Object.assign(vscode.workspace, { workspaceFolders: [{ uri: folder }], isTrusted: true, onDidChangeWorkspaceFolders: noop,
+		onDidChangeConfiguration: noop, getConfiguration: () => ({ inspect: noop }),
 		createFileSystemWatcher: () => ({ onDidCreate: noop, onDidDelete: noop, onDidChange: noop }) });
 	Object.assign(vscode.window, { createStatusBarItem: () => ({ show: noop, hide: noop }), onDidChangeActiveTextEditor: noop,
 		showErrorMessage: msg => assert.fail(msg) });

@@ -57,6 +57,30 @@ function fixture(t) {
 	return { root, manifest, lock, app, pinned, run, contents };
 }
 
+test('the simulator override is a GUI-only executable argument, independent of the engine pin', t => {
+	const { run, root, contents } = fixture(t);
+	const executable = join(root, 'custom simulator.exe');
+	fs.writeFileSync(executable, '', { mode: 0o755 });
+	const before = contents();
+	const report = run(['--version']);
+	assert.equal(report.capabilities.simulatorPath, true);
+	assert.deepEqual(report.engine, engine);
+	for (const args of [
+		['sim', '--simulator', 'relative.exe'],
+		['sim', '--simulator', join(root, 'missing.exe')],
+		['sim', '--simulator', root],
+		['sim', '--simulator', executable, '--headless'],
+		['sim', '--simulator', executable, '--simulator', executable],
+		['check', '--simulator', executable],
+	]) assert.equal(run(args).diagnostics[0].code, 'SIL1005', args.join(' '));
+	// Accepted arguments proceed to normal project validation without executing the test file.
+	for (const mode of ['source', 'preview']) {
+		const sim = run(['sim', '--smoke', '--simulator', executable], { mode, project: null });
+		assert.equal(sim.diagnostics[0].code, 'SIL1107');
+	}
+	assert.deepEqual(contents(), before);
+});
+
 test('targets needs no app, includes desktop and advertises available display and touch defaults', t => {
 	const { run, manifest } = fixture(t);
 	const result = run(['targets'], { project: null });

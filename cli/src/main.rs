@@ -33,6 +33,7 @@ SilicTS   TypeScript and TSX for embedded devices
   silicts sim                    Run the interactive simulator
   silicts sim --headless [--click ID]   Inspect the app without a window
   silicts sim --smoke            Exercise a control and close the window
+  silicts sim --simulator <path>  Use an absolute path to a trusted simulator executable
   silicts core list                       Show available chip cores
   silicts core install esp32s3            Install or verify the shared ESP32-S3 tools
   silicts core update|remove esp32s3 [--yes]   Review or apply core maintenance
