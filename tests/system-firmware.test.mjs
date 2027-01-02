@@ -115,7 +115,7 @@ int main(void) {
 `);
 		const executable = join(directory, process.platform === 'win32' ? 'watchdog-test.exe' : 'watchdog-test');
 		const build = spawnSync(clang, ['-std=c11', '-Wall', '-Wextra', '-Werror', '-I', directory,
-			'-I', join(root, 'platforms/esp32s3/main'), join(root, 'platforms/esp32s3/main/uvm_watchdog.c'),
+			'-I', join(root, 'platforms/esp-idf/main'), join(root, 'platforms/esp-idf/main/uvm_watchdog.c'),
 			join(directory, 'harness.c'), '-o', executable], { windowsHide: true, encoding: 'utf8', timeout: 20000 });
 		assert.equal(build.error, undefined);
 		assert.equal(build.status, 0, build.stderr);

@@ -89,7 +89,7 @@ node --test tests/board-packages.test.mjs tests/driver-packages.test.mjs
 
 Read the [chip core guide](docs/chip-cores.md) and compare the ESP-IDF and Teensy ports. Start a discussion in a GitHub issue with the CPU, LLVM target, ABI, vendor SDK, memory map, test board and flashing method.
 
-Use the [chip description](hardware/chips/esp32s3.json) for capabilities. A working core also needs [native platform code](platforms/esp32s3), [AOT support](docs/spec/aot-abi-v10.md), [firmware tooling](tools/firmware.mjs) and an [upload path](tools/upload-firmware.mjs). Start with a boot message over serial, then demonstrate GPIO on real hardware. Community core installation is planned.
+Use the [chip description](hardware/chips/esp32s3.json) for capabilities. A working core also needs [native platform code](platforms/esp-idf), [AOT support](docs/spec/aot-abi-v10.md), [firmware tooling](tools/firmware.mjs) and an [upload path](tools/upload-firmware.mjs). Start with a boot message over serial, then demonstrate GPIO on real hardware. Community core installation is planned.
 
 ## Share a library
 

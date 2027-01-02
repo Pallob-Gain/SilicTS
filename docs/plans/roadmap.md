@@ -1037,7 +1037,7 @@ strings: S0.4 (phase 3b) → S2c → S3a       arrays: S1b → S2a → S2c
 - [AGENTS.md](../../AGENTS.md)
 - `aot/src/lib.rs`, `aot/src/main.rs`, `aot/tests/fixed_firmware.rs`
 - docs: `docs/board-and-driver-guide.md`, `docs/board-driver-validation.md`, `docs/firmware-guide.md`, `docs/firmware-size-audit.md`, `docs/font-assets-guide.md`, `docs/spec/aot-abi-v5.md`, `docs/spec/package-v26.md`, `docs/spec/package-v27.md`
-- `platforms/esp32s3/src/lib.rs`, `platforms/lvgl/README.md`
+- `platforms/esp-idf/src/lib.rs`, `platforms/lvgl/README.md`
 - `runtime/src/{aot,assets,board_policy,fonts,lib,resources,tests,tests_fixed_aot}.rs`
 - `tests/fixed-firmware.test.mjs`, `tests/font-firmware.test.mjs`
 - `tools/firmware-package-policy.mjs`, `tools/firmware.mjs`, `tools/verify-firmware.mjs`
@@ -1132,8 +1132,8 @@ One known risk (changes.md §5.8): ADD and EQ of unknown values no longer specul
 - compiler: `compiler/registers.mjs`
 - docs: `docs/{firmware-features,firmware-guide,firmware-size-audit,http-client-guide,network-protocols-guide,networking-guide}.md`, `docs/spec/aot-abi-v5.md`, `docs/spec/aot-abi-v8.md`
 - `package.json`
-- platform: `platforms/esp32s3/README.md`, `platforms/esp32s3/main/uvm_network.c`, `uvm_network_transports.h`
-- sdkconfig: `platforms/esp32s3/sdkconfig.http-server.defaults` (new), `sdkconfig.https-server.defaults` (new), `sdkconfig.network.defaults`, `sdkconfig.tls.defaults`
+- platform: `platforms/esp-idf/README.md`, `platforms/esp-idf/main/uvm_network.c`, `uvm_network_transports.h`
+- sdkconfig: `platforms/esp-idf/sdkconfig.http-server.defaults` (new), `sdkconfig.https-server.defaults` (new), `sdkconfig.network.defaults`, `sdkconfig.tls.defaults`
 - runtime: `runtime/src/{aot,aot_property_tests,aot_scalar_tests,assets,async_execution,execution,generator_execution,lib,resources,tests,tests_fixed_aot,threading}.rs`
 - tests: `tests/{aot,firmware-features,firmware-network-policy,fixed-firmware,native-calls,native-metadata,network-cancellation-native,network-firmware,register-allocation}.test.mjs`
 - tools: `tools/{firmware-config,firmware-features,firmware-network-policy,firmware-package-policy,firmware,verify-firmware}.mjs`
@@ -1404,7 +1404,7 @@ The [opt-in firmware profile](../firmware-guide.md#firmware-performance-profiles
 - **An override.** For example `--icache 16k|32k`; the exact name is to be decided.
 - **The ESP-IDF `heap` component at `-O2`** through the project CMake. This is the content of [cfg/heap-o2.cmake](design/board-config-evidence/cfg/heap-o2.cmake).
 - **Rust release at opt-level 2 for the whole tree, including `std`** (`CARGO_PROFILE_RELEASE_OPT_LEVEL=2` was measured).
-  - The workspace `Cargo.toml` and `platforms/esp32s3/Cargo.toml` profiles are `opt-level = "s"` today.
+  - The workspace `Cargo.toml` and `platforms/esp-idf/Cargo.toml` profiles are `opt-level = "s"` today.
   - Changing the firmware profile must not change desktop builds unless that is decided separately.
   - Give O2 builds their own cargo target directory, keyed by the profile, so a switch does not rebuild everything.
 - **No default PSRAM XIP, no D-cache change and no whole-IDF `-O2`.** Each was measured and rejected.
@@ -1414,11 +1414,11 @@ The [opt-in firmware profile](../firmware-guide.md#firmware-performance-profiles
 - `tools/firmware.mjs` (argument names, sdkconfig merge, CMake fragment, cargo profile and target directory);
 - `tools/firmware-options.mjs` (`resolveFirmwareOptions`/`validateFirmwareOptions`: defaults and validation of the new settings);
 - `tools/firmware-config.mjs` (sdkconfig merging and validation);
-- a new `platforms/esp32s3/sdkconfig.icache32.defaults` or an equivalent fragment;
+- a new `platforms/esp-idf/sdkconfig.icache32.defaults` or an equivalent fragment;
 - the project `CMakeLists.txt` template where the builder writes the ESP-IDF project;
 - `tools/verify-firmware.mjs`;
 - `tools/firmware-size.mjs` (`firmwareSizeReport` already reads the linked internal-RAM use; the fallback rule can use it after linking, with a rebuild at 16 KB when the floor is missed);
-- docs: `docs/firmware-guide.md`, `docs/board-and-driver-guide.md` (memory configuration) and `platforms/esp32s3/README.md`;
+- docs: `docs/firmware-guide.md`, `docs/board-and-driver-guide.md` (memory configuration) and `platforms/esp-idf/README.md`;
 - AGENTS.md only if a contract sentence changes.
 
 **Tests:**

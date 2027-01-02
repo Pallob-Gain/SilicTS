@@ -1,0 +1,15 @@
+{
+	"format": "silicts-storage-v1",
+	"id": "fatfs",
+	"filesystem": "fatfs",
+	"source": "uvm_filesystem.c",
+	"requires": ["fatfs"],
+	"drivers": {
+		"flash": "UVM_FS_FLASH",
+		"sdmmc": "UVM_FS_SDMMC",
+		"sdspi": "UVM_FS_SDSPI"
+	},
+	"sdmmcPorts": [0, 1],
+	"minFrequencyHz": 400000,
+	"maxFrequencyHz": 40000000
+}

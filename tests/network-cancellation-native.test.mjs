@@ -12,8 +12,8 @@ test('ESP cancellation retains a pending WSS write until concurrent I/O releases
 	skip: missing && process.env.UVM_REQUIRE_LLVM !== '1' ? missing : false, timeout: 30000,
 }, () => {
 	assert.ok(clang, missing);
-	const native = readFileSync(join(root, 'platforms/esp32s3/main/uvm_network.c'), 'utf8').replaceAll('\r\n', '\n');
-	const transports = readFileSync(join(root, 'platforms/esp32s3/main/uvm_network_transports.h'), 'utf8').replaceAll('\r\n', '\n');
+	const native = readFileSync(join(root, 'platforms/esp-idf/main/uvm_network.c'), 'utf8').replaceAll('\r\n', '\n');
+	const transports = readFileSync(join(root, 'platforms/esp-idf/main/uvm_network_transports.h'), 'utf8').replaceAll('\r\n', '\n');
 	// The HTTP server group's wakeup helper follows; stop before its guard.
 	const cancellation = native.slice(native.indexOf('static bool cancel_resource('), native.indexOf('#ifdef UVM_WITH_HTTP_SERVER\nstatic bool http_wakeup_pending('));
 	const workerStart = native.indexOf('            abandon_dns(j->token);', native.indexOf('static void worker('));
@@ -152,8 +152,8 @@ int main(void){
 }
 `);
 	const binary = join(directory, process.platform === 'win32' ? 'test.exe' : 'test');
-	const built = spawnSync(clang, ['-std=c11', '-Wall', '-Werror', '-I', join(root, 'platforms/esp32s3/main'),
-		join(directory, 'test.c'), join(root, 'platforms/esp32s3/main/uvm_network_request.c'), '-o', binary], { encoding: 'utf8', windowsHide: true });
+	const built = spawnSync(clang, ['-std=c11', '-Wall', '-Werror', '-I', join(root, 'platforms/esp-idf/main'),
+		join(directory, 'test.c'), join(root, 'platforms/esp-idf/main/uvm_network_request.c'), '-o', binary], { encoding: 'utf8', windowsHide: true });
 	assert.equal(built.status, 0, built.stderr || built.stdout);
 	const ran = spawnSync(binary, [], { encoding: 'utf8', windowsHide: true });
 	assert.equal(ran.status, 0, ran.stderr || ran.stdout);

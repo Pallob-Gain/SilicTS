@@ -9,8 +9,7 @@ import { basename, dirname, join, relative, resolve, sep } from 'node:path';
 import { parseArgs } from 'node:util';
 import { CURRENT_PACKAGE_VERSION } from '../compiler/opcodes.mjs';
 import { firmwareCores } from '../hardware/cores.mjs';
-import { coreBundleFiles } from './managed-core.mjs';
-import { resolveDriver } from '../hardware/drivers.mjs';
+import { coreBundleFiles, platformBundleFiles } from './managed-core.mjs';
 import { TYPED_AOT_ABI_VERSION } from './aot-lowering.mjs';
 import { previewNotices } from './preview-notices.mjs';
 import { dependencies, windowsHost } from './preview-windows.mjs';
@@ -109,7 +108,7 @@ async function stage(stageDir, options) {
 		'tools/managed-artifacts.mjs', 'tools/managed-project.mjs', 'tools/toolchain-paths.mjs', 'tools/aot-debug.mjs', 'tools/aot-lowering.mjs',
 		'tools/protocol.mjs', 'tools/libraries.mjs', 'tools/native-host.mjs', 'tools/native-numerics.mjs',
 		'tools/native-snapshot.mjs', 'tools/arduino-sources.mjs', 'tools/bindgen.mjs', 'tools/clang.mjs',
-		'native/tools/extract_zip.py', 'native/include/uvm_native.h']) engine(file);
+		'native/tools/extract_zip.py', 'native/include/uvm_native.h', 'native/include/SilicTS.h']) engine(file);
 	walk(join(root, 'native/recipes'), name => {
 		if (/\.(json|hpp|h)$/.test(name)) engine('native/recipes/' + name);
 	});
@@ -119,21 +118,15 @@ async function stage(stageDir, options) {
 	for (const dir of ['compiler', 'sdk', 'hardware', 'cores']) walk(join(root, dir), name => {
 		if (/\.(mjs|ts|json|h|c|cpp)$|\/(LICENSE|NOTICE\.md)$/.test(name)) engine(dir + '/' + name, dir);
 	});
-	for (const file of ['compiler/index.mjs', 'sdk/lib/silicts.d.ts', 'sdk/widgets/index.d.ts', 'hardware/boards/ES3C28P.json',
-		'hardware/boards/desktop.json', 'node_modules/pngjs/lib/png.js', ...coreBundleFiles()]) {
-		if (!files.has('engine/' + file)) throw new Error('Missing preview input ' + file);
+	const platformFiles = platformBundleFiles();
+	for (const [name, expected] of platformFiles) {
+		const path = 'engine/' + name;
+		if (!files.has(path)) engine(name, 'hardware');
+		if (expected && files.get(path).sha256 !== expected) throw new Error('Driver changed during staging: ' + name);
 	}
-	// Board policy fingerprints include the declared native driver files and
-	// transitive local headers. Reuse the driver's exact resolver, without IDF.
-	for (const file of [...files.keys()]) {
-		const match = /^engine\/(hardware\/drivers\/([^/]+)\/[^/]+\/driver\.json)$/.exec(file);
-		if (!match) continue;
-		const driver = resolveDriver(match[2], join(root, match[1]));
-		for (const [relativeFile, expected] of driver.fileHashes) {
-			const name = portable(relative(root, resolve(driver.baseDirectory, relativeFile)));
-			if (!files.has('engine/' + name)) engine(name, 'hardware');
-			if (files.get('engine/' + name).sha256 !== expected) throw new Error('Driver changed during staging: ' + name);
-		}
+	for (const file of ['compiler/index.mjs', 'sdk/lib/silicts.d.ts', 'sdk/widgets/index.d.ts', 'hardware/boards/ES3C28P.json',
+		'hardware/boards/desktop.json', 'node_modules/pngjs/lib/png.js', ...coreBundleFiles(platformFiles)]) {
+		if (!files.has('engine/' + file)) throw new Error('Missing preview input ' + file);
 	}
 
 	// Only the two default faces from platforms/lvgl/setup.py are runtime inputs.

@@ -302,7 +302,7 @@ int main(void){
 		const flags=['-DUVM_AUDIO_STREAM='+streaming];
 		if(noCapture)flags.push('-DUVM_AUDIO_OMIT_CAPTURE=1');
 		if(noGain)flags.push('-DUVM_AUDIO_OMIT_GAIN=1');
-		const includes=[dir,join(root,'platforms/esp32s3/main'),...['include','interface','device/include'].map(n=>join(codec,n))];
+		const includes=[dir,join(root,'platforms/esp-idf/main'),...['include','interface','device/include'].map(n=>join(codec,n))];
 		const build=spawnSync(clang,['-std=c11',...flags,'-Wall','-Wextra','-Werror',...includes.flatMap(p=>['-I',p]),join(dir,'test.c'),'-o',exe],{encoding:'utf8',windowsHide:true,timeout:20000});assert.equal(build.error,undefined);assert.equal(build.status,0,build.stdout+build.stderr);
 		const run=spawnSync(exe,[],{encoding:'utf8',windowsHide:true,timeout:5000});assert.equal(run.error,undefined);assert.equal(run.status,0,run.stdout+run.stderr);
 	}

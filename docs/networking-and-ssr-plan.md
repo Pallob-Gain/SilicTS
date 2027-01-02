@@ -1,4 +1,4 @@
-﻿# Networking and server-side rendering milestone
+# Networking and server-side rendering milestone
 
 The first networking/SSR milestone implements Wi-Fi, TCP, HTTP, routing, HTML rendering, and raw web resources. The current API contract and limits are in the [networking guide](networking-guide.md), [SSR guide](ssr-guide.md), and [Wi-Fi server example](../examples/wifi-server/README.md). This document records the design and milestone boundaries; it does not claim physical board validation.
 
@@ -67,7 +67,7 @@ The explicit thread milestone now implements worker startup/termination, indepen
 ## Evidence
 
 - [Desktop native socket/HTTP implementation](../runtime/src/network_host.rs)
-- [ESP32 networking adapter](../platforms/esp32s3/main/uvm_network.c)
+- [ESP32 networking adapter](../platforms/esp-idf/main/uvm_network.c)
 - [Compiled networking SDK tests](../tests/network.test.mjs) and [actual LLVM comparisons](../tests/network-aot.test.mjs)
 - [UDP/TLS/HTTPS integration](../tests/network-transports.test.mjs) and [WebSocket/WSS protocol tests](../tests/websocket.test.mjs), including interpreter and LLVM execution
 - [Streaming HTML tests](../tests/ssr.test.mjs) and [actual LLVM rendering](../tests/ssr-aot.test.mjs)

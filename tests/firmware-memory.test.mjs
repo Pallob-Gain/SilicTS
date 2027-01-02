@@ -26,7 +26,7 @@ function resolved(interfaceName) {
 }
 
 test('board PSRAM selects exactly one interface independently from quad flash', async () => {
-	const base = await readFile(new URL('../platforms/esp32s3/sdkconfig.defaults', import.meta.url), 'utf8');
+	const base = await readFile(new URL('../platforms/esp-idf/sdkconfig.defaults', import.meta.url), 'utf8');
 	for (const mode of ['quad', 'octal']) {
 		const selected = board(mode);
 		const settings = new Map(rows(mergeFirmwareSdkconfig(base, config(selected))));
@@ -84,8 +84,8 @@ test('explicit boards without PSRAM use the internal heap and clear stale PSRAM 
 	const selected = board('quad');
 	delete selected.memory.psram;
 	assert.equal(resolveBoardMemory(selected).psram, null);
-	const base = await readFile(new URL('../platforms/esp32s3/sdkconfig.basic.defaults', import.meta.url), 'utf8');
-	const previous = await readFile(new URL('../platforms/esp32s3/sdkconfig.defaults', import.meta.url), 'utf8');
+	const base = await readFile(new URL('../platforms/esp-idf/sdkconfig.basic.defaults', import.meta.url), 'utf8');
+	const previous = await readFile(new URL('../platforms/esp-idf/sdkconfig.defaults', import.meta.url), 'utf8');
 	for (const defaults of [base, previous, config(board('quad'))]) {
 		const settings = new Map(rows(mergeFirmwareSdkconfig(defaults, config(selected))));
 		assert.equal(settings.get('CONFIG_SPIRAM'), 'n');

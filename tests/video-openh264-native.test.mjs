@@ -107,7 +107,7 @@ int main() {
 	const opts = {encoding: 'utf8', windowsHide: true, timeout: 20000};
 	const exe = join(dir, process.platform === 'win32' ? 'test.exe' : 'test');
 	const build = spawnSync(findClang(), ['-std=c++17', '-fno-exceptions', '-fno-rtti',
-		'-I', dir, '-I', join(root, 'platforms/esp32s3/main'), join(dir, 'test.cpp'), '-o', exe], opts);
+		'-I', dir, '-I', join(root, 'platforms/esp-idf/main'), join(dir, 'test.cpp'), '-o', exe], opts);
 	assert.equal(build.status, 0, build.error?.message ?? build.stderr);
 	const run = spawnSync(exe, [], opts);
 	assert.equal(run.status, 0, run.error?.message ?? run.stderr);

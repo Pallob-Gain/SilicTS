@@ -83,7 +83,7 @@ test('the runtime compiles for the chip with small feature lists', { timeout: 20
 	try {
 		mkdirSync(join(directory, 'src'));
 		writeFileSync(join(directory, 'src/lib.rs'), '#![no_std]\n');
-		copyFileSync(join(root, 'platforms/esp32s3/Cargo.lock'), join(directory, 'Cargo.lock'));
+		copyFileSync(join(root, 'platforms/esp-idf/Cargo.lock'), join(directory, 'Cargo.lock'));
 		for (const [name, features] of Object.entries(selections)) await context.test(name, () => {
 			writeFileSync(join(directory, 'Cargo.toml'), [
 				'[package]', 'name = "runtime-check"', 'version = "0.0.0"', 'edition = "2021"', '[workspace]', '[dependencies.uvm-runtime]',

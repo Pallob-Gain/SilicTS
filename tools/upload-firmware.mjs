@@ -84,7 +84,7 @@ export async function prepareFlashSegments(directory) {
 		seen.add(offset);
 		const file = resolve(directory, entry.file);
 		const bytes = await regularFile(directory, file, region.limit);
-		if (offset === 0x8000) validateFirmwarePartitionLayout(bytes, layout.name, reference ? [] : manifest.storage, flashBytes);
+		if (offset === 0x8000) validateFirmwarePartitionLayout(bytes, layout.name, reference ? [] : manifest.storage, flashBytes, board.chip);
 		if (offset + bytes.length > flashBytes || !merged.subarray(offset, offset + bytes.length).equals(bytes)) throw new Error(`Flash ${region.name} differs from the verified merged image; regenerate this firmware build before uploading`);
 		segments.push({ offset, file, bytes: bytes.length, name: region.name });
 	}

@@ -887,7 +887,7 @@ The byte counts above describe retained sections or symbols, **not guaranteed re
 
 `out/touch-calibration-device/application.uvm` contains only View, Text and Button widgets, with ILI9341 and FT6336G. Its ELF nevertheless contains the advanced constructors listed above and the ST7789 factory. This confirms retention beyond the application's widget tree.
 
-The causes are visible in [firmware component selection](../tools/firmware-features.mjs), the panel factory in [uvm_platform.c](../platforms/esp32s3/main/uvm_platform.c), GUI-gated touch calls in the [ESP32 Rust host](../platforms/esp32s3/src/lib.rs), and the generic dispatch in [uvm_lvgl.c](../platforms/lvgl/native/uvm_lvgl.c) / [uvm_lvgl_controls.inc](../platforms/lvgl/native/uvm_lvgl_controls.inc). The shared [lv_conf.h](../platforms/lvgl/native/lv_conf.h) enables advanced controls globally.
+The causes are visible in [firmware component selection](../tools/firmware-features.mjs), the panel factory in [uvm_platform.c](../platforms/esp-idf/main/uvm_platform.c), GUI-gated touch calls in the [ESP32 Rust host](../platforms/esp-idf/src/lib.rs), and the generic dispatch in [uvm_lvgl.c](../platforms/lvgl/native/uvm_lvgl.c) / [uvm_lvgl_controls.inc](../platforms/lvgl/native/uvm_lvgl_controls.inc). The shared [lv_conf.h](../platforms/lvgl/native/lv_conf.h) enables advanced controls globally.
 
 The [Rust renderer](../platforms/lvgl/src/native.rs) embeds:
 
@@ -910,8 +910,8 @@ Further candidates:
 - Compile the desktop watchdog-thread fallback out of ESP32 builds; the board supplies a physical watchdog.
 - Drain typed logs/errors directly. The firmware currently creates a full JSON snapshot and reparses it to print logs, retaining serialization, parsing and description code. Keep detailed JSON snapshots as an explicit diagnostics capability.
 - Evaluate the pinned Rust toolchain's `backtrace-trace-only` and `optimize_for_size` standard-library features. Preserve panic messages and usable addresses for offline decoding.
-- Measure Rust LTO after splitting broad dispatchers. [Firmware Rust configuration](../platforms/esp32s3/Cargo.toml) already uses size optimization and one codegen unit, but has `lto = false`. LTO is not a substitute for declaring which runtime capabilities the application needs.
-- Make C++ exceptions/RTTI dependent on native-library requirements. They are currently enabled in [sdkconfig.defaults](../platforms/esp32s3/sdkconfig.defaults); TypeScript exceptions use SilicTS runtime handling and do not themselves require C++ exceptions. Third-party libraries still need their declared behavior preserved.
+- Measure Rust LTO after splitting broad dispatchers. [Firmware Rust configuration](../platforms/esp-idf/Cargo.toml) already uses size optimization and one codegen unit, but has `lto = false`. LTO is not a substitute for declaring which runtime capabilities the application needs.
+- Make C++ exceptions/RTTI dependent on native-library requirements. They are currently enabled in [sdkconfig.defaults](../platforms/esp-idf/sdkconfig.defaults); TypeScript exceptions use SilicTS runtime handling and do not themselves require C++ exceptions. Third-party libraries still need their declared behavior preserved.
 
 FreeRTOS, allocator, required libc/Rust services, board PSRAM setup, and active console/watchdog support remain real dependencies. This investigation does not propose disabling them indiscriminately, changing the default `info` logging level, or weakening TLS verification.
 

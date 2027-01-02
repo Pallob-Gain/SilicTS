@@ -27,7 +27,7 @@ export function validateFirmwareFlashSelection(name, features, selections = {}) 
 	return actual;
 }
 
-export function validateFirmwarePartitionLayout(bytes, name, storage = [], flashBytes = 8 * 1024 * 1024) {
+export function validateFirmwarePartitionLayout(bytes, name, storage = [], flashBytes = 8 * 1024 * 1024, chip) {
 	const layout = firmwareFlashLayout(name);
 	if (layout.assetsOffset + layout.assetsBytes > flashBytes)
 		throw new Error('Firmware partitions exceed the selected board flash capacity');
@@ -36,7 +36,7 @@ export function validateFirmwarePartitionLayout(bytes, name, storage = [], flash
 		['factory', [0, 0, layout.applicationOffset, layout.applicationBytes]],
 		['uvm_assets', [1, 0x40, layout.assetsOffset, layout.assetsBytes]],
 	]);
-	for (const drive of validateFirmwareStorage(storage, flashBytes)) if (drive.type === 'flash') {
+	for (const drive of validateFirmwareStorage(storage, flashBytes, chip)) if (drive.type === 'flash') {
 		const { label, offset, size } = drive.partition;
 		expected.set(label, [1, 0x81, offset, size]);
 	}

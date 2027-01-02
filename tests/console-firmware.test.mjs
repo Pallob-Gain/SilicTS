@@ -279,7 +279,7 @@ int main(int argc, char **argv) {
 }
 `);
 			const executable = join(directory, process.platform === 'win32' ? 'console.exe' : 'console');
-			const sources = join(root, 'platforms/esp32s3/main');
+			const sources = join(root, 'platforms/esp-idf/main');
 			const build = spawnSync(clang, ['-std=c11', '-Wall', '-Wextra', '-Werror', ...(input ? ['-DUVM_CONSOLE_INPUT'] : []), '-I', directory, '-I', sources, '-DUVM_CONSOLE_USB_CHUNK=5', join(sources, 'uvm_console.c'), join(directory, 'harness.c'), '-o', executable], { windowsHide: true, encoding: 'utf8', timeout: 20000 });
 			assert.equal(build.error, undefined);
 			assert.equal(build.status, 0, build.stdout + build.stderr);

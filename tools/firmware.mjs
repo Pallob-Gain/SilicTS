@@ -258,7 +258,7 @@ async function generateProject(directory,tools,native,rustLibrary,object,feature
 	const components=[...(native.needsArduino?[tools.arduino]:[]),...(usbDfu?[usbDfu.componentDirectory]:[])];
 	const extra=components.length?`set(EXTRA_COMPONENT_DIRS ${components.map(quote).join(' ')})\n`:'';
 	const pthreadCompatibility=await preparePthreadCompatibility(tools.env.IDF_PATH,project);
-	await writeFile(join(project,'CMakeLists.txt'),`# uVM generated ESP-IDF project.\ncmake_minimum_required(VERSION 3.16)\n${extra}set(COMPONENTS main)\ninclude($ENV{IDF_PATH}/tools/cmake/project.cmake)\n${firmwareMacroPrefixCmake(pathPrefixes,tools.paths,{directory,projectRoot})}project(uvm_firmware)\n${pthreadCompatibility}${firmwareHeapCmake(buildOptions.performance)}`);
+	await writeFile(join(project,'CMakeLists.txt'),`# uVM generated ESP-IDF project.\ncmake_minimum_required(VERSION 3.16)\n${extra}set(COMPONENTS main)\ninclude($ENV{IDF_PATH}/tools/cmake/project.cmake)\n${firmwareMacroPrefixCmake(pathPrefixes,tools.paths,{directory,projectRoot,platform:core.platform})}project(uvm_firmware)\n${pthreadCompatibility}${firmwareHeapCmake(buildOptions.performance)}`);
 	const lvgl=tools.env.UVM_LVGL_SOURCE??join(tools.paths.vendorRoot,'vendor','lvgl');
 	const sources=[...component.sources.map(file=>isAbsolute(file)?file:join(platform,'main',file)),...native.sources,...(audioCodec?.sources??[])];
 	if(gui) {
@@ -355,7 +355,7 @@ export async function buildFirmware(options, { bundledEmitter = false, tools: in
 	const fontSelection=validateFirmwareFontSelection(description);
 	const audioDecoders=firmwareAudioDecoders(description);
 	const videoDecoder=firmwareVideoDecoder(description,options.h264Decoder);
-	const storage=firmwareStorage(description,board.firmware.flashSizeMiB*1024*1024);
+	const storage=firmwareStorage(description,board.firmware.flashSizeMiB*1024*1024,board.chip);
 	const driverPolicies=description.application?.boardPolicy?.drivers??[];
 	const selectedDrivers=firmwareDriverPackages(features,{chip:board.chip,project:projectRoot,policies:driverPolicies});
 	const selectedTouch=selectedDrivers.find(item=>item.driver.kind==='touch');

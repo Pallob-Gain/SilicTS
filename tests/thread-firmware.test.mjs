@@ -94,7 +94,7 @@ int main(void) {
 `);
 		const executable = join(directory, process.platform === 'win32' ? 'thread-test.exe' : 'thread-test');
 		const built = spawnSync(clang, ['-std=c11', '-Wall', '-Wextra', '-Werror', '-I', directory,
-			join(root, 'platforms/esp32s3/main/uvm_thread.c'), join(directory, 'harness.c'), '-o', executable], { windowsHide: true, encoding: 'utf8', timeout: 20000 });
+			join(root, 'platforms/esp-idf/main/uvm_thread.c'), join(directory, 'harness.c'), '-o', executable], { windowsHide: true, encoding: 'utf8', timeout: 20000 });
 		assert.equal(built.error, undefined); assert.equal(built.status, 0, built.stderr);
 		const ran = spawnSync(executable, [], { windowsHide: true, encoding: 'utf8', timeout: 5000 });
 		assert.equal(ran.error, undefined); assert.equal(ran.status, 0, ran.stderr);

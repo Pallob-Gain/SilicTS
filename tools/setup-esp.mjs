@@ -127,7 +127,7 @@ export function isImported(paths, name) {
 
 async function install(env, arduino, paths, core) {
 	const cacheDirectory = paths.packages;
-	if (!windows || process.arch !== 'x64') throw new Error('Automatic ESP toolchain setup currently supports Windows x64. Configure UVM_ESP_* paths on other hosts; see platforms/esp32s3/README.md.');
+	if (!windows || process.arch !== 'x64') throw new Error('Automatic ESP toolchain setup currently supports Windows x64. Configure UVM_ESP_* paths on other hosts; see platforms/esp-idf/README.md.');
 	const idf = path.join(cacheDirectory, 'esp-idf');
 	if (!isImported(paths, 'idf')) await checkout('https://github.com/espressif/esp-idf.git', ESP_VERSIONS.idf, ESP_VERSIONS.idfCommit, idf, env, true);
 	env.IDF_PATH = idf;

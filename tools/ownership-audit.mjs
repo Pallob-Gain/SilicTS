@@ -79,7 +79,7 @@ function sources(path) {
 // Limit the platform root to stable build inputs. Never fingerprint a Cargo
 // target, a generated sdkconfig or a temporary IDF project in that tree.
 function firmwareSources() {
-	const platform = 'platforms/esp32s3';
+	const platform = 'platforms/esp-idf';
 	return [
 		...sources(platform + '/main'), ...sources(platform + '/src'),
 		...readdirSync(join(root, platform)).filter(name =>

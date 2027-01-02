@@ -47,7 +47,7 @@ SilicTS   TypeScript and TSX for embedded devices
 
 Native libraries
   silicts bind <header> --name <id> --source <file> [--version <version>] [--global]
-      [--target host|esp32s3] [--include <dir>] [--sync-callback <name>]
+      [--target host|<chip>] [--include <dir>] [--sync-callback <name>]
   silicts add arduino <name> [--version <version>] [--global]
   silicts library list [--global]
   silicts library use <id> [--version <version>]

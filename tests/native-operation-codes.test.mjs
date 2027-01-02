@@ -32,8 +32,8 @@ function runtimeBindings(path) {
 }
 
 test('ESP network operation codes match the C enum and the runtime binding table', () => {
-	const names = rustTable('platforms/esp32s3/src/network.rs', 'OPERATIONS');
-	const members = cEnum('platforms/esp32s3/main/uvm_network_ops.h', 'UVM_NET_WIFI_START', 'UVM_NET_OPERATION_END');
+	const names = rustTable('platforms/esp-idf/src/network.rs', 'OPERATIONS');
+	const members = cEnum('platforms/esp-idf/main/uvm_network_ops.h', 'UVM_NET_WIFI_START', 'UVM_NET_OPERATION_END');
 	assert.equal(names.length, members.length);
 	members.forEach((member, index) => {
 		const words = member.replace(/^UVM_NET_/, '').split('_');
@@ -43,23 +43,23 @@ test('ESP network operation codes match the C enum and the runtime binding table
 	const bindings = runtimeBindings('runtime/src/network.rs');
 	assert.deepEqual(names.filter(name => !bindings.has(name)), []);
 	assert.deepEqual([...bindings].filter(name => !names.includes(name) && !name.endsWith('.isSimulated')), []);
-	assert.doesNotMatch(read('platforms/esp32s3/main/uvm_network.c'), /strcmp\(op,|cJSON/);
+	assert.doesNotMatch(read('platforms/esp-idf/main/uvm_network.c'), /strcmp\(op,|cJSON/);
 });
 
 test('ESP filesystem operation codes match the C enum and the runtime binding table', () => {
-	const names = rustTable('platforms/esp32s3/src/filesystem.rs', 'FILESYSTEM_OPERATIONS');
-	const members = cEnum('platforms/esp32s3/main/uvm_filesystem.c', 'FS_MOUNT', 'FS_OPERATION_END');
+	const names = rustTable('platforms/esp-idf/src/filesystem.rs', 'FILESYSTEM_OPERATIONS');
+	const members = cEnum('platforms/esp-idf/main/uvm_filesystem.c', 'FS_MOUNT', 'FS_OPERATION_END');
 	assert.deepEqual(members.map(member => 'silicts.fs.' + camel(member.replace(/^FS_/, '').split('_'))), names);
 	assert.deepEqual([...runtimeBindings('runtime/src/filesystem.rs')].sort(), [...names].sort());
-	assert.doesNotMatch(read('platforms/esp32s3/main/uvm_filesystem.c'), /strcmp\(op,|cJSON|\.typed/);
+	assert.doesNotMatch(read('platforms/esp-idf/main/uvm_filesystem.c'), /strcmp\(op,|cJSON|\.typed/);
 });
 
 test('ESP audio operation codes match the C enum and the runtime binding table', () => {
-	const names = rustTable('platforms/esp32s3/src/audio.rs', 'AUDIO_OPERATIONS');
-	const members = cEnum('platforms/esp32s3/main/uvm_audio.c', 'AUDIO_OPEN', 'AUDIO_OPERATION_END');
+	const names = rustTable('platforms/esp-idf/src/audio.rs', 'AUDIO_OPERATIONS');
+	const members = cEnum('platforms/esp-idf/main/uvm_audio.c', 'AUDIO_OPEN', 'AUDIO_OPERATION_END');
 	// AUDIO_MP3_OPEN -> mp3.open, AUDIO_ENCODED_INFO -> encoded.info.
 	assert.deepEqual(members.map(member => 'silicts.audio.' + member.replace(/^AUDIO_/, '').toLowerCase().replaceAll('_', '.')), names);
 	const bindings = runtimeBindings('runtime/src/audio.rs');
 	assert.deepEqual([...bindings].filter(name => !name.endsWith('.isSimulated')).sort(), [...names].sort());
-	assert.doesNotMatch(read('platforms/esp32s3/main/uvm_audio.c'), /strcmp\(\(const char \*\)name|\.typed"/);
+	assert.doesNotMatch(read('platforms/esp-idf/main/uvm_audio.c'), /strcmp\(\(const char \*\)name|\.typed"/);
 });

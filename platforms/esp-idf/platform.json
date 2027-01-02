@@ -1,0 +1,13 @@
+{
+	"format": "silicts-platform-v1",
+	"id": "esp-idf",
+	"storage": "fatfs",
+	"drivers": {
+		"audio.es8311": "drivers/audio/es8311.json",
+		"display.gc9a01": "drivers/display/gc9a01.json",
+		"display.ili9341": "drivers/display/ili9341.json",
+		"display.st7789": "drivers/display/st7789.json",
+		"touch.cst816s": "drivers/touch/cst816s.json",
+		"touch.ft6336g": "drivers/touch/ft6336g.json"
+	}
+}

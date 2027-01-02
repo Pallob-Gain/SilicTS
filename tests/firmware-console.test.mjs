@@ -48,8 +48,8 @@ test('firmware --test-mode is opt-in, needs a console and cannot repeat', () => 
 });
 
 test('normal firmware delivers hardware input typed and keeps console injection in test mode', async () => {
-	const host = await readFile(new URL('../platforms/esp32s3/src/lib.rs', import.meta.url), 'utf8');
-	const manifest = await readFile(new URL('../platforms/esp32s3/Cargo.toml', import.meta.url), 'utf8');
+	const host = await readFile(new URL('../platforms/esp-idf/src/lib.rs', import.meta.url), 'utf8');
+	const manifest = await readFile(new URL('../platforms/esp-idf/Cargo.toml', import.meta.url), 'utf8');
 	assert.match(manifest, /^test-mode = \["console-input"\]\r?$/m);
 	assert.doesNotMatch(manifest, /serde_json/, 'the firmware host encodes no JSON');
 	// Touch, native controls and UART bytes never format text commands.
@@ -72,10 +72,10 @@ test('normal firmware delivers hardware input typed and keeps console injection 
 });
 
 test('production firmware reads no console input; only test and profiling builds read commands', async () => {
-	const host = await readFile(new URL('../platforms/esp32s3/src/lib.rs', import.meta.url), 'utf8');
-	const manifest = await readFile(new URL('../platforms/esp32s3/Cargo.toml', import.meta.url), 'utf8');
-	const driver = await readFile(new URL('../platforms/esp32s3/main/uvm_console.c', import.meta.url), 'utf8');
-	const platform = await readFile(new URL('../platforms/esp32s3/main/uvm_platform.c', import.meta.url), 'utf8');
+	const host = await readFile(new URL('../platforms/esp-idf/src/lib.rs', import.meta.url), 'utf8');
+	const manifest = await readFile(new URL('../platforms/esp-idf/Cargo.toml', import.meta.url), 'utf8');
+	const driver = await readFile(new URL('../platforms/esp-idf/main/uvm_console.c', import.meta.url), 'utf8');
+	const platform = await readFile(new URL('../platforms/esp-idf/main/uvm_platform.c', import.meta.url), 'utf8');
 	const builder = await readFile(new URL('../tools/firmware.mjs', import.meta.url), 'utf8');
 	// Only test and profiling features select console input; nothing is on by default.
 	assert.match(manifest, /^default = \[\]\r?$/m);
@@ -142,7 +142,7 @@ test('board console defaults expose UART0 while generated headers retain board w
 });
 
 test('generated firmware config selects exactly one console and the board flash size', async () => {
-	const base = await readFile(new URL('../platforms/esp32s3/sdkconfig.defaults', import.meta.url), 'utf8');
+	const base = await readFile(new URL('../platforms/esp-idf/sdkconfig.defaults', import.meta.url), 'utf8');
 	const primary = ['UART_DEFAULT', 'UART_CUSTOM', 'USB_CDC', 'USB_SERIAL_JTAG', 'NONE'].map(name => 'CONFIG_ESP_CONSOLE_' + name);
 	const selected = { uart: 'CONFIG_ESP_CONSOLE_UART_CUSTOM', usb: 'CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG', none: 'CONFIG_ESP_CONSOLE_NONE' };
 	for (const target of targets) for (const mode of modes) {
@@ -229,7 +229,7 @@ test('native pin and UART0 claims obey console selection on both boards', () => 
 });
 
 test('application UART input wakes the owner and is read only after it arrives', async () => {
-	const platform = await readFile(new URL('../platforms/esp32s3/main/uvm_platform.c', import.meta.url), 'utf8');
+	const platform = await readFile(new URL('../platforms/esp-idf/main/uvm_platform.c', import.meta.url), 'utf8');
 	// The driver's interrupt hook ignores write space, marks the port and wakes the owner.
 	assert.match(platform, /static void IRAM_ATTR uart_wake\(uart_port_t port, uart_select_notif_t notification, BaseType_t \*woken\) \{\r?\n\s*if \(notification == UART_SELECT_WRITE_NOTIF \|\| port < 0 \|\| port > 2\) return;\r?\n\s*uart_input\[port\] = true;\r?\n\s*uvm_owner_notify_from_isr\(woken\);\r?\n\}/);
 	assert.match(platform, /uart_input\[port\] = true;[^]*?uart_set_select_notif_callback\(\(uart_port_t\)port, uart_wake\);/);

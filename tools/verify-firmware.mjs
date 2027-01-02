@@ -236,7 +236,7 @@ export async function verifyFirmware(directory,tools) {
 	const partitions=manifest.flashFiles.find(entry=>Number(entry.offset)===0x8000);
 	check(partitions,'Missing firmware partition table');
 	const partitionFile=await assertFirmwareOutputPath(directory,resolve(directory,partitions.file));
-	validateFirmwarePartitionLayout(await readFile(partitionFile),layout.name,manifest.storage,board.firmware.flashSizeMiB*1024*1024);
+	validateFirmwarePartitionLayout(await readFile(partitionFile),layout.name,manifest.storage,board.firmware.flashSizeMiB*1024*1024,board.chip);
 	check(image.length===manifest.applicationBytes&&elf.length===manifest.elfBytes&&merged.length===manifest.mergedBytes,'Artifact sizes disagree with manifest');
 	check(createHash('sha256').update(packageBytes).digest('hex')===manifest.packageSha256,'Compiled package identity changed');
 	const packageVersion=requireCurrentPackage(packageBytes);
@@ -285,7 +285,7 @@ export async function verifyFirmware(directory,tools) {
 			await readFile(await assertFirmwareOutputPath(directory,join(directory,'project/main/CMakeLists.txt')),'utf8'));
 		guiWidgets=validateFirmwareWidgets(manifest.guiWidgets,description,{nativeLibraries:projectLibraries,libraryNeeds});
 		if(features.filesystem)validateFirmwareHardware(description,{},manifest.console.transport);
-		check(JSON.stringify(manifest.storage)===JSON.stringify(firmwareStorage(description,board.firmware.flashSizeMiB*1024*1024)),'Firmware storage disagrees with the verified package');
+		check(JSON.stringify(manifest.storage)===JSON.stringify(firmwareStorage(description,board.firmware.flashSizeMiB*1024*1024,board.chip)),'Firmware storage disagrees with the verified package');
 		validateFirmwareStorageSelection(manifest,description,features.filesystem?await readFile(await assertFirmwareOutputPath(directory,join(directory,'project/main/uvm_fs_config.h')),'utf8'):undefined);
 	}
 	if(fixedImage)validateFixedImageLink({application:image,fixedImage,packageBytes,derived:derivedImage,registration:await readFile(await assertFirmwareOutputPath(directory,join(directory,'application.rs')),'utf8')});

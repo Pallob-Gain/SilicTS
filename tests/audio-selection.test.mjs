@@ -127,7 +127,7 @@ int accepts_write(void) { audio_operation op; uint32_t n; return parse_operation
 		if (ops.includes('mp3.open')) flags.push('-DUVM_AUDIO_DECODE=1', '-DUVM_AUDIO_MP3=1');
 		const result = spawnSync(clang, [
 			'-std=c11', '-Wall', '-Wextra', '-Werror', '-O2', '-S', '-emit-llvm', ...flags,
-			'-I', dir, '-I', resolve('platforms/esp32s3/main'), join(dir, 'probe.c'), '-o', '-',
+			'-I', dir, '-I', resolve('platforms/esp-idf/main'), join(dir, 'probe.c'), '-o', '-',
 		], { encoding: 'utf8', windowsHide: true, timeout: 30000 });
 		assert.ifError(result.error);
 		assert.equal(result.status, 0, result.stderr);

@@ -8,6 +8,7 @@ import { findClang } from '../tools/aot.mjs';
 import { nativeDriver, selectedDriverHeader } from '../hardware/drivers.mjs';
 
 const root = resolve(import.meta.dirname, '..');
+const driverDirectory = join(root, 'platforms/esp-idf/drivers/display/gc9a01');
 let clang, missing;
 try { clang = findClang(); } catch (error) { missing = error.message; }
 const options = { skip: missing && process.env.UVM_REQUIRE_LLVM !== '1' ? missing : false, timeout: 30000 };
@@ -19,10 +20,10 @@ test('GC9A01 package selects only its direct native RGB565 factory', () => {
 	assert.equal(selected.native.reverseAxes, false);
 	assert.equal(selected.driver.maxFrequencyHz, 80000000);
 	assert.deepEqual(selected.driver.geometry, { nativeWidth: 240, nativeHeight: 240, exact: true, rotations: [0, 90, 180, 270], sizes: [] });
-	assert.deepEqual(selected.native.sources, ['uvm_panel_gc9a01.c']);
+	assert.deepEqual(selected.native.sources.map(file => resolve(selected.driver.baseDirectory, file)), [join(driverDirectory, 'uvm_panel_gc9a01.c')]);
 	assert.deepEqual(selected.native.requires, ['esp_lcd']);
 	assert.match(selectedDriverHeader(selected, {}), /#define UVM_SELECTED_PANEL_FACTORY uvm_new_panel_gc9a01/);
-	assert.ok(selected.driver.fileHashes.some(([name]) => name === 'LICENSE'));
+	assert.ok(selected.driver.fileHashes.some(([name]) => resolve(selected.driver.baseDirectory, name) === join(driverDirectory, 'LICENSE')));
 });
 
 const stubs = String.raw`
@@ -198,8 +199,8 @@ test('GC9A01 native setup, rotation, DMA rectangle submission and failure cleanu
 	mkdirSync(join(root, 'out'), { recursive: true });
 	const temp = mkdtempSync(join(root, 'out/gc9a01-native-'));
 	try {
-		const implementation = readFileSync(join(root, 'hardware/drivers/display/gc9a01/uvm_panel_gc9a01.c'), 'utf8').replace(/^#include[^\r\n]*/gm, '');
-		const orientation = readFileSync(join(root, 'platforms/esp32s3/main/uvm_display_orientation.h'), 'utf8').replace(/^#(?:include|pragma)[^\r\n]*/gm, '');
+		const implementation = readFileSync(join(driverDirectory, 'uvm_panel_gc9a01.c'), 'utf8').replace(/^#include[^\r\n]*/gm, '');
+		const orientation = readFileSync(join(root, 'platforms/esp-idf/main/uvm_display_orientation.h'), 'utf8').replace(/^#(?:include|pragma)[^\r\n]*/gm, '');
 		const input = join(temp, 'test.c'), executable = join(temp, process.platform === 'win32' ? 'test.exe' : 'test');
 		writeFileSync(input, stubs + orientation + implementation + checks);
 		const built = spawnSync(clang, ['-std=c11', input, '-o', executable], { encoding: 'utf8', timeout: 20000, windowsHide: true });

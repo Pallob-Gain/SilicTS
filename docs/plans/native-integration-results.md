@@ -560,7 +560,7 @@ that poll. On play the woken playback work ran first and added about
 To isolate the effect of scheduling, a second pair of instrumented
 builds repeated the same seven commands. The only change between them
 was the location of the test console command block in the
-[owner loop](../../platforms/esp32s3/src/lib.rs). The poll timer starts at
+[owner loop](../../platforms/esp-idf/src/lib.rs). The poll timer starts at
 click entry. The two command timers start just before the wake signal.
 
 | Instrumented median | Console after poll | Console before poll |

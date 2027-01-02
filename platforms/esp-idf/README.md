@@ -1,4 +1,8 @@
-# SilicTS ESP32-S3 host
+# SilicTS ESP-IDF platform
+
+The Espressif [chip cores](../../cores/espressif) share this backend. Each core selects its CPU, compiler target, drivers and supported features. [platform.json](platform.json) maps device contracts to native implementations. The [core guide](../../docs/chip-cores.md) lists current support. The Rust crate and library retain their original names for build compatibility.
+
+## ESP32-S3
 
 This platform links the portable Rust VM, optional LLVM application functions,
 the LVGL renderer when the application declares a display, and real ESP-IDF drivers. UVM12 adds
@@ -16,8 +20,8 @@ against the package's frozen memory policy and retains the PSRAM atomics
 workaround. Declared capacity is not a measurement of the attached device.
 
 Legacy ESP32-S3 descriptions/packages without memory metadata retain the previous
-8 MiB octal PSRAM assumption. Explicitly missing/null PSRAM is currently rejected
-by the firmware builder. The deprecated `firmware.flashSizeMiB` alias remains
+8 MiB octal PSRAM assumption. For boards without external RAM, the builder checks whether the
+application fits in internal memory. The deprecated `firmware.flashSizeMiB` alias remains
 accepted, but conflicts with `memory.flash.sizeMiB` are errors. See
 [board memory](../../docs/board-and-driver-guide.md#describe-physical-memory).
 Changing a board's memory requires recompiling its `.uvm` package.

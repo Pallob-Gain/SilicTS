@@ -159,7 +159,7 @@ The design's §14 item 1 (flash before RAM) is settled by the priority order: co
 - Keep each file's existing line endings.
 - Change producer, consumer, docs and tests together.
 
-**Do not change** `platforms/esp32s3/main/uvm_owner.h` or `uvm_touch_driver.h`.
+**Do not change** `platforms/esp-idf/main/uvm_owner.h` or `uvm_touch_driver.h`.
 
 **Keep these documents current:** record every change in [changes.md](changes.md) as it lands, and every plan change in [roadmap.md](roadmap.md).
 

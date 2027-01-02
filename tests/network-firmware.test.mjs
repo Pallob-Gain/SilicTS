@@ -20,7 +20,7 @@ test('ESP HTTP sockets enable TCP_NODELAY without changing ownership on option f
 	mkdirSync(output, { recursive: true });
 	const directory = mkdtempSync(join(output, 'network-socket-test-'));
 	try {
-		const source = readFileSync(join(root, 'platforms/esp32s3/main/uvm_network.c'), 'utf8');
+		const source = readFileSync(join(root, 'platforms/esp-idf/main/uvm_network.c'), 'utf8');
 		const callback = source.match(/static esp_err_t http_socket_open\([\s\S]*?(?=static void listen_http\()/)?.[0];
 		assert.ok(callback, 'The accepted-socket callback must be available for fault injection');
 		assert.match(source, /cfg\.open_fn\s*=\s*http_socket_open\s*;/);
@@ -93,7 +93,7 @@ test('ESP HTTP sends log peer resets at debug level, keep IDF result codes and l
 	mkdirSync(output, { recursive: true });
 	const directory = mkdtempSync(join(output, 'network-send-test-'));
 	try {
-		const header = readFileSync(join(root, 'platforms/esp32s3/main/uvm_network_socket.h'), 'utf8').replace(/^#(?:include|pragma)[^\r\n]*/gm, '');
+		const header = readFileSync(join(root, 'platforms/esp-idf/main/uvm_network_socket.h'), 'utf8').replace(/^#(?:include|pragma)[^\r\n]*/gm, '');
 		writeFileSync(join(directory, 'send.c'), String.raw`
 #include <assert.h>
 #include <stdbool.h>
@@ -178,7 +178,7 @@ test('ESP network workers grow on blocked I/O and allocation failures leave reco
 	try {
 		// Exercise the real result setters with an injected allocator, without
 		// depending on ESP-IDF task/socket implementations in the host process.
-		const source = readFileSync(join(root, 'platforms/esp32s3/main/uvm_network.c'), 'utf8');
+		const source = readFileSync(join(root, 'platforms/esp-idf/main/uvm_network.c'), 'utf8');
 		const setters = source.match(/static void result\(job_t[\s\S]*?(?=static void fail\()/)?.[0];
 		assert.ok(setters, 'Native completion setters must be available for the allocation-failure harness');
 		const handleSetter = source.match(/static void handle_result\(job_t[\s\S]*?(?=#ifdef UVM_WITH_HTTP_SERVER|static void interrupt_request\()/)?.[0];
@@ -271,7 +271,7 @@ int main(void) {
 }
 `);
 		const executable = join(directory, process.platform === 'win32' ? 'memory.exe' : 'memory');
-		const build = spawnSync(clang, ['-std=c11', '-Wall', '-Wextra', '-Werror', '-I', join(root, 'platforms/esp32s3/main'), join(directory, 'memory.c'), '-o', executable], { windowsHide: true, encoding: 'utf8', timeout: 20000 });
+		const build = spawnSync(clang, ['-std=c11', '-Wall', '-Wextra', '-Werror', '-I', join(root, 'platforms/esp-idf/main'), join(directory, 'memory.c'), '-o', executable], { windowsHide: true, encoding: 'utf8', timeout: 20000 });
 		assert.equal(build.error, undefined);
 		assert.equal(build.status, 0, build.stdout + build.stderr);
 		const result = spawnSync(executable, [], { windowsHide: true, encoding: 'utf8', timeout: 5000 });
@@ -292,7 +292,7 @@ test('ESP HTTP wakeup retries preserve ownership, Wi-Fi policy validates, and fr
 	mkdirSync(output, { recursive: true });
 	const directory = mkdtempSync(join(output, 'network-firmware-test-'));
 	try {
-		const source = readFileSync(join(root, 'platforms/esp32s3/main/uvm_network.c'), 'utf8');
+		const source = readFileSync(join(root, 'platforms/esp-idf/main/uvm_network.c'), 'utf8');
 		const wakeup = source.match(/static void http_wakeup\([\s\S]*?(?=static void release_request\()/)?.[0];
 		const powerSave = source.match(/static int station_power_save\([\s\S]*?(?=static void start_wifi\()/)?.[0];
 		assert.ok(wakeup && powerSave, 'Native wakeup and station policy implementations must be available for injection');
@@ -434,8 +434,8 @@ int main(void) {
 `);
 		const executable = join(directory, process.platform === 'win32' ? 'headers.exe' : 'headers');
 		const build = spawnSync(clang, ['-std=c11', '-Wall', '-Wextra', '-Werror',
-			'-I', join(root, 'platforms/esp32s3/main'), join(root, 'platforms/esp32s3/main/uvm_network_http.c'),
-			join(root, 'platforms/esp32s3/main/uvm_network_request.c'),
+			'-I', join(root, 'platforms/esp-idf/main'), join(root, 'platforms/esp-idf/main/uvm_network_http.c'),
+			join(root, 'platforms/esp-idf/main/uvm_network_request.c'),
 			join(directory, 'harness.c'), '-o', executable], { windowsHide: true, encoding: 'utf8', timeout: 20000 });
 		assert.equal(build.error, undefined);
 		assert.equal(build.status, 0, build.stdout + build.stderr);
@@ -470,7 +470,7 @@ function splitDirectTcp(source) {
 
 test('TLS and the other transports call nothing from the direct TCP adapter', () => {
 	// TLS-only firmware omits UVM_WITH_TCP, so a call into the adapter would not compile.
-	const directory = join(root, 'platforms/esp32s3/main');
+	const directory = join(root, 'platforms/esp-idf/main');
 	const files = readdirSync(directory).filter(name => /^uvm_network.*\.[ch]$/.test(name));
 	const sources = files.map(name => ({ name, ...splitDirectTcp(readFileSync(join(directory, name), 'utf8').replace(/\r\n/g, '\n')) }));
 	const names = sources.flatMap(source => source.names);
@@ -486,7 +486,7 @@ test('ESP TCP adapter and dispatch disappear together when direct TCP is not lin
 	timeout: 30000,
 }, () => {
 	assert.ok(!missing, missing);
-	const source = readFileSync(join(root, 'platforms/esp32s3/main/uvm_network.c'), 'utf8');
+	const source = readFileSync(join(root, 'platforms/esp-idf/main/uvm_network.c'), 'utf8');
 	const start = source.indexOf('#ifdef UVM_WITH_TCP');
 	const marker = '#endif /* UVM_WITH_TCP */', end = source.indexOf(marker, start) + marker.length;
 	const adapter = source.slice(start, end);
@@ -510,7 +510,7 @@ test('ESP TCP adapter and dispatch disappear together when direct TCP is not lin
 // The ESP network adapter with its transport header inlined and every include
 // removed, so clang preprocesses each group selection without ESP-IDF headers.
 function networkAdapterSource() {
-	const directory = join(root, 'platforms/esp32s3/main');
+	const directory = join(root, 'platforms/esp-idf/main');
 	const read = name => readFileSync(join(directory, name), 'utf8').replace(/\r\n/g, '\n');
 	const transports = read('uvm_network_transports.h').replace('#include "uvm_network_ws_io.h"', () => read('uvm_network_ws_io.h'));
 	return read('uvm_network.c').replace('#include "uvm_network_transports.h"', () => transports).replace(/^#\s*(?:include|pragma)[^\n]*/gm, '');

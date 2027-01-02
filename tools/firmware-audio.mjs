@@ -5,7 +5,7 @@ import { isDeepStrictEqual } from 'node:util';
 import { NATIVE_BINDINGS as audioBindings } from '../sdk/audio/bindings.mjs';
 
 const prefix = 'silicts.audio.';
-// Only the worker operations in platforms/esp32s3/src/audio.rs have C codes.
+// Only the worker operations in platforms/esp-idf/src/audio.rs have C codes.
 // isSimulated is synchronous and never goes through the queue.
 const workerOperations = new Set([
 	'open', 'read', 'write', 'volume', 'close', 'drain', 'gain', 'mp3.open', 'aac.open',

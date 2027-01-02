@@ -12,7 +12,7 @@ test('ESP TLS writers retain retry buffers and close cancels or excludes pending
 	skip: missing && process.env.UVM_REQUIRE_LLVM !== '1' ? missing : false, timeout: 30000,
 }, () => {
 	assert.ok(clang, missing);
-	const source = readFileSync(join(root, 'platforms/esp32s3/main/uvm_network_transports.h'), 'utf8').replaceAll('\r\n', '\n');
+	const source = readFileSync(join(root, 'platforms/esp-idf/main/uvm_network_transports.h'), 'utf8').replaceAll('\r\n', '\n');
 	const tls = source.slice(source.indexOf('static void tls_operation('), source.indexOf('#ifdef UVM_WITH_WEBSOCKET'));
 	const io = tls.match(/    bool reading=op==UVM_NET_TLS_READ,writing=op==UVM_NET_TLS_WRITE;([\s\S]*?)\n}\n#endif/)?.[0].replace(/\n}\n#endif$/, '');
 	const close = tls.match(/    if\(op==UVM_NET_TLS_CLOSE\)\{([\s\S]*?)\n    }\n    if\(op==UVM_NET_TLS_INFO\)/)?.[1];
@@ -88,7 +88,7 @@ int main(void){
 }
 `);
 	const binary = join(directory, process.platform === 'win32' ? 'test.exe' : 'test');
-	const built = spawnSync(clang, ['-std=c11', '-Wall', '-Werror', '-I', join(root, 'platforms/esp32s3/main'), join(directory, 'test.c'), '-o', binary], { encoding: 'utf8', windowsHide: true });
+	const built = spawnSync(clang, ['-std=c11', '-Wall', '-Werror', '-I', join(root, 'platforms/esp-idf/main'), join(directory, 'test.c'), '-o', binary], { encoding: 'utf8', windowsHide: true });
 	assert.equal(built.status, 0, built.stderr || built.stdout);
 	const ran = spawnSync(binary, [], { encoding: 'utf8', windowsHide: true }); assert.equal(ran.status, 0, ran.stderr || ran.stdout);
 });

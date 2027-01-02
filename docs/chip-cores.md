@@ -10,7 +10,9 @@ For example, an ES3C28P application can open `SPI2`. The ESP32-S3 core maps the 
 | [Chip description](../hardware/chips/esp32s3.json) | Pin capabilities, exposed controllers and CPU frequencies |
 | [Core manifest](../cores/espressif/esp32s3/core.json) | Controller names, numeric widths, native ABI, toolchain, driver interfaces and decoder preferences |
 | [Peripheral resolver](../cores/espressif/esp32s3/peripherals.mjs) | ADC channel mapping, timer constraints, explicit channel reservations and automatic allocation |
-| [Native platform](../platforms/esp32s3) | The implementation linked into firmware |
+| [Device contract](../hardware/drivers/audio/es8311/driver.json) | Bus requirements, limits and interface shared by compatible platforms |
+| [Platform registration](../platforms/esp-idf/platform.json) | Native driver implementations and storage profile shared across chips |
+| [Native platform](../platforms/esp-idf) | The implementation linked into firmware |
 
 ## What runs on the computer
 
@@ -19,6 +21,12 @@ For example, an ES3C28P application can open `SPI2`. The ESP32-S3 core maps the 
 The compiler, editor and FFI use the same target word size. The peripheral resolver reserves explicit channels before assigning automatic requests, including adjacent channels for a synchronized encoder. GPIO exposure, signal capabilities and exclusive ownership are checked against the board and chip. The existing package carries the resolved configuration. The MCU does no core discovery or runtime dispatch through this registry.
 
 The firmware builder checks the package target before selecting native tools, sources and driver bindings. The verifier checks the resulting architecture, selected components and binary. The ESP uploader checks the device model and flash capacity. The Teensy backend verifies the boot image and passes the HEX file to PJRC Loader. A new board using the same toolchain reuses its installed dependencies.
+
+## How a device gets its native implementation
+
+For an ES3C28P project the compiler resolves the board to `esp32s3` and the core to `esp-idf`. If the app opens the speaker, the board supplies the ES8311 wiring. The platform supplies the [native factory and codec dependency](../platforms/esp-idf/drivers/audio/es8311.json). An app that never uses audio leaves them out.
+
+A compatible core can reuse this provider by declaring the required controller capabilities and ABI. A core can override one implementation without copying the rest. The same rule applies to [storage profiles](../platforms/esp-idf/storage/fatfs.json) through `storageOverride`. See [adding drivers](board-and-driver-guide.md#add-a-native-driver) and [selecting native library code](native-libraries-guide.md#select-native-code-by-chip-or-platform).
 
 ## Adding support
 
@@ -62,7 +70,7 @@ Omit `memory.psram` from an explicit `memory` block when the board has no extern
 
 A core that initializes external RAM can expose its usable banks through `resolveExternalRam`. The [ESP32-S3 provider](../cores/espressif/esp32s3/memory.mjs) describes PSRAM. Each bank has a unique ID, a usable byte count and flags for general heap access and display staging. A core can dedicate a bank to the display while leaving faster internal memory available for stacks and DMA. The builder checks contiguous allocations against individual banks. Report only non-overlapping regions that the core actually initializes and its native allocator can use. A new type of memory such as SDRAM needs that board and backend support before it can be selected.
 
-The chip core determines which drivers are available. The ESP32-S3 can build a display, audio, storage, networking or threaded application with internal RAM. The other ESP-IDF ports still need their own display, audio and storage integrations. The current Wi-Fi backend needs an onboard radio. ESP32-H2 and ESP32-P4 boards would need a separate network adapter.
+The chip core determines which drivers are available. The ESP32-S3 can build a display, audio, storage, networking or threaded application with internal RAM. Other ESP-IDF ports can reuse these providers once their native integration is enabled and verified. The current Wi-Fi backend needs an onboard radio. ESP32-H2 and ESP32-P4 boards would need a separate network adapter.
 
 The builder reads the linked ELF and ESP-IDF memory map. It accounts for the owner stack, eager decoder tasks, DMA buffers, display staging and provable startup allocations in `firmware.json` under `ramPlan`. Each contiguous allocation must fit a suitable region. A known shortfall fails the build. The upload verifier recomputes this plan. Dynamic heap peaks remain unknown until the app runs.
 

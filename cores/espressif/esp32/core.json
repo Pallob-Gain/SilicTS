@@ -7,8 +7,6 @@
 	"platform": "esp-idf",
 	"cpu": "esp32",
 	"toolchain": "esp32s3",
-	"driverPlatform": "esp32",
-	"platformSources": "platforms/esp32s3",
 	"romFile": "esp32_rev0_rom.elf",
 	"build": {
 		"backend": "esp-idf-basic",

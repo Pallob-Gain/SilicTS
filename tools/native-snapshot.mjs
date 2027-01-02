@@ -66,7 +66,7 @@ function* includes(file, text) {
 // The ABI header is supplied by SilicTS at native build time. Some IDF
 // libraries also quote platform headers. A real local file always wins here.
 function platformHeader(name, targets) {
-	return name === 'uvm_native.h' || (firmwareCores.some(core => core.platform === 'esp-idf' && targets?.includes(core.id)) &&
+	return name === 'SilicTS.h' || name === 'uvm_native.h' || (firmwareCores.some(core => core.platform === 'esp-idf' && targets?.includes(core.id)) &&
 		/^(?:esp_\w+|(?:freertos|driver)\/\w+)\.h$/.test(name));
 }
 

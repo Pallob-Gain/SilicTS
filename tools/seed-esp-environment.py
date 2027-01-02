@@ -101,7 +101,7 @@ def seed_cargo(source, cargo, sysroot):
     if json.loads((old / index / "config.json").read_bytes()) != config:
         raise ValueError("Expected the public crates.io registry")
     put(new / index / "config.json", (old / index / "config.json").read_bytes())
-    seed_lock(ROOT / "platforms/esp32s3/Cargo.lock", old, new, index)
+    seed_lock(ROOT / "platforms/esp-idf/Cargo.lock", old, new, index)
     # Cargo -Z build-std consults a separate lock, even with a vendored
     # sysroot. Some entries in it are only used by other Rust targets.
     seed_lock(sysroot / "lib/rustlib/src/rust/library/Cargo.lock", old, new, index, optional=True)

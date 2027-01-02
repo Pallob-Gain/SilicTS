@@ -8,6 +8,8 @@ import { fileURLToPath } from 'node:url';
 import { nativeDriver } from '../hardware/drivers.mjs';
 import { defaultFirmwareCore, firmwareCore } from '../hardware/cores.mjs';
 import { validateAudioDecoderSelection } from './firmware-audio-decoders.mjs';
+import { storageDriver } from '../hardware/storage.mjs';
+import { firmwareStorageComponents } from './firmware-storage.mjs';
 import { validateVideoDecoderSelection } from './firmware-video.mjs';
 import { ARDUINO_NEEDS, PLATFORM_NEEDS, SDK_LIBRARY_PREFIX, canPruneBridge, libraryPlatformNeeds, sdkLibraries } from '../compiler/libraries.mjs';
 
@@ -95,7 +97,7 @@ export function firmwareFeatures(description) {
 		networkApis: [...required].sort(),
 		filesystem: (description.nativeImports ?? []).some(binding => binding.name.startsWith('silicts.fs.')),
 		filesystemDrivers: (description.nativeImports ?? []).some(binding => binding.name.startsWith('silicts.fs.'))
-			? [...new Set((description.application?.drives ?? []).map(drive => drive.type === 'sdcard' || drive.type === 'emmc' ? drive.connection?.kind === 'spi' ? 'sdspi' : 'sdmmc' : drive.type))].sort() : [],
+			? [...new Set((description.application?.drives ?? []).map(storageDriver))].sort() : [],
 		peripheralDrivers: [...peripheralDrivers].sort(),
 		threading: (description.nativeImports ?? []).some(binding => binding.name.startsWith('silicts.thread.')),
 	};
@@ -178,7 +180,7 @@ export function validateFirmwareNativeLibraryNeeds(records, nativeLibraries, { s
 	return records;
 }
 
-// Protocol sdkconfig overlays (platforms/esp32s3), merged in this order after
+// Protocol sdkconfig overlays (platforms/esp-idf), merged in this order after
 // sdkconfig.network.defaults. The IPv4-only overlay omits lwIP's IPv6 unless a
 // linked native library needs it, and the station-only overlay omits SoftAP
 // without an access point import. HTTP server limits configure esp_http_server
@@ -830,7 +832,7 @@ export function validateFirmwareManifestRecords(manifest, description) {
 }
 
 /**
- * Every Cargo feature of platforms/esp32s3 for one build, with the verified
+ * Every Cargo feature of platforms/esp-idf for one build, with the verified
  * selections that the manifest records. `llvm` is the emitted IR of a fixed
  * image. A VM build has neither IR nor lowering metadata and omits nothing.
  */
@@ -881,7 +883,7 @@ export function firmwareCargoSelection({ mode = 'aot', profile = 'default', pani
 	return { cargoFeatures, nativeCallbacks, keepsLists, machineLibm, cycleCollector, collectorLeaves, fixedSections, ioSelection, ownerJobs, entryScratch };
 }
 
-/** The selections that platforms/esp32s3/build.rs turns into cfg values. Paths of generated sources are separate. */
+/** The selections that platforms/esp-idf/build.rs turns into cfg values. Paths of generated sources are separate. */
 export function firmwareRustSelection({ mode = 'aot', features, videoDecoder, selectedDrivers = [], ioSelection }) {
 	const native = kind => selectedDrivers.find(({ driver }) => driver.kind === kind)?.native;
 	const env = {
@@ -1025,12 +1027,10 @@ export function firmwareComponents(features, { chip = defaultFirmwareCore.id, ps
 	}
 	if (features.networkApis?.includes('udp')) defines.push('UVM_WITH_UDP');
 	if (features.filesystem) {
-		sources.push('uvm_filesystem.c');
-		requires.push('fatfs');
-		for (const driver of features.filesystemDrivers ?? []) {
-			if (!['flash', 'sdmmc', 'sdspi'].includes(driver)) throw new Error(`Unsupported ESP32 filesystem backend: ${driver}`);
-			defines.push(`UVM_FS_${driver.toUpperCase()}`);
-		}
+		const storage = firmwareStorageComponents(chip, features.filesystemDrivers);
+		sources.push(...storage.sources);
+		requires.push(...storage.requires);
+		defines.push(...storage.defines);
 	}
 	if (features.networkApis?.includes('tls')) {
 		// An HTTPS listener is the HTTP server group over TLS server sessions;

@@ -47,7 +47,7 @@ node tools/silicts.mjs firmware out/native-library.uvm -o out/native-library-dev
 
 `bind --target esp32s3` records the native library's supported platform. `build --target hosyond-esp32s3-2.8cap` selects the application's board profile. Both are needed: choosing a board does not change an existing library's target declaration. Select a different registered ESP32-S3 profile for another board. The example's C++ code is portable and requires no Arduino dependency.
 
-`build:nlib:package` automatically runs `bind:nlib` before compiling the application. This regenerates declarations and binding identities when the header or implementation changes, and replaces an older `host`-only registration. Do not manually edit generated `binding.json` files. A plain `bind` command without `--target` still defaults to `host`; repeat `--target` to declare multiple supported platforms for a portable library.
+`build:nlib:package` automatically runs `bind:nlib` before compiling the application. This regenerates declarations and binding identities when the header or implementation changes, and replaces an older `host`-only registration. Do not manually edit generated `binding.json` files. A managed application defaults to its selected chip. The checkout and global installers default to `host`. Repeat `--target` for a portable library. The [SilicTS.h guide](../../docs/native-libraries-guide.md#select-native-code-by-chip-or-platform) shows how to share one C++ interface across targets.
 
 Binding reports:
 

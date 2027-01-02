@@ -1,7 +1,8 @@
 // SilicTS standalone core management. MIT licensed.
-import { existsSync, readFileSync, statSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { delimiter, isAbsolute, join, relative, sep } from 'node:path';
-import { defaultFirmwareCore, firmwareCores } from '../hardware/cores.mjs';
+import { defaultFirmwareCore, firmwareCores, nativePlatform } from '../hardware/cores.mjs';
+import { resolveDriver } from '../hardware/drivers.mjs';
 import { ensureEspTools, isImported, run, supportsEspTools, verifyEspTools } from './setup-esp.mjs';
 import {
 	ensureTeensyTools, supportsTeensyTools, teensyPaths, teensySupported,
@@ -20,10 +21,54 @@ export function ensureCoreTools(core, options = {}) {
 	return ensureEspTools({ ...options, core });
 }
 
+// Keep platform bindings in the standalone engine even when its default
+// chip has no implementation. Use the same file hashes as the board policy,
+// including quoted headers and licenses, without consulting project drivers.
+export function platformBundleFiles() {
+	const root = join(import.meta.dirname, '..');
+	const files = new Map();
+	const devices = new Set();
+	const folders = directory => readdirSync(directory, { withFileTypes: true })
+		.filter(item => item.isDirectory()).map(item => item.name);
+	const builtins = join(root, 'hardware/drivers');
+	for (const kind of folders(builtins)) {
+		for (const id of folders(join(builtins, kind))) {
+			if (existsSync(join(builtins, kind, id, 'driver.json'))) devices.add(kind + '.' + id);
+		}
+	}
+	for (const core of firmwareCores) {
+		const platform = nativePlatform(core);
+		const base = 'platforms/' + platform.id;
+		files.set(base + '/platform.json', null);
+		const storage = core.storageOverride ?? platform.storage;
+		if (storage) files.set(base + '/storage/' + storage + '.json', null);
+		const bindings = { ...platform.drivers, ...core.driverOverrides };
+		// Portable implementations need no platform entry. A binding for
+		// a missing device is a packaging error, so check both directions.
+		for (const key of new Set([...devices, ...Object.keys(bindings)])) {
+			if (Object.hasOwn(bindings, key)) {
+				const owner = Object.hasOwn(core.driverOverrides ?? {}, key) ? 'cores/' + core.vendor + '/' + core.id : base;
+				files.set(owner + '/' + bindings[key], null);
+			}
+			const kind = key.slice(0, key.indexOf('.')), id = key.slice(kind.length + 1);
+			const manifest = 'hardware/drivers/' + kind + '/' + id + '/driver.json';
+			files.set(manifest, null);
+			const driver = resolveDriver(kind, join(root, manifest), { chip: core.id });
+			for (const [file, hash] of driver.fileHashes) {
+				const name = relative(root, join(driver.baseDirectory, file)).split(sep).join('/');
+				if (files.get(name) && files.get(name) !== hash) throw new Error('Driver changed during staging: ' + name);
+				files.set(name, hash);
+			}
+		}
+	}
+	return files;
+}
+
 // The staging tool and the installed engine's doctor check the same files.
 // This list belongs to the engine, so older releases keep their own inventory.
-export function coreBundleFiles() {
-	const files = new Set(['hardware/cores.mjs', 'hardware/host.mjs', 'hardware/decoders.mjs']);
+export function coreBundleFiles(platformFiles = platformBundleFiles()) {
+	const files = new Set(['hardware/cores.mjs', 'hardware/host.mjs', 'hardware/decoders.mjs', 'hardware/drivers.mjs',
+		'hardware/storage.mjs', 'native/include/SilicTS.h', 'native/include/uvm_native.h', ...platformFiles.keys()]);
 	for (const { vendor, id, platformSources, build, resolveExternalRam } of firmwareCores) {
 		const base = 'cores/' + vendor + '/' + id;
 		files.add(base + '/core.json');

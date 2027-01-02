@@ -177,7 +177,7 @@ test('H.264 wrapper consumes separate NALs, converts packed and padded I420, let
 		writeFileSync(join(dir, 'test.c'), harness);
 		const exe = join(dir, process.platform === 'win32' ? 'test.exe' : 'test');
 		const opts = { encoding: 'utf8', windowsHide: true, timeout: 20000 };
-		const build = spawnSync(findClang(), ['-std=c11', '-I', dir, '-I', join(root, 'platforms/esp32s3/main'),
+		const build = spawnSync(findClang(), ['-std=c11', '-I', dir, '-I', join(root, 'platforms/esp-idf/main'),
 			join(dir, 'test.c'), '-o', exe], opts);
 		assert.equal(build.status, 0, build.error?.message ?? build.stderr);
 		const run = spawnSync(exe, [], {...opts, timeout: 5000});

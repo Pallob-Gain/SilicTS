@@ -20,13 +20,13 @@ test('ESP DNS retains cancelled callbacks, bounds lookup slots, and preserves TL
 	skip: missing && process.env.UVM_REQUIRE_LLVM !== '1' ? missing : false, timeout: 30000,
 }, () => {
 	assert.ok(clang, missing);
-	const source = readFileSync(join(root, 'platforms/esp32s3/main/uvm_network_transports.h'), 'utf8');
+	const source = readFileSync(join(root, 'platforms/esp-idf/main/uvm_network_transports.h'), 'utf8');
 	const tls = source.slice(source.indexOf('static void tls_operation('));
 	const connect = tls.slice(tls.indexOf('    bool bundled='), tls.indexOf('\n    resource_t *r;'));
 	const configuration = source.slice(source.indexOf('static char *tls_configuration('), source.indexOf('static void tls_server_config('));
 	assert.ok(configuration.includes('tls_config_copy'), 'Exercise the actual TLS configuration block');
 	assert.ok(connect.includes('lookup_ipv4') && connect.includes('esp_tls_conn_new_async'), 'Exercise the actual TLS connect implementation');
-	const network = readFileSync(join(root, 'platforms/esp32s3/main/uvm_network.c'), 'utf8');
+	const network = readFileSync(join(root, 'platforms/esp-idf/main/uvm_network.c'), 'utf8');
 	const tcp = network.slice(network.indexOf('static void direct_tcp_connect(job_t *j) {'));
 	const tcpStart = tcp.slice(tcp.indexOf('    if(j->phase==0) {'), tcp.indexOf('\n    if(j->phase==2) {'));
 	assert.ok(tcpStart.includes('deadline(j,2,5000)'), 'Exercise the actual TCP connect deadline setup');
@@ -243,7 +243,7 @@ int main(void){
 `);
 	const binary = join(directory, process.platform === 'win32' ? 'test.exe' : 'test');
 	for (const flags of [[], ['-DUVM_WITH_TLS_BUNDLE=1']]) {
-		const built = spawnSync(clang, ['-std=c11', '-Wall', '-Werror', ...flags, '-I', join(root, 'platforms/esp32s3/main'), join(directory, 'test.c'), '-o', binary], { encoding: 'utf8', windowsHide: true });
+		const built = spawnSync(clang, ['-std=c11', '-Wall', '-Werror', ...flags, '-I', join(root, 'platforms/esp-idf/main'), join(directory, 'test.c'), '-o', binary], { encoding: 'utf8', windowsHide: true });
 		assert.equal(built.status, 0, built.stderr || built.stdout);
 		const ran = spawnSync(binary, [], { encoding: 'utf8', windowsHide: true });
 		assert.equal(ran.status, 0, ran.stderr || ran.stdout);
@@ -255,7 +255,7 @@ test('ESP TLS configuration copies typed trust and identity strings within their
 	timeout: 30000,
 }, () => {
 	assert.ok(clang, missing);
-	const source = readFileSync(join(root, 'platforms/esp32s3/main/uvm_network_transports.h'), 'utf8').replaceAll('\r\n', '\n');
+	const source = readFileSync(join(root, 'platforms/esp-idf/main/uvm_network_transports.h'), 'utf8').replaceAll('\r\n', '\n');
 	assert.doesNotMatch(source, /cJSON/);
 	const configuration = source.slice(source.indexOf('static char *tls_configuration('), source.indexOf('static void tls_server_config('));
 	assert.ok(configuration.includes('tls_config_copy'), 'Exercise the actual TLS configuration block');

@@ -47,7 +47,7 @@ export function validateHardwareConfig({ target = 'desktop', chip: chipId, revis
 			if (!item) throw new Error(`Unsupported ${kind} driver ${id} in frozen board policy`);
 			return { ...item, defaults: { address: item.address }, geometry: item.geometry };
 		}
-		try { return resolveDriver(kind, id, { baseDir: boardOrigin(board)?.directory }); }
+		try { return resolveDriver(kind, id, { chip: board.chip, baseDir: boardOrigin(board)?.directory }); }
 		catch (error) { throw new Error(`Unsupported ${kind} driver ${id}: ${error.message}`); }
 	};
 	const selected = [];
@@ -207,7 +207,7 @@ function validateTouchGeometry(manifest, width, height) {
 export function usesOnboardDisplay(board, display, buses) {
 	const defaults = board.defaultDisplay;
 	if (!defaults?.bus || !display || display.connection?.kind !== defaults.bus.kind) return false;
-	if (display.driver !== defaults.driver && display.driver !== resolveDriver('display', defaults.driver, { baseDir: boardOrigin(board)?.directory }).id) return false;
+	if (display.driver !== defaults.driver && display.driver !== resolveDriver('display', defaults.driver, { chip: board.chip, baseDir: boardOrigin(board)?.directory }).id) return false;
 	const connection = display.connection, bus = buses[connection.bus];
 	const pins = defaults.bus.kind === 'spi' ? ['sck', 'mosi', 'miso'] : ['sda', 'scl'];
 	const signals = defaults.bus.kind === 'spi' ? ['cs', 'dc', 'reset'] : ['address', 'reset'];

@@ -125,7 +125,7 @@ int main(void){
 }
 `);
 		const exe=join(dir,'audio-decode.exe');
-		const build=spawnSync(clang,['-std=c11','-Wall','-Wextra','-Werror','-DUVM_AUDIO_MP3=1','-DUVM_AUDIO_AAC=1','-I',dir,'-I',join(root,'platforms/esp32s3/main'),...['include','include/decoder','include/decoder/impl'].flatMap(p=>['-I',join(codec,p)]),join(dir,'test.c'),'-o',exe],{encoding:'utf8',windowsHide:true,timeout:30000});
+		const build=spawnSync(clang,['-std=c11','-Wall','-Wextra','-Werror','-DUVM_AUDIO_MP3=1','-DUVM_AUDIO_AAC=1','-I',dir,'-I',join(root,'platforms/esp-idf/main'),...['include','include/decoder','include/decoder/impl'].flatMap(p=>['-I',join(codec,p)]),join(dir,'test.c'),'-o',exe],{encoding:'utf8',windowsHide:true,timeout:30000});
 		assert.equal(build.error,undefined);assert.equal(build.status,0,build.stdout+build.stderr);
 		const run=spawnSync(exe,[],{encoding:'utf8',windowsHide:true,timeout:15000});assert.equal(run.error,undefined);assert.equal(run.status,0,run.stdout+run.stderr);
 	}finally{assert.equal(dirname(dir),out);rmSync(dir,{recursive:true,force:true});}
@@ -187,7 +187,7 @@ int main(void){
 }
 `);
 		const exe=join(dir,process.platform==='win32'?'queue.exe':'queue');
-		const build=spawnSync(clang,['-std=c11','-Wall','-Wextra','-Werror','-DUVM_AUDIO_DECODE=1','-DUVM_AUDIO_MP3=1','-DUVM_AUDIO_AAC=1','-I',dir,'-I',join(root,'platforms/esp32s3/main'),join(dir,'test.c'),'-o',exe],{encoding:'utf8',windowsHide:true,timeout:30000});
+		const build=spawnSync(clang,['-std=c11','-Wall','-Wextra','-Werror','-DUVM_AUDIO_DECODE=1','-DUVM_AUDIO_MP3=1','-DUVM_AUDIO_AAC=1','-I',dir,'-I',join(root,'platforms/esp-idf/main'),join(dir,'test.c'),'-o',exe],{encoding:'utf8',windowsHide:true,timeout:30000});
 		assert.equal(build.error,undefined);assert.equal(build.status,0,build.stdout+build.stderr);
 		const run=spawnSync(exe,[],{encoding:'utf8',windowsHide:true,timeout:5000});assert.equal(run.error,undefined);assert.equal(run.status,0,run.stdout+run.stderr);
 	}finally{assert.equal(dirname(dir),out);rmSync(dir,{recursive:true,force:true});}

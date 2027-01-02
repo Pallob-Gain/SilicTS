@@ -77,7 +77,7 @@ The firmware build adds the wrapper and original sources to a generated ESP-IDF 
 
 ### Native availability and application targets
 
-`bind --target` declares supported native build platforms. It accepts only `host` and `esp32s3`, defaults to `host`, and can be repeated. `build --target` instead selects an application board profile, such as `desktop` or `uvm-esp32s3-reference`. Selecting an application profile does not change the installed library's target list.
+`bind --target` accepts `host` or a registered firmware chip ID. `build --target` selects a board profile such as `desktop` or `uvm-esp32s3-reference`. Selecting an application profile preserves the installed library's pinned target list.
 
 Binding the same name again replaces its prior target list. To use this portable example on both platforms, explicitly retain both targets and make a separate host package:
 
@@ -204,6 +204,46 @@ The wrapper checks the length against the C type when it is compiled for each ta
 Still rejected: a byte pointer that is not immediately followed by an unsigned length (including a signed `int` length), mutable pointers such as `uint8_t *` output buffers, returned pointers, `std::string` or `std::vector` parameters, and vectors of other element types. For an output-buffer API, write an adapter that returns `std::vector<uint8_t>`. A `const char *` parameter keeps its NUL-free string meaning even when a length follows it.
 
 Standard headers such as `<string>` and `<vector>` make Clang's JSON AST large (about 60 to 150 MiB). Discovery accepts up to 384 MiB of AST output.
+
+## Select native code by chip or platform
+
+Include [SilicTS.h](../native/include/SilicTS.h) in C or C++ library code. A managed app's `silicts bind` uses the chip of the board in `silicts.json` by default and pins the target on installation. Desktop projects use `host`. Outside an app, including global installs, the default is `host`. Use explicit targets for libraries shared across builds.
+
+```powershell
+silicts bind sensor.h --source sensor.cpp --target host --target esp32s3 --target esp32c3
+```
+
+Clang checks the public header separately for every requested target. Keep declarations and exported numeric types consistent. Put platform includes and implementation details in the source file so discovery can work without each vendor's SDK. SilicTS rejects conflicting public signatures before installing bindings.
+
+```cpp
+#include <SilicTS.h>
+#include "sensor.h"
+
+#if SILICTS_HOST
+#include "simulated_sensor.h"
+#elif defined(SILICTS_PLATFORM_ESP_IDF) && SILICTS_HAS_I2C
+#include "idf_sensor.h"
+#else
+#error "This sensor needs a supported I2C implementation"
+#endif
+
+int readSensor() {
+    return sampleSensor();
+}
+```
+
+Both private headers in this example provide `sampleSensor()`. Supply them with the library. Only the selected branch compiles. The same approach works for SDK native libraries and wrappers.
+
+| Preprocessor symbol | Meaning |
+| --- | --- |
+| `SILICTS_CHIP_ESP32S3`, `SILICTS_VENDOR_ESPRESSIF`, `SILICTS_PLATFORM_ESP_IDF`, `SILICTS_ARCH_XTENSA` | Only the selected identifiers are defined. Use `defined(...)`. |
+| `SILICTS_CHIP_NAME`, `SILICTS_VENDOR_NAME`, `SILICTS_PLATFORM_NAME`, `SILICTS_ARCH_NAME` | Corresponding string literals, for example `"esp32s3"` and `"esp-idf"`. |
+| `SILICTS_POINTER_BITS`, `SILICTS_HOST` | Target pointer width and a 0 or 1 host flag. The simulator uses the host library. |
+| `SILICTS_HAS_GPIO`, `SILICTS_HAS_SPI`, `SILICTS_HAS_I2C`, `SILICTS_HAS_I2S`, `SILICTS_HAS_UART` | 0 or 1 for each controller capability exposed by the core. |
+| `SILICTS_HAS_AUDIO`, `SILICTS_HAS_STORAGE`, `SILICTS_HAS_WIFI`, `SILICTS_HAS_DISPLAY`, `SILICTS_HAS_TOUCH` | 0 or 1 for each core feature. |
+| `SILICTS_TARGET_API_VERSION` | Version of this header's contract, currently 1. |
+
+A capability flag describes core support. Check board wiring separately and declare native resource requirements. Selecting a chip for header inspection does not enable new hardware or extend a backend's linking capabilities. Rebind if you switch to a chip outside the installed set.
 
 ## Install an Arduino library
 

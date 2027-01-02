@@ -17,7 +17,7 @@ export function createPolicy(board, hardware, { onboard = false, drivers } = {})
 	const chip = chipForBoard(board), memory = resolveBoardMemory(board);
 	const uart = board.firmware?.consoleUart, peripherals = chip.peripherals;
 	const selected = drivers ?? ['display', 'touch', 'audio'].flatMap(kind => hardware[kind] ?
-		[resolveDriver(kind, hardware[kind].driver, { baseDir: boardOrigin(board)?.directory })] : []);
+		[resolveDriver(kind, hardware[kind].driver, { chip: board.chip, baseDir: boardOrigin(board)?.directory })] : []);
 	const policy = {
 		version: board.memory !== undefined ? 3 : hardware.audio ? 2 : 1,
 		pins: chip.pins.map(pin => ({ number: pin.number,

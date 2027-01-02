@@ -198,7 +198,7 @@ For [Arduino libraries](native-libraries-guide.md), include `--arduino` when ins
 | --- | --- |
 | [Compiler](../compiler) and [SDK](../sdk) | Type and resource checks, code generation and application APIs |
 | [Runtime](../runtime) and [AOT](../aot) | Package verification, interpreter execution, LLVM generation and native interfaces |
-| [Hardware](../hardware) and [ESP32-S3](../platforms/esp32s3) | Chip capabilities, board defaults, native driver packages and physical I/O |
+| [Hardware](../hardware) and [ESP32-S3](../platforms/esp-idf) | Chip capabilities, board defaults, native driver packages and physical I/O |
 | [Desktop](../platforms/desktop-rust) and [LVGL](../platforms/lvgl) | GTK presentation, simulated peripherals and shared widget rendering |
 | [Tools](../tools) and [specifications](spec) | Build and inspection commands, package and protocol contracts |
 

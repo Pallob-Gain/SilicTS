@@ -1,12 +1,14 @@
 // SilicTS chip core discovery and distribution. MIT licensed.
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
-import { existsSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import test from 'node:test';
+import { pathToFileURL } from 'node:url';
+import { driverPolicy, nativeDriver } from '../hardware/drivers.mjs';
 import { firmwareCores } from '../hardware/cores.mjs';
-import { coreBundleFiles, inspectCore, listCores } from '../tools/managed-core.mjs';
+import { coreBundleFiles, inspectCore, listCores, platformBundleFiles } from '../tools/managed-core.mjs';
 import { selectCore } from '../tools/managed-build.mjs';
 import { toolchainId } from '../tools/toolchain-paths.mjs';
 
@@ -22,6 +24,36 @@ test('standalone core inventory includes the registry, descriptors, resolvers an
 		assert.ok(inventory.has(core.build.backend === 'teensy' ? 'tools/setup-teensy.mjs' : core.platformSources + '/Cargo.lock'));
 	}
 	for (const path of inventory) assert.ok(existsSync(join(import.meta.dirname, '..', path)), path);
+});
+
+test('an isolated engine resolves platform drivers and storage with the checkout fingerprints', async t => {
+	const root = join(import.meta.dirname, '..');
+	const stage = mkdtempSync(join(tmpdir(), 'SilicTS platform '));
+	t.after(() => rmSync(stage, { recursive: true, force: true }));
+	const files = platformBundleFiles();
+	for (const path of coreBundleFiles(files)) {
+		const target = join(stage, path);
+		mkdirSync(dirname(target), { recursive: true });
+		copyFileSync(join(root, path), target);
+	}
+	const bundled = await import(pathToFileURL(join(stage, 'hardware/drivers.mjs')));
+	const { storageProfile } = await import(pathToFileURL(join(stage, 'hardware/storage.mjs')));
+	assert.equal(storageProfile('esp32s3').id, 'fatfs');
+	const options = { chip: 'esp32s3', project: stage };
+	for (const [kind, id] of [['display', 'gc9a01'], ['touch', 'cst816s'], ['audio', 'es8311'],
+		['display', 'ili9341'], ['touch', 'ft6336g'], ['display', 'st7789']]) {
+		const { driver } = bundled.nativeDriver(kind, id, options);
+		const manifest = join(root, 'hardware/drivers', kind, id, 'driver.json');
+		assert.equal(driver.sha256, nativeDriver(kind, manifest, options).driver.sha256, id);
+	}
+	for (const id of ['ssd1306', 'virtual']) {
+		const file = join(root, 'hardware/drivers/display', id, 'driver.json');
+		assert.deepEqual(bundled.driverPolicy('display', id, options), driverPolicy('display', file, options));
+	}
+	for (const file of ['LICENSE', 'NOTICE.md', 'uvm_panel_gc9a01.c']) {
+		assert.match(files.get('platforms/esp-idf/drivers/display/gc9a01/' + file), /^[a-f0-9]{64}$/);
+	}
+	assert.equal(files.has('platforms/esp-idf/drivers/touch/cst816s/README.md'), false);
 });
 
 test('registered firmware has one managed inventory entry per chip and retains the shared S3 cache', async () => {

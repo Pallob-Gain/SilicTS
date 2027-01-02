@@ -17,12 +17,12 @@ test('every use of a firmware item has the condition of its definition', () => {
 	const scan = scanCrates({
 		uvm_runtime: join(root, 'runtime/src/lib.rs'),
 		uvm_lvgl: join(root, 'platforms/lvgl/src/lib.rs'),
-		uvm_esp32s3: join(root, 'platforms/esp32s3/src/lib.rs'),
+		uvm_esp32s3: join(root, 'platforms/esp-idf/src/lib.rs'),
 	}, chipCondition);
 	// A scan that loses its place would find nothing.
 	assert.ok(scan.definitions.length > 5000 && scan.uses.length > 100000, `${scan.definitions.length} definitions, ${scan.uses.length} uses`);
 	assert.ok(scan.definitions.filter(item => typeof item.condition !== 'boolean').length > 500);
-	const implied = impliedFeatures([join(root, 'runtime/Cargo.toml'), join(root, 'platforms/esp32s3/Cargo.toml')]);
+	const implied = impliedFeatures([join(root, 'runtime/Cargo.toml'), join(root, 'platforms/esp-idf/Cargo.toml')]);
 	assert.ok(implied.get('fixed-data-properties')?.size);
 	const gaps = conditionGaps(scan, { implied, exclusive });
 	assert.deepEqual(gaps.map(gap => `${gap.kind} ${gap.name} at ${gap.at.join(', ')}: used when ${gap.condition}, defined when ${gap.definition}, missing with [${gap.witness.join(' ')}]`), []);

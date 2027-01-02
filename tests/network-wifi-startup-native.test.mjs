@@ -13,7 +13,7 @@ test('ESP station retries only ended attempts within the original startup deadli
 	skip: missing && process.env.UVM_REQUIRE_LLVM !== '1' ? missing : false, timeout: 30000,
 }, () => {
 	assert.ok(clang, missing);
-	const native = readFileSync(join(root, 'platforms/esp32s3/main/uvm_network.c'), 'utf8');
+	const native = readFileSync(join(root, 'platforms/esp-idf/main/uvm_network.c'), 'utf8');
 	const implementation = native.slice(native.indexOf('static void wifi_event('), native.indexOf('static int station_power_save('));
 	assert.ok(implementation.includes('static void poll_wifi_start('));
 	mkdirSync(join(root, 'out'), { recursive: true });

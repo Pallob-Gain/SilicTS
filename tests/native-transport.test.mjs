@@ -9,7 +9,7 @@ import { spawnSync } from 'node:child_process';
 import { findClang } from '../tools/aot.mjs';
 import { ensureEspTools } from '../tools/setup-esp.mjs';
 const root = resolve(import.meta.dirname, '..');
-const includes = join(root, 'platforms/esp32s3/main');
+const includes = join(root, 'platforms/esp-idf/main');
 const json = join(process.env.UVM_ESP_IDF || resolve(toolchainPaths().packages, 'esp-idf'), 'components/json/cJSON');
 let clang, missing;
 try { clang = findClang(); } catch (error) { missing = error.message; }
@@ -125,7 +125,7 @@ void check_retained(uint8_t *handle){
     const uvm_native_handle *h=uvm_native_handle_arg(&saved->values[5]);uvm_native_encode_handle(handle,h->kind,h->id,h->generation);free(saved);saved=NULL;
 }
 `);
-	const sourcePath = join(root, 'platforms/esp32s3/src/native_transport.rs').replaceAll('\\', '/');
+	const sourcePath = join(root, 'platforms/esp-idf/src/native_transport.rs').replaceAll('\\', '/');
 	writeFileSync(join(directory, 'abi.rs'), String.raw`
 extern crate self as uvm_runtime;
 pub mod native_async {
@@ -164,7 +164,7 @@ fn main(){
 	run(rustc, ['--edition=2021', '--crate-name', 'native_transport_fixture', join(directory, 'abi.rs'), '-C', `link-arg=${object}`, '-o', executable]);
 	run(executable, []);
 	for(const name of ['network', 'filesystem']) {
-		const source = readFileSync(join(root, `platforms/esp32s3/src/${name}.rs`), 'utf8');
+		const source = readFileSync(join(root, `platforms/esp-idf/src/${name}.rs`), 'utf8');
 		assert.doesNotMatch(source, /serde_json/);
 		assert.match(source, /Arguments::new\(&request.arguments/);
 	}
@@ -172,7 +172,7 @@ fn main(){
 
 
 test('ESP owner bridges retain completions under backpressure and cancel exactly once', options, () => fixture(directory => {
-	const paths = Object.fromEntries(['native_transport', 'network', 'filesystem'].map(name => [name, join(root, `platforms/esp32s3/src/${name}.rs`).replaceAll('\\', '/')]));
+	const paths = Object.fromEntries(['native_transport', 'network', 'filesystem'].map(name => [name, join(root, `platforms/esp-idf/src/${name}.rs`).replaceAll('\\', '/')]));
 	writeFileSync(join(directory, 'owner.rs'), String.raw`
 extern crate self as uvm_runtime;
 pub mod native_async {
@@ -290,7 +290,7 @@ _Static_assert(sizeof(uvm_native_arguments)==8&&offsetof(uvm_native_arguments,va
 		assert.equal(result.error, undefined); assert.equal(result.status, 0, result.stdout + result.stderr);
 		// Compile the actual repr(C) definitions, without rebuilding std or the
 		// shared firmware crate; cached target libraries supply core intrinsics.
-		const source = readFileSync(join(root, 'platforms/esp32s3/src/native_transport.rs'), 'utf8');
+		const source = readFileSync(join(root, 'platforms/esp-idf/src/native_transport.rs'), 'utf8');
 		const types = source.slice(source.indexOf('#[repr(C)]'), source.indexOf('const NULL:'));
 		assert.ok(types.includes('pub struct Argument') && types.includes('pub union Value'));
 		writeFileSync(join(directory, 'xtensa.rs'), '#![no_std]\nuse core::mem::{size_of,align_of,offset_of};\n' + types + String.raw`

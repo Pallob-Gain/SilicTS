@@ -7,8 +7,6 @@
 	"platform": "teensy",
 	"cpu": "cortex-m7",
 	"toolchain": "teensy",
-	"driverPlatform": "imxrt1062",
-	"platformSources": "platforms/teensy",
 	"build": {
 		"backend": "teensy",
 		"targetTriple": "thumbv7em-none-eabihf",

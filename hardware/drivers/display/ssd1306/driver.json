@@ -1,5 +1,5 @@
 {
-	"format": "silicts-driver-v1",
+	"format": "silicts-driver-v2",
 	"version": "1.0.0",
 	"id": "ssd1306",
 	"kind": "display",
@@ -27,5 +27,7 @@
 	"defaults": {
 		"colorOrder": "rgb"
 	},
-	"platforms": {}
+	"requires": [
+		"i2c"
+	]
 }

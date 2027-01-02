@@ -1,5 +1,7 @@
 // SilicTS build-host chip core registration. MIT licensed.
 import { readFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
+import { join } from 'node:path';
 import { hostWordBits } from './host.mjs';
 import { resolvePeripherals } from '../cores/espressif/esp32s3/peripherals.mjs';
 import { resolveExternalRam } from '../cores/espressif/esp32s3/memory.mjs';
@@ -37,11 +39,40 @@ function freeze(value) {
 	return value;
 }
 
+const platforms = new Map();
+
+function validProviders(map) {
+	return map && typeof map === 'object' && !Array.isArray(map) &&
+		Object.entries(map).every(([key, file]) => /^(display|touch|audio)\.[a-z][a-z0-9.-]{0,95}$/.test(key) &&
+			typeof file === 'string' && /^(?:[a-z0-9-]+\/)*[a-z0-9-]+\.json$/.test(file));
+}
+
+function registerPlatform(id) {
+	if (platforms.has(id)) return platforms.get(id);
+	const directory = fileURLToPath(new URL('../platforms/' + id + '/', import.meta.url));
+	const spec = JSON.parse(readFileSync(join(directory, 'platform.json'), 'utf8'));
+	if (spec.format !== 'silicts-platform-v1' || spec.id !== id || !validProviders(spec.drivers) ||
+		Object.hasOwn(spec, 'platformSources') ||
+		(spec.storage !== undefined && !identifier.test(spec.storage)))
+		throw new Error('Invalid SilicTS platform registration: ' + id);
+	const platform = freeze({ ...spec, directory, platformSources: 'platforms/' + id });
+	platforms.set(id, platform);
+	return platform;
+}
+
+// Use the registry even when given a core object. Project data cannot inject
+// native file paths, platform names or capability flags.
+export function nativePlatform(coreOrId) {
+	const core = resolveCore(typeof coreOrId === 'string' ? coreOrId : coreOrId?.id);
+	return platforms.get(core.platform) ?? null;
+}
+
 function register(file, resolvers) {
 	const spec = JSON.parse(readFileSync(new URL(file, import.meta.url), 'utf8'));
 	if (spec.format !== 'silicts-core-v1' || spec.id === 'desktop' ||
-		![spec.id, spec.vendor, spec.platform, spec.toolchain, spec.driverPlatform].every(id => typeof id === 'string' && identifier.test(id)) ||
-		file !== `../cores/${spec.vendor}/${spec.id}/core.json` || !/^platforms\/[a-z0-9-]+$/.test(spec.platformSources) ||
+		![spec.id, spec.vendor, spec.platform, spec.toolchain].every(id => typeof id === 'string' && identifier.test(id)) ||
+		file !== `../cores/${spec.vendor}/${spec.id}/core.json` || (spec.driverOverrides !== undefined && !validProviders(spec.driverOverrides)) ||
+		(spec.storageOverride !== undefined && !identifier.test(spec.storageOverride)) ||
 		typeof resolvers.peripherals.resolvePeripherals !== 'function' || !validPorts(spec.ports) ||
 		![32, 64].includes(spec.numeric?.pointerBits) || typeof spec.numeric.softwareDouble !== 'boolean' ||
 		!['esp-idf', 'esp-idf-basic', 'teensy'].includes(spec.build?.backend) ||
@@ -50,7 +81,13 @@ function register(file, resolvers) {
 		!spec.build?.targetTriple || !Number.isInteger(spec.build.elfMachine) ||
 		!spec.memory?.flashMiB?.length || !spec.console?.transports?.length)
 		throw new Error('Invalid SilicTS core registration: ' + file);
-	return freeze({ ...spec, ...resolvers });
+	const { platformSources } = registerPlatform(spec.platform);
+	const capabilities = {
+		gpio: spec.features.gpio === true,
+		i2s: !!spec.features.i2sPorts?.length,
+		...Object.fromEntries(['spi', 'i2c', 'uart'].map(key => [key, Object.keys(spec.ports[key]).length > 0])),
+	};
+	return freeze({ ...spec, ...resolvers, platformSources, capabilities });
 }
 
 const esp32s3 = register('../cores/espressif/esp32s3/core.json', { peripherals, resolveExternalRam });
@@ -71,7 +108,7 @@ export const firmwareCores = Object.freeze([
 export const defaultFirmwareCore = esp32s3;
 
 // The desktop target emulates these peripherals without a firmware backend.
-const desktop = freeze({ id: 'desktop', name: 'Desktop', driverPlatform: null,
+const desktop = freeze({ id: 'desktop', name: 'Desktop', capabilities: {},
 	ports: esp32s3.ports,
 	numeric: { pointerBits: hostWordBits(), softwareDouble: false },
 	features: { storage: false, audio: false }, peripherals });

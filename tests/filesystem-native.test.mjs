@@ -14,7 +14,7 @@ test('ESP filesystem rejects namespace aliases, preserves file positions and str
 	assert.ok(!missing, missing);
 	const output = join(root, 'out'); mkdirSync(output, { recursive: true }); const directory = mkdtempSync(join(output, 'filesystem-native-test-'));
 	try {
-		const source = readFileSync(join(root, 'platforms/esp32s3/main/uvm_filesystem.c'), 'utf8');
+		const source = readFileSync(join(root, 'platforms/esp-idf/main/uvm_filesystem.c'), 'utf8');
 		const types = source.slice(source.indexOf('#define FS_FILES'), source.indexOf('static portMUX_TYPE'));
 		const validation = source.slice(source.indexOf('static const char *error_code'), source.indexOf('static bool root_path'));
 		const handle = source.slice(source.indexOf('static fs_file_t *file_handle'), source.indexOf('static bool file_flags'));
@@ -189,7 +189,7 @@ int main(void){
 }
 `);
 		const executable = join(directory, process.platform === 'win32' ? 'filesystem.exe' : 'filesystem');
-		const build = spawnSync(clang, ['-std=c11', '-I', json, '-I', directory, '-I', join(root, 'platforms/esp32s3/main'), join(directory, 'harness.c'), join(json, 'cJSON.c'), '-o', executable], { windowsHide: true, encoding: 'utf8', timeout: 20000 });
+		const build = spawnSync(clang, ['-std=c11', '-I', json, '-I', directory, '-I', join(root, 'platforms/esp-idf/main'), join(directory, 'harness.c'), join(json, 'cJSON.c'), '-o', executable], { windowsHide: true, encoding: 'utf8', timeout: 20000 });
 		assert.equal(build.error, undefined); assert.equal(build.status, 0, build.stdout + build.stderr);
 		const run = spawnSync(executable, [], { windowsHide: true, encoding: 'utf8', timeout: 5000 });
 		assert.equal(run.error, undefined); assert.equal(run.status, 0, run.stdout + run.stderr);

@@ -22,7 +22,7 @@ import { parseReferenceId, referenceId, referenceSuite, referenceSuites, referen
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const floors = join(root, 'examples', 'benchmark', 'floors');
-const startup = join(root, 'platforms', 'esp32s3', 'reference', 'reference_main.c');
+const startup = join(root, 'platforms', 'esp-idf', 'reference', 'reference_main.c');
 const layout = firmwareFlashLayout('reference-3m');
 export const REFERENCE_FORMAT = 'silicts-reference-v1';
 // The component list of a headless image, so Kconfig resolves the same options.
@@ -89,7 +89,7 @@ function checkConfig(config, board, buildOptions) {
 
 async function writeProject(project, name, variant, board, buildOptions) {
 	const main = join(project, 'main'), source = join(floors, name + referenceSuite(name, variant).source);
-	const platform = join(root, 'platforms', 'esp32s3');
+	const platform = join(root, 'platforms', 'esp-idf');
 	await mkdir(main, { recursive: true });
 	const defaults = [firmwareCxxSdkconfig(firmwareCxxPolicy()), firmwareBoardSdkconfig(board, firmwareConsole('usb', board), buildOptions)]
 		.reduce(mergeFirmwareSdkconfig, await readFile(join(platform, 'sdkconfig.defaults'), 'utf8'));

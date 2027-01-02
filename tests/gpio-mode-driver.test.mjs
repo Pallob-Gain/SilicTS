@@ -14,7 +14,7 @@ test('ESP32 GPIO mode adapter validates ownership, sequences output safely and c
 	skip: missing && process.env.UVM_REQUIRE_LLVM !== '1' ? missing : false, timeout: 30000,
 }, () => {
 	assert.ok(clang, missing);
-	const platform = readFileSync(join(root, 'platforms/esp32s3/main/uvm_platform.c'), 'utf8');
+	const platform = readFileSync(join(root, 'platforms/esp-idf/main/uvm_platform.c'), 'utf8');
 	const start = platform.indexOf('enum { UVM_GPIO_INPUT');
 	const end = platform.indexOf('int32_t uvm_uart_open', start);
 	assert.ok(start >= 0 && end > start);

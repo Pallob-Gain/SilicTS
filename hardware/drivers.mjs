@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createHash, randomUUID } from 'node:crypto';
-import { defaultFirmwareCore, firmwareCores, resolveCore } from './cores.mjs';
+import { defaultFirmwareCore, firmwareCores, nativePlatform, resolveCore } from './cores.mjs';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const builtin = path.join(root, 'hardware/drivers');
@@ -34,20 +34,128 @@ function checkedFile(base, value, boundary, directory = false) {
 	if (directory ? !stat.isDirectory() : !stat.isFile() || stat.size > 8 * 1024 * 1024) throw new Error(`Invalid driver file: ${value}`);
 	return file;
 }
-// Discovery fingerprints the complete package as before. Only the registered
-// core can select a native implementation, including from frozen manifests.
+// Only build-host code opens provider descriptions. The frozen descriptor
+// contains the selected binding and is self-contained during upload.
 export function nativeDriverPlatform(driver, chip = defaultFirmwareCore.id) {
-	const { driverPlatform, features } = resolveCore(chip);
-	if (!driverPlatform || !driver?.platforms || !Object.hasOwn(driver.platforms, driverPlatform)) return undefined;
-	if (driver.kind === 'audio' && !features.audio) return undefined;
-	const native = driver.platforms[driverPlatform];
-	if (driver.kind && (!native?.interface || native.interface !== features[driver.kind + 'Interface'])) return undefined;
+	const core = resolveCore(chip);
+	if (!core.build || !driver?.platforms || !Object.hasOwn(driver.platforms, core.id)) return undefined;
+	if (driver.kind === 'audio' && !core.features.audio) return undefined;
+	const native = driver.platforms[core.id];
+	if (driver.kind && (!native?.interface || native.interface !== core.features[driver.kind + 'Interface'])) return undefined;
 	return native;
 }
 
-function loadManifest(kind, file) {
+// This is a pure decision. File access below uses only registered core data.
+export function selectDriverProvider(device, core, platform) {
+	const key = device.kind + '.' + device.id;
+	if (!core.build || !device.interface || !core.features[device.kind + 'Interface'] ||
+		(device.kind === 'audio' && !core.features.audio) ||
+		!device.requires.every(name => core.capabilities[name] === true)) return null;
+	if (core.driverOverrides && Object.hasOwn(core.driverOverrides, key)) return 'core';
+	if (platform && Object.hasOwn(platform.drivers, key)) return 'platform';
+	return device.portable ? 'portable' : null;
+}
+
+const localDirectory = Symbol('providerDirectory');
+const nativePaths = ['sources', 'files', 'includeDirectories'];
+const relativePath = (base, file) => path.relative(base, file).replaceAll('\\', '/') || '.';
+
+function providerBinding(device, file, core) {
+	const platform = nativePlatform(core);
+	const key = device.kind + '.' + device.id;
+	// Installing an identically named project package must never grant access
+	// to source files outside that package.
+	const trusted = within(builtin, file);
+	const source = selectDriverProvider(device, core, platform);
+	if (!source) return {};
+	if (source === 'portable' || !trusted) return { binding: device.portable };
+	const override = source === 'core';
+	const directory = override ? path.join(root, 'cores', core.vendor, core.id) : platform.directory;
+	const spec = checkedFile(directory, (override ? core.driverOverrides : platform.drivers)[key], directory);
+	const binding = json(spec);
+	const base = path.dirname(file), local = path.dirname(spec);
+	const backend = path.join(root, platform.platformSources);
+	for (const field of nativePaths) if (binding[field] !== undefined) {
+		binding[field] = strings(binding[field], field).map(name => {
+			const shared = name.startsWith('@backend/');
+			const dir = shared ? backend : local;
+			const relative = shared ? name.slice('@backend/'.length) : name;
+			const full = path.resolve(dir, relative);
+			if (!relative || path.isAbsolute(relative) || !within(shared ? backend : directory, full))
+				throw new Error('Native driver path escapes its platform');
+			return relativePath(base, full);
+		});
+	}
+	return { binding, providerDirectory: {
+		folder: relativePath(base, path.join(local, device.id)),
+		backend: relativePath(base, path.join(backend, 'main')),
+		// The fingerprint namespace is per target, independent of checkout layout.
+		target: relativePath(base, path.join(root, 'platforms', core.id, 'main')),
+	} };
+}
+
+function effectiveManifest(file, chip = defaultFirmwareCore.id) {
+	const device = json(file);
+	if (device.format !== 'silicts-driver-v2') return device;
+	if (Object.hasOwn(device, 'platforms') || Object.hasOwn(device, 'vendor') ||
+		!kinds.includes(device.kind) || typeof device.id !== 'string' || !idPattern.test(device.id) ||
+		(device.interface !== undefined && !idPattern.test(device.interface)) ||
+		(device.portable !== undefined && (!device.interface || !device.portable || typeof device.portable !== 'object' || Array.isArray(device.portable))))
+		throw new Error('Invalid neutral driver manifest: ' + file);
+	const requires = strings(device.requires, 'capabilities', /^(gpio|spi|i2c|i2s|uart)$/);
+	if (requires.length !== new Set(requires).size ||
+		(!['none', 'virtual'].includes(device.transport) && !requires.includes(device.transport)))
+		throw new Error('Invalid driver peripheral requirements: ' + device.id);
+	const core = resolveCore(chip);
+	const { binding, providerDirectory } = providerBinding(device, file, core);
+	if (binding && ((binding.contract ?? binding.interface) !== device.interface ||
+		binding.interface !== core.features[device.kind + 'Interface']))
+		throw new Error('Driver contract or native interface mismatch for ' + device.id + ' on ' + chip);
+	// Keep the wire identity of the original complete v1 package, including
+	// field order. Host-only capability checks never enter the firmware.
+	const { vendor, contract, ...native } = binding ?? {};
+	const platforms = binding ? { [chip]: native } : {};
+	const manifest = {};
+	for (const [key, value] of Object.entries(device)) {
+		if (key === 'interface') {
+			if (vendor !== undefined) manifest.vendor = vendor;
+			manifest.platforms = platforms;
+		} else if (key !== 'requires' && key !== 'portable') {
+			Object.defineProperty(manifest, key, { value, writable: true, enumerable: true, configurable: true });
+		}
+	}
+	manifest.format = 'silicts-driver-v1';
+	manifest.platforms ??= platforms;
+	if (providerDirectory) Object.defineProperty(manifest, localDirectory, { value: providerDirectory });
+	return manifest;
+}
+
+// Physical paths are for the compiler. In the frozen fingerprint, files local
+// to a provider are relative to its package, even if that package moved.
+function freezeInputs(driver, files) {
+	const manifest = structuredClone(driver);
+	delete manifest.sha256;
+	const layout = driver[localDirectory];
+	let content = structuredClone(files);
+	if (layout) {
+		const { folder, backend, target } = layout;
+		const logical = name => {
+			if (name === backend || name.startsWith(backend + '/')) return target + name.slice(backend.length);
+			return name === folder ? '.' : name.startsWith(folder + '/') ? name.slice(folder.length + 1) : name;
+		};
+		for (const native of Object.values(manifest.platforms)) {
+			for (const key of nativePaths) native[key] = native[key].map(logical);
+		}
+		content = content.map(([name, hash]) => [logical(name), hash]).sort(comparePaths);
+		if (new Set(content.map(([name]) => name)).size !== content.length) throw new Error('Ambiguous driver file identity');
+	}
+	return { manifest, content };
+}
+const comparePaths = ([a], [b]) => a < b ? -1 : a > b ? 1 : 0;
+
+function loadManifest(kind, file, chip) {
 	file = fs.realpathSync(file);
-	const base = path.dirname(file), manifest = json(file);
+	const base = path.dirname(file), manifest = effectiveManifest(file, chip);
 	if (Object.hasOwn(manifest, 'sha256') || manifest.format !== 'silicts-driver-v1' || manifest.kind !== kind || !idPattern.test(manifest.id)
 		|| !/^\d+\.\d+\.\d+(?:-[\w.-]+)?$/.test(manifest.version)) throw new Error(`Invalid ${kind} driver manifest: ${file}`);
 	if (!['spi', 'i2c', 'virtual', 'none', 'i2s'].includes(manifest.transport)) throw new Error('Invalid driver transport');
@@ -115,13 +223,13 @@ function loadManifest(kind, file) {
 			}
 		}
 	}
-	const content = [...files].sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0).map(([name, source]) => [name, digest(fs.readFileSync(source))]);
-	manifest.sha256 = digest(JSON.stringify({ manifest, content }));
+	const content = [...files].sort(comparePaths).map(([name, source]) => [name, digest(fs.readFileSync(source))]);
+	manifest.sha256 = digest(JSON.stringify(freezeInputs(manifest, content)));
 	Object.defineProperties(manifest, { manifestPath: { value: file }, baseDirectory: { value: base }, fileHashes: { value: content } });
 	return manifest;
 }
 /** Discover on the build host. No registry or JSON reader is linked into firmware. */
-export function resolveDriver(kind, id, { project = process.cwd(), baseDir = project } = {}) {
+export function resolveDriver(kind, id, { project = process.cwd(), baseDir = project, chip } = {}) {
 	if (!kinds.includes(kind) || typeof id !== 'string') throw new Error('Invalid driver reference');
 	const direct = path.isAbsolute(id) || id.startsWith('.') || id.includes('/') || id.includes('\\');
 	const candidates = direct ? [path.resolve(baseDir, id)] : [
@@ -133,7 +241,7 @@ export function resolveDriver(kind, id, { project = process.cwd(), baseDir = pro
 	for (let file of candidates) {
 		if (!fs.existsSync(file)) continue;
 		if (fs.statSync(file).isDirectory()) file = path.join(file, 'driver.json');
-		const manifest = loadManifest(kind, file);
+		const manifest = loadManifest(kind, file, chip);
 		if (!direct && manifest.id !== id) throw new Error(`Driver identity mismatch: ${id}`);
 		return manifest;
 	}
@@ -144,18 +252,18 @@ export function driverPolicy(kind, id, options) {
 	return { id: driver.id, version: driver.version, sha256: driver.sha256, kind, transport: driver.transport,
 		geometry: driver.geometry ?? null, address: driver.address ?? null, maxFrequencyHz: driver.maxFrequencyHz };
 }
-export function driverManifests(kind, { project = process.cwd() } = {}) {
+export function driverManifests(kind, { project = process.cwd(), chip } = {}) {
 	const ids = new Set();
 	for (const directory of [path.join(builtin, kind), path.join(project, 'hardware/drivers', kind), path.join(project, '.uvm/drivers', kind)])
 		if (fs.existsSync(directory)) for (const entry of fs.readdirSync(directory, { withFileTypes: true })) if (entry.isDirectory() && idPattern.test(entry.name)) ids.add(entry.name);
-	return [...ids].sort().map(id => resolveDriver(kind, id, { project }));
+	return [...ids].sort().map(id => resolveDriver(kind, id, { project, chip }));
 }
 
 /** Freeze build metadata; uploading never needs to reopen the native sources. */
 export function driverSnapshot(driver) {
-	const manifest = structuredClone(driver); delete manifest.sha256;
+	const { manifest, content } = freezeInputs(driver, driver.fileHashes);
 	return { kind: driver.kind, id: driver.id, version: driver.version, sha256: driver.sha256,
-		manifest, files: structuredClone(driver.fileHashes) };
+		manifest, files: content };
 }
 export function validateDriverSnapshots(snapshots, policies, chip) {
 	if (!Array.isArray(snapshots) || !Array.isArray(policies) || snapshots.length !== policies.length || snapshots.length > 3)
@@ -187,7 +295,7 @@ export function driverSymbolMetadata(kind, id, { project = process.cwd(), chip }
 	if (!kinds.includes(kind) || !idPattern.test(id)) throw new Error('Invalid native driver identity');
 	for (const file of [path.join(project, '.uvm/drivers', kind, id, 'driver.json'), path.join(project, 'hardware/drivers', kind, id, 'driver.json'), path.join(builtin, kind, id, 'driver.json')]) {
 		if (!fs.existsSync(file)) continue;
-		const driver = json(file), native = nativeDriverPlatform(driver, chip);
+		const driver = effectiveManifest(fs.realpathSync(file), chip), native = nativeDriverPlatform(driver, chip);
 		if (driver.format !== 'silicts-driver-v1' || driver.id !== id || driver.kind !== kind || !native
 			|| (kind === 'display' && !symbolPattern.test(native.factory))) throw new Error('Invalid native driver symbol descriptor');
 		return { driver, native };
@@ -200,7 +308,7 @@ export function driverSymbolCatalog({ project = process.cwd(), builtinsOnly = fa
 	for (const directory of directories) if (fs.existsSync(directory)) for (const entry of fs.readdirSync(directory, { withFileTypes: true })) {
 		const file = path.join(directory, entry.name, 'driver.json');
 		if (!entry.isDirectory() || !fs.existsSync(file)) continue;
-		const driver = json(file), native = nativeDriverPlatform(driver, chip);
+		const driver = effectiveManifest(fs.realpathSync(file), chip), native = nativeDriverPlatform(driver, chip);
 		if (driver.kind === 'display' && driver.format === 'silicts-driver-v1' && native && symbolPattern.test(native.factory)) result.set(native.factory, driver);
 	}
 	return [...result.values()].sort((a,b) => (nativeDriverPlatform(a, chip).selector ?? 0) - (nativeDriverPlatform(b, chip).selector ?? 0));
@@ -211,7 +319,7 @@ export function nativeDriver(kind, id, options) {
 	if (!native) {
 		const core = options?.chip === undefined ? defaultFirmwareCore : resolveCore(options.chip);
 		const target = core.platform === 'esp-idf' ? 'ESP32' : core.name;
-		throw new Error(`Unsupported ${target} ${kind} driver: ${id} (package has no ${core.driverPlatform ?? core.id} implementation)`);
+		throw new Error(`Unsupported ${target} ${kind} driver: ${id} (package has no ${core.id} implementation)`);
 	}
 	return { driver, native };
 }

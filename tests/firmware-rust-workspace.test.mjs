@@ -11,14 +11,14 @@ async function fixture(t) {
 	const dir = await mkdtemp(join(tmpdir(), 'silicts firmware '));
 	t.after(() => rm(dir, { recursive: true, force: true }));
 	const root = join(dir, 'engine'), target = join(dir, 'target');
-	for (const crate of ['runtime', 'platforms/lvgl', 'platforms/esp32s3']) {
+	for (const crate of ['runtime', 'platforms/lvgl', 'platforms/esp-idf']) {
 		await mkdir(join(root, crate, 'src'), { recursive: true });
 		for (const file of ['Cargo.toml', ...(crate === 'runtime' ? [] : ['build.rs'])]) {
 			await copyFile(join(checkout, crate, file), join(root, crate, file));
 		}
 		await writeFile(join(root, crate, 'src/lib.rs'), '// ' + crate);
 	}
-	await copyFile(join(checkout, 'platforms/esp32s3/Cargo.lock'), join(root, 'platforms/esp32s3/Cargo.lock'));
+	await copyFile(join(checkout, 'platforms/esp-idf/Cargo.lock'), join(root, 'platforms/esp-idf/Cargo.lock'));
 	return { root, target, dir };
 }
 
@@ -32,11 +32,11 @@ test('firmware manifests, lock and dependency paths are independent of the engin
 	assert.match(manifest, /\[workspace\]\r?\nexclude = \["runtime", "platforms\/lvgl"\]/);
 	assert.match(manifest, /uvm-runtime = \{ path = "runtime"/);
 	assert.match(manifest, /uvm-lvgl = \{ path = "platforms\/lvgl"/);
-	const original = await readFile(join(checkout, 'platforms/esp32s3/Cargo.toml'), 'utf8');
+	const original = await readFile(join(checkout, 'platforms/esp-idf/Cargo.toml'), 'utf8');
 	assert.equal(manifest.split('[profile.release]')[1], original.split('[profile.release]')[1]);
 	for (const file of ['Cargo.lock', 'src/lib.rs', 'build.rs', 'runtime/Cargo.toml', 'runtime/src/lib.rs',
 		'platforms/lvgl/Cargo.toml', 'platforms/lvgl/src/lib.rs', 'platforms/lvgl/build.rs']) {
-		const source = /^(runtime|platforms)\//.test(file) ? file : 'platforms/esp32s3/' + file;
+		const source = /^(runtime|platforms)\//.test(file) ? file : 'platforms/esp-idf/' + file;
 		assert.deepEqual(await readFile(join(dirname(a), file)), await readFile(join(first.root, source)));
 	}
 });

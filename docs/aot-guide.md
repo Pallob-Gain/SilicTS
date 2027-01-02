@@ -33,7 +33,7 @@ node tools/silicts.mjs aot out/aot.uvm -o out/aot.exe --opt 2 --emit-ir out/aot.
 
 Use `out/aot` instead of `out/aot.exe` on Linux. `npm run build:aot` builds the same example package. AOT currently targets the build machine's Rust host ABI. The package's hardware profile describes simulated resources; compiling a package containing an ESP32-S3 reference profile on Windows does not create ESP32-S3 firmware.
 
-`--opt` selects LLVM optimization level `0`, `1`, `2`, `3`, `s`, or `z`. `--emit-ir` retains an inspectable copy of the LLVM IR. These options do not remove application limits or change number/exception semantics. `--target host` selects the desktop native host. Use the separate `firmware` command for ESP32-S3 firmware, as described in the [firmware guide](../platforms/esp32s3/README.md).
+`--opt` selects LLVM optimization level `0`, `1`, `2`, `3`, `s`, or `z`. `--emit-ir` retains an inspectable copy of the LLVM IR. These options do not remove application limits or change number/exception semantics. `--target host` selects the desktop native host. Use the separate `firmware` command for ESP32-S3 firmware, as described in the [firmware guide](../platforms/esp-idf/README.md).
 
 The resulting executable implements the binary snapshot and command protocol ([host protocol v1](spec/host-protocol-v1.md)). It executes startup and accepts commands such as `snapshot`, `reset`, and `dispose` through standard input, allowing the same command sequences to test interpreted and native execution. It does not open the GTK simulator or create serial monitor devices by itself.
 
@@ -78,7 +78,7 @@ Firmware application code defaults to LLVM `-O2`. Select `--opt 0|1|2|3|s|z` to 
 
 This selection applies equally to LLVM AOT and `--mode vm` builds. The generated Kconfig and firmware manifest record it. Change the option, rebuild, and upload the resulting build directory to switch transports. Uploading still uses the separately selected `--port`; choosing an upload COM port does not configure where the running application logs or accepts commands. ESP boot-ROM output is separate from the application console.
 
-See the [firmware setup guide](firmware-guide.md) for the cached toolchain and the [ESP32-S3 platform guide](../platforms/esp32s3/README.md) for physical connections and console commands.
+See the [firmware setup guide](firmware-guide.md) for the cached toolchain and the [ESP32-S3 platform guide](../platforms/esp-idf/README.md) for physical connections and console commands.
 
 ## What is shared with the interpreter
 

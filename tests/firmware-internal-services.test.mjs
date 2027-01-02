@@ -8,7 +8,7 @@ import { firmwareMemoryOverlay, validateFirmwareMemoryConfig, validateFirmwarePr
 const internal = firmwareBoard('esp32s3'), external = firmwareBoard('ES3C28P');
 function settings(name, board) {
 	const overlay = firmwareMemoryOverlay('sdkconfig.' + name + '.defaults', board);
-	const text = readFileSync(new URL('../platforms/esp32s3/' + overlay, import.meta.url), 'utf8');
+	const text = readFileSync(new URL('../platforms/esp-idf/' + overlay, import.meta.url), 'utf8');
 	return Object.fromEntries([...text.matchAll(/^CONFIG_(\w+)=(\S+)/gm)].map(([, key, value]) =>
 		[key, value === 'y' || value === 'n' ? value === 'y' : Number(value)]));
 }

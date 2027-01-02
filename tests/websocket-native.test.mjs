@@ -12,10 +12,10 @@ let clang,missing;try{clang=findClang();}catch(error){missing=error.message;}
 const options={timeout:30000,skip:missing&&process.env.UVM_REQUIRE_LLVM!=='1'?missing:false};
 // The observer header with includes removed, after the socket header's peer-reset check it uses.
 function observerSource() {
-	const socket=readFileSync(join(root,'platforms/esp32s3/main/uvm_network_socket.h'),'utf8');
+	const socket=readFileSync(join(root,'platforms/esp-idf/main/uvm_network_socket.h'),'utf8');
 	const peerGone=socket.match(/static inline bool uvm_socket_peer_gone\([\s\S]*?\r?\n\}/)?.[0];
 	assert.ok(peerGone,'uvm_socket_peer_gone must stay a standalone check');
-	return peerGone+'\n'+readFileSync(join(root,'platforms/esp32s3/main/uvm_network_ws_observer.h'),'utf8').replace(/^#(?:include|pragma)[^\r\n]*/gm,'');
+	return peerGone+'\n'+readFileSync(join(root,'platforms/esp-idf/main/uvm_network_ws_observer.h'),'utf8').replace(/^#(?:include|pragma)[^\r\n]*/gm,'');
 }
 function run(source,extra=[],setup=()=>{}) {
 	assert.ok(clang,missing);mkdirSync(output,{recursive:true});const directory=mkdtempSync(join(output,'websocket-native-'));
@@ -26,7 +26,7 @@ function run(source,extra=[],setup=()=>{}) {
 }
 
 test('ESP WebSocket preserves pending frame bytes and retries only recoverable HTTP/TLS statuses',options,()=>{
-	const header=join(root,'platforms/esp32s3/main/uvm_network_ws_io.h').replaceAll('\\','/');
+	const header=join(root,'platforms/esp-idf/main/uvm_network_ws_io.h').replaceAll('\\','/');
 	for(const tls of [false,true])run(`#include <assert.h>\n#include <stdbool.h>\n#include <stddef.h>\n#include <string.h>\n${tls?'#define UVM_WITH_TLS\n':''}`+String.raw`
 #define HTTPD_SOCK_ERR_TIMEOUT -3
 #define ESP_TLS_ERR_SSL_WANT_READ -0x6900
@@ -219,7 +219,7 @@ int main(void) {
 });
 
 test('ESP WebSocket pending writers cannot be starved by idle readers and busy deadlines retain ownership',options,()=>{
-	const transports=readFileSync(join(root,'platforms/esp32s3/main/uvm_network_transports.h'),'utf8');
+	const transports=readFileSync(join(root,'platforms/esp-idf/main/uvm_network_transports.h'),'utf8');
 	const extract=text=>{
 		const normalized=text.replaceAll('\r\n','\n');
 		const websocket=normalized.match(/^static void ws_operation\([^\n]*\) \{\n([\s\S]*?)^\}/m);
@@ -322,13 +322,13 @@ int main(void) {
     assert(interrupts==1&&completions==1&&!resource.owner.request&&!workers_blocked);
     return 0;
 }
-`,['-I',join(root,'platforms/esp32s3/main'),join(root,'platforms/esp32s3/main/uvm_network_request.c')]);
+`,['-I',join(root,'platforms/esp-idf/main'),join(root,'platforms/esp-idf/main/uvm_network_request.c')]);
 });
 
 test('ESP WebSocket handshake uses mbedTLS and rejects invalid keys, versions, tokens and protocol injection',{
 	...options,skip:options.skip||(!existsSync(join(mbed,'library/sha1.c'))?'Pinned ESP-IDF mbedTLS source is not cached':false),
 },()=>{
-	const header=join(root,'platforms/esp32s3/main/uvm_network_websocket.h').replaceAll('\\','/');
+	const header=join(root,'platforms/esp-idf/main/uvm_network_websocket.h').replaceAll('\\','/');
 	run(`#include <assert.h>\n#include "${header}"\n`+String.raw`
 /* Request header blocks: the path, then lowercase "name\0value\0" pairs. */
 static const char *names[]={"host","upgrade","connection","sec-websocket-version","sec-websocket-key","sec-websocket-protocol"};
@@ -349,7 +349,7 @@ for(unsigned i=0;i<7;i++)assert(uvm_ws_handshake("GET",true,headers(replaced[i],
  end=put(end,"transfer-encoding");end=put(end,"chunked");assert(uvm_ws_handshake("GET",true,block,7,0,"",output,sizeof(output))<0);
  assert(uvm_ws_handshake("GET",true,block,6,0,"",output,sizeof(output))>0);}
 return 0;}
-`,['-I',join(mbed,'include'),'-I',join(mbed,'library'),'-DMBEDTLS_CONFIG_FILE="test-config.h"',join(root,'platforms/esp32s3/main/uvm_network_http.c'),join(mbed,'library/sha1.c'),join(mbed,'library/base64.c'),join(mbed,'library/platform_util.c'),join(mbed,'library/constant_time.c')],directory=>{
+`,['-I',join(mbed,'include'),'-I',join(mbed,'library'),'-DMBEDTLS_CONFIG_FILE="test-config.h"',join(root,'platforms/esp-idf/main/uvm_network_http.c'),join(mbed,'library/sha1.c'),join(mbed,'library/base64.c'),join(mbed,'library/platform_util.c'),join(mbed,'library/constant_time.c')],directory=>{
 		writeFileSync(join(directory,'test-config.h'),'#define MBEDTLS_SHA1_C\n#define MBEDTLS_BASE64_C\n');
 	});
 });

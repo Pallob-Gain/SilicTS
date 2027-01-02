@@ -1,5 +1,5 @@
 {
-	"format": "silicts-driver-v1",
+	"format": "silicts-driver-v2",
 	"id": "gc9a01",
 	"version": "1.0.0",
 	"kind": "display",
@@ -19,31 +19,9 @@
 	"defaults": {
 		"colorOrder": "bgr"
 	},
-	"platforms": {
-		"esp32s3": {
-			"interface": "esp-lcd-spi-rgb565-v1",
-			"factory": "uvm_new_panel_gc9a01",
-			"reverseAxes": false,
-			"sources": [
-				"uvm_panel_gc9a01.c"
-			],
-			"files": [
-				"uvm_panel_gc9a01.h",
-				"LICENSE",
-				"NOTICE.md"
-			],
-			"includeDirectories": [
-				"."
-			],
-			"headers": [
-				"uvm_panel_gc9a01.h"
-			],
-			"requires": [
-				"esp_lcd"
-			],
-			"symbols": [
-				"uvm_new_panel_gc9a01"
-			]
-		}
-	}
+	"interface": "spi-rgb565-v1",
+	"requires": [
+		"spi",
+		"gpio"
+	]
 }

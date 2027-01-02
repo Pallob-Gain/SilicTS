@@ -36,11 +36,22 @@ export function firmwarePathPrefixRecord(prefixes) {
 	return { version: 1, prefixes: prefixes.map(({ virtual, kind }) => ({ virtual, kind })) };
 }
 
+// Diagnostic namespaces used by already released images. Keep __FILE__, DWARF
+// and the app descriptor's ELF checksum stable as native files move. These
+// virtual strings never select a chip or provide a physical backend path.
+const espIdfLocations = [
+	['platforms/esp32s3/main', 'platforms/esp-idf/main'],
+	['hardware/drivers/display', 'platforms/esp-idf/drivers/display'],
+	['hardware/drivers/touch', 'platforms/esp-idf/drivers/touch'],
+];
+
 // IDF's own project (`.`) and IDF (`/IDF`) maps come later and win.
-export function firmwareMacroPrefixCmake(prefixes, managed, { directory, projectRoot } = {}) {
+export function firmwareMacroPrefixCmake(prefixes, managed, { directory, projectRoot, platform } = {}) {
 	const repository = prefixes.find(prefix => prefix.kind === 'repository');
 	if (!repository) return '';
 	const maps = [repository];
+	if (platform === 'esp-idf') for (const [logical, physical] of espIdfLocations)
+		maps.push({ path: path.join(repository.path, physical), virtual: repository.virtual + '/' + logical });
 	// Give shared SDK sources the same virtual paths they used in the checkout.
 	if (managed?.managed) {
 		maps.push({ path: managed.vendorRoot, virtual: repository.virtual + '/.cache' });
@@ -95,6 +106,11 @@ export function localPathPrefixes(record, locations) {
 export function mapFirmwarePaths(text, local) {
 	if (!local.length) return text;
 	const names = local.map(({ virtual }) => virtual.replace(/-/g, '\\-')).join('|');
+	// Reverse only native source locations. Other paths under hardware/drivers
+	// (in particular driver.json) continue to refer to device descriptors.
+	if (local.some(item => item.virtual === 'silicts')) for (const [logical, physical] of espIdfLocations)
+		text = text.replace(new RegExp('(^|[\\s(\'"=])silicts/' + logical + '/(?=[^\\s:]+\\.(?:c|cpp|h)\\b)', 'gm'),
+			'$1silicts/' + physical + '/');
 	return text.replace(new RegExp(`(^|[\\s('"=])(${names})([\\\\/])`, 'gm'), (all, before, virtual, separator) =>
 		before + local.find(prefix => prefix.virtual === virtual).path + separator);
 }

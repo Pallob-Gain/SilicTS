@@ -39,6 +39,21 @@ let clang;
 try { clang = findClang(); } catch (error) { if (process.env.UVM_REQUIRE_LLVM === '1') throw error; }
 const native = { skip: !clang && 'requires Clang 20' };
 
+test('an unqualified app binding uses the selected board chip and pins it on restore', native, async t => {
+	const base = temp(t);
+	for (const [target, chip] of [['ES3C28P', 'esp32s3'], ['desktop', 'host']]) {
+		const root = path.join(base, target);
+		await createStarter(root, { target });
+		inputs(root);
+		fs.writeFileSync(path.join(root, 'sensor.h'), '#include "SilicTS.h"\n#if !defined(SILICTS_CHIP_' +
+			chip.toUpperCase() + ')\n#error wrong_chip\n#endif\nint nextSample(int x);\n');
+		run(path.join(root, 'src'), 'bind', 'sensor.h', '--source', 'sensor.cpp');
+		assert.deepEqual(json(path.join(root, 'silicts.json')).dependencies.sensor.targets, [chip]);
+		run(root, 'restore', '--locked');
+		assert.deepEqual(installedLibraries(root)[0].targets, [chip]);
+	}
+});
+
 test('local FFI is the default and restores outside the checkout without absolute paths', native, async t => {
 	const base = temp(t);
 	const root = path.join(base, 'project');

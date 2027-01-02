@@ -34,7 +34,7 @@
 #define FS_FILE_LIMIT (16*1024*1024)
 #define FS_READ_LIMIT INT32_MAX
 #define FS_RESULT_LIMIT 16384
-/* Codes follow FILESYSTEM_OPERATIONS in platforms/esp32s3/src/filesystem.rs. */
+/* Codes follow FILESYSTEM_OPERATIONS in platforms/esp-idf/src/filesystem.rs. */
 enum { FS_MOUNT=1, FS_UNMOUNT, FS_FORMAT, FS_OPEN, FS_READ, FS_WRITE, FS_SYNC, FS_CLOSE,
        FS_STAT, FS_READDIR, FS_MKDIR, FS_UNLINK, FS_RMDIR, FS_RENAME,
        FS_OPENDIR, FS_DIRREAD, FS_CLOSEDIR, FS_OPERATION_END };

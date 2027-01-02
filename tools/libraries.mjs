@@ -7,7 +7,7 @@ import { arduinoSources } from './arduino-sources.mjs';
 export { versionMatches } from './arduino-sources.mjs';
 import { spawnSync } from 'node:child_process';
 import { checkPlatformNeeds, libraryPlatformNeeds, nativeLibraries, nativeTargets, SDK_LIBRARY_PREFIX } from '../compiler/libraries.mjs';
-import { defaultFirmwareCore, firmwareCores } from '../hardware/cores.mjs';
+import { defaultFirmwareCore, firmwareCore, firmwareCores } from '../hardware/cores.mjs';
 import { declarations, discoverBindings, disposeSymbol, nativeType, wrappers } from './bindgen.mjs';
 import { callbackResult, hostWordBits, nativeWordType } from '../compiler/native-signatures.mjs';
 import { callbackSignature, primitiveKind } from './native-numerics.mjs';
@@ -76,14 +76,51 @@ function bindingTargets(targets,abiVersion) {
 	if(![1,2].includes(abiVersion))throw new Error('Native library ABI must be 1 or 2');
 	return [...new Set(targets)];
 }
+const nativeInclude = path.join(root, 'native', 'include');
+const macro = name => name.toUpperCase().replaceAll('-', '_');
+function targetDefines(target, supplied) {
+	if (supplied.some(value => /^SILICTS_(?:HOST|POINTER_BITS|(?:PLATFORM|CHIP|VENDOR|ARCH|DETAIL|HAS|TARGET)_\w+)(?:=|$)/.test(value)))
+		throw new Error('SilicTS native target defines are reserved and selected by the compiler');
+	const host = target === 'host';
+	const core = host ? null : firmwareCore(target);
+	const names = { CHIP: target, PLATFORM: core?.platform ?? 'host',
+		VENDOR: core?.vendor ?? 'host', ARCH: core?.architecture ?? process.arch };
+	const flags = [`SILICTS_HOST=${Number(host)}`, `SILICTS_POINTER_BITS=${core?.numeric.pointerBits ?? hostWordBits()}`];
+	for (const [key, id] of Object.entries(names)) {
+		flags.push(`SILICTS_${key}_${macro(id)}=1`, `SILICTS_DETAIL_${key}=${JSON.stringify(id)}`);
+	}
+	// Controller availability describes the core, never board pin assignments.
+	const features = { ...core?.capabilities, audio: core?.features.audio, storage: core?.features.storage,
+		wifi: core?.features.wifi, display: core?.features.displayInterface, touch: core?.features.touchInterface };
+	for (const key of ['gpio', 'spi', 'i2c', 'i2s', 'uart', 'audio', 'storage', 'wifi', 'display', 'touch'])
+		flags.push(`SILICTS_HAS_${macro(key)}=${Number(!!features[key])}`);
+	return flags;
+}
+
+// A binding has one TypeScript signature and one set of wrappers. Conditional
+// implementations may differ, but every declared target must expose that API.
+function publicSignatures(bindings) {
+	return JSON.stringify(bindings.map(({ parameters, ...fn }) =>
+		({ ...fn, parameters: parameters.map(({ name, ...parameter }) => parameter) }))
+		.sort((a, b) => a.name.localeCompare(b.name)));
+}
 async function discoverForTargets(header,{clang,className,language,includeDirectories,defines,targets,abiVersion,syncCallbacks}) {
-	const cores=firmwareCores.filter(core=>targets.includes(core.id));
-	const wordBits=cores[0]?.numeric.pointerBits??hostWordBits();
-	const numeric={abiVersion,wordBits,longBits:process.platform==='win32'?32:wordBits};
-	const discovered=discoverBindings(header,{clang:await clangPath(clang),className,language,includeDirectories,defines,numeric,syncCallbacks});
-	if(abiVersion===2&&targets.length>1&&discovered.exports.some(binding=>[...binding.parameters,binding.result].some(p=>nativeWordType(p.cType)||(process.platform!=='win32'&&/\blong\b/.test(p.cType)&&!/long long/.test(p.cType))))){
-		const names=[...(targets.includes('host')?['host']:[]), ...cores.map(core=>core.name)];
-		throw new Error('Target-sized native signatures require separate '+names.join(' and ')+' bindings');
+	const compiler = await clangPath(clang);
+	let discovered;
+	for (const target of targets) {
+		const wordBits = target === 'host' ? hostWordBits() : firmwareCore(target).numeric.pointerBits;
+		const numeric = { abiVersion, wordBits, longBits: process.platform === 'win32' ? 32 : wordBits };
+		const result = discoverBindings(header, { clang: compiler, className, language, syncCallbacks, numeric,
+			includeDirectories: [nativeInclude, ...includeDirectories], defines: [...targetDefines(target, defines), ...defines] });
+		if (abiVersion === 2 && targets.length > 1 && result.exports.some(binding =>
+			[...binding.parameters, binding.result].some(p => nativeWordType(p.cType) ||
+				(process.platform !== 'win32' && /\blong\b/.test(p.cType) && !/long long/.test(p.cType))))) {
+			const names = targets.map(id => id === 'host' ? id : firmwareCore(id).name);
+			throw new Error('Target-sized native signatures require separate ' + names.join(' and ') + ' bindings');
+		}
+		if (discovered && publicSignatures(discovered.exports) !== publicSignatures(result.exports))
+			throw new Error(`Different native signatures for ${targets[0]} and ${target}. Keep the public header consistent or bind each target separately.`);
+		discovered ??= result;
 	}
 	return discovered;
 }
@@ -149,7 +186,7 @@ export async function addArduino(project,name,{version,recipe:recipePath,clang,i
 	else {
 		const headers=fs.readdirSync(sourceRoot).filter(file=>file.endsWith('.h'));
 		if(headers.length!==1)throw new Error(`Downloaded ${name}; automatic binding needs a single public header or an explicit --recipe`);
-		header=path.join(sourceRoot,headers[0]);const found=discoverBindings(header,{clang:await clangPath(clang),includeDirectories});symbols=found.exports;rejected=found.rejected;
+		header=path.join(sourceRoot,headers[0]);const found=await discoverForTargets(header,{clang,includeDirectories,defines:[],targets:[defaultFirmwareCore.id],abiVersion:1});symbols=found.exports;rejected=found.rejected;
 	}
 	const sources=recipe?.sources?recipe.sources.map(file=>confined(sourceRoot,file)):arduinoSourceFiles(base);
 	for(const dependency of installed.dependencies)sources.push(...arduinoSourceFiles(path.resolve(project,dependency.source)));
@@ -190,12 +227,13 @@ export function selectNativeLibraries(libraries,{target='host',usedImports=[]}={
 	return libraries;
 }
 /** Wrapper and implementation sources, include directories, definitions and claims of selected libraries. */
-export function nativeBuildInputs(project,libraries,wrapper=library=>path.join(library.directory,'wrapper.cpp')) {
-	const result={sources:[],includeDirectories:[path.join(root,'native','include')],defines:[],needsArduino:false,arduinoLibraries:[],exclusiveDisplay:false,claimedPins:[],claimedControllers:[]};
+export function nativeBuildInputs(project,libraries,wrapper=library=>path.join(library.directory,'wrapper.cpp'),target='host') {
+	const result={sources:[],includeDirectories:[nativeInclude],defines:[],needsArduino:false,arduinoLibraries:[],exclusiveDisplay:false,claimedPins:[],claimedControllers:[]};
 	for(const library of libraries){result.sources.push(wrapper(library),...library.sources.map(file=>path.resolve(project,file)));result.includeDirectories.push(...library.includeDirectories.map(file=>path.resolve(project,file)));result.defines.push(...library.defines);result.needsArduino||=!!library.needsArduino;result.arduinoLibraries.push(...(library.arduinoLibraries??[]));result.exclusiveDisplay||=!!library.exclusiveDisplay;result.claimedPins.push(...(library.claimedPins??[]));result.claimedControllers.push(...(library.claimedControllers??[]));}
 	result.arduinoLibraries=[...new Set(result.arduinoLibraries)];
 	result.sources=[...new Set(result.sources)];
 	result.includeDirectories=[...new Set(result.includeDirectories)];result.defines=[...new Set(result.defines)];
+	if (libraries.length) result.defines.push(...targetDefines(target, result.defines));
 	return result;
 }
 /** Clang arguments compiling one native source for the desktop host. */
@@ -218,7 +256,7 @@ export async function prepareNativeBuild(project,{target='host',directory,clang,
 		generated.set(library.id,file);
 		return selected;
 	});
-	const inputs=nativeBuildInputs(project,linked,library=>generated.get(library.id)??path.join(library.directory,'wrapper.cpp'));
+	const inputs=nativeBuildInputs(project,linked,library=>generated.get(library.id)??path.join(library.directory,'wrapper.cpp'),target);
 	const result={...registries(libraries,directory,imported),objects:[],sources:inputs.sources,includeDirectories:inputs.includeDirectories,defines:inputs.defines,linkLibraries:target==='host'&&libraries.length&&process.platform!=='win32'?[process.platform==='darwin'?'c++':'stdc++']:[],linkArgs:[],needsArduino:inputs.needsArduino,arduinoLibraries:inputs.arduinoLibraries,exclusiveDisplay:inputs.exclusiveDisplay,claimedPins:inputs.claimedPins,claimedControllers:inputs.claimedControllers,libraries:libraries.map(library=>library.id),platformNeeds:libraries.map(libraryPlatformNeeds).sort((a,b)=>a.id<b.id?-1:a.id>b.id?1:0)};
 	// Only fixed linked images can replace an adapter with a verified C entry.
 	// Keep the host wrapper and the installed bindings application-independent.

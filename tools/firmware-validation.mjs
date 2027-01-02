@@ -113,7 +113,7 @@ export function validateFirmwareHardware(description,native={},consoleMode='uart
 	if(hardware.display){
 		if(native.exclusiveDisplay)throw new Error('Native display library owns the display; do not also create an LVGL display');
 		const frozen=hardware.boardPolicy?.drivers?.find(driver=>driver.kind==='display');
-		const driver=frozen??resolveDriver('display',hardware.display.driver);
+		const driver=frozen??resolveDriver('display',hardware.display.driver,{chip:board.chip});
 		if((!frozen&&nativeDriverPlatform(driver,board.chip)?.interface!==core.features.displayInterface)||driver.transport!=='spi'||hardware.display.connection?.kind!=='spi')throw new Error('ESP firmware display requires a native SPI RGB565 driver package');
 		if(hardware.display.connection.frequencyHz>(driver.maxFrequencyHz??40000000))throw new Error('Display SPI frequency exceeds the selected native driver limit');
 	}

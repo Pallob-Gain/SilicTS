@@ -7,7 +7,7 @@ import { spawnSync } from 'node:child_process';
 import { findClang } from '../tools/aot.mjs';
 
 const root = resolve('.');
-const includes = join(root, 'platforms/esp32s3/main');
+const includes = join(root, 'platforms/esp-idf/main');
 let clang, missing;
 try {
 	clang = findClang();

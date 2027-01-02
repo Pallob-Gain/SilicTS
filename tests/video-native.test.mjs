@@ -119,6 +119,6 @@ int main(void){
 }
 `);
  for(const flags of [[], ['-DUVM_VIDEO_OPENH264=1']]){
- const exe=join(dir,'test.exe');const built=spawnSync(findClang(),[...flags,'-std=c11','-Wno-unused-parameter','-I',dir,'-I',join(root,'platforms/esp32s3/main'),join(dir,'test.c'),'-o',exe],{encoding:'utf8',windowsHide:true});assert.equal(built.status,0,built.stderr);const ran=spawnSync(exe,[],{encoding:'utf8',windowsHide:true});assert.equal(ran.status,0,ran.stderr);
+ const exe=join(dir,'test.exe');const built=spawnSync(findClang(),[...flags,'-std=c11','-Wno-unused-parameter','-I',dir,'-I',join(root,'platforms/esp-idf/main'),join(dir,'test.c'),'-o',exe],{encoding:'utf8',windowsHide:true});assert.equal(built.status,0,built.stderr);const ran=spawnSync(exe,[],{encoding:'utf8',windowsHide:true});assert.equal(ran.status,0,ran.stderr);
  }
 });

@@ -1,7 +1,7 @@
 /* SilicTS ESP networking operation codes. Project license not selected.
  * The Rust bridge maps each verified binding to one code at submission, so
  * workers switch on a number instead of comparing operation names. Keep in
- * step with OPERATIONS in platforms/esp32s3/src/network.rs. */
+ * step with OPERATIONS in platforms/esp-idf/src/network.rs. */
 #pragma once
 
 typedef enum {

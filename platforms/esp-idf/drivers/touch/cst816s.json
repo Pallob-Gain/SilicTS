@@ -1,0 +1,26 @@
+{
+	"interface": "i2c-touch-v1",
+	"sources": [
+		"cst816s/uvm_touch_cst816s.c"
+	],
+	"files": [
+		"cst816s/uvm_touch_cst816s.h",
+		"@backend/main/uvm_display_orientation.h",
+		"@backend/main/uvm_owner.h",
+		"@backend/main/uvm_i2c.h"
+	],
+	"includeDirectories": [
+		"cst816s",
+		"@backend/main"
+	],
+	"requires": [],
+	"defines": [
+		"UVM_TOUCH_CST816S"
+	],
+	"symbols": [
+		"uvm_touch_open",
+		"uvm_touch_poll",
+		"uvm_touch_close"
+	],
+	"profiling": true
+}

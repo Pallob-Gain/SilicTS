@@ -144,7 +144,7 @@ int main(void) {
 	const root = resolve(import.meta.dirname, '..');
 	const exe = join(dir, process.platform === 'win32' ? 'p4.exe' : 'p4');
 	const options = { cwd: dir, encoding: 'utf8', windowsHide: true, timeout: 30000 };
-	const built = spawnSync(clang, ['-std=c11', '-DESP_PLATFORM', '-I', dir, '-I', join(root, 'platforms/esp32s3/main'),
+	const built = spawnSync(clang, ['-std=c11', '-DESP_PLATFORM', '-I', dir, '-I', join(root, 'platforms/esp-idf/main'),
 		'-I', join(root, 'platforms/esp-idf/media'), 'test.c', '-o', exe], options);
 	assert.equal(built.status, 0, built.stderr);
 	const ran = spawnSync(exe, [], options);

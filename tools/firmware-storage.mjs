@@ -2,6 +2,10 @@
 // Storage partitions never produce an image or an upload segment.
 import { canPruneBridge } from '../compiler/libraries.mjs';
 import { isDeepStrictEqual } from 'node:util';
+import { fileURLToPath } from 'node:url';
+import { defaultFirmwareCore } from '../hardware/cores.mjs';
+import { loadChip } from '../hardware/board-packages.mjs';
+import { storageDriver, storageProfile } from '../hardware/storage.mjs';
 import { NATIVE_BINDINGS as filesystemBindings } from '../sdk/fs/bindings.mjs';
 
 // The SDK exposes ordered, versioned operations shared with the Rust bridge.
@@ -35,17 +39,32 @@ export function validateFirmwareStorageSelection(manifest, description, header) 
 }
 
 const reservedLabels = new Set(['nvs', 'phy_init', 'factory', 'uvm_assets']);
-export function firmwareStorage(description, flashBytes) {
-	const used = (description.nativeImports ?? []).some(binding => binding.name.startsWith('silicts.fs.'));
-	return validateFirmwareStorage(used ? description.application?.drives ?? [] : [], flashBytes);
+export function firmwareStorageComponents(chip, drivers = []) {
+	const profile = storageProfile(chip);
+	const defines = drivers.map(driver => {
+		if (typeof driver !== 'string' || !Object.hasOwn(profile.drivers, driver))
+			throw new Error(`Unsupported ${chip} filesystem backend: ${driver}`);
+		return profile.drivers[driver];
+	});
+	return { sources: [profile.source], requires: profile.requires, defines };
 }
-export function validateFirmwareStorage(drives, flashBytes = 8 * 1024 * 1024) {
+
+export function firmwareStorage(description, flashBytes, chip = description.application?.chip ?? defaultFirmwareCore.id) {
+	const used = (description.nativeImports ?? []).some(binding => binding.name.startsWith('silicts.fs.'));
+	return validateFirmwareStorage(used ? description.application?.drives ?? [] : [], flashBytes, chip);
+}
+export function validateFirmwareStorage(drives, flashBytes = 8 * 1024 * 1024, chip = defaultFirmwareCore.id) {
 	if (!Array.isArray(drives) || drives.length > 4) throw new Error('Firmware permits at most four filesystem drives');
+	if (!drives.length) return [];
+	const profile = storageProfile(chip);
+	// Recheck physical limits against the installed chip, never a project-local shadow.
+	const hardware = loadChip(fileURLToPath(new URL(`../hardware/chips/${chip}.json`, import.meta.url)));
 	const names = new Set(), labels = new Set(reservedLabels), ranges = [];
 	for (const drive of drives) {
 		if (!drive || !/^[a-z][a-z0-9_-]{0,15}$/.test(drive.name) || names.has(drive.name)) throw new Error('Invalid firmware filesystem drive name');
 		names.add(drive.name);
-		if (drive.filesystem !== 'fatfs' || !['flash', 'sdcard', 'emmc'].includes(drive.type)) throw new Error('ESP32 filesystem drives require FATFS flash, SD card, or eMMC storage');
+		if (drive.filesystem !== profile.filesystem || !['flash', 'sdcard', 'emmc'].includes(drive.type) ||
+			!Object.hasOwn(profile.drivers, storageDriver(drive))) throw new Error(`${chip} filesystem drives require FATFS and a supported flash, SD card, or eMMC driver`);
 		if (drive.type === 'flash') {
 			const p = drive.partition;
 			if (!p || !/^[a-z][a-z0-9_]{0,15}$/.test(p.label) || labels.has(p.label)) throw new Error('Invalid or duplicate filesystem partition label');
@@ -56,9 +75,10 @@ export function validateFirmwareStorage(drives, flashBytes = 8 * 1024 * 1024) {
 		} else {
 			const c = drive.connection;
 			if (!c || !['spi', 'sdmmc'].includes(c.kind) || (drive.type === 'emmc' && c.kind !== 'sdmmc')) throw new Error('Invalid filesystem drive connection');
-			if (!(c.kind === 'spi' ? [2, 3].includes(c.port) && c.width === undefined : [0, 1].includes(c.port) && [1, 4, ...(drive.type === 'emmc' ? [8] : [])].includes(c.width))) throw new Error('Invalid filesystem controller or bus width');
+			if (!(c.kind === 'spi' ? hardware.spiPorts.includes(c.port) && c.width === undefined : profile.sdmmcPorts.includes(c.port) && [1, 4, ...(drive.type === 'emmc' ? [8] : [])].includes(c.width))) throw new Error('Invalid filesystem controller or bus width');
 			const pins = c.kind === 'spi' ? ['sck', 'mosi', 'miso', 'cs'] : ['clk', 'cmd', ...Array.from({ length: c.width }, (_, n) => `d${n}`)];
-			if (!Number.isInteger(c.frequencyHz) || c.frequencyHz < 400000 || c.frequencyHz > 40000000 || pins.some(pin => !Number.isInteger(c.pins?.[pin]) || c.pins[pin] < 0 || c.pins[pin] > 48)) throw new Error('Invalid filesystem clock or pins');
+			if (!Number.isInteger(c.frequencyHz) || c.frequencyHz < profile.minFrequencyHz || c.frequencyHz > profile.maxFrequencyHz ||
+				pins.some(pin => !hardware.pins.some(p => p.number === c.pins?.[pin]))) throw new Error('Invalid filesystem clock or pins');
 		}
 	}
 	return structuredClone(drives);

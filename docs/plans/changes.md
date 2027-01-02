@@ -4274,7 +4274,7 @@ The goal was to stop fixed AOT firmware from carrying and re-checking the whole 
 | [docs/spec/aot-abi-v5.md](../../docs/spec/aot-abi-v5.md) | 82/34 | New section "Fixed execution descriptor version 2" with the image layout. |
 | [docs/spec/package-v26.md](../../docs/spec/package-v26.md) | 6/4 | Fixed validation boundary rewritten; the older hardware-only loader is labelled legacy. |
 | [docs/spec/package-v27.md](../../docs/spec/package-v27.md) | 1/1 | `load_fixed_font` CRC rule. |
-| [platforms/esp32s3/src/lib.rs](../../platforms/esp32s3/src/lib.rs) | 3/2 | Comment only. |
+| [platforms/esp32s3/src/lib.rs](../../platforms/esp-idf/src/lib.rs) | 3/2 | Comment only. |
 | [platforms/lvgl/README.md](../../platforms/lvgl/README.md) | 1/1 | Font CRC wording. |
 | [runtime/src/aot.rs](../../runtime/src/aot.rs) | 28/19 | `FIXED_EXECUTION_VERSION` = 2 and `FIXED_IMAGE_MAGIC` = `SFXI`. `FixedExecution` drops its version fields. The RETURN check is skipped for fixed images. `aot_ir` uses `function.code`. |
 | [runtime/src/assets.rs](../../runtime/src/assets.rs) | 34/6 | `Assets::read<const CHECKED: bool>`; `Location::Embedded { checksum: Option<u32> }`; new `fixed_image` field. |
@@ -4630,13 +4630,13 @@ These logs are in the scratch folder: evidence not preserved. The fix report wil
 | [docs/spec/aot-abi-v5.md](../../docs/spec/aot-abi-v5.md) | 13/7 | fixed execution is fast-only (A) |
 | [docs/spec/aot-abi-v8.md](../../docs/spec/aot-abi-v8.md) | 195/6 | new sections on stored positions and the deferred counter, specialization guards, fast-only fixed firmware; new helpers (A, B, fix) |
 | [package.json](../../package.json) | 4/0 | benchmark scripts; belongs to section 4, not phase 2 |
-| [platforms/esp32s3/README.md](../../platforms/esp32s3/README.md) | 4/1 | HTTP server group (C) |
-| [platforms/esp32s3/main/uvm_network.c](../../platforms/esp32s3/main/uvm_network.c) | 80/19 | `UVM_WITH_HTTP_SERVER` gate; HTTPS listener dispatch in `step()` (C) |
-| [platforms/esp32s3/main/uvm_network_transports.h](../../platforms/esp32s3/main/uvm_network_transports.h) | 10/3 | gate (C) |
-| [platforms/esp32s3/sdkconfig.http-server.defaults](../../platforms/esp32s3/sdkconfig.http-server.defaults) | 6/0, new | server limits (C) |
-| [platforms/esp32s3/sdkconfig.https-server.defaults](../../platforms/esp32s3/sdkconfig.https-server.defaults) | 4/0, new | HTTPS server limits (C) |
-| [platforms/esp32s3/sdkconfig.network.defaults](../../platforms/esp32s3/sdkconfig.network.defaults) | 2/3 | server settings moved out (C) |
-| [platforms/esp32s3/sdkconfig.tls.defaults](../../platforms/esp32s3/sdkconfig.tls.defaults) | 0/1 | same (C) |
+| [platforms/esp32s3/README.md](../../platforms/esp-idf/README.md) | 4/1 | HTTP server group (C) |
+| [platforms/esp32s3/main/uvm_network.c](../../platforms/esp-idf/main/uvm_network.c) | 80/19 | `UVM_WITH_HTTP_SERVER` gate; HTTPS listener dispatch in `step()` (C) |
+| [platforms/esp32s3/main/uvm_network_transports.h](../../platforms/esp-idf/main/uvm_network_transports.h) | 10/3 | gate (C) |
+| [platforms/esp32s3/sdkconfig.http-server.defaults](../../platforms/esp-idf/sdkconfig.http-server.defaults) | 6/0, new | server limits (C) |
+| [platforms/esp32s3/sdkconfig.https-server.defaults](../../platforms/esp-idf/sdkconfig.https-server.defaults) | 4/0, new | HTTPS server limits (C) |
+| [platforms/esp32s3/sdkconfig.network.defaults](../../platforms/esp-idf/sdkconfig.network.defaults) | 2/3 | server settings moved out (C) |
+| [platforms/esp32s3/sdkconfig.tls.defaults](../../platforms/esp-idf/sdkconfig.tls.defaults) | 0/1 | same (C) |
 | [runtime/src/aot.rs](../../runtime/src/aot.rs) | 143/11 | `uvm_aot_enter`, `uvm_aot_account`, `uvm_aot_return_counted`, `uvm_aot_is_undefined`; `Position`; `CompiledProgram::fast_only()`; some rustfmt hunks (A, B) |
 | [runtime/src/aot_property_tests.rs](../../runtime/src/aot_property_tests.rs) | 32/22 | tests (A) |
 | [runtime/src/aot_scalar_tests.rs](../../runtime/src/aot_scalar_tests.rs) | 166/23 | tests (A, B) |

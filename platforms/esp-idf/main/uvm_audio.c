@@ -20,7 +20,7 @@
 #define AUDIO_HANDLE 18
 #define AUDIO_IO_SLICE_MS 20
 
-/* Codes follow AUDIO_OPERATIONS in platforms/esp32s3/src/audio.rs (index + 1). */
+/* Codes follow AUDIO_OPERATIONS in platforms/esp-idf/src/audio.rs (index + 1). */
 typedef enum { AUDIO_OPEN=1, AUDIO_READ, AUDIO_WRITE, AUDIO_VOLUME, AUDIO_CLOSE, AUDIO_DRAIN, AUDIO_GAIN, AUDIO_MP3_OPEN, AUDIO_AAC_OPEN, AUDIO_ENCODED_WRITE, AUDIO_ENCODED_FINISH, AUDIO_ENCODED_INFO, AUDIO_ENCODED_PAUSE, AUDIO_STREAM_OPEN, AUDIO_OPERATION_END } audio_operation;
 /* The generated header names operations, not numeric ordinals. The standalone
  * driver harness without a package exercises the full operation set. */

@@ -16,7 +16,7 @@ test('DFU runtime initializes bounded resources, preserves ordinary reboot, and 
 	mkdirSync(join(root, 'out'), { recursive: true });
 	const directory = mkdtempSync(join(root, 'out/dfu-native-'));
 	try {
-		const implementation = readFileSync(join(root, 'platforms/esp32s3/main/uvm_usb_dfu.c'), 'utf8').replace(/^#include[^\r\n]*/gm, '');
+		const implementation = readFileSync(join(root, 'platforms/esp-idf/main/uvm_usb_dfu.c'), 'utf8').replace(/^#include[^\r\n]*/gm, '');
 		const before = String.raw`
 #include <stdint.h>
 #include <stddef.h>

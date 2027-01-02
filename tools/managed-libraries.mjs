@@ -4,6 +4,7 @@ import path from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { exists, globalRoot, inside, jsonFile, libraryPaths, loadBinding, pinsMatch, slash, treeFiles, validId, validVersion } from '../compiler/library-store.mjs';
 import { checkSpec, generateBinding, nameOf } from './managed-bindings.mjs';
+import { loadBoard } from '../hardware/board-packages.mjs';
 import { parseLibraryOptions } from './libraries.mjs';
 
 function parseAction(args) {
@@ -200,7 +201,15 @@ async function projectAction(root, request, offline, engine) {
 	} else if (action === 'remove') {
 		if (!Object.hasOwn(specs, id)) throw new Error('No project library named ' + id);
 		delete specs[id];
-	} else if (action === 'install') specs[id] = request.spec;
+	} else if (action === 'install') {
+		const spec = request.spec;
+		// Resolve once at bind time and pin the result. A board change must
+		// never silently reinterpret the library's ABI during a locked restore.
+		if (spec.provider === 'local' && spec.targets === undefined) {
+			const { chip } = loadBoard(app.target, { project: root });
+			specs[id] = { ...spec, targets: [chip === 'desktop' ? 'host' : chip] };
+		} else specs[id] = spec;
+	}
 	if (Object.keys(specs).length > 64) throw new Error('Too many native libraries');
 	const local = inside(root, '.silicts');
 	fs.mkdirSync(local, { recursive: true });

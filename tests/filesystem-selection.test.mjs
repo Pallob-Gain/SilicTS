@@ -8,7 +8,7 @@ import { NATIVE_BINDINGS } from '../sdk/fs/bindings.mjs';
 import { findClang } from '../tools/aot.mjs';
 import { firmwareStorageHeader, firmwareStorageSelection, validateFirmwareStorageSelection } from '../tools/firmware-storage.mjs';
 
-const main = resolve('platforms/esp32s3/main');
+const main = resolve('platforms/esp-idf/main');
 const source = readFileSync(join(main, 'uvm_filesystem.c'), 'utf8');
 const storage = [{ name: 'storage', type: 'flash', partition: { label: 'storage' } }];
 const imports = names => names.map(method => {

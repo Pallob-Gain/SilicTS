@@ -59,12 +59,17 @@ test('firmware build paths become virtual roots in Rust and C strings and are re
 	const image=text=>Buffer.from(`\xe9header\0${text}\0`,'latin1');
 	const remapped='silicts\\runtime\\src\\lib.rs\0rust\\library\\core\\src\\fmt.rs';
 	assert.deepEqual(validateFirmwarePathPrefixes(record,image(remapped),absolute),record);
-	for(const leaked of [join(root,'runtime','src','lib.rs'),root.replaceAll('\\','/')+'/platforms/esp32s3/main/uvm_owner.c','/'+root.replaceAll('\\','/').toUpperCase()+'/x.c',join(cargoHome,'registry','src','x.rs')])
+	for(const leaked of [join(root,'runtime','src','lib.rs'),root.replaceAll('\\','/')+'/platforms/esp-idf/main/uvm_owner.c','/'+root.replaceAll('\\','/').toUpperCase()+'/x.c',join(cargoHome,'registry','src','x.rs')])
 		assert.throws(()=>validateFirmwarePathPrefixes(record,image(remapped+'\0'+leaked),absolute),/absolute build path/,leaked);
 	assert.throws(()=>validateFirmwarePathPrefixes(record,image('rust/library/core/src/fmt.rs'),absolute),/no remapped runtime/);
 	assert.throws(()=>validateFirmwarePathPrefixes({version:1,prefixes:[]},image(remapped),absolute),/path prefix record/);
 	// The debugger maps each virtual root back, most specific name first.
 	const local=localPathPrefixes(record,{cargoHome,sysroot});
+	const platformCmake=firmwareMacroPrefixCmake(prefixes,undefined,{platform:'esp-idf'});
+	assert.ok(platformCmake.includes('/platforms/esp-idf/main=silicts/platforms/esp32s3/main'));
+	assert.equal(mapFirmwarePaths('silicts/platforms/esp32s3/main/uvm_owner.c:9',local),root+'/platforms/esp-idf/main/uvm_owner.c:9');
+	assert.equal(mapFirmwarePaths('silicts/hardware/drivers/touch/cst816s/uvm_touch_cst816s.c:9',local),root+'/platforms/esp-idf/drivers/touch/cst816s/uvm_touch_cst816s.c:9');
+	assert.equal(mapFirmwarePaths('silicts/hardware/drivers/touch/cst816s/driver.json',local),root+'/hardware/drivers/touch/cst816s/driver.json');
 	assert.equal(mapFirmwarePaths('panicked at silicts\\runtime\\src\\lib.rs:12:5:',local),`panicked at ${root}\\runtime\\src\\lib.rs:12:5:`);
 	assert.equal(mapFirmwarePaths('(cargo/index.crates.io-1/foo-1.0/src/lib.rs) cargo-home/git/x.rs rust/library/core/src/x.rs @silicts/ui',local),
 		`(${join(cargoHome,'registry','src')}/index.crates.io-1/foo-1.0/src/lib.rs) ${cargoHome}/git/x.rs ${join(sysroot,'lib','rustlib','src','rust')}/library/core/src/x.rs @silicts/ui`);
@@ -72,8 +77,8 @@ test('firmware build paths become virtual roots in Rust and C strings and are re
 });
 
 test('network firmware replaces conflicting memory settings while preserving the board and main stack',async()=>{
-	const base=await readFile(join(root,'platforms/esp32s3/sdkconfig.defaults'),'utf8');
-	const network=await readFile(join(root,'platforms/esp32s3/sdkconfig.network.defaults'),'utf8');
+	const base=await readFile(join(root,'platforms/esp-idf/sdkconfig.defaults'),'utf8');
+	const network=await readFile(join(root,'platforms/esp-idf/sdkconfig.network.defaults'),'utf8');
 	assert.equal(mergeFirmwareSdkconfig(base,''),base);
 	const merged=mergeFirmwareSdkconfig(base+'\r\n# CONFIG_SPIRAM_TRY_ALLOCATE_WIFI_LWIP is not set\r\n',network);
 	const assignments=[...merged.matchAll(/^(CONFIG_[A-Z0-9_]+)=(.*)$/gm)];
@@ -97,9 +102,9 @@ test('network firmware replaces conflicting memory settings while preserving the
 });
 
 test('thread firmware prefers PSRAM and reserves a stack-sized internal pool without changing non-thread defaults',async()=>{
-	const base=await readFile(join(root,'platforms/esp32s3/sdkconfig.defaults'),'utf8');
-	const network=await readFile(join(root,'platforms/esp32s3/sdkconfig.network.defaults'),'utf8');
-	const threading=await readFile(join(root,'platforms/esp32s3/sdkconfig.threading.defaults'),'utf8');
+	const base=await readFile(join(root,'platforms/esp-idf/sdkconfig.defaults'),'utf8');
+	const network=await readFile(join(root,'platforms/esp-idf/sdkconfig.network.defaults'),'utf8');
+	const threading=await readFile(join(root,'platforms/esp-idf/sdkconfig.threading.defaults'),'utf8');
 	const settings=text=>new Map([...text.matchAll(/^(CONFIG_[A-Z0-9_]+)=(.*)$/gm)].map(([,key,value])=>[key,value.trim()]));
 	assert.equal(settings(base).get('CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL'),'16384');
 	assert.equal(settings(base).get('CONFIG_SPIRAM_MALLOC_RESERVE_INTERNAL'),'65536');
@@ -117,8 +122,8 @@ test('thread firmware prefers PSRAM and reserves a stack-sized internal pool wit
 });
 
 test('WebSocket overlay admits HTTP upgrades without enabling TLS or affecting plain HTTP defaults',async()=>{
-	const base=await readFile(join(root,'platforms/esp32s3/sdkconfig.network.defaults'),'utf8');
-	const websocket=await readFile(join(root,'platforms/esp32s3/sdkconfig.websocket.defaults'),'utf8');
+	const base=await readFile(join(root,'platforms/esp-idf/sdkconfig.network.defaults'),'utf8');
+	const websocket=await readFile(join(root,'platforms/esp-idf/sdkconfig.websocket.defaults'),'utf8');
 	assert.doesNotMatch(base,/^CONFIG_HTTPD_WS_SUPPORT=y$/m);
 	const merged=mergeFirmwareSdkconfig(base+'\n# CONFIG_HTTPD_WS_SUPPORT is not set\n',websocket);
 	assert.match(merged,/^CONFIG_HTTPD_WS_SUPPORT=y$/m);

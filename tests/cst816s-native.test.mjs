@@ -11,15 +11,16 @@ import { findClang } from '../tools/aot.mjs';
 let clang, missing;
 try { clang = findClang(); } catch (error) { missing = error.message; }
 const root = resolve(import.meta.dirname, '..');
+const driverDirectory = join(root, 'platforms/esp-idf/drivers/touch/cst816s');
 const options = { skip: missing && process.env.UVM_REQUIRE_LLVM !== '1' ? missing : false, timeout: 30000 };
-const orientation = readFileSync(join(root, 'platforms/esp32s3/main/uvm_display_orientation.h'), 'utf8')
+const orientation = readFileSync(join(root, 'platforms/esp-idf/main/uvm_display_orientation.h'), 'utf8')
 	.replace(/^#(?:include|pragma)[^\r\n]*/gm, '');
 function check(name, source, before, after, select = source => source, inspect = null) {
 	assert.ok(!missing, missing);
 	mkdirSync(join(root, 'out'), { recursive: true });
 	const temp = mkdtempSync(join(root, 'out', name));
 	try {
-		const implementation = select(readFileSync(join(root, 'hardware/drivers/touch/cst816s', source), 'utf8')).replace(/^#include[^\r\n]*/gm, '');
+		const implementation = select(readFileSync(join(driverDirectory, source), 'utf8')).replace(/^#include[^\r\n]*/gm, '');
 		writeFileSync(join(temp, 'test.c'), before + implementation + after);
 		if (inspect) {
 			const expanded = spawnSync(clang, ['-std=c11', '-E', '-P', join(temp, 'test.c')], { encoding: 'utf8', timeout: 20000 });
@@ -70,7 +71,7 @@ static int64_t esp_timer_get_time(void) { return clock_us; }
 `;
 
 for (const profile of [false, true]) test(`CST816S interrupts acquire independently, preserve transitions and release partial resources${profile ? ' with profiling' : ''}`, options, () => {
-	const platform = readFileSync(join(root, 'platforms/esp32s3/main/uvm_platform.c'), 'utf8');
+	const platform = readFileSync(join(root, 'platforms/esp-idf/main/uvm_platform.c'), 'utf8');
 	// The bus registry now carries its own cross-task lifecycle lock; include
 	// those helpers (stubbed FreeRTOS primitives below) ahead of the API slice.
 	const lock = platform.slice(platform.indexOf('/* Audio opens asynchronously'), platform.indexOf('static int generic_i2c_pins'));
@@ -78,12 +79,13 @@ for (const profile of [false, true]) test(`CST816S interrupts acquire independen
 	const registry = lock + platform.slice(platform.indexOf('static esp_err_t i2c_device_open_locked('), platform.lastIndexOf('#ifdef UVM_WITH_GUI', platform.indexOf('static bool color_done(')));
 	assert.match(registry, /int32_t uvm_i2c_transfer/);
 	assert.match(registry, /void uvm_buses_close/);
-	const header = readFileSync(join(root, 'hardware/drivers/touch/cst816s/uvm_touch_cst816s.h'), 'utf8').replace(/^#(?:include|pragma)[^\r\n]*/gm, '');
+	const header = readFileSync(join(driverDirectory, 'uvm_touch_cst816s.h'), 'utf8').replace(/^#(?:include|pragma)[^\r\n]*/gm, '');
 	check('touch-driver-', 'uvm_touch_cst816s.c', common + orientation + (profile ? '\n#define UVM_PROFILE\n' : '') + header + String.raw`
 #define I2C_CLK_SRC_DEFAULT 0
 #define I2C_ADDR_BIT_LEN_7 0
 #define SPI2_HOST 2
 #define SPI3_HOST 3
+#define UVM_SPI_3 SPI3_HOST
 typedef int i2c_port_num_t;
 typedef int gpio_num_t;
 typedef void *i2c_master_bus_handle_t;

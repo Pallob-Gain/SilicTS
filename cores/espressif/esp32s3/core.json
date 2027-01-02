@@ -7,8 +7,6 @@
 	"platform": "esp-idf",
 	"cpu": "esp32s3",
 	"toolchain": "esp32s3",
-	"driverPlatform": "esp32s3",
-	"platformSources": "platforms/esp32s3",
 	"romFile": "esp32s3_rev0_rom.elf",
 	"build": {
 		"backend": "esp-idf",
@@ -50,6 +48,7 @@
 		"baudRate": 115200
 	},
 	"features": {
+		"gpio": true,
 		"wifi": true,
 		"storage": true,
 		"audio": true,

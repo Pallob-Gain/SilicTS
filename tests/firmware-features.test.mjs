@@ -329,7 +329,7 @@ test('resolved settings keep mbedTLS client-only without a TLS listener and omit
 	assert.doesNotThrow(() => validateFirmwareProtocolConfig({ ...config, ...httpd, MBEDTLS_TLS_SERVER: true, ESP_HTTPS_SERVER_ENABLE: true }, network, https));
 	assert.throws(() => validateFirmwareProtocolConfig({ ...config, ...httpd, MBEDTLS_TLS_SERVER: true }, network, https), /esp_https_server/);
 	// The overlays produce exactly these settings when merged in builder order.
-	const directory = new URL('../platforms/esp32s3/', import.meta.url);
+	const directory = new URL('../platforms/esp-idf/', import.meta.url);
 	const merged = overlays => overlays.reduce((text, name) => mergeFirmwareSdkconfig(text, readFileSync(new URL(name, directory), 'utf8')), '');
 	const value = (text, key) => new RegExp(`^CONFIG_${key}=(.*)$`, 'm').exec(text)?.[1];
 	const clientText = merged(['sdkconfig.network.defaults', ...firmwareNetworkSdkconfigOverlays(network)]);
@@ -603,7 +603,7 @@ test('protocol sdkconfig overlays follow the selected groups, with server limits
 	// A library that needs IPv6 keeps lwIP's default instead.
 	assert.deepEqual(firmwareNetworkSdkconfigOverlays(firmwareFeatures({ nativeImports: rawImports }), rawImports, [{ id: 'mesh-tool', declared: true, needs: ['lwip-ipv6'] }]),
 		['sdkconfig.station-only.defaults', 'sdkconfig.tls.defaults', 'sdkconfig.tls-server.defaults']);
-	const directory = new URL('../platforms/esp32s3/', import.meta.url);
+	const directory = new URL('../platforms/esp-idf/', import.meta.url);
 	const settings = name => new Set([...readFileSync(new URL(name, directory), 'utf8').matchAll(/^CONFIG_([A-Z0-9_]+)=/gm)].map(match => match[1]));
 	// Each overlay configures only components its group adds to the minimal build.
 	assert.ok([...settings('sdkconfig.http-server.defaults')].every(key => key.startsWith('HTTPD_')));
@@ -728,7 +728,7 @@ test('dynamic numeric updates select scalar conversion without unrelated languag
 
 test('firmware never selects runtime simulation inputs, in ordinary or test-mode builds', () => {
 	const read = path => readFileSync(new URL(`../${path}`, import.meta.url), 'utf8');
-	const firmware = read('platforms/esp32s3/Cargo.toml');
+	const firmware = read('platforms/esp-idf/Cargo.toml');
 	// Simulated GPIO/ADC/PCNT inputs, encoder edges, generators and loopback
 	// wires belong to desktop hosts; the board's peripherals are real.
 	assert.match(read('runtime/Cargo.toml'), /^default = \[[^\]]*"simulation"[^\]]*\]\r?$/m);

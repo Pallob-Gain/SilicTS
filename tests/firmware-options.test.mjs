@@ -112,7 +112,7 @@ function resolvedConfig(board, options) {
 }
 
 test('firmware Kconfig choices replace old debug and CPU values without duplicates', async () => {
-	const base = await readFile(new URL('../platforms/esp32s3/sdkconfig.defaults', import.meta.url), 'utf8');
+	const base = await readFile(new URL('../platforms/esp-idf/sdkconfig.defaults', import.meta.url), 'utf8');
 	for (const target of targets) for (const coreDebugLevel of levels) for (const cpuFrequency of frequencies) {
 		const board = firmwareBoard(target), console = firmwareConsole('uart', board);
 		const options = resolveFirmwareOptions({ coreDebugLevel, cpuFrequency }, board);

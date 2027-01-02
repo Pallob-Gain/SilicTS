@@ -10,7 +10,7 @@ Use the [repository README](../readme.md) for current commands, [package v1](spe
 
 ## Vision
 
-LLVM AOT lowers a verified `.uvm` package into native functions linked with shared Rust runtime services. Desktop executables and ESP-IDF reference firmware have separate build commands. See the [AOT guide](aot-guide.md), [firmware guide](../platforms/esp32s3/README.md), and [native ABI](spec/aot-abi-v2.md). The interpreter remains available for portable packages; native executables are specific to their target ABI. LVGL renders both desktop and firmware displays. Native library installation and supported C/C++ signature discovery generate bindings without library-specific compiler branches. Physical validation and performance measurements still require a chosen board.
+LLVM AOT lowers a verified `.uvm` package into native functions linked with shared Rust runtime services. Desktop executables and ESP-IDF reference firmware have separate build commands. See the [AOT guide](aot-guide.md), [firmware guide](../platforms/esp-idf/README.md), and [native ABI](spec/aot-abi-v2.md). The interpreter remains available for portable packages; native executables are specific to their target ABI. LVGL renders both desktop and firmware displays. Native library installation and supported C/C++ signature discovery generate bindings without library-specific compiler branches. Physical validation and performance measurements still require a chosen board.
 
 SilicTS aims to bring the developer experience of modern web application frameworks to resource-constrained embedded devices. Desktop execution and an ESP32-S3 reference firmware build are implemented. Other microcontrollers and desktop backends remain longer-term targets for the shared runtime and bytecode format.
 
@@ -315,11 +315,10 @@ SilicTS/
   examples/           # UI, peripherals, UART, native libraries and LLVM AOT
   tests/              # Compiler/runtime/native/renderer integration tests
   docs/               # Architecture, binary specifications and decisions
-  reference/moddable/ # Preserved upstream SDK; not linked into SilicTS
   readme.md
 ```
 
-The implemented reference ESP32-S3 host lives under `platforms/esp32s3/`. Additional device targets and desktop/WebAssembly backends depend on resources and backend support. Portable instructions do not imply that every target supplies the same hardware capabilities. Profile changes must keep compiler catalogs, runtime validation and the package contract aligned.
+The implemented reference ESP32-S3 host lives under `platforms/esp-idf/`. Additional device targets and desktop/WebAssembly backends depend on resources and backend support. Portable instructions do not imply that every target supplies the same hardware capabilities. Profile changes must keep compiler catalogs, runtime validation and the package contract aligned.
 
 ## Development roadmap
 

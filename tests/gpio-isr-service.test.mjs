@@ -15,9 +15,9 @@ function section(source, start, end) {
 	assert.ok(first >= 0 && last > first, `Missing C source section ${start}`);
 	return source.slice(first, last);
 }
-const platform = readFileSync(join(root, 'platforms/esp32s3/main/uvm_platform.c'), 'utf8');
+const platform = readFileSync(join(root, 'platforms/esp-idf/main/uvm_platform.c'), 'utf8');
 const service = section(platform, 'static uint32_t gpio_isr_service_leases;', 'enum { UVM_GPIO_INPUT');
-const peripheral = readFileSync(join(root, 'platforms/esp32s3/main/uvm_peripherals.c'), 'utf8');
+const peripheral = readFileSync(join(root, 'platforms/esp-idf/main/uvm_peripherals.c'), 'utf8');
 const declarations = section(peripheral, '#define NP SOC_GPIO_PIN_COUNT', '#if UVM_PERIPHERAL_GPIO_INTERRUPT') + section(peripheral, 'typedef struct { uint32_t pin, level; uint64_t timestamp_us; } gpio_event;', '#endif');
 const interrupts = section(peripheral, 'static void gpio_edge(', '#else');
 function compileAndRun(source, flags = [], execute = true) {

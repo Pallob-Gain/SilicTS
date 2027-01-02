@@ -179,7 +179,7 @@ int main(void) {
 `);
 		const exe = join(dir, process.platform === 'win32' ? 'test.exe' : 'test');
 		for (const flags of [[], ['-DUVM_ASYNC_IDLE_ACK'], ['-DUVM_ASYNC_IDLE_ACK', '-DCONFIG_ESP_MAIN_TASK_AFFINITY_CPU0']]) {
-			const build = spawnSync(clang, [...flags, '-std=c11', '-Wall', '-Wextra', '-Werror', '-I', dir, '-I', join(root, 'platforms/esp32s3/main'), join(dir, 'test.c'), '-o', exe], { encoding: 'utf8', windowsHide: true, timeout: 30000 });
+			const build = spawnSync(clang, [...flags, '-std=c11', '-Wall', '-Wextra', '-Werror', '-I', dir, '-I', join(root, 'platforms/esp-idf/main'), join(dir, 'test.c'), '-o', exe], { encoding: 'utf8', windowsHide: true, timeout: 30000 });
 			assert.equal(build.status, 0, build.stdout + build.stderr);
 			const run = spawnSync(exe, [], { encoding: 'utf8', windowsHide: true, timeout: 5000 });
 			assert.equal(run.status, 0, run.stdout + run.stderr);
