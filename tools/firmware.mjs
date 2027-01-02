@@ -14,13 +14,14 @@ import { nativeRegistryForProject, prepareNativeBuild } from './libraries.mjs';
 import { directCallbackArgs, directCallbackEntries } from './firmware-native-callbacks.mjs';
 import { projectLibraryIds } from '../compiler/libraries.mjs';
 import { ensureLvgl } from './setup-lvgl.mjs';
+import { defaultFirmwareCore, firmwareCore, firmwareCores } from '../hardware/cores.mjs';
 import { ensureEspTools } from './setup-esp.mjs';
 import { prepareFirmwareDirectory, selectFirmwareBuild, readFirmwarePackage, validateFirmwareHardware } from './firmware-validation.mjs';
 import { firmwareFlashLayout, selectFirmwareFlashLayout } from './firmware-layout.mjs';
 import { firmwareHeapCmake, validateFirmwareHeapCommands, mergeFirmwareSdkconfig, firmwareBoardSdkconfig, validateFirmwareBuildConfig, validateFirmwareMemoryConfig, validateFirmwareProtocolConfig, validateFirmwareFilesystemConfig } from './firmware-config.mjs';
 import { firmwareBoard, firmwareConsole, firmwareBoardHeader } from './firmware-boards.mjs';
 import { withHostLock } from './host-lock.mjs';
-import { asyncMemoryArgs, firmwareAsyncMemory, formatFirmwareAsyncMemory } from './firmware-async-memory.mjs';
+import { asyncMemoryArgsFor, firmwareAsyncMemory, formatFirmwareAsyncMemory } from './firmware-async-memory.mjs';
 import { asyncHotDumpArgs, asyncHotFragment, asyncHotPlacement, asyncHotRecord, asyncHotRefusal, checkAsyncHotReserve, linkAsyncHot } from './firmware-async-iram.mjs';
 import { CORE_DEBUG_LEVELS, resolveFirmwareOptions, resolveFirmwarePerformance } from './firmware-options.mjs';
 import { ensureUsbDfu } from './setup-usb-dfu.mjs';
@@ -49,7 +50,6 @@ import { formatLoopReport, integerLoopArgs, integerLoopsEnabled, integerLoopSumm
 import { firmwarePackageValidation, validateFirmwareImageHash, validateFirmwareImageIntegrityConfig } from './firmware-package-policy.mjs';
 import { firmwareCxxPolicy, firmwareCxxSdkconfig, validateFirmwareCxxConfig } from './firmware-cxx.mjs';
 const root=resolve(dirname(fileURLToPath(import.meta.url)),'..');
-const rustTarget='xtensa-esp32s3-espidf';
 const quote=value=>JSON.stringify(String(value).replaceAll('\\','/'));
 function run(command,args,{env=process.env,cwd=root,capture=false}={}) {
 	const result=spawnSync(command,args,{cwd,env,windowsHide:true,encoding:'utf8',stdio:capture?'pipe':'inherit',timeout:20*60*1000,maxBuffer:16*1024*1024});
@@ -58,7 +58,7 @@ function run(command,args,{env=process.env,cwd=root,capture=false}={}) {
 	if(/ignoring invalid debug info/.test(result.stderr??''))throw new Error(`LLVM rejected source locations:\n${result.stderr}`);
 	return result.stdout;
 }
-export function firmwareRustEnvironment(environment,{threading=false,performance,pathPrefixes=[]}={}) {
+export function firmwareRustEnvironment(environment,{core=defaultFirmwareCore,threading=false,performance,pathPrefixes=[]}={}) {
 	const env={...environment};
 	if(performance) {
 		// Set this variable only for the firmware cross-build, including build-std.
@@ -69,7 +69,7 @@ export function firmwareRustEnvironment(environment,{threading=false,performance
 	// ESP32-S3 hardware CAS cannot synchronize PSRAM. Use ESP-IDF's address-aware
 	// __atomic helpers for Rust and build-std, including ordinary Arc allocations.
 	// Append last so inherited target-feature flags cannot re-enable hardware CAS.
-	const flags=['-Ctarget-feature=-s32c1i',...(threading?['-Zemit-stack-sizes']:[])];
+	const flags=[...core.build.rustFlags,...(threading?['-Zemit-stack-sizes']:[])];
 	// Remap only macro expansions (panic locations, file!()); compiler
 	// diagnostics keep real paths. Paths may contain spaces, so these flags
 	// need the 0x1f-separated variable.
@@ -204,7 +204,8 @@ async function files(directory, extension = '.c') {
 }
 async function generateProject(directory,tools,native,rustLibrary,object,features,board,console,buildOptions,usbDfu,storage,storageSelection,guiWidgets,threadStacks,projectRoot,driverPolicies,audio,audioCodec,audioSelection,audioDecoders,decoderDependency,videoDecoder,videoDependency,h264Dependency,touchProfileSources,consoleInput,diagnosticFeatures,nativeImports,pathPrefixes=[],asyncHot) {
 	const {gui,network}=features;
-	const component=firmwareComponents(features,{arduino:native.needsArduino,usbDfu:Boolean(usbDfu),nativeLibraries:projectLibraryIds(native.libraries),nativeImports,project:projectRoot,policies:driverPolicies,audioDecoders,videoDecoder});
+	const core=firmwareCore(board.chip),platform=join(root,core.platformSources);
+	const component=firmwareComponents(features,{chip:board.chip,arduino:native.needsArduino,usbDfu:Boolean(usbDfu),nativeLibraries:projectLibraryIds(native.libraries),nativeImports,project:projectRoot,policies:driverPolicies,audioDecoders,videoDecoder});
 	if(consoleInput)component.defines.push('UVM_CONSOLE_INPUT');
 	if(features.audio)component.defines.push(...firmwareAudioDriverDefines(audio,audioSelection));
 	if(diagnosticFeatures.includes('test-control'))component.sources.push('uvm_test_control.c');
@@ -212,13 +213,13 @@ async function generateProject(directory,tools,native,rustLibrary,object,feature
 	// This is a generated project. Re-derive configuration when a package changes
 	// libraries or execution mode instead of retaining stale Arduino settings.
 	await unlink(join(project,'sdkconfig')).catch(error=>{if(error.code!=='ENOENT')throw error;});
-	let defaults=await readFile(join(root,'platforms/esp32s3/sdkconfig.defaults'),'utf8');
-	const cxx=firmwareCxxPolicy({nativeLibraries:projectLibraryIds(native.libraries),driverPackages:firmwareDriverPackages(features,{project:projectRoot,policies:driverPolicies}),arduino:native.needsArduino,canvas2d:guiWidgets?.canvas2d===true});
+	let defaults=await readFile(join(platform,'sdkconfig.defaults'),'utf8');
+	const cxx=firmwareCxxPolicy({chip:board.chip,nativeLibraries:projectLibraryIds(native.libraries),driverPackages:firmwareDriverPackages(features,{chip:board.chip,project:projectRoot,policies:driverPolicies}),arduino:native.needsArduino,canvas2d:guiWidgets?.canvas2d===true});
 	defaults=mergeFirmwareSdkconfig(defaults,firmwareCxxSdkconfig(cxx));
-	if(network)defaults=mergeFirmwareSdkconfig(defaults,await readFile(join(root,'platforms/esp32s3/sdkconfig.network.defaults'),'utf8'));
-	if(features.filesystem)defaults=mergeFirmwareSdkconfig(defaults,await readFile(join(root,'platforms/esp32s3/sdkconfig.filesystem.defaults'),'utf8'));
-	if(features.threading)defaults=mergeFirmwareSdkconfig(defaults,await readFile(join(root,'platforms/esp32s3/sdkconfig.threading.defaults'),'utf8'));
-	for(const overlay of firmwareNetworkSdkconfigOverlays(features,nativeImports,native.platformNeeds))defaults=mergeFirmwareSdkconfig(defaults,await readFile(join(root,'platforms/esp32s3',overlay),'utf8'));
+	if(network)defaults=mergeFirmwareSdkconfig(defaults,await readFile(join(platform,'sdkconfig.network.defaults'),'utf8'));
+	if(features.filesystem)defaults=mergeFirmwareSdkconfig(defaults,await readFile(join(platform,'sdkconfig.filesystem.defaults'),'utf8'));
+	if(features.threading)defaults=mergeFirmwareSdkconfig(defaults,await readFile(join(platform,'sdkconfig.threading.defaults'),'utf8'));
+	for(const overlay of firmwareNetworkSdkconfigOverlays(features,nativeImports,native.platformNeeds))defaults=mergeFirmwareSdkconfig(defaults,await readFile(join(platform,overlay),'utf8'));
 	defaults=mergeFirmwareSdkconfig(defaults,firmwareBoardSdkconfig(board,console,buildOptions));
 	if(native.needsArduino) {
 		defaults=mergeFirmwareSdkconfig(defaults,CORE_DEBUG_LEVELS.map(level=>`CONFIG_ARDUHAL_LOG_DEFAULT_LEVEL_${level.toUpperCase()}=${level===buildOptions.coreDebugLevel?'y':'n'}`).join('\n')+'\nCONFIG_ARDUHAL_ESP_LOG=n\n');
@@ -230,7 +231,7 @@ async function generateProject(directory,tools,native,rustLibrary,object,feature
 	}
 	await writeFile(join(project,'sdkconfig.defaults'),defaults);
 	await writeFile(join(main,'uvm_board_config.h'),firmwareBoardHeader(board));
-	const selectedDrivers=firmwareDriverPackages(features,{project:projectRoot,policies:driverPolicies});
+	const selectedDrivers=firmwareDriverPackages(features,{chip:board.chip,project:projectRoot,policies:driverPolicies});
 	if(gui)await writeFile(join(main,'uvm_selected_driver.h'),selectedDriverHeader(selectedDrivers.find(item=>item.driver.kind==='display'),board));
 	if(gui)await writeFile(join(main,'uvm_lvgl_widgets.h'),firmwareWidgetHeader(guiWidgets));
 	if(features.audio)await writeFile(join(main,'uvm_audio_config.h'),firmwareAudioHeader(audio,selectedDrivers.find(item=>item.driver.kind==='audio'),audioSelection,{nativeLibraries:native.libraries,nativeLibraryNeeds:native.platformNeeds,arduino:native.needsArduino}));
@@ -239,16 +240,16 @@ async function generateProject(directory,tools,native,rustLibrary,object,feature
 	// Preserve stack records in the analysis objects/archive, not in the final
 	// firmware ELF. The IDF linker otherwise warns for every metadata section.
 	if(features.threading)await writeFile(join(main,'uvm_thread_stacks.ld'),'/* SilicTS build-only stack metadata. */\nSECTIONS { /DISCARD/ : { *(.stack_sizes) } }\nINSERT AFTER .flash.text;\n');
-	await copyFile(join(root,'platforms/esp32s3/main/Kconfig.projbuild'),join(main,'Kconfig.projbuild'));
+	await copyFile(join(platform,'main/Kconfig.projbuild'),join(main,'Kconfig.projbuild'));
 	const layout=selectFirmwareFlashLayout(features,{audioDecoders,videoDecoder});
 	const partitionFile=layout.name==='media-6m'?'partitions-media.csv':network?'partitions-network.csv':'partitions.csv';
-	await writeFile(join(project,'partitions.csv'),firmwareStoragePartitionCsv(await readFile(join(root,'platforms/esp32s3',partitionFile),'utf8'),storage));
+	await writeFile(join(project,'partitions.csv'),firmwareStoragePartitionCsv(await readFile(join(platform,partitionFile),'utf8'),storage));
 	const components=[...(native.needsArduino?[tools.arduino]:[]),...(usbDfu?[usbDfu.componentDirectory]:[])];
 	const extra=components.length?`set(EXTRA_COMPONENT_DIRS ${components.map(quote).join(' ')})\n`:'';
 	const pthreadCompatibility=await preparePthreadCompatibility(tools.env.IDF_PATH,project);
 	await writeFile(join(project,'CMakeLists.txt'),`# uVM generated ESP-IDF project.\ncmake_minimum_required(VERSION 3.16)\n${extra}set(COMPONENTS main)\ninclude($ENV{IDF_PATH}/tools/cmake/project.cmake)\n${firmwareMacroPrefixCmake(pathPrefixes,tools.paths,{directory,projectRoot})}project(uvm_firmware)\n${pthreadCompatibility}${firmwareHeapCmake(buildOptions.performance)}`);
 	const lvgl=tools.env.UVM_LVGL_SOURCE??join(tools.paths.vendorRoot,'vendor','lvgl');
-	const sources=[...component.sources.map(file=>isAbsolute(file)?file:join(root,'platforms/esp32s3/main',file)),...native.sources,...(audioCodec?.sources??[])];
+	const sources=[...component.sources.map(file=>isAbsolute(file)?file:join(platform,'main',file)),...native.sources,...(audioCodec?.sources??[])];
 	if(gui) {
 		const cacheBytes=Number(process.env.UVM_TTF_CACHE_BYTES??8192);
 		if(!Number.isInteger(cacheBytes)||cacheBytes<0||cacheBytes>65536)throw new Error('UVM_TTF_CACHE_BYTES must be an integer within 0..65536');
@@ -261,11 +262,11 @@ async function generateProject(directory,tools,native,rustLibrary,object,feature
 		if(guiWidgets?.canvas2d)sources.push(...await files(join(lvgl,'src/libs/thorvg'),'.cpp'));
 	}
 	if(h264Dependency)sources.push(...h264Dependency.sources);
-	const includes=[main,join(root,'platforms/esp32s3/main'),...(gui?[join(root,'platforms/lvgl/native'),lvgl]:[]),...native.includeDirectories,...(audioCodec?.includeDirectories??[]),...(decoderDependency?.includeDirectories??[]),...(videoDependency?.includeDirectories??[]),...(h264Dependency?.includeDirectories??[]),...selectedDrivers.flatMap(({driver,native})=>native.includeDirectories.map(file=>resolve(driver.baseDirectory,file)))];
-	if(usbDfu)includes.push(join(root,'platforms/esp32s3/main/usb-dfu'));
+	const includes=[main,join(platform,'main'),...(gui?[join(root,'platforms/lvgl/native'),lvgl]:[]),...native.includeDirectories,...(audioCodec?.includeDirectories??[]),...(decoderDependency?.includeDirectories??[]),...(videoDependency?.includeDirectories??[]),...(h264Dependency?.includeDirectories??[]),...selectedDrivers.flatMap(({driver,native})=>native.includeDirectories.map(file=>resolve(driver.baseDirectory,file)))];
+	if(usbDfu)includes.push(join(platform,'main/usb-dfu'));
 	// Pinned IDF 5.5.1 header enumeration adapter; the C file guards this version.
 	if(component.defines.includes('UVM_WITH_HTTP_SERVER'))includes.push(join(tools.env.IDF_PATH,'components/esp_http_server/src'),join(tools.env.IDF_PATH,'components/esp_http_server/src/port/esp32'));
-	if(asyncHot)await writeFile(join(main,'uvm_async_hot.lf'),asyncHotFragment(asyncHot));
+	if(asyncHot)await writeFile(join(main,'uvm_async_hot.lf'),asyncHotFragment(asyncHot,core));
 	await writeFile(join(main,'CMakeLists.txt'),`# uVM generated firmware component.\nidf_component_register(SRCS\n${sources.map(quote).join('\n')}\nINCLUDE_DIRS ${includes.map(quote).join(' ')}\nREQUIRES ${component.requires.join(' ')}${asyncHot?'\nLDFRAGMENTS "uvm_async_hot.lf"':''})\ntarget_compile_definitions(\${COMPONENT_LIB} PRIVATE ${[...component.defines,...native.defines].map(quote).join(' ')})\ntarget_compile_options(\${COMPONENT_LIB} PRIVATE -Wno-error)\nadd_prebuilt_library(uvm_rust ${quote(rustLibrary)} REQUIRES main newlib pthread vfs)\ntarget_link_libraries(\${COMPONENT_LIB} INTERFACE uvm_rust ${object?quote(object):''})\n`);
 	if(touchProfileSources.length)await appendFile(join(main,'CMakeLists.txt'),`# Touch counters only: preserve selected source fingerprints and omit function instrumentation.\nset_property(SOURCE ${touchProfileSources.map(quote).join(' ')} APPEND PROPERTY COMPILE_DEFINITIONS UVM_PROFILE)\n`);
 	if(decoderDependency)await appendFile(join(main,'CMakeLists.txt'),`# Selected native MP3/AAC only; no registry, simple decoder or whole-archive linkage.\nadd_prebuilt_library(silicts_audio_decoders ${quote(decoderDependency.library)} REQUIRES main)\ntarget_link_libraries(\${COMPONENT_LIB} INTERFACE silicts_audio_decoders)\n`);
@@ -275,7 +276,7 @@ async function generateProject(directory,tools,native,rustLibrary,object,feature
 	if(guiWidgets?.canvas2d)await appendFile(join(main,'CMakeLists.txt'),`# Pinned path rasterizer only; no SVG/Lottie loaders.\nset_source_files_properties(${sources.filter(file=>file.endsWith('.cpp')&&file.includes('thorvg')).map(quote).join(' ')} PROPERTIES COMPILE_OPTIONS "-include;${join(root,'platforms/lvgl/native/thorvg_config.h').replaceAll('\\','/')};-DTVG_STATIC;-fno-exceptions;-fno-rtti")\n`);
 	if(native.sources.length)await appendFile(join(main,'CMakeLists.txt'),`# Upstream TFT busy-wait macros are intentionally followed by another statement.\nset_source_files_properties(${native.sources.map(quote).join(' ')} PROPERTIES COMPILE_OPTIONS "-Wno-error=misleading-indentation")\n`);
 	if(features.threading)await appendFile(join(main,'CMakeLists.txt'),`target_link_options(\${COMPONENT_LIB} INTERFACE "LINKER:-T,${join(main,'uvm_thread_stacks.ld').replaceAll('\\','/')}")\n`);
-	if(usbDfu)await appendFile(join(main,'CMakeLists.txt'),`idf_component_get_property(silicts_tinyusb_lib tinyusb COMPONENT_LIB)\ntarget_include_directories(\${silicts_tinyusb_lib} PRIVATE ${quote(join(root,'platforms/esp32s3/main/usb-dfu'))})\n`);
+	if(usbDfu)await appendFile(join(main,'CMakeLists.txt'),`idf_component_get_property(silicts_tinyusb_lib tinyusb COMPONENT_LIB)\ntarget_include_directories(\${silicts_tinyusb_lib} PRIVATE ${quote(join(platform,'main/usb-dfu'))})\n`);
 	if(native.needsArduino)await appendFile(join(main,'CMakeLists.txt'),`# Keep Arduino and native-library log macros on the selected ESP-IDF console.\nidf_component_get_property(silicts_arduino_lib arduino-esp32 COMPONENT_LIB)\ntarget_compile_definitions(\${silicts_arduino_lib} PUBLIC CORE_DEBUG_LEVEL=${CORE_DEBUG_LEVELS.indexOf(buildOptions.coreDebugLevel)} USE_ESP_IDF_LOG)\n`);
 	return project;
 }
@@ -290,7 +291,6 @@ export async function buildFirmware(options, { bundledEmitter = false, tools: in
 	const fastOnly=mode==='aot';
 	if(!fastOnly&&options.integerLoops!==undefined)throw new Error('--integer-loops requires --mode aot');
 	const integerLoops=fastOnly?integerLoopsEnabled(options.integerLoops):undefined;
-	const hardwareLoops=hardwareLoopsEnabled(options.hardwareLoops,mode);
 	const flashLists=flashListsEnabled(options.flashLists,mode);
 	const panicSites=firmwarePanicSites(options);
 	if(options.target!==undefined)firmwareBoard(options.target);
@@ -309,14 +309,22 @@ export async function buildFirmware(options, { bundledEmitter = false, tools: in
 	const packaged=join(directory,'application.uvm');await writeFile(packaged,binary);
 	if(sourceMap)await writeFile(`${packaged}.map.json`,JSON.stringify(sourceMap)+'\n');
 	else await unlink(`${packaged}.map.json`).catch(error=>{if(error.code!=='ENOENT')throw error;});
-	const tools=installedTools ?? await ensureEspTools({setup:options.setup});
 	const hostTarget=process.env.CARGO_TARGET_DIR?resolve(root,process.env.CARGO_TARGET_DIR):join(root,'target');
 	const {emitter,ownershipAudit}=await selectEmitter(hostTarget,fastOnly);
 	if(!ownershipAudit && !bundledEmitter)run('cargo',['build','--release','-p','uvm-aot']);
 	const projectRoot=resolve(options.projectRoot??process.cwd());
 	const registry=await nativeRegistryForProject(projectRoot,{directory:join(directory,'all-native')});
-	const {asyncInputs,...description}=JSON.parse(run(emitter,[packaged,'--describe',...asyncMemoryArgs,'--native-registry',registry.registryTsv],{capture:true}));
+	// Async storage depends on the target ABI. With multiple ABIs, discover
+	// the frozen chip through the verifier before asking for layout details.
+	const describe=(args)=>JSON.parse(run(emitter,[packaged,'--describe',...args,'--native-registry',registry.registryTsv],{capture:true}));
+	const abi=firmwareCores.length===1?firmwareCores[0]:firmwareCore(describe([]).application.chip);
+	const {asyncInputs,...description}=describe(asyncMemoryArgsFor(abi));
 	const board=firmwareBoardForPackage(description.application,options),consoleConfig=firmwareConsole(consoleMode,board);
+	const core=firmwareCore(board.chip),{rustTarget}=core.build;
+	if(core!==abi)throw new Error('Firmware chip differs from the verified package ABI');
+	const tools=installedTools ?? await ensureEspTools({setup:options.setup,core});
+	if(tools.coreId!==undefined&&tools.coreId!==core.id)throw new Error('Toolchain does not match the compiled package chip');
+	const hardwareLoops=core.build.hardwareLoops && hardwareLoopsEnabled(options.hardwareLoops,mode);
 	const buildOptions=resolveFirmwareOptions({...options,console:consoleMode},board);
 	const features=firmwareFeatures(description),{gui,network}=features;
 	// Link exactly the font faces a style can select (a bold face only for bold styles).
@@ -327,7 +335,7 @@ export async function buildFirmware(options, { bundledEmitter = false, tools: in
 		throw new Error('ESP32-S3 OpenH264 requires a board with at least 8 MiB of PSRAM');
 	const storage=firmwareStorage(description,board.firmware.flashSizeMiB*1024*1024);
 	const driverPolicies=description.application?.boardPolicy?.drivers??[];
-	const selectedDrivers=firmwareDriverPackages(features,{project:projectRoot,policies:driverPolicies});
+	const selectedDrivers=firmwareDriverPackages(features,{chip:board.chip,project:projectRoot,policies:driverPolicies});
 	const selectedTouch=selectedDrivers.find(item=>item.driver.kind==='touch');
 	const touchProfileSources=firmwareTouchProfileSources(selectedTouch);
 	const selectedAudio=selectedDrivers.find(item=>item.driver.kind==='audio');
@@ -369,7 +377,7 @@ export async function buildFirmware(options, { bundledEmitter = false, tools: in
 	// Headless firmware does not depend on LVGL sources or its embedded fonts.
 	if(gui&&!process.env.UVM_LVGL_SOURCE)await ensureLvgl({python:tools.python,setup:options.setup});
 	const layout=selectFirmwareFlashLayout(features,{audioDecoders,videoDecoder});
-	const native=await prepareNativeBuild(projectRoot,{target:'esp32s3',directory:join(directory,'native'),usedImports:(description.nativeImports??[]).map(binding=>binding.name)});
+	const native=await prepareNativeBuild(projectRoot,{target:core.id,directory:join(directory,'native'),usedImports:(description.nativeImports??[]).map(binding=>binding.name)});
 	const bridgeOptions={mode,nativeLibraries:native.libraries,nativeLibraryNeeds:native.platformNeeds,arduino:native.needsArduino};
 	const audioSelection=firmwareAudioSelection(description,bridgeOptions);
 	const storageSelection=firmwareStorageSelection({...bridgeOptions,nativeImports:description.nativeImports});
@@ -380,7 +388,7 @@ export async function buildFirmware(options, { bundledEmitter = false, tools: in
 	if(mode==='aot'&&description.asyncCheckpoints===true)native.defines.push('UVM_ASYNC_IDLE_ACK');
 	const guiWidgets=firmwareWidgets(description,{nativeLibraries:projectLibraryIds(native.libraries),libraryNeeds:native.platformNeeds});
 	if(buildOptions.usbDfuOnBoot&&native.needsArduino)throw new Error('USB DFU on boot cannot currently be combined with Arduino native libraries; use --usb-dfu-on-boot disable');
-	if(native.needsArduino)Object.assign(tools,await ensureEspTools({setup:options.setup,arduino:true}));
+	if(native.needsArduino)Object.assign(tools,await ensureEspTools({setup:options.setup,arduino:true,core}));
 	validateFirmwareHardware(description,native,consoleMode);
 	const usbDfu=buildOptions.usbDfuOnBoot?await ensureUsbDfu({setup:options.setup,python:tools.python,environment:tools.env}):null;
 	const assetData=await packFirmwareAssets(input,[...(description.assets??[]),...(description.resources??[]),...(description.fonts??[])],directory,layout.name);
@@ -410,13 +418,13 @@ export async function buildFirmware(options, { bundledEmitter = false, tools: in
 	if(mode==='aot'||features.threading) {
 		run(emitter,[packaged,'--emit-llvm',ir,
 			...(ownershipAudit?['--ownership-proof',ownershipAudit.proof]:[]),
-			...(typed?['--emit-layout',join(directory,layoutHeader)]:[]),...(mode==='aot'?['--emit-registration',app,'--fixed-firmware','--emit-fixed-image',fixedImage,...firmwareInstructionCountArgs(ownerTurn),...directCallbackArgs(callbackCandidates),...(flashLists?['--flash-lists']:[]),...(description.fonts?.length?['--asset-root',fontRoot]:[])]:[]),...(fastOnly?integerLoopArgs({report:loopsFile,enabled:integerLoops,fixed:true}):[]),'--target-triple','xtensa-esp-elf',...nativeArgs]);
+			...(typed?['--emit-layout',join(directory,layoutHeader)]:[]),...(mode==='aot'?['--emit-registration',app,'--fixed-firmware','--emit-fixed-image',fixedImage,...firmwareInstructionCountArgs(ownerTurn),...directCallbackArgs(callbackCandidates),...(flashLists?['--flash-lists']:[]),...(description.fonts?.length?['--asset-root',fontRoot]:[])]:[]),...(fastOnly?integerLoopArgs({report:loopsFile,enabled:integerLoops,fixed:true}):[]),'--target-triple',core.build.targetTriple,...nativeArgs]);
 		if(mode==='aot')lowering=await readAotLowering(ir,binary);
 		if(fastOnly)loopReport=readLoopReport(await readFile(loopsFile,'utf8'),{llvm:await readLlvmHeader(ir),enabled:integerLoops});
 		await annotateLlvmFile(ir,firmwareDebugMap(sourceMap));
 		// Xtensa L32R literals have a bounded reach. Per-function sections keep
 		// each AOT function and its literal pool together in larger SDK programs.
-		const targetFlags=['--target=xtensa-esp-elf','-mcpu=esp32s3'];
+		const targetFlags=['--target='+core.build.targetTriple,'-mcpu='+core.cpu];
 		if(typed)prelude=await buildPrelude(directory,args=>run(tools.clang,[...targetFlags,...args],{env:tools.env,capture:true}));
 		const codeFlags=[...(prelude?.link??[]),'-Wno-override-module','-ffunction-sections','-fdata-sections',...(features.threading?['-fstack-size-section']:[]),`-O${opt}`];
 		const compile=args=>run(tools.clang,[...targetFlags,...args],{env:tools.env,capture:true});
@@ -446,7 +454,7 @@ export async function buildFirmware(options, { bundledEmitter = false, tools: in
 	const rustPrefixes=[...pathPrefixes,
 		{path:join(cargoTarget,'silicts-rust'),virtual:'silicts'},
 		{path:'runtime',virtual:'silicts/runtime'},{path:'platforms/lvgl',virtual:'silicts/platforms/lvgl'}];
-	const env=firmwareRustEnvironment({...tools.env,UVM_LVGL_SOURCE:tools.env.UVM_LVGL_SOURCE??join(tools.paths.vendorRoot,'vendor','lvgl'),RUSTC:tools.rustc,CARGO_TARGET_DIR:cargoTarget,UVM_FIRMWARE_APP:app,UVM_FIRMWARE_ASSETS:join(directory,'assets.rs'),...firmwareRustSelection({mode,features,videoDecoder,selectedDrivers,ioSelection})},{threading:features.threading,performance:buildOptions.performance,pathPrefixes:rustPrefixes});
+	const env=firmwareRustEnvironment({...tools.env,UVM_LVGL_SOURCE:tools.env.UVM_LVGL_SOURCE??join(tools.paths.vendorRoot,'vendor','lvgl'),RUSTC:tools.rustc,CARGO_TARGET_DIR:cargoTarget,UVM_FIRMWARE_APP:app,UVM_FIRMWARE_ASSETS:join(directory,'assets.rs'),...firmwareRustSelection({mode,features,videoDecoder,selectedDrivers,ioSelection})},{core,threading:features.threading,performance:buildOptions.performance,pathPrefixes:rustPrefixes});
 	if(ioSelection) {
 		for(const kind of ['spi','i2c'])if(ioSelection[kind]===false&&!ioSelection.shared)native.defines.push(`UVM_OMIT_${kind.toUpperCase()}_REGISTRY`);
 		if(!ioSelection.peripherals.includes('gpio-interrupt'))native.defines.push('UVM_OMIT_GPIO_INTERRUPT_BRIDGE');
@@ -455,14 +463,14 @@ export async function buildFirmware(options, { bundledEmitter = false, tools: in
 	}
 	// Cargo serializes compilation; freeze its output before another application's
 	// cross-build can replace the shared cache artifact during the IDF link.
-	const rustLibrary=join(directory,'libuvm_esp32s3.a');
+	const rustLibrary=join(directory,core.build.rustLibrary);
 	if(process.env.UVM_FIRMWARE_CARGO_TARGET_DIR)await mkdir(cargoTarget,{recursive:true});
 	await withHostLock({python:tools.python,path:process.env.UVM_FIRMWARE_CARGO_TARGET_DIR?join(cargoTarget,'firmware-cargo.lock'):join(tools.paths.build,'firmware-cargo.lock'),label:'Firmware Cargo'},async()=> {
 		// Preserve panic messages and raw stack addresses; resolve symbols on the
 		// host against firmware.elf instead of linking DWARF readers into the MCU.
-		const workspace=await prepareFirmwareWorkspace(root,cargoTarget);
+		const workspace=await prepareFirmwareWorkspace(root,cargoTarget,core);
 		run(tools.cargo,['build','--locked','--manifest-path',workspace,'--release','--target',rustTarget,'-Z','build-std=std,panic_abort','-Z','build-std-features=backtrace,panic-unwind,backtrace-trace-only',...(cargoFeatures.length?['--features',cargoFeatures.join(',')]:[]),...(options.setup?[]:['--offline'])],{env});
-		await copyFile(join(env.CARGO_TARGET_DIR,rustTarget,'release/libuvm_esp32s3.a'),rustLibrary);
+		await copyFile(join(env.CARGO_TARGET_DIR,rustTarget,'release',core.build.rustLibrary),rustLibrary);
 	});
 	let threadStacks;
 	if(features.threading) {
@@ -475,10 +483,10 @@ export async function buildFirmware(options, { bundledEmitter = false, tools: in
 	// unrelated optional RainMaker/Zigbee/speech component downloads.
 	// Pin third-party __DATE__/__TIME__ as well as IDF's own build metadata.
 	const buildEnv={...tools.env,IDF_COMPONENT_MANAGER:'0',SOURCE_DATE_EPOCH:process.env.SOURCE_DATE_EPOCH??'0'};
-	run(tools.cmake,['-S',project,'-B',build,'-G','Ninja','-DIDF_TARGET=esp32s3','-DCMAKE_EXPORT_COMPILE_COMMANDS=ON',`-DPYTHON=${tools.python}`,`-DCMAKE_MAKE_PROGRAM=${tools.ninja}`],{env:buildEnv});
+	run(tools.cmake,['-S',project,'-B',build,'-G','Ninja','-DIDF_TARGET='+core.id,'-DCMAKE_EXPORT_COMPILE_COMMANDS=ON',`-DPYTHON=${tools.python}`,`-DCMAKE_MAKE_PROGRAM=${tools.ninja}`],{env:buildEnv});
 	const resolvedConfig=JSON.parse(await readFile(join(build,'config/sdkconfig.json'),'utf8'));
 	validateFirmwareMemoryConfig(resolvedConfig,board);
-	const cxxDependencies={nativeLibraries:projectLibraryIds(native.libraries),driverPackages:selectedDrivers,arduino:native.needsArduino,canvas2d:guiWidgets?.canvas2d===true};
+	const cxxDependencies={chip:board.chip,nativeLibraries:projectLibraryIds(native.libraries),driverPackages:selectedDrivers,arduino:native.needsArduino,canvas2d:guiWidgets?.canvas2d===true};
 	const cxxRuntime=firmwareCxxPolicy(cxxDependencies);
 	validateFirmwareCxxConfig(resolvedConfig,cxxRuntime,cxxDependencies);
 	validateFirmwareProtocolConfig(resolvedConfig,features,networkSelection);
@@ -487,7 +495,7 @@ export async function buildFirmware(options, { bundledEmitter = false, tools: in
 	validateFirmwareHeapCommands(JSON.parse(await readFile(join(build,'compile_commands.json'),'utf8')),buildOptions.performance);
 	validateFirmwareImageIntegrityConfig(resolvedConfig,packageValidation);
 	const linkArgs=['--build',build,'--parallel','8'];
-	const readSize=()=>readEspIdfSize({python:tools.python,env:tools.env,mapFile:join(build,'uvm_firmware.map')});
+	const readSize=()=>readEspIdfSize({core,python:tools.python,env:tools.env,mapFile:join(build,'uvm_firmware.map')});
 	const groupSymbols=()=>inspect('nm',['-S','--defined-only',join(build,'uvm_firmware.elf')]);
 	asyncHot=await linkAsyncHot(asyncHot,{
 		chosen:options.asyncHotPath!==undefined,
@@ -498,7 +506,7 @@ export async function buildFirmware(options, { bundledEmitter = false, tools: in
 			return `${stdout}${stderr}`;
 		},
 		refusal:()=>asyncHotRefusal(groupSymbols(),resolvedConfig,staticInternalUsage(readSize())),
-		moveToFlash:()=>writeFile(join(project,'main','uvm_async_hot.lf'),asyncHotFragment('flash')),
+		moveToFlash:()=>writeFile(join(project,'main','uvm_async_hot.lf'),asyncHotFragment('flash',core)),
 	});
 	// Check the linked group before exporting or merging the image.
 	const asyncHotPath=asyncHot&&asyncHotRecord(asyncHot,groupSymbols(),inspect('objdump',[...asyncHotDumpArgs,rustLibrary]));
@@ -512,7 +520,7 @@ export async function buildFirmware(options, { bundledEmitter = false, tools: in
 	// Preserve ESP-IDF's boot header: QIO builds intentionally start the ROM
 	// loader in DIO and enable quad transfers later. Every merged segment must
 	// remain byte-identical to the corresponding individual flash artifact.
-	run(tools.python,['-m','esptool','--chip','esp32s3','merge_bin','-o',mergedBin,'--flash_mode','keep','--flash_freq','keep','--flash_size','keep',...imageArgs],{env:tools.env});
+	run(tools.python,['-m','esptool','--chip',core.id,'merge_bin','-o',mergedBin,'--flash_mode','keep','--flash_freq','keep','--flash_size','keep',...imageArgs],{env:tools.env});
 	const manifest={format:'uvm-firmware-v1',target:board.id,mode,flashLayout:layout.name,backend:mode==='aot'?'llvm':'bytecode',idf:'5.5.1',arduino:native.needsArduino?'3.3.0':null,board:board.name,memory:resolveBoardMemory(board),flashSizeMiB:board.firmware.flashSizeMiB,console:consoleConfig,packageSha256:createHash('sha256').update(binary).digest('hex'),packageBytes:binary.length,elfBytes:(await stat(elf)).size,applicationBytes:(await stat(appBin)).size,mergedBytes:(await stat(mergedBin)).size,externalAssetBytes:assetData.bytes,nativeLibraries:native.libraries,flashFiles:[...Object.entries(flash.flash_files).map(([offset,file])=>({offset,file:relative(directory,resolve(build,file)).replaceAll('\\','/')})),...(assetData.bytes?[{offset:assetsOffset,file:'assets.bin'}]:[])],physicalValidation:false};
 	manifest.hardware=description.application;
 	manifest.driverPackages=selectedDrivers.map(({driver})=>driverSnapshot(driver));
@@ -569,7 +577,7 @@ export async function buildFirmware(options, { bundledEmitter = false, tools: in
 	manifest.storage=storage;
 	if(storageSelection)manifest.storageSelection=storageSelection;
 	if(threadStacks)manifest.threadStacks=threadStacks;
-	manifest.platformComponents=firmwareComponents(features,{arduino:native.needsArduino,usbDfu:Boolean(usbDfu),nativeLibraries:projectLibraryIds(native.libraries),nativeImports:description.nativeImports??[],project:projectRoot,policies:driverPolicies,audioDecoders,videoDecoder}).requires;
+	manifest.platformComponents=firmwareComponents(features,{chip:board.chip,arduino:native.needsArduino,usbDfu:Boolean(usbDfu),nativeLibraries:projectLibraryIds(native.libraries),nativeImports:description.nativeImports??[],project:projectRoot,policies:driverPolicies,audioDecoders,videoDecoder}).requires;
 	if(usbDfu)manifest.usbDfu={version:usbDfu.version,sha256:usbDfu.sha256};
 	manifest.sizeReport=firmwareSizeReport({
 		idfSize:readSize(),
@@ -580,7 +588,7 @@ export async function buildFirmware(options, { bundledEmitter = false, tools: in
 	const asyncMemory=firmwareAsyncMemory({asyncInputs,startup:description.startup,ownerTurn:description.ownerTurn},manifest.memory,manifest.sizeReport.ram.staticInternal,resolvedConfig);
 	if(asyncMemory)manifest.asyncMemory=asyncMemory;
 	await writeFile(join(directory,'firmware.json'),JSON.stringify(manifest,null,'\t')+'\n');
-	console.log(`Built ESP32-S3 ${mode} firmware: ${appBin} (${manifest.applicationBytes} bytes). No device was flashed.`);
+	console.log(`Built ${core.name} ${mode} firmware: ${appBin} (${manifest.applicationBytes} bytes). No device was flashed.`);
 	if(manifest.nativeAudit) {
 		const {irGapSites,unexplainedIrSites,linkedGapSites,unexplainedGapSites,unresolvedTransfers}=manifest.nativeAudit;
 		console.log(`Native audit lists ${irGapSites} IR sites to review (${unexplainedIrSites} without a reason), ${linkedGapSites} linked direct sites (${unexplainedGapSites} without a reason) and ${unresolvedTransfers} unresolved transfers in ${helperReportFile}.`);
@@ -593,9 +601,9 @@ export async function buildFirmware(options, { bundledEmitter = false, tools: in
 	console.log(`Performance profile: ${performance.profile}; I-cache: ${performance.instructionCacheKiB} KiB; heap -O${performance.heapOptLevel}; Rust opt-level ${performance.rustOptLevel}`);
 	console.log(`Core debug: ${buildOptions.coreDebugLevel}; CPU: ${buildOptions.cpuFrequencyMHz} MHz; USB DFU on boot: ${buildOptions.usbDfuOnBoot?'enabled':'disabled'}`);
 	console.log(`Firmware features: GUI ${gui?'enabled':'omitted'}; networking ${network?`enabled (${features.networkApis.join(', ')}; HTTP server ${networkSelection.httpServer?'linked':'omitted'})`:'omitted'}; filesystem ${features.filesystem?`enabled (${features.filesystemDrivers.join(', ')})`:'omitted'}; audio ${features.audio?`enabled (${features.audioDriver})`:'omitted'}; peripheral drivers: ${features.peripheralDrivers.join(', ')||'omitted'}; native libraries: ${native.libraries.length}`);
-	if(audioDecoders.codecs.length)console.log(`Native audio decoding: ${audioDecoders.codecs.join(', ')}; pinned esp_audio_codec ${decoderDependency.version}; software decoder on ESP32-S3`);
+	if(audioDecoders.codecs.length)console.log(`Native audio decoding: ${audioDecoders.codecs.join(', ')}; pinned esp_audio_codec ${decoderDependency.version}; software decoder on ${core.name}`);
 	if(videoDecoder.h264)console.log('Native H.264 decoding: pinned '+(videoDecoder.openh264?'OpenH264 ':'esp_h264 ')+h264Dependency.version+' software decoder');
-	if(videoDecoder.jpeg)console.log(`Native JPEG decoding: pinned esp_new_jpeg ${videoDependency.version}; software decoder on ESP32-S3`);
+	if(videoDecoder.jpeg)console.log(`Native JPEG decoding: pinned esp_new_jpeg ${videoDependency.version}; software decoder on ${core.name}`);
 	if(threadStacks)console.log(`Application threads: automatic ${threadStacks.allocationBytes}-byte internal stacks; bounded ${threadStacks.maxCallDepth}-frame analysis with runtime reserve (thread-stacks.json)`);
 	if(asyncMemory)console.log(formatFirmwareAsyncMemory(asyncMemory));
 	console.log(formatFirmwareSizeReport(manifest.sizeReport));

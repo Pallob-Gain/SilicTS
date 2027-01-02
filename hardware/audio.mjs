@@ -1,5 +1,8 @@
 // SilicTS build-time audio wiring validation. Project license not selected.
 
+import { resolveCore } from './cores.mjs';
+import { nativeDriverPlatform } from './drivers.mjs';
+
 function object(value, fields, label) {
 	if (!value || typeof value !== 'object' || Array.isArray(value) || Object.keys(value).some(key => !fields.includes(key)))
 		throw new Error(`Invalid audio ${label}`);
@@ -13,6 +16,7 @@ function checkDriver(driver) {
 export function validateAudio(board, chip) {
 	const audio = board.defaultAudio;
 	if (audio === undefined) return;
+	if (!resolveCore(board.chip).features.audio) throw new Error(`Chip ${board.chip} does not support a physical audio codec`);
 	const integer = (value, min, max, label) => {
 		if (!Number.isInteger(value) || value < min || value > max) throw new Error(`Invalid audio ${label}`);
 	};
@@ -160,7 +164,7 @@ export function resolveAudio(board, chip, { pin, ports, buses, display, touch, d
 	const driver = driverLookup('audio', cfg.driver);
 	if (driver.transport !== 'i2s' || control.frequencyHz > driver.maxFrequencyHz || (driver.address != null && control.address !== driver.address))
 		throw new Error('Audio driver does not support this codec connection');
-	for (const signal of driver.platforms?.[board.chip]?.requiredSignals ?? []) if (i2s[signal] == null) throw new Error(`Audio driver requires ${signal}`);
+	for (const signal of nativeDriverPlatform(driver, board.chip)?.requiredSignals ?? []) if (i2s[signal] == null) throw new Error(`Audio driver requires ${signal}`);
 	selected.push(driver);
 	const shared = buses.find(bus => bus.kind === 'i2c' && bus.port === control.port);
 	if (shared) {

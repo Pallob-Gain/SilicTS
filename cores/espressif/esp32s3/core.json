@@ -1,0 +1,91 @@
+{
+	"format": "silicts-core-v1",
+	"id": "esp32s3",
+	"name": "ESP32-S3",
+	"vendor": "espressif",
+	"architecture": "xtensa",
+	"platform": "esp-idf",
+	"cpu": "esp32s3",
+	"toolchain": "esp32s3",
+	"driverPlatform": "esp32s3",
+	"platformSources": "platforms/esp32s3",
+	"romFile": "esp32s3_rev0_rom.elf",
+	"build": {
+		"targetTriple": "xtensa-esp-elf",
+		"rustTarget": "xtensa-esp32s3-espidf",
+		"rustFlags": [
+			"-Ctarget-feature=-s32c1i"
+		],
+		"rustLibrary": "libuvm_esp32s3.a",
+		"gccPrefix": "xtensa-esp32s3-elf",
+		"gccTool": "xtensa-esp-elf",
+		"elfMachine": 94,
+		"hardwareLoops": true
+	},
+	"memory": {
+		"flashMiB": [
+			8,
+			16
+		],
+		"requiresPsram": true,
+		"legacyPsram": {
+			"sizeMiB": 8,
+			"interface": "octal"
+		}
+	},
+	"console": {
+		"transports": [
+			"uart",
+			"usb",
+			"none"
+		],
+		"uartPort": 0,
+		"baudRate": 115200
+	},
+	"features": {
+		"storage": true,
+		"audio": true,
+		"displayInterface": "esp-lcd-spi-rgb565-v1",
+		"i2sPorts": [
+			0,
+			1
+		],
+		"touchInterface": "i2c-touch-v1",
+		"audioInterface": "i2s-codec-v1",
+		"panelFormat": "rgb565"
+	},
+	"decoders": {
+		"mp3": [
+			"esp_audio_codec-software"
+		],
+		"aac": [
+			"esp_audio_codec-software"
+		],
+		"jpeg": [
+			"esp_new_jpeg-software"
+		],
+		"h264": [
+			"esp-h264",
+			"openh264"
+		]
+	},
+	"numeric": {
+		"pointerBits": 32,
+		"softwareDouble": true
+	},
+	"ports": {
+		"spi": {
+			"SPI2": 2,
+			"SPI3": 3
+		},
+		"i2c": {
+			"I2C0": 0,
+			"I2C1": 1
+		},
+		"uart": {
+			"UART0": 0,
+			"UART1": 1,
+			"UART2": 2
+		}
+	}
+}

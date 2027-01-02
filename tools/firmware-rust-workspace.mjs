@@ -1,4 +1,5 @@
 // SilicTS firmware-only Cargo workspace. Project license not selected.
+import { defaultFirmwareCore } from '../hardware/cores.mjs';
 import { createHash, randomUUID } from 'node:crypto';
 import { lstat, mkdir, readFile, readdir, rename, unlink, writeFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
@@ -28,7 +29,7 @@ async function directory(path) {
 }
 
 // The caller holds the firmware Cargo lock for this target throughout the build.
-export async function prepareFirmwareWorkspace(root, cargoTarget) {
+export async function prepareFirmwareWorkspace(root, cargoTarget, core = defaultFirmwareCore) {
 	const target = resolve(cargoTarget);
 	await directory(target);
 	const workspace = join(target, 'silicts-rust');
@@ -43,14 +44,14 @@ export async function prepareFirmwareWorkspace(root, cargoTarget) {
 			else if (entry.isSymbolicLink()) throw new Error('Unexpected Rust source link at ' + source);
 		}
 	}
-	for (const crate of ['platforms/esp32s3', 'runtime', 'platforms/lvgl']) {
-		const from = join(root, crate), prefix = crate === 'platforms/esp32s3' ? '' : crate + '/';
+	for (const crate of [core.platformSources, 'runtime', 'platforms/lvgl']) {
+		const from = join(root, crate), prefix = crate === core.platformSources ? '' : crate + '/';
 		const manifest = await readFile(join(from, 'Cargo.toml'));
 		files.set(prefix + 'Cargo.toml', prefix ? manifest : firmwareManifest(manifest.toString()));
 		if (crate !== 'runtime') files.set(prefix + 'build.rs', await readFile(join(from, 'build.rs')));
 		await sources(join(from, 'src'), prefix + 'src');
 	}
-	files.set('Cargo.lock', await readFile(join(root, 'platforms/esp32s3/Cargo.lock')));
+	files.set('Cargo.lock', await readFile(join(root, core.platformSources, 'Cargo.lock')));
 
 	// Only remove obsolete files that this workspace previously wrote and
 	// which still match its record. Never use paths taken from the record.

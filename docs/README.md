@@ -27,6 +27,7 @@ A standalone app uses the `silicts` manager. In the checkout, `node tools/silict
 | [Feature implementation tracker](feature-status.md) | Implemented, partial, and not-yet-implemented language, runtime, UI, and platform features |
 | [Application guide](application-guide.md) | Entry points, imports, optional displays, interactive GPIO, console logging, CLI usage, and migration from direct TSX builds |
 | [Display and touch setup](display-touch-guide.md) | Display rotation, attached touch, board defaults, explicit FT6336G wiring, and package/source compatibility |
+| [Chip cores](chip-cores.md) | How the compiler selects controllers, drivers, toolchains and native firmware for a board |
 | [Board references and native drivers](board-and-driver-guide.md) | Custom JSON boards, independently packaged drivers, frozen configuration, and native build selection |
 | [Board/driver device validation](board-driver-validation.md) | Hosyond transfer benchmarks, external-package proof, artifact sizes, and unused-feature checks |
 | [Native widgets](widgets-guide.md) | Reusable native controls, keyboard, tabs, scrolling, charts, bounded events, and the TSX Widgets demo |

@@ -1,6 +1,6 @@
 // SilicTS linked hardware driver verification. Project license not yet selected.
 import { firmwareManifestIoSelection, validatePeripheralDrivers } from './firmware-features.mjs';
-import { driverSymbolCatalog, driverSymbolMetadata } from '../hardware/drivers.mjs';
+import { driverSymbolCatalog, driverSymbolMetadata, nativeDriverPlatform } from '../hardware/drivers.mjs';
 const touchSymbols = ['uvm_touch_open', 'uvm_touch_poll', 'uvm_touch_close'];
 const peripheralSymbols = {
 	adc: 'adc_oneshot_new_unit',
@@ -95,15 +95,17 @@ export function validateFirmwarePeripheralSymbols(symbols, features, { nativeLib
 }
 
 /** Validate exact function definitions from GNU nm -C --defined-only output. */
-export function validateFirmwareDriverSymbols(symbols, features, { nativeLibraries = [], project, driverSnapshots } = {}) {
+export function validateFirmwareDriverSymbols(symbols, features, { nativeLibraries = [], project, driverSnapshots, chip } = {}) {
 	if (typeof symbols !== 'string' || !Array.isArray(nativeLibraries)) throw new Error('Invalid firmware driver symbol inputs');
 	if (!features || typeof features.gui !== 'boolean' || (!features.gui && (features.displayDriver !== null || features.touchDriver !== null)))
 		throw new Error('Invalid firmware display/touch driver selection');
 	function selected(kind, id) {
-		if (driverSnapshots === undefined) return driverSymbolMetadata(kind, id, { project });
+		if (driverSnapshots === undefined) return driverSymbolMetadata(kind, id, { project, chip });
 		const snapshot = driverSnapshots.find(item => item.kind === kind && item.id === id);
 		if (!snapshot) throw new Error('Missing frozen selected driver');
-		return { driver: snapshot.manifest, native: snapshot.manifest.platforms.esp32s3 };
+		const native = nativeDriverPlatform(snapshot.manifest, chip);
+		if (!native) throw new Error('Missing frozen driver implementation for selected core');
+		return { driver: snapshot.manifest, native };
 	}
 	let display, touch;
 	try {
@@ -111,12 +113,12 @@ export function validateFirmwareDriverSymbols(symbols, features, { nativeLibrari
 		touch = features.touchDriver == null ? null : selected('touch', features.touchDriver);
 	} catch (error) { throw new Error(`Invalid firmware display/touch driver selection: ${error.message}`); }
 	const defined = functionDefinitions(symbols);
-	const candidates = driverSymbolCatalog({ project, builtinsOnly: driverSnapshots !== undefined });
-	if (display && !candidates.some(driver => driver.platforms.esp32s3.factory === display.native.factory)) candidates.push(display.driver);
+	const candidates = driverSymbolCatalog({ project, chip, builtinsOnly: driverSnapshots !== undefined });
+	if (display && !candidates.some(driver => nativeDriverPlatform(driver, chip).factory === display.native.factory)) candidates.push(display.driver);
 	if (display && !defined.has(display.native.factory)) throw new Error(`Missing selected ${display.driver.id} display driver symbol: ${display.native.factory}`);
 	const displaySymbols = new Set();
 	for (const driver of candidates) {
-		const symbol = driver.platforms.esp32s3.factory;
+		const symbol = nativeDriverPlatform(driver, chip).factory;
 		if (defined.has(symbol)) displaySymbols.add(symbol);
 		// Multiple package IDs can intentionally wrap the same vendor factory.
 		if (display?.native.factory !== symbol && defined.has(symbol) && nativeLibraries.length === 0)

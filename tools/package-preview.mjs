@@ -8,6 +8,8 @@ import {
 import { basename, dirname, join, relative, resolve, sep } from 'node:path';
 import { parseArgs } from 'node:util';
 import { CURRENT_PACKAGE_VERSION } from '../compiler/opcodes.mjs';
+import { firmwareCores } from '../hardware/cores.mjs';
+import { coreBundleFiles } from './managed-core.mjs';
 import { resolveDriver } from '../hardware/drivers.mjs';
 import { TYPED_AOT_ABI_VERSION } from './aot-lowering.mjs';
 import { previewNotices } from './preview-notices.mjs';
@@ -69,15 +71,18 @@ async function stage(stageDir, options) {
 		if (/^firmware(?:-[\w-]+)?\.mjs$/.test(file)) firmware('tools/' + file);
 	}
 	for (const file of ['aot/prelude/uvm_prelude.c', 'aot/prelude/uvm_prelude.h',
-		'runtime/Cargo.toml', 'platforms/esp32s3/Cargo.toml', 'platforms/esp32s3/Cargo.lock',
-		'platforms/esp32s3/build.rs', 'platforms/lvgl/Cargo.toml', 'platforms/lvgl/build.rs',
+		'runtime/Cargo.toml', 'platforms/lvgl/Cargo.toml', 'platforms/lvgl/build.rs',
 		'platforms/lvgl/prepare_tiny_ttf.py', 'platforms/lvgl/setup.py', 'platforms/lvgl/vendor.json',
 		'platforms/lvgl/THIRD_PARTY_NOTICES.md']) firmware(file);
-	for (const file of readdirSync(join(root, 'platforms/esp32s3'))) {
-		if (/^(sdkconfig(?:\.[\w-]+)?\.defaults|partitions(?:-[\w-]+)?\.csv)$/.test(file)) firmware('platforms/esp32s3/' + file);
+	const sources = ['runtime/src', 'platforms/lvgl/native', 'platforms/lvgl/src', 'platforms/common'];
+	for (const base of new Set(firmwareCores.map(core => core.platformSources))) {
+		for (const file of ['Cargo.toml', 'Cargo.lock', 'build.rs']) firmware(base + '/' + file);
+		for (const file of readdirSync(join(root, base))) {
+			if (/^(sdkconfig(?:\.[\w-]+)?\.defaults|partitions(?:-[\w-]+)?\.csv)$/.test(file)) firmware(base + '/' + file);
+		}
+		sources.push(base + '/src', base + '/main');
 	}
-	for (const dir of ['runtime/src', 'platforms/esp32s3/src', 'platforms/esp32s3/main',
-		'platforms/lvgl/native', 'platforms/lvgl/src', 'platforms/common']) walk(join(root, dir), name => {
+	for (const dir of sources) walk(join(root, dir), name => {
 		if (/\.(rs|c|cpp|h|inc|projbuild)$/.test(name)) firmware(dir + '/' + name);
 	});
 	copy(process.execPath, 'engine/node.exe', 'node');
@@ -109,11 +114,11 @@ async function stage(stageDir, options) {
 	for (const file of readdirSync(join(root, 'tools'))) {
 		if (/^managed-[\w-]+\.mjs$/.test(file) && !files.has('engine/tools/' + file)) engine('tools/' + file);
 	}
-	for (const dir of ['compiler', 'sdk', 'hardware']) walk(join(root, dir), name => {
+	for (const dir of ['compiler', 'sdk', 'hardware', 'cores']) walk(join(root, dir), name => {
 		if (/\.(mjs|ts|json|h|c|cpp)$|\/(LICENSE|NOTICE\.md)$/.test(name)) engine(dir + '/' + name, dir);
 	});
 	for (const file of ['compiler/index.mjs', 'sdk/lib/silicts.d.ts', 'sdk/widgets/index.d.ts', 'hardware/boards/ES3C28P.json',
-		'hardware/boards/desktop.json', 'node_modules/pngjs/lib/png.js']) {
+		'hardware/boards/desktop.json', 'node_modules/pngjs/lib/png.js', ...coreBundleFiles()]) {
 		if (!files.has('engine/' + file)) throw new Error('Missing preview input ' + file);
 	}
 	// Board policy fingerprints include the declared native driver files and

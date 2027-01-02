@@ -28,7 +28,7 @@ function fixture(t, versions = []) {
 	fs.mkdirSync(join(home, 'tools/vscode-extension'), { recursive: true });
 	fs.mkdirSync(join(home, 'registry'));
 	fs.mkdirSync(join(project, 'src'), { recursive: true });
-	for (const folder of ['compiler', 'hardware', 'node_modules']) link(join(engineRoot, folder), join(home, folder));
+	for (const folder of ['compiler', 'hardware', 'cores', 'node_modules']) link(join(engineRoot, folder), join(home, folder));
 	for (const file of ['package.json', 'tools/vscode-extension/catalog.cjs', 'tools/managed-community.mjs',
 		'tools/managed.mjs', 'tools/managed-project.mjs', 'tools/aot-lowering.mjs'])
 		fs.copyFileSync(join(engineRoot, file), join(home, file));

@@ -4,7 +4,8 @@ import { existsSync, constants } from 'node:fs';
 import { lstat, rename, mkdir, open, readFile, readdir, writeFile } from 'node:fs/promises';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { resolveHardwareChip, validateHardwareConfig, usesOnboardDisplay } from '../hardware/catalog.mjs';
-import { resolveDriver } from '../hardware/drivers.mjs';
+import { firmwareCore } from '../hardware/cores.mjs';
+import { resolveDriver, nativeDriverPlatform } from '../hardware/drivers.mjs';
 import { firmwareBoard, firmwareConsole } from './firmware-boards.mjs';
 
 export const MAX_FIRMWARE_PACKAGE_BYTES=8*1024*1024;
@@ -105,14 +106,15 @@ export async function readFirmwarePackage(input) {
 
 export function validateFirmwareHardware(description,native={},consoleMode='uart') {
 	const hardware=description?.application;
-	if(!hardware||hardware.chip!=='esp32s3')throw new Error('Rebuild the application with a supported ESP32-S3 --target');
+	if(!hardware?.chip)throw new Error('Rebuild the application with a supported firmware --target');
 	const board=firmwareBoard(hardware),console=firmwareConsole(consoleMode,board);
+	const core=firmwareCore(board.chip);
 	if(hardware.revision!==board.revision)throw new Error('Firmware hardware revision does not match the selected board profile');
 	if(hardware.display){
 		if(native.exclusiveDisplay)throw new Error('Native display library owns the display; do not also create an LVGL display');
 		const frozen=hardware.boardPolicy?.drivers?.find(driver=>driver.kind==='display');
 		const driver=frozen??resolveDriver('display',hardware.display.driver);
-		if((!frozen&&driver.platforms?.esp32s3?.interface!=='esp-lcd-spi-rgb565-v1')||driver.transport!=='spi'||hardware.display.connection?.kind!=='spi')throw new Error('ESP firmware display requires a native SPI RGB565 driver package');
+		if((!frozen&&nativeDriverPlatform(driver,board.chip)?.interface!==core.features.displayInterface)||driver.transport!=='spi'||hardware.display.connection?.kind!=='spi')throw new Error('ESP firmware display requires a native SPI RGB565 driver package');
 		if(hardware.display.connection.frequencyHz>(driver.maxFrequencyHz??40000000))throw new Error('Display SPI frequency exceeds the selected native driver limit');
 	}
 	// Reuse the declarative board/chip catalog; no duplicate lists of valid pins.
@@ -123,7 +125,7 @@ export function validateFirmwareHardware(description,native={},consoleMode='uart
 	for(const uart of validated.uarts??[]){pins.add(uart.pins.tx);pins.add(uart.pins.rx);}
 	for(const bus of validated.buses)for(const pin of Object.values(bus.pins))if(pin!==null)pins.add(pin);
 	for(const drive of validated.drives??[])for(const pin of Object.values(drive.connection?.pins??{}))if(pin!==null)pins.add(pin);
-	if(validated.audio){const a=validated.audio;if(![0,1].includes(a.i2s.port))throw new Error('ESP32-S3 audio requires I2S controller 0 or 1');for(const key of ['sda','scl'])pins.add(a.control[key]);for(const key of ['mclk','bclk','ws','dataOut','dataIn'])if(a.i2s[key]!=null)pins.add(a.i2s[key]);if(a.amplifier)pins.add(a.amplifier.pin);}
+	if(validated.audio){const a=validated.audio;if(!core.features.i2sPorts.includes(a.i2s.port))throw new Error(core.name+' audio requires I2S controller '+core.features.i2sPorts.join(' or '));for(const key of ['sda','scl'])pins.add(a.control[key]);for(const key of ['mclk','bclk','ws','dataOut','dataIn'])if(a.i2s[key]!=null)pins.add(a.i2s[key]);if(a.amplifier)pins.add(a.amplifier.pin);}
 	if(validated.display)for(const name of ['cs','dc','reset']){const pin=validated.display.connection?.[name];if(pin!==null&&pin!==undefined)pins.add(pin);}
 	if(validated.touch)for(const name of ['reset','interrupt']){const pin=validated.touch.connection?.[name];if(pin!==null&&pin!==undefined)pins.add(pin);}
 	if(console.transport==='uart') {

@@ -5,13 +5,12 @@ import { configuration } from '../configuration.mjs';
 const source = relative => fileURLToPath(new URL(relative, import.meta.url));
 const types = source('../types.ts');
 
-export function configureUart(value) {
+export function configureUart(value, context) {
 	configuration(value, ['port', 'pins', 'baudRate', 'dataBits', 'parity', 'stopBits'], ['port', 'pins']);
 	configuration(value.pins, ['tx', 'rx'], ['tx', 'rx']);
-	const match = typeof value.port === 'string' && /^UART([012])$/.exec(value.port);
-	if (!match) throw new Error(`Invalid UART port ${typeof value.port === 'object' ? 'object' : value.port}`);
+	const port = context.port('uart', value.port);
 	return {
-		port: Number(match[1]), pins: { ...value.pins }, baudRate: value.baudRate ?? 115200,
+		port, pins: { ...value.pins }, baudRate: value.baudRate ?? 115200,
 		dataBits: value.dataBits ?? 8, parity: value.parity ?? 'none', stopBits: value.stopBits ?? 1,
 		onReadable: null,
 	};

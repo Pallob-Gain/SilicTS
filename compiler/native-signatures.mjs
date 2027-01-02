@@ -1,8 +1,5 @@
 // SilicTS native library signature projection. Project license not selected.
-// Native host library discovery and desktop usize/isize must agree.
-export function hostWordBits(arch = process.arch) {
-	return ['ia32','arm','mips','mipsel','ppc'].includes(arch) ? 32 : 64;
-}
+export { hostWordBits } from '../hardware/host.mjs';
 
 const primitiveTypes = ['u8', 'i8', 'u16', 'i16', 'u32', 'i32', 'u64', 'i64', 'f32', 'f64'];
 

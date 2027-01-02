@@ -1,4 +1,5 @@
 // SilicTS data-only board/platform discovery. Project license not selected.
+import { firmwareCores } from './cores.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -78,7 +79,7 @@ export function resolveBoardMemory(board) {
 	if (legacy !== undefined && !(board.chip === 'desktop' && legacy === 0)) integer(legacy, 1, 128, 'Legacy flash size');
 	if (!explicit) return {
 		flash: legacy ? { sizeMiB: legacy } : null,
-		psram: board.chip === 'esp32s3' && legacy ? { sizeMiB: 8, interface: 'octal' } : null,
+		psram: legacy ? structuredClone(firmwareCores.find(core => core.id === board.chip)?.memory.legacyPsram ?? null) : null,
 	};
 	const memory = object(board.memory, 'Board memory');
 	if (Object.keys(memory).some(key => !['flash', 'psram'].includes(key))) throw new Error('Unknown board memory field');

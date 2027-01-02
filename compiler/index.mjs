@@ -59,7 +59,7 @@ import { Captures } from './captured-variables.mjs';
 import { ImageAssets, assetMode } from './assets.mjs';
 import { FontAssets, fontSourceBrand } from './fonts.mjs';
 import { compilerLibraries, machineLibraryFiles } from './libraries.mjs';
-import { hostWordBits } from './native-signatures.mjs';
+import { resolveCore } from '../hardware/cores.mjs';
 import { DYNAMIC_STYLE, STYLE_CHOICES, encodeStyle, resolveColor, styleBindingCode, styleCode, styleSelectsBold } from './widget-records.mjs';
 import { resolveTarget, validateHardwareConfig, createBoardPolicy } from '../hardware/catalog.mjs';
 import { selectSdk } from './sdk-selection.mjs';
@@ -237,10 +237,9 @@ function compileProgram(source, { fileName = 'app.tsx', files = {}, target, asse
 	const nativeSymbols = [...compiler.sdk.natives.keys(), ...compiler.sdk.resources.keys(),
 		...compiler.sdk.methods.keys(), ...compiler.sdk.callbacks.keys(), ...compiler.sdk.nativeMethods.keys()];
 	compiler.builtins = createBuiltinRegistry(program, { sdk: sdkDirectory, numerics, nativeSymbols, nativeTypes: compiler.sdk.nativeTypes });
-	const pointer = compiler.profile.chip === 'desktop' ? hostWordBits() : 32;
+	const { pointerBits: pointer, softwareDouble } = compiler.core.numeric;
 	const report = machineReport(program, catalog, compiler.builtins, fileName, {
-		projectRoot, pointer, exactThreads,
-		softwareDouble: compiler.profile.chip !== 'desktop',
+		projectRoot, pointer, softwareDouble, exactThreads,
 		...(numericWarnings !== undefined ? { numericWarnings } : {}),
 		...(warningsAsErrors !== undefined ? { warningsAsErrors } : {}),
 	});
@@ -820,14 +819,16 @@ class BootstrapCompiler extends Compiler {
 		this.assets = this.imageAssets.assets;
 		this.fontAssets = new FontAssets(assets);
 		this.target = target;
-		try { this.profile = resolveTarget(target); }
-		catch (error) { this.fail(sourceFile, error.message); }
-		// Every firmware display is an RGB565 panel: compile images to its format.
-		this.imageAssets.panel = this.profile.chip !== 'desktop';
+		try {
+			this.profile = resolveTarget(target);
+			this.core = resolveCore(this.profile.chip);
+		} catch (error) { this.fail(sourceFile, error.message); }
+		// Preconvert panel images only for a core with the matching native format.
+		this.imageAssets.panel = this.core.features.panelFormat === 'rgb565';
 		this.sourceModules = catalog.sourceModules;
 		this.sdkSource = file => program.getSourceFile(catalog.source(file));
 		this.components = new ComponentTemplates(this, (value, node) => decodeEntities(value, node, this));
-		this.sdk = new BindingRegistry(program, checker, catalog);
+		this.sdk = new BindingRegistry(program, checker, catalog, this.profile.chip);
 		this.sdkRoot = catalog.root;
 		this.callbackContracts = new CallbackContracts(this, catalog.contracts);
 	}

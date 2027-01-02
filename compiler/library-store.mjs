@@ -5,6 +5,7 @@ import path from 'node:path';
 import { createHash } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { userDirectories } from '../tools/toolchain-paths.mjs';
+import { pinsMatch } from './library-pins.mjs';
 import { nativeInputs } from '../tools/native-snapshot.mjs';
 
 export const digest = data => createHash('sha256').update(data).digest('hex');
@@ -119,8 +120,4 @@ export function managedPins(root) {
 	return pins;
 }
 
-export function pinsMatch(specs, pins) {
-	return !!pins && typeof pins === 'object' && !Array.isArray(pins) && Object.keys(pins).length === Object.keys(specs).length &&
-		Object.entries(specs).every(([id, spec]) => Object.hasOwn(pins, id) && pins[id] && isDeepStrictEqual(spec, pins[id].spec) &&
-			/^[0-9a-f]{64}$/.test(pins[id].integrity));
-}
+export { pinsMatch };

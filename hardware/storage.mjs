@@ -1,5 +1,6 @@
 // SilicTS board storage descriptions and resource validation. No license selected.
 import { isDeepStrictEqual } from 'node:util';
+import { resolveCore } from './cores.mjs';
 const own = (value, allowed, required, label) => {
 	if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error(`${label} must be an object`);
 	for (const key of Object.keys(value)) if (!allowed.includes(key)) throw new Error(`${label}: unknown property ${key}`);
@@ -25,8 +26,9 @@ export function resolveDrives(board, chip, { pin, ports }, supplied) {
 			return { name, type: 'directory', filesystem: 'host' };
 		}
 		if (item.filesystem !== 'fatfs') throw new Error(`${prefix}: physical drives require fatfs`);
+		if (!resolveCore(board.chip).features.storage) throw new Error(`${prefix}: unsupported storage device`);
 		if (item.type === 'flash') {
-			if (board.chip !== 'esp32s3' || item.connection) throw new Error(`${prefix}: flash requires an ESP32-S3 partition`);
+			if (item.connection) throw new Error(`${prefix}: flash requires a local partition`);
 			own(item.partition, ['label', 'offset', 'size'], ['label', 'offset', 'size'], `${prefix} partition`);
 			const { label, offset, size } = item.partition;
 			if (!/^[a-z][a-z0-9_]{0,15}$/.test(label) || ['nvs', 'phy_init', 'factory', 'uvm_assets'].includes(label) || labels.has(label)) throw new Error(`${prefix}: invalid or duplicate partition label`);
@@ -39,7 +41,7 @@ export function resolveDrives(board, chip, { pin, ports }, supplied) {
 			partitions.push({ offset, size });
 			return { name, type: item.type, filesystem: item.filesystem, partition: { label, offset, size } };
 		}
-		if (!['sdcard', 'emmc'].includes(item.type) || board.chip !== 'esp32s3' || item.partition) throw new Error(`${prefix}: unsupported storage device`);
+		if (!['sdcard', 'emmc'].includes(item.type) || item.partition) throw new Error(`${prefix}: unsupported storage device`);
 		const connection = item.connection;
 		own(connection, ['kind', 'port', 'width', 'frequencyHz', 'pins'], ['kind', 'port', 'frequencyHz', 'pins'], `${prefix} connection`);
 		const frequencyHz = integer(connection.frequencyHz, 400000, 40000000, `${prefix} frequency`);

@@ -22,6 +22,8 @@ async function fixture(t) {
 	// folder; the actual uploader checks segments, layout and build lock.
 	const folder = join(root, 'tools');
 	await mkdir(folder);
+	await mkdir(join(root, 'hardware'));
+	await writeFile(join(root, 'hardware/cores.mjs'), 'export * from ' + JSON.stringify(source('../hardware/cores.mjs').href));
 	for (const name of ['managed-device-io.mjs', 'upload-firmware.mjs', 'device-lock.mjs', 'host-lock.mjs', 'host_lock.py'])
 		await copyFile(source(name), join(folder, name));
 	for (const name of ['firmware-validation.mjs', 'firmware-layout.mjs', 'firmware-boards.mjs'])

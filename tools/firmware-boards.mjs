@@ -1,4 +1,5 @@
 // SilicTS firmware board and console configuration. Project license not selected.
+import { firmwareCore } from '../hardware/cores.mjs';
 import { resolveBoardMemory } from '../hardware/board-packages.mjs';
 import { resolveTarget, resolveHardwareBoard } from '../hardware/catalog.mjs';
 
@@ -6,16 +7,19 @@ export function firmwareBoard(target) {
 	let board;
 	try { board = target && typeof target === 'object' ? resolveHardwareBoard(target) : resolveTarget(target); }
 	catch (error) { throw new Error(`Unsupported firmware target: ${error.message}`); }
-	if (board.chip !== 'esp32s3' || ![8, 16].includes(board.firmware?.flashSizeMiB)) throw new Error('Unsupported firmware target: requires an ESP32-S3 board with 8 or 16 MiB flash');
-	if (!resolveBoardMemory(board).psram) throw new Error('ESP32-S3 firmware currently requires declared PSRAM');
+	const core = firmwareCore(board.chip);
+	if (target?.chip !== undefined && board.chip !== target.chip) throw new Error('Firmware chip does not match board');
+	if (!core.memory.flashMiB.includes(board.firmware?.flashSizeMiB)) throw new Error(`Unsupported firmware target: requires an ${core.name} board with ${core.memory.flashMiB.join(' or ')} MiB flash`);
+	if (core.memory.requiresPsram && !resolveBoardMemory(board).psram) throw new Error(core.name + ' firmware currently requires declared PSRAM');
 	return board;
 }
 
 export function firmwareConsole(mode, board) {
-	if (!['uart', 'usb', 'none'].includes(mode)) throw new Error('--console must be uart, usb, or none');
+	const { console: config } = firmwareCore(board.chip);
+	if (!config.transports.includes(mode)) throw new Error('--console must be uart, usb, or none');
 	if (mode !== 'uart') return { transport: mode };
 	const uart = board.firmware.consoleUart;
-	if (!uart || uart.port !== 0 || uart.baudRate !== 115200 || uart.tx === uart.rx
+	if (!uart || uart.port !== config.uartPort || uart.baudRate !== config.baudRate || uart.tx === uart.rx
 		|| [uart.tx, uart.rx].some(pin => !Number.isInteger(pin) || !board.exposedPins.includes(pin) || Object.hasOwn(board.reservedPins, pin))) {
 		throw new Error('Invalid board console UART configuration');
 	}

@@ -11,7 +11,8 @@ import { installListedArguments } from './listed-arguments.mjs';
 import { createBuiltinRegistry, rejectTrustedOverrides } from './builtins.mjs';
 import { BindingRegistry } from './bindings.mjs';
 import { compilerLibraries, machineLibraryFiles } from './libraries.mjs';
-import { hostWordBits } from './native-signatures.mjs';
+import { loadBoard } from '../hardware/board-packages.mjs';
+import { defaultFirmwareCore, resolveCore } from '../hardware/cores.mjs';
 import { readNumericConfig } from './numeric-config.mjs';
 import { validateSoundTypes, previewMachineTypes } from './sound.mjs';
 /** Type-check only; no lowering, package generation, runtime execution or board access. */
@@ -85,7 +86,9 @@ function checkFiles(configFile, { sdkOnly = false, virtualFiles = new Map(), num
 	const entry = entryFile ?? roots.find(name => !inSdkDirectory(sdk, name) && !program.getSourceFile(name)?.isDeclarationFile) ?? file;
 	const report = machineReport(program, catalog, builtins, entry, {
 		target, pointer, softwareDouble, exactThreads, projectRoot: path.dirname(file), ...policy });
-	const diagnostics = ordinary.length ? ordinary : validateSoundTypes(program, {
+	// Without a valid target or warning policy there is no machine report.
+	// Running the second pass alone would add spurious numeric type errors.
+	const diagnostics = ordinary.length || (report && !report.kinds) ? ordinary : validateSoundTypes(program, {
 		...sound, nativeBindings: libraries?.natives, machineReport: report?.kinds ? report : undefined,
 	});
 	report?.release?.();
@@ -103,12 +106,27 @@ export function machineReport(program, catalog, builtins, entry, {
 	if (catalog.numerics !== 'machine' || !builtins.type('int')) return;
 	const settings = readNumericConfig(entry, projectRoot, policy);
 	if (settings.diagnostics.length) return { diagnostics: settings.diagnostics };
-	const desktop = (target ?? settings.target) === 'desktop';
-	return previewMachineTypes(program, {
+	// A build has already resolved its board. Editor checks must do so for
+	// each entry, including project-local boards and aliases.
+	if (pointer == null || softwareDouble == null) {
+		const board = target ?? settings.target;
+		const project = settings.configFile ? path.dirname(settings.configFile) : projectRoot;
+		try {
+			const core = board == null ? defaultFirmwareCore : resolveCore(loadBoard(board, { project }).chip);
+			pointer ??= core.numeric.pointerBits;
+			softwareDouble ??= core.numeric.softwareDouble;
+		} catch (error) {
+			return { diagnostics: [{ code: 98027, category: ts.DiagnosticCategory.Error, source: 'SilicTS', messageText: error.message }] };
+		}
+	}
+	const report = previewMachineTypes(program, {
 		numerics: catalog.numerics, primitiveFile: path.join(catalog.root, 'primitives.d.ts'), builtins,
-		pointer: pointer ?? (desktop ? hostWordBits() : 32), exactThreads, softwareDouble: softwareDouble ?? !desktop,
+		pointer, exactThreads, softwareDouble,
 		numericWarnings: settings.numericWarnings, warningsAsErrors: settings.warningsAsErrors,
 	});
+	// The second soundness pass must use the same width for pointer literals.
+	report.pointer = pointer;
+	return report;
 }
 export function formatSourceDiagnostic(diagnostic) {
 	const message = ts.flattenDiagnosticMessageText(diagnostic.messageText, '\n');

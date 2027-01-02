@@ -1,7 +1,7 @@
 // SilicTS conservative C++ runtime selection. Project license not selected.
 // TypeScript exceptions use the portable runtime, not C++ exception unwinding.
 // A driver's C++ runtime needs come from an explicit `cxxRuntime` declaration
-// in the esp32s3 platform of driver.json, or else from its sources: a driver
+// in the selected platform of driver.json, or else from its sources: a driver
 // whose translation units are all C (`.c`) cannot throw, catch or inspect C++
 // types. Its declared headers are included only by its own C sources and the
 // C adapter (uvm_platform.c), and the ESP-IDF components it requires already
@@ -10,8 +10,11 @@
 // unchanged. Any other source (C++, assembly) or a missing source list keeps
 // both enabled. Canvas2D links the pinned ThorVG rasterizer, which has no
 // declaration yet, so it keeps them too.
-function driverNeedsCxx(item) {
-	const native = item.native ?? item.driver?.platforms?.esp32s3 ?? item.manifest?.platforms?.esp32s3;
+import { nativeDriverPlatform } from '../hardware/drivers.mjs';
+
+function driverNeedsCxx(item, chip) {
+	const driver = item.driver ?? item.manifest;
+	const native = driver ? nativeDriverPlatform(driver, chip) : item.native;
 	const claim = native?.cxxRuntime;
 	if (claim === undefined)
 		return !Array.isArray(native?.sources) || !native.sources.every(source => typeof source === 'string' && /\.c$/.test(source));
@@ -20,10 +23,10 @@ function driverNeedsCxx(item) {
 	return claim.exceptions || claim.rtti;
 }
 
-export function firmwareCxxPolicy({ nativeLibraries = [], driverPackages = [], arduino = false, canvas2d = false } = {}) {
+export function firmwareCxxPolicy({ chip, nativeLibraries = [], driverPackages = [], arduino = false, canvas2d = false } = {}) {
 	if (!Array.isArray(nativeLibraries) || !Array.isArray(driverPackages) || typeof arduino !== 'boolean' || typeof canvas2d !== 'boolean')
 		throw new Error('Invalid C++ dependency selection');
-	const requiresCxx = driverPackages.some(driverNeedsCxx);
+	const requiresCxx = driverPackages.some(item => driverNeedsCxx(item, chip));
 	const enabled = arduino || canvas2d || nativeLibraries.length > 0 || requiresCxx;
 	return { version: 1, exceptions: enabled, rtti: enabled };
 }

@@ -6,6 +6,7 @@ import { fileURLToPath } from 'node:url';
 import { createHash, randomUUID } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import { toolchainPaths } from './toolchain-paths.mjs';
+import { resolveDecoder } from '../hardware/decoders.mjs';
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 export const AUDIO_DECODERS_VERSION = '2.6.2';
 export const AUDIO_DECODERS_SHA256 = '97ef6143d23a313cabb045c12834f22617f0b0f88928b246e7fae3d84c21ffcf';
@@ -26,7 +27,10 @@ const files = {
 export function firmwareAudioDecoders(description) {
 	const names = new Set((description.nativeImports ?? []).map(binding => binding.name));
 	const codecs = ['mp3', 'aac'].filter(codec => names.has(`silicts.audio.${codec}.open`));
-	return { version: 1, codecs, backend: codecs.length ? 'esp_audio_codec-software' : null };
+	// Manifest v1 has one shared backend for all linked audio codecs.
+	const backends = new Set(codecs.map(codec => resolveDecoder(description.application?.chip, codec)));
+	if (backends.size > 1) throw new Error('Selected audio decoders require incompatible backends');
+	return { version: 1, codecs, backend: backends.values().next().value ?? null };
 }
 export function validateAudioDecoderSelection(selection) {
 	if (!selection || selection.version !== 1 || !Array.isArray(selection.codecs)
@@ -39,7 +43,8 @@ export function validateAudioDecoderSelection(selection) {
 export function validateAudioDecoderManifest(manifest, description) {
 	const expected = firmwareAudioDecoders(description);
 	validateAudioDecoderSelection(manifest);
-	if (JSON.stringify(manifest.codecs) !== JSON.stringify(expected.codecs)) throw new Error('Audio decoders disagree with the verified package');
+	if (manifest.backend !== expected.backend || JSON.stringify(manifest.codecs) !== JSON.stringify(expected.codecs))
+		throw new Error('Audio decoders disagree with the verified package');
 	if (expected.codecs.length) {
 		if (manifest.vendorVersion !== AUDIO_DECODERS_VERSION || manifest.vendorSha256 !== AUDIO_DECODERS_SHA256)
 			throw new Error('Audio decoder dependency differs from the pinned version');

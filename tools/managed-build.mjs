@@ -5,7 +5,8 @@ import { existsSync, readFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { engineRoot, fail, outputPath } from './managed-project.mjs';
-import { coreEnvironment, listCores } from './managed-core.mjs';
+import { firmwareCore } from '../hardware/cores.mjs';
+import { coreEnvironment, inspectCore } from './managed-core.mjs';
 import { withCoreUse } from './managed-maintenance.mjs';
 
 const hash = data => createHash('sha256').update(data).digest('hex');
@@ -14,7 +15,7 @@ const worker = fileURLToPath(import.meta.url);
 export async function selectCore(target, registeredChip) {
 	const { BOARD_PROFILES } = await import('../hardware/catalog.mjs');
 	const chip = registeredChip ?? BOARD_PROFILES[target]?.chip;
-	const core = (await listCores()).find(item => item.id === chip);
+	const core = await inspectCore(chip);
 	if (!core || !core.supported)
 		fail('SIL1503', core?.problem ?? 'No chip core for ' + target + '.', 'Choose a supported board with silicts target.');
 	if (!core.installed)
@@ -52,7 +53,7 @@ export function deviceEnvironment(mode, offline, environment = process.env) {
 
 export async function buildDevice({ project, engine, entry, core, packageFile, packageSha256, mode, offline, json, signal }) {
 	const directory = firmwareFolder(project, engine, entry, core);
-	const input = { root: project.root, directory, packageFile, packageSha256, target: project.target,
+	const input = { coreId: core.id, root: project.root, directory, packageFile, packageSha256, target: project.target,
 		settings: project.build ?? {}, offline, bundledEmitter: mode === 'preview' };
 	// The checkout builder and IDF tools write inherited stdout. Keep that
 	// stream separate from the CLI protocol even for long compiler runs.
@@ -103,7 +104,7 @@ if (process.send && process.argv[1] && resolve(process.argv[1]) === worker) {
 	process.once('message', async input => {
 		try {
 			const { ensureEspTools } = await import('./setup-esp.mjs');
-			const tools = await ensureEspTools();
+			const tools = await ensureEspTools({ core: firmwareCore(input.coreId) });
 			process.send({ firmware: await withCoreUse(tools, () => compile(tools, input)) });
 		} catch (error) {
 			process.exitCode = 1;
@@ -124,7 +125,7 @@ export async function uploadBuild({ project, engine, entry, core, mode, packageS
 	const environment = deviceEnvironment(mode, true);
 	if (mode === 'preview') process.env.CARGO_TARGET_DIR = environment.CARGO_TARGET_DIR;
 	process.env.SILICTS_TOOLCHAIN = 'managed';
-	const tools = await ensureEspTools({ environment });
+	const tools = await ensureEspTools({ core: firmwareCore(core.id), environment });
 	if (!json) console.log('Checking firmware from', engineRoot);
 	return withCoreUse(tools, () => uploadDevice({ directory, target: project.target, packageSha256, port, dryRun, signal, json, tools }));
 }

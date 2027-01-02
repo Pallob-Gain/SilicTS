@@ -1,4 +1,5 @@
 // SilicTS build-time firmware memory report. Project license not selected.
+import { defaultFirmwareCore } from '../hardware/cores.mjs';
 import { spawnSync } from 'node:child_process';
 import { isDeepStrictEqual } from 'node:util';
 
@@ -11,8 +12,8 @@ function usage(usedBytes, capacityBytes) {
 }
 
 /** Use the pinned ESP-IDF tool's physical-region accounting, including D/IRAM aliases. */
-export function readEspIdfSize({ python, env, mapFile }) {
-	const result = spawnSync(python, ['-B', '-m', 'esp_idf_size', '--format', 'json', '--target', 'esp32s3', mapFile], {
+export function readEspIdfSize({ python, env, mapFile, core = defaultFirmwareCore }) {
+	const result = spawnSync(python, ['-B', '-m', 'esp_idf_size', '--format', 'json', '--target', core.id, mapFile], {
 		env, encoding: 'utf8', windowsHide: true, timeout: 60000, maxBuffer: 1024 * 1024, stdio: 'pipe',
 	});
 	if (result.error || result.status !== 0) throw new Error(`ESP-IDF size report failed: ${result.error?.message ?? result.stderr ?? result.status}`);

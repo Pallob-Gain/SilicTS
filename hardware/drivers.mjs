@@ -3,11 +3,11 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createHash, randomUUID } from 'node:crypto';
+import { defaultFirmwareCore, firmwareCores, resolveCore } from './cores.mjs';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const builtin = path.join(root, 'hardware/drivers');
 const kinds = ['display', 'touch', 'audio'];
-const interfaces = { display: 'esp-lcd-spi-rgb565-v1', touch: 'i2c-touch-v1', audio: 'i2s-codec-v1' };
 const transports = { display: 'spi', touch: 'i2c', audio: 'i2s' };
 const idPattern = /^[a-z][a-z0-9.-]{0,95}$/;
 const symbolPattern = /^[A-Za-z_][A-Za-z0-9_]*$/;
@@ -34,6 +34,17 @@ function checkedFile(base, value, boundary, directory = false) {
 	if (directory ? !stat.isDirectory() : !stat.isFile() || stat.size > 8 * 1024 * 1024) throw new Error(`Invalid driver file: ${value}`);
 	return file;
 }
+// Discovery fingerprints the complete package as before. Only the registered
+// core can select a native implementation, including from frozen manifests.
+export function nativeDriverPlatform(driver, chip = defaultFirmwareCore.id) {
+	const { driverPlatform, features } = resolveCore(chip);
+	if (!driverPlatform || !driver?.platforms || !Object.hasOwn(driver.platforms, driverPlatform)) return undefined;
+	if (driver.kind === 'audio' && !features.audio) return undefined;
+	const native = driver.platforms[driverPlatform];
+	if (driver.kind && (!native?.interface || native.interface !== features[driver.kind + 'Interface'])) return undefined;
+	return native;
+}
+
 function loadManifest(kind, file) {
 	file = fs.realpathSync(file);
 	const base = path.dirname(file), manifest = json(file);
@@ -63,7 +74,8 @@ function loadManifest(kind, file) {
 	const files = new Map(), includeDirectories = [], declaredHeaders = [];
 	for (const [platform, native] of Object.entries(manifest.platforms)) {
 		if (!idPattern.test(platform) || !native || typeof native !== 'object') throw new Error('Invalid driver platform');
-		if (native.interface !== interfaces[kind]) throw new Error(`Unsupported driver native interface: ${native.interface}`);
+		if (!native.interface || !firmwareCores.some(core => core.features[kind + 'Interface'] === native.interface))
+			throw new Error(`Unsupported driver native interface: ${native.interface}`);
 		if (manifest.transport !== transports[kind]) throw new Error('Driver interface and transport disagree');
 		for (const key of ['sources', 'includeDirectories', 'headers', 'requires', 'defines', 'files']) native[key] ??= [];
 		for (const value of strings(native.sources, 'sources')) files.set(value, checkedFile(base, value, boundary));
@@ -145,7 +157,7 @@ export function driverSnapshot(driver) {
 	return { kind: driver.kind, id: driver.id, version: driver.version, sha256: driver.sha256,
 		manifest, files: structuredClone(driver.fileHashes) };
 }
-export function validateDriverSnapshots(snapshots, policies) {
+export function validateDriverSnapshots(snapshots, policies, chip) {
 	if (!Array.isArray(snapshots) || !Array.isArray(policies) || snapshots.length !== policies.length || snapshots.length > 3)
 		throw new Error('Frozen native driver selection disagrees with the compiled policy');
 	const seen = new Set();
@@ -164,39 +176,43 @@ export function validateDriverSnapshots(snapshots, policies) {
 		if (manifest.transport !== policy.transport || JSON.stringify(manifest.geometry ?? null) !== JSON.stringify(policy.geometry)
 			|| (manifest.address ?? null) !== policy.address || manifest.maxFrequencyHz !== policy.maxFrequencyHz)
 			throw new Error('Frozen native driver constraints disagree with the compiled policy');
-		const native = manifest.platforms?.esp32s3;
-		if (!native || native.interface !== interfaces[snapshot.kind]
+		const native = nativeDriverPlatform(manifest, chip);
+		if (!native
 			|| (snapshot.kind !== 'touch' && !symbolPattern.test(native.factory))) throw new Error('Invalid frozen native driver interface');
 	}
 	return snapshots;
 }
 /** Symbol verification reads declarations, never native source files or source hashes. */
-export function driverSymbolMetadata(kind, id, { project = process.cwd() } = {}) {
+export function driverSymbolMetadata(kind, id, { project = process.cwd(), chip } = {}) {
 	if (!kinds.includes(kind) || !idPattern.test(id)) throw new Error('Invalid native driver identity');
 	for (const file of [path.join(project, '.uvm/drivers', kind, id, 'driver.json'), path.join(project, 'hardware/drivers', kind, id, 'driver.json'), path.join(builtin, kind, id, 'driver.json')]) {
 		if (!fs.existsSync(file)) continue;
-		const driver = json(file), native = driver.platforms?.esp32s3;
+		const driver = json(file), native = nativeDriverPlatform(driver, chip);
 		if (driver.format !== 'silicts-driver-v1' || driver.id !== id || driver.kind !== kind || !native
 			|| (kind === 'display' && !symbolPattern.test(native.factory))) throw new Error('Invalid native driver symbol descriptor');
 		return { driver, native };
 	}
 	throw new Error('Missing native driver symbol descriptor');
 }
-export function driverSymbolCatalog({ project = process.cwd(), builtinsOnly = false } = {}) {
+export function driverSymbolCatalog({ project = process.cwd(), builtinsOnly = false, chip } = {}) {
 	const directories = builtinsOnly ? [path.join(builtin, 'display')] : [path.join(builtin, 'display'), path.join(project, 'hardware/drivers/display'), path.join(project, '.uvm/drivers/display')];
 	const result = new Map();
 	for (const directory of directories) if (fs.existsSync(directory)) for (const entry of fs.readdirSync(directory, { withFileTypes: true })) {
 		const file = path.join(directory, entry.name, 'driver.json');
 		if (!entry.isDirectory() || !fs.existsSync(file)) continue;
-		const driver = json(file), native = driver.platforms?.esp32s3;
+		const driver = json(file), native = nativeDriverPlatform(driver, chip);
 		if (driver.kind === 'display' && driver.format === 'silicts-driver-v1' && native && symbolPattern.test(native.factory)) result.set(native.factory, driver);
 	}
-	return [...result.values()].sort((a,b) => (a.platforms.esp32s3.selector ?? 0) - (b.platforms.esp32s3.selector ?? 0));
+	return [...result.values()].sort((a,b) => (nativeDriverPlatform(a, chip).selector ?? 0) - (nativeDriverPlatform(b, chip).selector ?? 0));
 }
 
 export function nativeDriver(kind, id, options) {
-	const driver = resolveDriver(kind, id, options), native = driver.platforms.esp32s3;
-	if (!native) throw new Error(`Unsupported ESP32 ${kind} driver: ${id} (package has no esp32s3 implementation)`);
+	const driver = resolveDriver(kind, id, options), native = nativeDriverPlatform(driver, options?.chip);
+	if (!native) {
+		const core = options?.chip === undefined ? defaultFirmwareCore : resolveCore(options.chip);
+		const target = core.platform === 'esp-idf' ? 'ESP32' : core.name;
+		throw new Error(`Unsupported ${target} ${kind} driver: ${id} (package has no ${core.driverPlatform ?? core.id} implementation)`);
+	}
 	return { driver, native };
 }
 export function selectedDriverHeader(display, board) {

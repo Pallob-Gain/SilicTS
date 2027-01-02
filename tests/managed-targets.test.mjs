@@ -23,7 +23,7 @@ function fixture(t) {
 	t.after(() => fs.rmSync(base, { recursive: true, force: true }));
 	const home = join(base, 'preview/engine');
 	fs.mkdirSync(join(home, 'tools'), { recursive: true });
-	for (const folder of ['compiler', 'hardware', 'node_modules']) linkDirectory(join(engineRoot, folder), join(home, folder));
+	for (const folder of ['compiler', 'hardware', 'cores', 'node_modules']) linkDirectory(join(engineRoot, folder), join(home, folder));
 	for (const file of ['package.json', 'tools/managed.mjs', 'tools/managed-project.mjs', 'tools/aot-lowering.mjs'])
 		fs.copyFileSync(join(engineRoot, file), join(home, file));
 	fs.writeFileSync(join(home, 'preview.json'), JSON.stringify({ ...engine, files: [] }));

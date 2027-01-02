@@ -1,5 +1,6 @@
 // SilicTS immutable selected audio configuration. Project license not selected.
 import { canPruneBridge } from '../compiler/libraries.mjs';
+import { nativeDriverPlatform } from '../hardware/drivers.mjs';
 import { isDeepStrictEqual } from 'node:util';
 import { NATIVE_BINDINGS as audioBindings } from '../sdk/audio/bindings.mjs';
 
@@ -39,7 +40,7 @@ export function validateFirmwareAudioSelection(selection, description, options, 
 	if (!isDeepStrictEqual(selection, expected)) throw new Error('Audio operation selection disagrees with the verified package');
 	if (description.nativeImports?.some(binding => binding.name.startsWith(prefix))) {
 		const driver = driverSnapshots?.find(item => item.kind === 'audio')?.manifest;
-		const native = driver?.platforms?.esp32s3;
+		const native = nativeDriverPlatform(driver, description.application?.chip);
 		if (!native || header !== firmwareAudioHeader(description.application.audio, { driver, native }, expected, options))
 			throw new Error('Generated audio configuration disagrees with the verified driver and operations');
 	}

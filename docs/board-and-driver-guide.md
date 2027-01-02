@@ -4,6 +4,8 @@ SilicTS resolves board references and native drivers during the build. The appli
 
 Board JSON is development input. Firmware receives bounded binary configuration, generated constants, and native code. It does not discover packages, parse board JSON, or look up drivers by name while transferring pixels.
 
+For a different chip or platform, see [How SilicTS selects a chip core](chip-cores.md).
+
 ## Create a board reference
 
 Start with a board using the same chip and peripherals. For example, from the repository root in PowerShell:

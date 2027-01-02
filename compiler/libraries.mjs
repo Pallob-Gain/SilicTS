@@ -5,6 +5,9 @@ import { loadBinding, managedPins } from './library-store.mjs';
 import path from 'node:path';
 import { callbackResult, declarations, validCallbackBinding } from './native-signatures.mjs';
 import { NATIVE_LIBRARIES } from '../sdk/catalog.mjs';
+import { firmwareCores } from '../hardware/cores.mjs';
+
+export const nativeTargets = Object.freeze(['host', ...firmwareCores.map(core => core.id)]);
 
 const primitiveTypes=['u8','i8','u16','i16','u32','i32','u64','i64','f32','f64'];
 const libraryId=/^[a-z0-9][a-z0-9-]{0,63}$/;
@@ -181,7 +184,7 @@ export function sdkLibraries(manifests = sdkOverride ?? NATIVE_LIBRARIES) {
 			|| !binding.id.startsWith(SDK_LIBRARY_PREFIX) || binding.id === SDK_LIBRARY_PREFIX || binding.module !== undefined
 			|| !Array.isArray(binding.exports) || !binding.exports.length || binding.exports.length > 64
 			|| !['c', 'c++'].includes(binding.language) || (binding.className !== undefined && (typeof binding.className !== 'string' || !/^(?:[A-Za-z_][A-Za-z0-9_]*::)*[A-Za-z_][A-Za-z0-9_]*$/.test(binding.className)))
-			|| !Array.isArray(binding.targets) || !binding.targets.length || binding.targets.some(target => !['host', 'esp32s3'].includes(target))
+			|| !Array.isArray(binding.targets) || !binding.targets.length || binding.targets.some(target => !nativeTargets.includes(target))
 			|| !Array.isArray(binding.sources) || binding.sources.length > 1024 || !Array.isArray(binding.includeDirectories) || binding.includeDirectories.length > 64
 			|| !Array.isArray(binding.defines) || binding.defines.some(value => typeof value !== 'string' || !/^[A-Za-z_][A-Za-z0-9_]*(?:=[^\s"'\\]*)?$/.test(value))
 			|| ['needsArduino', 'arduino', 'arduinoLibraries', 'exclusiveDisplay', 'claimedPins', 'claimedControllers'].some(key => binding[key] !== undefined))

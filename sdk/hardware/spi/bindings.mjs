@@ -2,13 +2,12 @@
 import { fileURLToPath } from 'node:url';
 import { configuration } from '../configuration.mjs';
 
-export function configureSpi(value) {
+export function configureSpi(value, context) {
 	configuration(value, ['port', 'pins'], ['port', 'pins']);
 	configuration(value.pins, ['sck', 'mosi', 'miso'], ['sck', 'mosi']);
-	const match = typeof value.port === 'string' && /^SPI([23])$/.exec(value.port);
-	if (!match) throw new Error(`Invalid SPI port ${typeof value.port === 'object' ? 'object' : value.port}`);
+	const port = context.port('spi', value.port);
 	return {
-		kind: 'spi', port: Number(match[1]),
+		kind: 'spi', port,
 		pins: { ...value.pins, miso: value.pins.miso ?? null }, frequencyHz: 0,
 	};
 }

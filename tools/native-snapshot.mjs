@@ -1,6 +1,7 @@
 // SilicTS native source snapshots. Project license not selected.
 import fs from 'node:fs';
 import path from 'node:path';
+import { firmwareCores } from '../hardware/cores.mjs';
 
 // Share the same input list between the local source digest and global copies.
 // Never copy an entire include folder (it may also contain private settings).
@@ -65,7 +66,7 @@ function* includes(file, text) {
 // The ABI header is supplied by SilicTS at native build time. Some IDF
 // libraries also quote platform headers. A real local file always wins here.
 function platformHeader(name, targets) {
-	return name === 'uvm_native.h' || (targets?.includes('esp32s3') &&
+	return name === 'uvm_native.h' || (firmwareCores.some(core => core.platform === 'esp-idf' && targets?.includes(core.id)) &&
 		/^(?:esp_\w+|(?:freertos|driver)\/\w+)\.h$/.test(name));
 }
 

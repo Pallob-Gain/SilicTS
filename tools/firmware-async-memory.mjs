@@ -1,11 +1,15 @@
 // SilicTS build-time async storage analysis. Project license not selected.
+import { defaultFirmwareCore } from '../hardware/cores.mjs';
 import { isDeepStrictEqual } from 'node:util';
 import { OP, writes } from '../compiler/opcodes.mjs';
 import { esp32s3DataCeiling } from './firmware-size.mjs';
 
 // The package verifier supplies the final register allocation, constants and
 // catch-aware suspension masks. No printer or runtime instrumentation is linked.
-export const asyncMemoryArgs = ['--async-memory', '--target-triple', 'xtensa-esp-elf'];
+export function asyncMemoryArgsFor(core) {
+	return ['--async-memory', '--target-triple', core.build.targetTriple];
+}
+export const asyncMemoryArgs = asyncMemoryArgsFor(defaultFirmwareCore);
 
 const widths = [1, 1, 1, 2, 2, 4, 4, 4, 8];
 const packedWidths = [0, 1, 1, 2, 2, 4, 4, 8, 8, 4, 8];

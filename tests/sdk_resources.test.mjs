@@ -4,7 +4,8 @@ import { CURRENT_PACKAGE_MAGIC } from '../compiler/opcodes.mjs';
 import test, { before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { copyCompilerFixture } from './compiler-fixture.mjs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { compileSource } from '../compiler/index.mjs';
@@ -94,8 +95,7 @@ test('changing only SDK configure defaults changes emitted metadata without a co
 	async function isolated(name, modify) {
 		const directory = join(temporary, name);
 		mkdirSync(directory);
-		for (const sourceDirectory of ['compiler', 'sdk', 'hardware'])
-			cpSync(join(root, sourceDirectory), join(directory, sourceDirectory), { recursive: true });
+		await copyCompilerFixture(root, directory);
 		if (modify) {
 			for (const [path, previous, replacement] of [
 				['sdk/hardware/i2c/bindings.mjs', 'frequencyHz: value.frequencyHz ?? 400000', 'frequencyHz: value.frequencyHz ?? 100000'],
@@ -130,8 +130,7 @@ test('changing only SDK configure defaults changes emitted metadata without a co
 async function compilerWithSpiTypes(name, types) {
 	const directory = join(temporary, name);
 	mkdirSync(directory);
-	for (const sourceDirectory of ['compiler', 'sdk', 'hardware'])
-		cpSync(join(root, sourceDirectory), join(directory, sourceDirectory), { recursive: true });
+	await copyCompilerFixture(root, directory);
 	writeFileSync(join(directory, 'sdk/hardware/types.ts'), types);
 	const copied = await import(pathToFileURL(join(directory, 'compiler/index.mjs')).href);
 	return (source, files = {}) => copied.compileSource(source, { fileName: join(directory, 'main.ts'), files, target });
@@ -163,8 +162,7 @@ test('resource identity cannot be forged by a structurally matching SDK bus type
 test('SDK method and callback declarations define UART dispatch without compiler name changes', async () => {
 	const directory = join(temporary, 'renamed-uart-sdk');
 	mkdirSync(directory);
-	for (const sourceDirectory of ['compiler', 'sdk', 'hardware'])
-		cpSync(join(root, sourceDirectory), join(directory, sourceDirectory), { recursive: true });
+	await copyCompilerFixture(root, directory);
 	const declarations = join(directory, 'sdk/hardware/types.ts');
 	const original = readFileSync(declarations, 'utf8');
 	const renamed = original.replace('read(): u8 | null;', 'receiveByte(): u8 | null;')
@@ -199,8 +197,7 @@ test('SDK method and callback declarations define UART dispatch without compiler
 test('unsupported SDK instruction signatures fail before arguments can be silently dropped', async () => {
 	const directory = join(temporary, 'invalid-static-signature');
 	mkdirSync(directory);
-	for (const sourceDirectory of ['compiler', 'sdk', 'hardware'])
-		cpSync(join(root, sourceDirectory), join(directory, sourceDirectory), { recursive: true });
+	await copyCompilerFixture(root, directory);
 	const declarations = join(directory, 'sdk/hardware/types.ts');
 	const original = readFileSync(declarations, 'utf8');
 	const updated = original.replace(/write\(value: (u8 \|[^)]+)\): void;/,

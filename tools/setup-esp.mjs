@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 // uVM portable ESP32-S3 toolchain provisioning. Project license not selected.
+import { firmwareCore, defaultFirmwareCore } from '../hardware/cores.mjs';
 import fs from 'node:fs';
 import { mkdir, open, rename, unlink } from 'node:fs/promises';
 import path from 'node:path';
@@ -43,12 +44,12 @@ function scopedEnvironment(environment, paths) {
 }
 
 function firstFile(candidates) { return candidates.find(file => file && fs.existsSync(file) && fs.statSync(file).isFile()); }
-function idfTool(paths, name, relative) {
+function idfTool(paths, name, relative, core = defaultFirmwareCore) {
 	const directory = path.join(paths.envRoot, 'tools', 'tools', name);
 	if (paths.managed) {
 		// The managed layout follows the IDF pin. An unrelated version in
 		// this directory must never silently supersede the selected tool.
-		const pin = { cmake: '3.30.2', ninja: '1.12.1', 'xtensa-esp-elf': 'esp-' + ESP_VERSIONS.gcc }[name];
+		const pin = { cmake: '3.30.2', ninja: '1.12.1', [core.build.gccTool]: 'esp-' + ESP_VERSIONS.gcc }[name];
 		return firstFile([path.join(directory, pin, relative)]);
 	}
 	if (!fs.existsSync(directory)) return undefined;
@@ -107,7 +108,7 @@ export function isImported(paths, name) {
 	return record[name] === ESP_VERSIONS[name + 'Commit'];
 }
 
-async function install(env, arduino, paths) {
+async function install(env, arduino, paths, core) {
 	const cacheDirectory = paths.packages;
 	if (!windows || process.arch !== 'x64') throw new Error('Automatic ESP toolchain setup currently supports Windows x64. Configure UVM_ESP_* paths on other hosts; see platforms/esp32s3/README.md.');
 	const idf = path.join(cacheDirectory, 'esp-idf');
@@ -116,7 +117,7 @@ async function install(env, arduino, paths) {
 	const python = env.UVM_PYTHON ?? 'python';
 	const idfTools = path.join(idf, 'tools', 'idf_tools.py');
 	const needed = ['cmake', 'ninja', 'esp-rom-elfs'];
-	if (!firstFile([env.UVM_ESP_GCC, path.join(paths.llvm, 'xtensa-esp-elf', 'bin', 'xtensa-esp32s3-elf-gcc.exe')])) needed.push('xtensa-esp-elf');
+	if (!firstFile([env.UVM_ESP_GCC, path.join(paths.llvm, core.build.gccTool, 'bin', core.build.gccPrefix + '-gcc.exe')])) needed.push(core.build.gccTool);
 	if (!isImported(paths, 'idf') || !pythonEnvironment(paths.envRoot) ||
 		needed.some(name => !fs.existsSync(path.join(env.IDF_TOOLS_PATH, 'tools', name)))) {
 		await run(python, [idfTools, '--non-interactive', 'install', ...needed], env);
@@ -141,7 +142,13 @@ async function install(env, arduino, paths) {
 }
 
 /** Return a process-scoped toolchain. No rustup, global install or PATH mutation. */
-export async function ensureEspTools({ setup = false, arduino = false, readOnly = false, environment = process.env, cacheDirectory } = {}) {
+export function supportsEspTools(core) {
+	return core?.platform === 'esp-idf' && core.toolchain === 'esp32s3';
+}
+
+export async function ensureEspTools({ core = defaultFirmwareCore, setup = false, arduino = false, readOnly = false, environment = process.env, cacheDirectory } = {}) {
+	core = firmwareCore(core.id);
+	if (!supportsEspTools(core)) throw new Error('No ESP toolchain for ' + core.id);
 	const paths = toolchainPaths({ root, environment, cacheDirectory });
 	cacheDirectory = paths.packages;
 	const env = scopedEnvironment(environment, paths);
@@ -157,14 +164,14 @@ export async function ensureEspTools({ setup = false, arduino = false, readOnly 
 	if (setup) {
 		if (paths.managed) {
 			await withHostLock({ python: env.UVM_PYTHON ?? 'python', path: path.join(paths.envRoot, 'setup.lock'), label: 'ESP toolchain' },
-				() => install(env, arduino, paths));
-		} else await install(env, arduino, paths);
+				() => install(env, arduino, paths, core));
+		} else await install(env, arduino, paths, core);
 	}
 	const tools = {
 		idf: path.resolve(env.UVM_ESP_IDF ?? path.join(cacheDirectory, 'esp-idf')),
 		rustc: firstFile([env.UVM_ESP_RUSTC, path.join(cacheDirectory, 'rust', 'esp', 'bin', `rustc${suffix}`)]),
 		cargo: firstFile([env.UVM_ESP_CARGO, path.join(cacheDirectory, 'rust', 'esp', 'bin', `cargo${suffix}`)]),
-		gcc: firstFile([env.UVM_ESP_GCC, path.join(paths.llvm, 'xtensa-esp-elf', 'bin', `xtensa-esp32s3-elf-gcc${suffix}`), idfTool(paths, 'xtensa-esp-elf', `xtensa-esp-elf/bin/xtensa-esp32s3-elf-gcc${suffix}`)]),
+		gcc: firstFile([env.UVM_ESP_GCC, path.join(paths.llvm, core.build.gccTool, 'bin', `${core.build.gccPrefix}-gcc${suffix}`), idfTool(paths, core.build.gccTool, `${core.build.gccTool}/bin/${core.build.gccPrefix}-gcc${suffix}`, core)]),
 		clang: firstFile([env.UVM_ESP_CLANG, path.join(paths.llvm, 'esp-clang', 'bin', `clang${suffix}`)]),
 		python: firstFile([env.UVM_ESP_PYTHON, pythonEnvironment(paths.envRoot)]),
 		cmake: firstFile([env.UVM_ESP_CMAKE, idfTool(paths, 'cmake', `bin/cmake${suffix}`), idfTool(paths, 'cmake', `cmake-3.30.2-windows-x86_64/bin/cmake${suffix}`)]),
@@ -174,7 +181,7 @@ export async function ensureEspTools({ setup = false, arduino = false, readOnly 
 	const missing = Object.entries(tools).filter(([name, value]) => (name !== 'arduino' || arduino) && (!value || !fs.existsSync(value))).map(([name]) => name);
 	if (!missing.includes('idf') && !firstFile([path.join(tools.idf, 'tools', 'idf.py')])) missing.push('idf (tools/idf.py)');
 	if (arduino && !missing.includes('arduino') && !firstFile([path.join(tools.arduino, 'cores', 'esp32', 'Arduino.h')])) missing.push('arduino (cores/esp32/Arduino.h)');
-	if (missing.length) throw Object.assign(new Error(`ESP32-S3 tools missing: ${missing.join(', ')}. Run firmware with --setup to install into ${paths.packages}, or set UVM_ESP_<NAME> paths.`),
+	if (missing.length) throw Object.assign(new Error(`${core.name} tools missing: ${missing.join(', ')}. Run firmware with --setup to install into ${paths.packages}, or set UVM_ESP_<NAME> paths.`),
 		{ code: 'ESP_TOOLS_MISSING', missing });
 	for (const name of ['rustc', 'cargo', 'gcc', 'clang', 'python', 'cmake', 'ninja']) tools[name] = path.resolve(tools[name]);
 	if (paths.managed) isImported(paths, 'idf'); // Also reject a colliding or mismatched import receipt on normal builds.
@@ -183,11 +190,12 @@ export async function ensureEspTools({ setup = false, arduino = false, readOnly 
 	env.ESP_ROM_ELF_DIR = env.UVM_ESP_ROM_ELF_DIR ?? path.join(env.IDF_TOOLS_PATH, 'tools', 'esp-rom-elfs', '20241011');
 	env.RUSTC = tools.rustc;
 	env.PATH = [...new Set([tools.rustc, tools.cargo, tools.gcc, tools.clang, tools.python, tools.cmake, tools.ninja].map(file => path.dirname(file)))].join(path.delimiter) + path.delimiter + env.PATH;
-	return { ...tools, paths, env };
+	return { ...tools, paths, env, coreId: core.id };
 }
 
 // Keep the standalone core and source toolchain verifier on identical version checks.
 export async function verifyEspTools(tools, { signal } = {}) {
+	const core = firmwareCore(tools.coreId ?? defaultFirmwareCore.id);
 	const capture = { capture: true, signal };
 	const versions = {};
 	for (const [key, args] of Object.entries({ rustc: ['--version'], cargo: ['--version'], gcc: ['-dumpmachine'], clang: ['--version'],
@@ -196,14 +204,14 @@ export async function verifyEspTools(tools, { signal } = {}) {
 		const text = await run(['esptool', 'idf'].includes(key) ? tools.python : tools[key], args, tools.env, capture);
 		versions[key] = text.split(/\r?\n/)[0];
 	}
-	if (versions.gcc !== 'xtensa-esp-elf' && versions.gcc !== 'xtensa-esp32s3-elf') throw new Error('Unexpected GCC target ' + versions.gcc);
+	if (versions.gcc !== core.build.gccTool && versions.gcc !== core.build.gccPrefix) throw new Error('Unexpected GCC target ' + versions.gcc);
 	versions.compiler = (await run(tools.gcc, ['--version'], tools.env, capture)).split(/\r?\n/)[0];
 	const pins = { rustc: ESP_VERSIONS.rust, cargo: ESP_VERSIONS.rust, idf: ESP_VERSIONS.idf, clang: ESP_VERSIONS.clang,
 		compiler: ESP_VERSIONS.gcc, cmake: '3.30.2', ninja: '1.12.1' };
 	for (const [tool, pin] of Object.entries(pins)) {
 		if (!versions[tool].includes(pin)) throw new Error('Expected ' + tool + ' ' + pin + ', found ' + versions[tool]);
 	}
-	if (!fs.existsSync(path.join(tools.env.ESP_ROM_ELF_DIR, 'esp32s3_rev0_rom.elf'))) throw new Error('ESP32-S3 ROM symbols are missing');
+	if (!fs.existsSync(path.join(tools.env.ESP_ROM_ELF_DIR, core.romFile))) throw new Error(core.name + ' ROM symbols are missing');
 	await run(tools.python, [path.join(tools.idf, 'tools/idf_tools.py'), '--non-interactive', 'check-python-dependencies'], tools.env, capture);
 	return versions;
 }

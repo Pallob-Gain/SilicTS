@@ -6,16 +6,16 @@ import { resolveHardwareBoard, usesOnboardDisplay } from '../hardware/catalog.mj
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { nativeDriver } from '../hardware/drivers.mjs';
+import { defaultFirmwareCore, firmwareCore } from '../hardware/cores.mjs';
 import { validateAudioDecoderSelection } from './firmware-audio-decoders.mjs';
 import { validateVideoDecoderSelection } from './firmware-video.mjs';
 import { ARDUINO_NEEDS, PLATFORM_NEEDS, SDK_LIBRARY_PREFIX, canPruneBridge, libraryPlatformNeeds, sdkLibraries } from '../compiler/libraries.mjs';
-const platformSources = fileURLToPath(new URL('../platforms/esp32s3/main/', import.meta.url));
 
-export function firmwareDriverPackages(features, { project, policies = [] } = {}) {
+export function firmwareDriverPackages(features, { project, policies = [], chip } = {}) {
 	return ['display', 'touch', 'audio'].flatMap(kind => {
 		const id = features[kind + 'Driver'];
 		if (!(kind === 'audio' ? features.audio : features.gui) || id == null) return [];
-		const selected = nativeDriver(kind, id, { project });
+		const selected = nativeDriver(kind, id, { project, chip });
 		const locked = policies.find(policy => policy.kind === kind);
 		if (locked && (locked.id !== selected.driver.id || locked.version !== selected.driver.version || locked.sha256 !== selected.driver.sha256))
 			throw new Error(`Selected ${kind} driver package differs from compiled configuration; rebuild the .uvm package`);
@@ -835,7 +835,7 @@ export function firmwareCargoSelection({ mode = 'aot', profile = 'default', pani
 	if (guiWidgets?.canvas2d) cargoFeatures.push('canvas2d');
 	// Native control configuration is decoded only for packages that have one.
 	if (guiWidgets?.nativeControls) cargoFeatures.push('native-controls');
-	cargoFeatures.push(...firmwareComponents(features, { nativeImports, lowering, nativeDataProof: description.nativeDataProof,
+	cargoFeatures.push(...firmwareComponents(features, { chip: description.application?.chip, nativeImports, lowering, nativeDataProof: description.nativeDataProof,
 		valueOperations: description.valueOperations ?? [], languageFeatures: description.languageFeatures ?? [],
 		project, policies, audioDecoders, videoDecoder }).cargoFeatures);
 	if (fixed) cargoFeatures.push(...firmwareBlockReuse(profile, cargoFeatures));
@@ -887,7 +887,7 @@ export function firmwareRustSelection({ mode = 'aot', features, videoDecoder, se
 	return env;
 }
 
-export function firmwareComponents(features, { arduino = false, usbDfu = false, nativeLibraries = [], nativeImports = [], lowering, nativeDataProof, valueOperations = [], languageFeatures = [], project, policies = [], audioDecoders, videoDecoder } = {}) {
+export function firmwareComponents(features, { chip = defaultFirmwareCore.id, arduino = false, usbDfu = false, nativeLibraries = [], nativeImports = [], lowering, nativeDataProof, valueOperations = [], languageFeatures = [], project, policies = [], audioDecoders, videoDecoder } = {}) {
 	// The execution owner sleeps until woken: console, UART and GPIO interrupts,
 	// display transfers, touch, native completions and worker threads all wake it.
 	const sources = ['uvm_platform.c', 'uvm_peripherals.c', 'uvm_watchdog.c', 'uvm_console.c', 'uvm_usb_dfu.c', 'uvm_owner.c'];
@@ -950,7 +950,9 @@ export function firmwareComponents(features, { arduino = false, usbDfu = false, 
 		cargoFeatures.push('threading');
 	}
 	if (features.gui || features.audio) {
-		for (const { driver, native } of firmwareDriverPackages(features, { project, policies })) {
+		const core = firmwareCore(chip);
+		const platformSources = fileURLToPath(new URL(`../${core.platformSources}/main/`, import.meta.url));
+		for (const { driver, native } of firmwareDriverPackages(features, { project, policies, chip })) {
 			for (const file of native.sources) {
 				const source = path.resolve(driver.baseDirectory, file);
 				sources.push(path.dirname(source) === path.resolve(platformSources) ? path.basename(source) : source);

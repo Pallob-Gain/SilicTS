@@ -27,9 +27,11 @@ export class PrimitiveLanguage {
 	constructor(compiler) { this.compiler = compiler; }
 	trusted(symbol) { return this.compiler.builtins.isPrimitiveSymbol(symbol); }
 	nameKind(name) {
-		if (this.compiler.machine && (name === 'usize' || name === 'isize')) return this.compiler.machine.kind(name);
-		if (name === 'usize') return this.compiler.profile?.chip?.id === 'esp32s3' || this.compiler.target !== 'desktop' ? 5 : 7;
-		if (name === 'isize') return this.compiler.profile?.chip?.id === 'esp32s3' || this.compiler.target !== 'desktop' ? 6 : 8;
+		if (name === 'usize' || name === 'isize') {
+			if (this.compiler.machine) return this.compiler.machine.kind(name);
+			const bits = this.compiler.pointer ?? this.compiler.core.numeric.pointerBits;
+			name = (name === 'usize' ? 'u' : 'i') + bits;
+		}
 		return names.indexOf(name) + 1;
 	}
 	typeKind(type) {

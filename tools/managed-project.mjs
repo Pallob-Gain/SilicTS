@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import { createHash } from 'node:crypto';
 import path from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
-import { pinsMatch } from '../compiler/library-store.mjs';
+import { pinsMatch } from '../compiler/library-pins.mjs';
 import { fileURLToPath } from 'node:url';
 import { spawn, spawnSync } from 'node:child_process';
 import { CURRENT_PACKAGE_VERSION } from '../compiler/opcodes.mjs';
@@ -45,7 +45,8 @@ export async function inspectBundle() {
 	const { files } = read(path.join(engineRoot, 'preview.json'));
 	const required = new Set(['bin/silicts.exe', 'engine/node.exe', 'engine/tools/managed.mjs', 'engine/compiler/index.mjs',
 		'engine/bin/uvm-runtime.exe', 'engine/bin/uvm-simulator.exe', 'engine/bin/gtk-4-1.dll',
-		'engine/target/release/uvm-aot.exe', 'engine/platforms/esp32s3/Cargo.lock', 'engine/tools/firmware.mjs',
+		'engine/target/release/uvm-aot.exe', 'engine/tools/firmware.mjs',
+		'engine/tools/managed-core.mjs', 'engine/hardware/cores.mjs', 'engine/hardware/host.mjs', 'engine/hardware/decoders.mjs',
 		'engine/share/glib-2.0/schemas/gschemas.compiled', 'engine/share/icons/Adwaita/index.theme',
 		'engine/share/icons/hicolor/index.theme']);
 	const errors = [];
@@ -63,6 +64,19 @@ export async function inspectBundle() {
 			bytes += info.size;
 			required.delete(item.path);
 		} catch { errors.push(item.path); }
+	}
+	// Verify inventory hashes before loading the core registry. A damaged
+	// resolver should yield a repair diagnostic, not a module loader error.
+	if (!errors.length && !required.size) {
+		try {
+			const { coreBundleFiles } = await import('./managed-core.mjs');
+			const entries = new Set(files.map(item => item.path));
+			for (const name of coreBundleFiles()) {
+				if (!entries.has('engine/' + name)) required.add('engine/' + name);
+			}
+		} catch (error) {
+			errors.push('core registry (' + error.message + ')');
+		}
 	}
 	if (errors.length || required.size) fail('SIL1004', 'Missing or changed preview files: ' +
 		[...new Set([...errors, ...required])].slice(0, 6).join(', '), 'Extract the complete preview again.');

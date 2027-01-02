@@ -4,7 +4,8 @@ import { CURRENT_PACKAGE_MAGIC } from '../compiler/opcodes.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { cp, mkdir, mkdtemp, writeFile, readFile, rm } from 'node:fs/promises';
+import { copyCompilerFixture } from './compiler-fixture.mjs';
+import { mkdir, mkdtemp, writeFile, readFile, rm } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { findClang, cargoNativeLinkPaths } from '../tools/aot.mjs';
@@ -51,7 +52,7 @@ test('trusted async native imports resume generated LLVM and preserve ownership,
 	try {
 		// Extend a private SDK copy: the ordinary application cannot register its
 		// own declarations or forge a native call by choosing a similar API name.
-		for (const name of ['compiler', 'sdk', 'hardware']) await cp(join(root, name), join(directory, name), { recursive: true });
+		await copyCompilerFixture(root, directory);
 		const fixture = join(directory, 'sdk/async-fixture');
 		await mkdir(fixture);
 		await writeFile(join(fixture, 'native.d.ts'), `import type {SerialBuffer} from '@silicts/hardware';

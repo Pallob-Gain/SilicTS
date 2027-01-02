@@ -2,12 +2,11 @@
 import { fileURLToPath } from 'node:url';
 import { configuration } from '../configuration.mjs';
 
-export function configureI2c(value) {
+export function configureI2c(value, context) {
 	configuration(value, ['port', 'pins', 'frequencyHz'], ['port', 'pins']);
 	configuration(value.pins, ['sda', 'scl'], ['sda', 'scl']);
-	const match = typeof value.port === 'string' && /^I2C([01])$/.exec(value.port);
-	if (!match) throw new Error(`Invalid I2C port ${typeof value.port === 'object' ? 'object' : value.port}`);
-	return { kind: 'i2c', port: Number(match[1]), pins: { ...value.pins }, frequencyHz: value.frequencyHz ?? 400000 };
+	const port = context.port('i2c', value.port);
+	return { kind: 'i2c', port, pins: { ...value.pins }, frequencyHz: value.frequencyHz ?? 400000 };
 }
 
 export const RESOURCE_BINDINGS = Object.freeze([

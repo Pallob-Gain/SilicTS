@@ -8,6 +8,7 @@ import { withDeviceLock } from './device-lock.mjs';
 import { ensureEspTools } from './setup-esp.mjs';
 import { assertFirmwareOutputPath } from './firmware-validation.mjs';
 import { firmwareFlashLayout, validateFirmwarePartitionLayout } from './firmware-layout.mjs';
+import { firmwareCore, defaultFirmwareCore } from '../hardware/cores.mjs';
 import { firmwareBoard } from './firmware-boards.mjs';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
@@ -93,18 +94,20 @@ export async function prepareFlashSegments(directory) {
 	return segments.sort((a, b) => a.offset - b.offset);
 }
 
-export function buildFlashArgs(options, segments) {
-	return ['-m', 'esptool', '--chip', 'esp32s3', '--port', options.port, '--baud', String(options.baud),
+export function buildFlashArgs(options, segments, core = defaultFirmwareCore) {
+	return ['-m', 'esptool', '--chip', core.id, '--port', options.port, '--baud', String(options.baud),
 		'--before', 'default_reset', '--after', 'hard_reset', 'write_flash', '--flash_mode', 'keep', '--flash_freq', 'keep', '--flash_size', 'keep',
 		...segments.flatMap(segment => [`0x${segment.offset.toString(16)}`, segment.file])];
 }
 
 export function validateConnectedBoard(output, target = 'uvm-esp32s3-reference') {
-	if (!/Chip (?:is|type:)\s*ESP32-S3\b/i.test(output)) throw new Error('The selected serial port did not report an ESP32-S3');
+	const board = firmwareBoard(target), core = firmwareCore(board.chip);
+	const model = /Chip (?:is|type:)\s*([A-Z0-9-]+)/i.exec(output)?.[1];
+	if (model?.toUpperCase() !== core.name.toUpperCase()) throw new Error('The selected serial port did not report an ' + core.name);
 	const match = /Detected flash size:\s*(\d+)\s*MB/i.exec(output);
-	const board = firmwareBoard(target), required = board.firmware.flashSizeMiB;
+	const required = board.firmware.flashSizeMiB;
 	if (!match || Number(match[1]) < required) throw new Error(`${board.id} firmware requires at least ${required} MiB of detected flash`);
-	return { chip: 'esp32s3', flashMiB: Number(match[1]) };
+	return { chip: core.id, flashMiB: Number(match[1]) };
 }
 
 function run(file, args, env, capture = false) {
@@ -138,7 +141,9 @@ export async function uploadFirmware(options, frozen) {
 				throw new Error('Stale firmware. Rebuild the current project before uploading.');
 		};
 		checkSelection(manifest);
-		const tools = options.tools ?? await ensureEspTools();
+		const core = firmwareCore(firmwareBoard(format === 'silicts-reference-v1' ? manifest.target : manifest.hardware).chip);
+		const tools = options.tools ?? await ensureEspTools({ core });
+		if (tools.coreId !== undefined && tools.coreId !== core.id) throw new Error('Firmware and toolchain chip mismatch');
 		const segments = await prepareFlashSegments(directory);
 		// Pinned controls use their own verifier. ABI and prelude identities
 		// must match the revision that actually built each image.
@@ -154,7 +159,7 @@ export async function uploadFirmware(options, frozen) {
 		const verification = await verify(directory, tools);
 		checkSelection(verification);
 		options.signal?.throwIfAborted();
-		const args = buildFlashArgs(options, segments);
+		const args = buildFlashArgs(options, segments, core);
 		log(`Verified ${verification.mode} firmware: ${directory}`);
 		if (options.expectedTarget) log('Package SHA-256:', verification.packageSha256);
 		log(`Board: ${verification.target}; console: ${verification.console.transport} (configured during firmware build)`);
@@ -172,8 +177,8 @@ export async function uploadFirmware(options, frozen) {
 			}
 			check();
 			options.signal?.throwIfAborted();
-			log(`Checking ESP32-S3 on ${options.port}...`);
-			const probe = run(tools.python, ['-m', 'esptool', '--chip', 'esp32s3', '--port', options.port, '--after', 'no_reset', 'flash_id'], tools.env, true);
+			log(`Checking ${core.name} on ${options.port}...`);
+			const probe = run(tools.python, ['-m', 'esptool', '--chip', core.id, '--port', options.port, '--after', 'no_reset', 'flash_id'], tools.env, true);
 			if (!frozen && !options.quiet) process.stdout.write(probe);
 			const board = validateConnectedBoard(probe, verification.hardware ?? verification.target);
 			log(`Uploading to ${options.port} at ${options.baud} baud; only the listed flash regions are replaced.`);

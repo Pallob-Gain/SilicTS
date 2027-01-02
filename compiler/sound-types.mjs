@@ -1,5 +1,6 @@
 // SilicTS compile-time effective types and sound assignability. Project license not selected.
 import ts from 'typescript';
+import { defaultFirmwareCore } from '../hardware/cores.mjs';
 import { contextualType, recordPlace, targetType } from './contextual-types.mjs';
 import { numericRepresentation } from './numeric-representation.mjs';
 import { PrimitiveLanguage } from './primitives.mjs';
@@ -47,7 +48,8 @@ export class SoundTypes {
 	constructor(checker, options = {}) {
 		this.checker = checker;
 		this.machine = options.machineReport;
-		this.literalLanguage = new PrimitiveLanguage({ checker, profile: options.profile, target: options.target ?? 'esp32s3', sdk: true, fail: (_node, message) => { throw new Error(message); } });
+		const pointer = options.pointer ?? this.machine?.pointer ?? defaultFirmwareCore.numeric.pointerBits;
+		this.literalLanguage = new PrimitiveLanguage({ checker, pointer, sdk: true, fail: (_node, message) => { throw new Error(message); } });
 		this.primitiveFile = normalPath(options.primitiveFile ?? fileURLToPath(new URL('../sdk/primitives.d.ts', import.meta.url)));
 		this.trustedIntrinsics = options.trustedIntrinsics ?? new Map();
 		this.workerContracts = new WeakMap(); this.newRecords = new WeakMap();

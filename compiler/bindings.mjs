@@ -3,6 +3,7 @@
 import path from 'node:path';
 import fs from 'node:fs';
 import ts from 'typescript';
+import { resolvePort } from '../hardware/cores.mjs';
 import { OP } from './bytecode.mjs';
 
 export class BindingRegistry {
@@ -16,7 +17,9 @@ export class BindingRegistry {
 	nativeSources = new Set();
 	records = Object.create(null);
 	#issued = new WeakMap();
-	constructor(program, checker, { natives, resources, staticOptions = [], methods, callbacks, nativeProjections }) {
+	#chip;
+	constructor(program, checker, { natives, resources, staticOptions = [], methods, callbacks, nativeProjections }, chip = 'desktop') {
+		this.#chip = chip;
 		const resolve = symbol => symbol?.flags & ts.SymbolFlags.Alias ? checker.getAliasedSymbol(symbol) : symbol;
 		const verifiedSources = new Set();
 		const sourceFor = descriptor => {
@@ -144,7 +147,10 @@ export class BindingRegistry {
 		const collection = this.records[binding.collection];
 		if (binding.singleton && collection !== null) throw new Error(binding.duplicateMessage ?? 'Only one resource of this kind is supported');
 		if (!binding.singleton && !Array.isArray(collection)) throw new Error('Invalid SDK resource collection');
-		const context = Object.freeze({ resource: (value, kind) => this.resource(value, kind) });
+		const context = Object.freeze({
+			resource: (value, kind) => this.resource(value, kind),
+			port: (kind, name) => resolvePort(this.#chip, kind, name),
+		});
 		const record = binding.configure(value, context);
 		if (!record || typeof record !== 'object' || Array.isArray(record)) throw new Error('SDK resource configuration must produce a descriptor');
 		const index = binding.singleton ? 0 : collection.length;

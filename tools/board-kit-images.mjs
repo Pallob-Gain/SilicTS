@@ -170,7 +170,7 @@ export function pinnedInputs(spec) {
 		if (!relative(here, dir)) candidates.unshift(dir);
 		else candidates.push(dir);
 	}
-	const inputs = ['aot', 'compiler', 'runtime', 'platforms', 'tools', 'sdk', 'hardware', 'native', 'gui',
+	const inputs = ['aot', 'compiler', 'runtime', 'platforms', 'tools', 'sdk', 'hardware', 'cores', 'native', 'gui',
 		'Cargo.toml', 'Cargo.lock', 'package.json', 'package-lock.json', 'tsconfig.json',
 		spec.source.split('/').slice(0, 2).join('/')];
 	for (const dir of candidates) {

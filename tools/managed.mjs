@@ -140,6 +140,7 @@ async function run() {
 		result.capabilities = { simulatorPath: true };
 		return;
 	}
+	if (command === 'doctor' && mode === 'preview') result.installation = await inspectBundle();
 	if (command === 'doctor' && flags.device) {
 		const { deviceReadiness } = await import('./managed-core.mjs');
 		result.device = await deviceReadiness({ offline, signal, json });
@@ -187,7 +188,6 @@ async function run() {
 	}
 	if (mode === 'source' && ['new', 'init', 'restore', 'target'].includes(command))
 		fail('SIL1005', 'Source comparisons never change the project lock.', 'Use the portable preview to create, restore or retarget an app.');
-	if (command === 'doctor' && mode === 'preview') result.installation = await inspectBundle();
 	if (command === 'new' || command === 'init') {
 		if (request.explicit) fail('SIL1005', 'Pass the new folder directly instead of --project.');
 		const root = result.projectRoot = projectFolder(path.resolve(cwd, flags.folder || '.'), mode);
@@ -252,7 +252,8 @@ async function run() {
 		if (command === 'monitor') {
 			const { monitorDevice } = await import('./managed-device-io.mjs');
 			const { ensureEspTools } = await import('./setup-esp.mjs');
-			const tools = await ensureEspTools({ environment: deviceEnvironment(mode, true) });
+			const { firmwareCore } = await import('../hardware/cores.mjs');
+			const tools = await ensureEspTools({ core: firmwareCore(result.core.id), environment: deviceEnvironment(mode, true) });
 			result.monitor = await monitorDevice({ port: flags.port, baud: flags.baud,
 				durationMs: flags['duration-ms'], signal, json, tools });
 			return;

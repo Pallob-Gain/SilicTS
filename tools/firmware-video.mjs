@@ -1,14 +1,18 @@
 // SilicTS selected video decoder build policy. Project license not selected.
+import { resolveDecoder } from '../hardware/decoders.mjs';
 import { VIDEO_CODEC_VERSION, VIDEO_CODEC_SHA256 } from './video-codec.mjs';
 import { H264_CODEC_VERSION, H264_CODEC_SHA256 } from './h264-codec.mjs';
 import { OPENH264_VERSION, OPENH264_SHA256, OPENH264_TREE_SHA256 } from './openh264-codec.mjs';
 
-export function firmwareVideoDecoder(description, decoder = 'esp-h264') {
-	if (!['esp-h264', 'openh264'].includes(decoder)) throw new Error('--h264-decoder must be esp-h264 or openh264');
+export function firmwareVideoDecoder(description, decoder) {
+	if (decoder !== undefined && !['esp-h264', 'openh264'].includes(decoder)) throw new Error('--h264-decoder must be esp-h264 or openh264');
 	const jpeg = (description.nativeImports ?? []).some(binding => binding.name === 'silicts.video.jpeg.present');
 	const h264 = (description.nativeImports ?? []).some(binding =>
 		binding.name === 'silicts.video.h264.present' || binding.name === 'silicts.video.h264.advance');
-	return { version: 1, jpeg, backend: jpeg ? 'esp_new_jpeg-software' : null, ...(h264 ? { h264: true } : {}), ...(h264 && decoder === 'openh264' ? { openh264: true } : {}) };
+	const chip = description.application?.chip;
+	const backend = jpeg ? resolveDecoder(chip, 'jpeg') : null;
+	const h264Provider = h264 ? resolveDecoder(chip, 'h264', decoder) : null;
+	return { version: 1, jpeg, backend, ...(h264 ? { h264: true } : {}), ...(h264Provider === 'openh264' ? { openh264: true } : {}) };
 }
 export function validateVideoDecoderSelection(selection) {
 	if (!selection || selection.version !== 1 || typeof selection.jpeg !== 'boolean'
@@ -20,7 +24,9 @@ export function validateVideoDecoderSelection(selection) {
 export function validateVideoDecoderManifest(manifest, description) {
 	validateVideoDecoderSelection(manifest);
 	const expected = firmwareVideoDecoder(description, manifest.openh264 ? 'openh264' : 'esp-h264');
-	if (manifest.jpeg !== expected.jpeg || manifest.h264 !== expected.h264) throw new Error('Video decoder disagrees with the verified package');
+	if (manifest.jpeg !== expected.jpeg || manifest.backend !== expected.backend
+		|| manifest.h264 !== expected.h264 || manifest.openh264 !== expected.openh264)
+		throw new Error('Video decoder disagrees with the verified package');
 	if (expected.jpeg) {
 		if (manifest.vendorVersion !== VIDEO_CODEC_VERSION || manifest.vendorSha256 !== VIDEO_CODEC_SHA256)
 			throw new Error('Video decoder dependency differs from the pinned version');

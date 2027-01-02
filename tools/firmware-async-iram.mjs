@@ -1,6 +1,7 @@
 // SilicTS ESP32-S3 placement of the ready await path. Project license not selected.
 // The path is one linked group. It goes to IRAM when the image leaves enough
 // internal RAM and otherwise stays in flash.
+import { defaultFirmwareCore } from '../hardware/cores.mjs';
 import { createHash } from 'node:crypto';
 
 const budget = 4096;
@@ -32,7 +33,7 @@ export function asyncHotPlacement({ asyncHotPath }, { fastOnly, llvm, features =
 // Match the archive explicitly. The Xtensa backend puts each literal pool
 // before its function in .uvm_async_hot.NAME.literal. Neither placement
 // uses KEEP or changes retention of unreachable code.
-export function asyncHotFragment(placement) {
+export function asyncHotFragment(placement, core = defaultFirmwareCore) {
 	checkPlacement(placement);
 	const segment = placement === 'iram' ? 'iram0_text' : 'flash_text';
 	return `[sections:uvm_async_hot]
@@ -44,7 +45,7 @@ entries:
     uvm_async_hot -> ${segment}
 
 [mapping:uvm_async_hot]
-archive: libuvm_esp32s3.a
+archive: ${core.build.rustLibrary}
 entries:
     * (uvm_async_hot);
         uvm_async_hot -> ${segment} ALIGN(32) ALIGN(4, post) SURROUND(uvm_async_hot)
