@@ -469,7 +469,8 @@ test('every example compiles with pruning and never grows', () => {
 		const entry = ['main.ts', 'main.tsx'].find(item => fs.existsSync(join(root, 'examples', name, 'src', item)));
 		if (!entry || (libraries[name] && !fs.existsSync(join(root, '.uvm/libraries', libraries[name], 'binding.json')))) continue;
 		const { file, files } = example(name, entry);
-		const options = { target: 'ES3C28P', ...builds.get(`examples/${name}/src/${entry}`), assets: 'external', files };
+		const { target } = JSON.parse(fs.readFileSync(join(root, 'examples', name, 'silicts.json'), 'utf8'));
+		const options = { target, ...builds.get(`examples/${name}/src/${entry}`), assets: 'external', files };
 		const pruned = compileFileArtifact(file, options), kept = compileFileArtifact(file, { ...options, prune: false });
 		assert.ok(pruned.binary.length <= kept.binary.length, name);
 		compiled++;
