@@ -60,8 +60,16 @@ unsupported in bindings. Compiled descriptor records ([UVM37](spec/package-v37.m
 
 The SDK's [definitions](../sdk/widgets/bindings.mjs) own configuration defaults,
 validation, property identities, and event types. Generic TSX lowering resolves
-those definitions and emits [UVM19](spec/package-v19.md) descriptors. No application
-source executes in the compiler host or simulator renderer.
+those definitions and emits [widget descriptors](spec/package-v19.md).
+The application runs in the simulator's VM or as native code in an AOT firmware
+build. The [shared LVGL renderer](../platforms/lvgl/README.md) receives widget
+records and updated values. The application owns the state and event handlers.
+
+In the [desktop simulator](../platforms/desktop-rust/README.md), GTK presents the
+pixels drawn by LVGL and supplies the hardware inspectors. Zoom scales the
+preview and maps pointer coordinates back to the same logical pixels. The frame
+sits outside the framebuffer. Changing the zoom leaves the application layout
+and board wiring unchanged.
 
 LVGL owns text editing, keyboard focus, dropdown popups, native pointer hit testing,
 tabs, and scrolling. Persistent native objects receive value/style updates; an input
@@ -94,10 +102,10 @@ control characters; see [host protocol v1](spec/host-protocol-v1.md). The runtim
 match the control and input targeting hidden or disabled controls. Existing
 `click` and slider `change` commands remain.
 
-GUI is an optional firmware capability. Headless packages do not link the SilicTS
-LVGL renderer or its fonts. GUI-enabled firmware currently includes the shared set
-of enabled native widget constructors, not per-widget link selection. See
-[firmware feature selection](firmware-features.md) for this and networking granularity.
+Headless firmware omits the LVGL renderer and its fonts. For a GUI build,
+the [firmware builder](firmware-features.md) selects controls from the verified
+widget inventory, including hidden pages and dependencies such as the keyboard
+for a text input. The simulator includes all supported controls.
 
 The [widgets example](../examples/widgets/README.md) demonstrates the complete module.
 Native rendering does not imply a measured frame-rate or memory guarantee on every

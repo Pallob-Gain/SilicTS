@@ -77,7 +77,7 @@ A standalone app uses the `silicts` manager. In the checkout, `node tools/silict
 | [Hardware configuration](../hardware/README.md) | Custom reference wiring, chip/board descriptions, buses, validation, and profile changes |
 | [Hosyond ES3C28P display/touch](../examples/display/README.md) | N16R8 profile, ILI9341 RGB565 display, FT6336G single-touch clicks, wiring, console selection and physical validation |
 | [Desktop simulator](../platforms/desktop-rust/README.md) | Runtime/GPIO/Wiring/Serial inspector tabs, bottom Console pane, desktop transports, preview overrides, native layout, and smoke tests |
-| [Renderer contract](../gui/README.md) | Renderer responsibilities and separation from bytecode execution |
+| [Widget rendering](widgets-guide.md#native-implementation-and-ownership) | How the application, LVGL and the simulator handle input and screen updates |
 
 ## Implement the platform
 

@@ -303,7 +303,6 @@ SilicTS/
   compiler/           # TypeScript frontend, analysis, bytecode generation
   aot/                # Verified packages to LLVM native functions
   runtime/            # Shared verifier, VM/AOT services and reactivity
-  gui/                # Renderer contract
   hardware/           # Chip/board descriptions and validation catalog
   platforms/
     desktop-rust/     # GTK4 simulator with in-process VM and LVGL preview
