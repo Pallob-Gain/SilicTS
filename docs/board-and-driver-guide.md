@@ -46,7 +46,7 @@ The main fields are:
 | `pins` | Application aliases, such as `STATUS_LED` and `DISPLAY_DC` |
 | `memory` | Physical flash capacity and PSRAM capacity/interface |
 | `firmware` | Console UART wiring; legacy flash-capacity alias |
-| `defaultDisplay` | Optional display driver, logical dimensions, rotation, calibration, backlight, and bus wiring |
+| `defaultDisplay` | Optional display driver, logical dimensions, [simulator edge and corner radius](display-touch-guide.md#simulator-display-edges), rotation, calibration, backlight, and bus wiring |
 | `defaultTouch` | Optional touch driver, I2C wiring, address, and sensor calibration |
 | `drives` | Optional flash/SD storage declarations; see the [filesystem guide](filesystem-guide.md) |
 

@@ -1,5 +1,6 @@
 // uVM GTK presentation of the shared LVGL renderer. Project license not yet selected.
 // GTK owns the window and blits pixels; application widgets are drawn exclusively by LVGL.
+use crate::panel::{Edge, Outline};
 use crate::viewport::{Zoom, valid_device_scale};
 use gtk::cairo;
 use uvm_lvgl::host_view::{AssetDescriptor, WidgetDescriptor, WidgetState, WidgetValue as RenderValue};
@@ -48,6 +49,8 @@ pub struct Renderer {
     pub zoom: Zoom,
     device_scale: f64,
     last_viewport: Option<[f64; 2]>,
+    pub(crate) edge: Edge,
+    mask: Option<Outline>,
 }
 
 #[cfg(test)]
@@ -135,6 +138,83 @@ mod tests {
     }
 
     #[test]
+    fn panel_edges_clip_pixels_and_reject_invisible_controls_after_zoom() {
+        let mut renderer = Renderer::new(Vec::new()).unwrap();
+        mount(
+            &mut renderer,
+            &[
+                ("View", None, WHITE, false),
+                ("Button", Some(0), &[2, 1, 8, 0, 2, 8, 0], true),
+            ],
+        );
+        for (edge, hidden) in [
+            (Edge::Rounded, true),
+            (Edge::Fillet { radius: 36.0 }, true),
+            (Edge::Rect, false),
+        ] {
+            renderer.edge = edge;
+            for zoom in [Zoom::Native, Zoom::Double, Zoom::Fit] {
+                renderer.zoom = zoom;
+                renderer.set_device_scale(1.25);
+                let size = [320.0, 300.0];
+                let layout = zoom.layout(size, 120, 100, 1.25);
+                let mut target =
+                    cairo::ImageSurface::create(cairo::Format::ARgb32, 320, 300).unwrap();
+                let context = cairo::Context::new(&target).unwrap();
+                renderer
+                    .paint(&context, size, 120, 100, true, 100.0, |_| {
+                        panic!("no assets")
+                    })
+                    .unwrap();
+                drop(context);
+                let pixels = target.data().unwrap();
+                let at = |p: Point| {
+                    let i = (p.y as usize * 320 + p.x as usize) * 4;
+                    u32::from_ne_bytes(pixels[i..i + 4].try_into().unwrap())
+                };
+                let corner = layout.panel.min + Point::new(2.0, 2.0) * layout.scale;
+                assert_eq!(at(layout.panel.center()), 0xffffffff);
+                assert_eq!(at(corner) == 0, hidden, "{edge:?} / {zoom:?}");
+                assert_eq!(renderer.visible_buttons().is_empty(), hidden);
+                assert_eq!(renderer.hit_test(corner.x, corner.y).is_none(), hidden);
+                let press = renderer.pointer_down(corner.x, corner.y);
+                let release = renderer.pointer_up(corner.x, corner.y);
+                assert_eq!(press.or(release).is_none(), hidden);
+            }
+        }
+    }
+
+    #[test]
+    fn leaving_the_circle_cancels_touch_capture() {
+        let mut renderer = Renderer::new(Vec::new()).unwrap();
+        renderer.edge = Edge::Rounded;
+        mount(
+            &mut renderer,
+            &[
+                ("View", None, WHITE, false),
+                ("Button", Some(0), &[2, 1, 100, 0, 2, 100, 0], true),
+            ],
+        );
+        let surface = cairo::ImageSurface::create(cairo::Format::ARgb32, 100, 100).unwrap();
+        let context = cairo::Context::new(&surface).unwrap();
+        renderer
+            .paint(&context, [100.0, 100.0], 100, 100, true, 100.0, |_| {
+                panic!("no assets")
+            })
+            .unwrap();
+        assert_eq!(renderer.pointer_down(2.0, 2.0), None);
+        assert_eq!(renderer.pointer_up(50.0, 50.0), None);
+        renderer.pointer_down(50.0, 50.0);
+        assert_eq!(renderer.pointer_move(2.0, 2.0), None);
+        assert_eq!(renderer.pointer_up(50.0, 50.0), None);
+        let press = renderer.pointer_down(50.0, 50.0);
+        assert_eq!(
+            press.or(renderer.pointer_up(50.0, 50.0)),
+            Some(InputEvent::Click(1))
+        );
+    }
+
+    #[test]
     fn brightness_dims_only_application_viewport_and_keeps_input() {
         let mut renderer = Renderer::new(Vec::new()).unwrap();
         mount(
@@ -201,8 +281,70 @@ impl Renderer {
             zoom: Zoom::Native,
             device_scale: 1.0,
             last_viewport: None,
+            edge: Edge::Rect,
+            mask: None,
         })
     }
+    fn on_screen(&self, x: f64, y: f64) -> bool {
+        self.mask
+            .is_none_or(|outline| outline.contains(Point::new(x, y)))
+    }
+
+    pub fn hit_test(&self, x: f64, y: f64) -> Option<usize> {
+        self.on_screen(x, y)
+            .then(|| self.scene.hit_test(x, y))
+            .flatten()
+    }
+
+    pub fn pointer_down(&mut self, x: f64, y: f64) -> Option<InputEvent> {
+        if !self.on_screen(x, y) {
+            return None;
+        }
+        self.scene.pointer_down(x, y)
+    }
+
+    pub fn pointer_move(&mut self, x: f64, y: f64) -> Option<InputEvent> {
+        if !self.on_screen(x, y) {
+            self.scene.cancel_pointer();
+            return None;
+        }
+        self.scene.pointer_move(x, y)
+    }
+
+    pub fn pointer_up(&mut self, x: f64, y: f64) -> Option<InputEvent> {
+        if !self.on_screen(x, y) {
+            self.scene.cancel_pointer();
+            return None;
+        }
+        self.scene.pointer_up(x, y)
+    }
+
+    fn visible_controls(&self, mut controls: Vec<usize>) -> Vec<usize> {
+        if let Some(mask) = self.mask {
+            controls.retain(|&id| {
+                self.scene
+                    .hit_rect(id)
+                    .is_some_and(|rect| mask.overlaps(rect))
+            });
+        }
+        controls
+    }
+
+    pub fn visible_buttons(&self) -> Vec<usize> {
+        self.visible_controls(self.scene.visible_buttons())
+    }
+
+    pub fn visible_sliders(&self) -> Vec<usize> {
+        self.visible_controls(self.scene.visible_sliders())
+    }
+
+    pub(crate) fn clip_focus(&self, context: &cairo::Context) {
+        if let Some(mask) = self.mask {
+            mask.path(context, 0.0);
+            context.clip();
+        }
+    }
+
     pub fn set_device_scale(&mut self, scale: f64) {
         self.device_scale = valid_device_scale(scale);
     }
@@ -216,6 +358,7 @@ impl Renderer {
         self.scene.clear();
         self.mounted = None;
         self.surface = None;
+        self.mask = None;
     }
     /// Mount a new runtime scene or apply typed updates to the mounted one,
     /// exactly as firmware does: compiled style/configuration records are
@@ -318,6 +461,8 @@ impl Renderer {
         }
         let surface = self.surface.as_mut().unwrap();
         let layout = self.zoom.layout(viewport, width, height, self.device_scale);
+        let outline = self.edge.outline(layout.panel, layout.scale);
+        self.mask = (self.edge != Edge::Rect).then_some(outline);
         let stride = surface.stride() as usize;
         let (x1, y1, x2, y2) = context.clip_extents().map_err(|e| e.to_string())?;
         {
@@ -354,28 +499,18 @@ impl Renderer {
         let y = layout.panel.min.y;
         context.save().map_err(|e| e.to_string())?;
         let result = (|| {
-            // Bezel and outline live outside the LVGL framebuffer, so every
-            // application pixel remains visible and touch bounds stay exact.
-            // Round the outer frame only. The panel and its hit area keep
-            // square corners and the exact, pixel-aligned dimensions above.
-            let right = x + layout.panel.width();
-            let bottom = y + layout.panel.height();
-            let quarter = std::f64::consts::FRAC_PI_2;
-            context.new_sub_path();
-            context.arc(right, y, 7.5, -quarter, 0.0);
-            context.arc(right, bottom, 7.5, 0.0, quarter);
-            context.arc(x, bottom, 7.5, quarter, 2.0 * quarter);
-            context.arc(x, y, 7.5, 2.0 * quarter, 3.0 * quarter);
-            context.close_path();
+            // Clip the final presentation only. LVGL retains the full logical
+            // framebuffer, its dirty regions and the original touch coordinates.
+            outline.path(context, 7.5);
             context.set_source_rgb(0.025, 0.035, 0.05);
             context.fill_preserve()?;
             context.set_line_width(1.0);
             context.set_source_rgb(0.26, 0.32, 0.38);
             context.stroke()?;
+            outline.path(context, 0.0);
+            context.clip();
             context.translate(x, y);
             context.scale(scale, scale);
-            context.rectangle(0.0, 0.0, f64::from(width), f64::from(height));
-            context.clip();
             context.set_source_surface(&*surface, 0.0, 0.0)?;
             context.source().set_filter(cairo::Filter::Nearest);
             context.paint()?;

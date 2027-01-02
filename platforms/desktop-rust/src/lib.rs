@@ -2,6 +2,7 @@
 pub mod app;
 pub mod audio;
 pub mod options;
+mod panel;
 pub mod renderer;
 pub mod serial;
 pub mod session;

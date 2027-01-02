@@ -297,6 +297,37 @@ mod tests {
             let _ = fs::remove_dir(&self.0);
         }
     }
+    #[test]
+    fn simulator_panel_uses_only_matching_package_metadata() {
+        use crate::panel::{self, Edge};
+        use gtk::glib;
+        let directory = Directory::new();
+        let package = directory.0.join("test.uvm");
+        let map = package.with_added_extension("map.json");
+        fs::write(&package, b"first").unwrap();
+        assert_eq!(panel::load(&package), None);
+        let digest = glib::compute_checksum_for_data(glib::ChecksumType::Sha256, b"first").unwrap();
+        let metadata = |panel| {
+            json!({
+                "format": "silicts-source-map-v1", "packageSha256": digest.as_str(),
+                "simulator": panel, "files": [], "functions": []
+            })
+            .to_string()
+        };
+        fs::write(&map, metadata(json!({"edge":"fillet", "cornerRadius":-2}))).unwrap();
+        assert_eq!(panel::load(&package), None);
+        fs::write(
+            &map,
+            metadata(json!({"edge":"fillet", "cornerRadius":15.5})),
+        )
+        .unwrap();
+        assert_eq!(panel::load(&package), Some(Edge::Fillet { radius: 15.5 }));
+        fs::write(&map, metadata(json!({"edge":"rounded"}))).unwrap();
+        assert_eq!(panel::load(&package), Some(Edge::Rounded));
+        fs::write(&package, b"second").unwrap();
+        assert_eq!(panel::load(&package), None);
+    }
+
     fn application() -> Value {
         json!({"target":"desktop","chip":"desktop","revision":"1","display":{"driver":"virtual","width":320,"height":240}})
     }

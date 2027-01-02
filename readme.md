@@ -6,8 +6,8 @@
 <p align="center"><strong>TypeScript for Silicon</strong></p>
 
 <p align="center">
-  Write device logic in TypeScript. Build reactive touchscreens in TSX.<br>
-  Compile to native firmware and reuse your Arduino libraries through the C/C++ FFI.
+  Build embedded touchscreens with reactive TSX. Write device logic in TypeScript.<br>
+  Test both on your desktop, then <a href="#how-it-builds">compile to native firmware</a> with no JavaScript engine on the device.
 </p>
 
 <p align="center">
@@ -31,13 +31,17 @@
   <sub>Rendered on a 320 × 320 virtual display. Select a screen to see its TSX source.</sub>
 </p>
 
-**SilicTS brings reactive TSX to embedded displays.** Bind a label and a chart to the same state value. Change that value once and both stay in sync. SilicTS updates the affected native LVGL widgets and redraws only the changed regions.
+## Why try SilicTS?
 
-**Touch handling is part of the component.** Add `onClick` to a button or `onChange` to a slider. The [board definition](docs/board-and-driver-guide.md) supplies the display and touch configuration. SilicTS routes each touch to the right control, so moving a button in your layout also moves its touch target.
+- **Build touchscreens with reactive TSX.** Add `onClick` to a button and bind a label to state. SilicTS handles touch coordinates and redraws only the regions that change.
+- **Draw custom graphics.** Build a gauge or plot a waveform with familiar JavaScript [Canvas 2D](docs/canvas-guide.md) methods like `arc()`, `lineTo()` and `stroke()`.
+- **Try it before you wire the board.** Tap controls, adjust virtual analog inputs and watch PWM outputs change in the [desktop simulator](#simulate-the-touchscreen-and-hardware).
+- **Work with files using a Node.js-style API.** Save settings to flash with `writeFile()` or list files on an SD card with `readdir()` from [`@silicts/fs/promises`](docs/filesystem-guide.md).
+- **Reuse Arduino libraries.** Call supported C/C++ libraries like [TFT_eSPI](examples/tft-espi/src/main.ts) from TypeScript through [generated FFI bindings](#how-it-builds).
+- **Keep your UI when you switch boards.** Rebuild the same TSX for [boards with compatible display and touch drivers](#supported-hardware). Pin assignments live in the [board definition](docs/board-and-driver-guide.md).
+- **Catch hardware conflicts before flashing.** If your app claims a pin or bus already reserved for the display, the [compiler flags the conflict](docs/chip-cores.md).
 
-Preview your app in the desktop simulator, then compile the same source to native machine code with LLVM. The default firmware runs without a JavaScript engine or bytecode interpreter. [Headless applications](examples/headless) can leave out the GUI entirely.
-
-SilicTS supports a [strict subset of TypeScript](docs/feature-status.md). Our goal is to match hand-written C++ and Rust performance on the same hardware while bringing TSX to more embedded platforms, including bare-metal targets.
+SilicTS supports a [strict subset of TypeScript](docs/feature-status.md). [Headless applications](examples/headless) can leave out the GUI entirely.
 
 ## A touchscreen in TSX
 
@@ -69,6 +73,8 @@ In [Studio Light](docs/examples/studio-light.tsx), drag either **ADC input** sli
 To try it without a board, run `silicts new studio-light --template touch-counter --target uvm-esp32s3-reference`. Replace `studio-light/src/app.tsx` with the [example code](docs/examples/studio-light.tsx), then run `silicts sim` inside `studio-light`.
 
 ## Performance on the ESP32-S3
+
+Our goal is to match hand-written C++ and Rust performance on the same hardware.
 
 How close is SilicTS to C++? On an ES3C28P at 240 MHz, the main suite took **0.92×** the C++ time and the extended suite **1.14×**. The calls and functions suites took **5.24×** and **6.91×** respectively. These are geometric means of time ratios across each suite. A ratio below 1 is faster.
 
@@ -156,7 +162,7 @@ Install [SilicTS for VS Code](https://marketplace.visualstudio.com/items?itemNam
 | ESP32-H2, ESP32-P4 | [Development boards](hardware/boards/) | `esp32h2`, `esp32p4` | Experimental headless RISC-V firmware |
 | NXP i.MX RT1062 | [Teensy 4.1](hardware/boards/teensy41.json) | `teensy41` | Experimental native GPIO, ADC1, timers and USB serial |
 
-The [board catalog](hardware/boards/README.md) includes 346 boards from Arduino-ESP32 3.3.0. Run `silicts targets` to see selectable boards. The Hosyond ID `hosyond-esp32s3-2.8cap` is an alias for `ES3C28P`. Check [core support and limitations](docs/chip-cores.md) before choosing a board. The new ports still need physical testing.
+The [board catalog](hardware/boards/README.md) includes 346 boards from Arduino-ESP32 3.3.0. Run `silicts targets` to see selectable boards. The Hosyond ID `hosyond-esp32s3-2.8cap` is an alias for `ES3C28P`. Check [core support and limitations](docs/chip-cores.md) before choosing a board. The new ports still need physical testing. We plan to support more embedded platforms, including bare-metal targets.
 
 ### Start without a display
 
@@ -183,12 +189,27 @@ silicts monitor --port COM46
 
 Only `upload` writes to the board. For native USB logging, set `build.console` to `"usb"` in `silicts.json` before building. You can also [build and upload in VS Code](docs/vscode-guide.md#select-a-chip-board-or-port).
 
-## Bring an Arduino or C++ library
+## How it builds
 
-Keep the driver you already use. SilicTS can generate typed functions and a native wrapper from a supported C/C++ header. The firmware links the wrapper and library. Arduino libraries can also use a recipe for their build settings and API.
+Run the application package in the desktop simulator or pass it to the firmware builder. By default, the builder uses LLVM to generate native machine code for your board.
 
-- [Bind a C/C++ library](docs/native-binding-walkthrough.md) and see a [callback example](examples/native-callback).
-- [Add TFT_eSPI](examples/tft-espi) or [manage project and shared libraries](docs/native-libraries-guide.md#manage-libraries-in-a-standalone-app). Installs belong to the project unless you choose `--global`.
+```mermaid
+flowchart TD
+    App["TypeScript / TSX"] --> Compiler["SilicTS compiler"]
+    Library["C/C++ or Arduino library"] -.->|FFI bindings| Compiler
+    Compiler --> Package["Application package"]
+    Package --> Simulator["Desktop simulator"]
+    Package --> Builder["Firmware builder"]
+    Library -.->|Native code| Builder
+    Builder --> Binary["Native binary for the selected platform"]
+
+    classDef output fill:#c3e6b3,stroke:#47773a,color:#183920
+    class Simulator,Binary output
+```
+
+The optional **foreign function interface (FFI)** lets TypeScript call [C/C++ functions](docs/native-binding-walkthrough.md) and [Arduino libraries](examples/tft-espi). SilicTS generates typed bindings and links the library into your firmware.
+
+[Native callback example](examples/native-callback) · [Manage project and shared libraries](docs/native-libraries-guide.md#manage-libraries-in-a-standalone-app)
 
 ## Documentation and examples
 
@@ -202,21 +223,6 @@ Keep the driver you already use. SilicTS can generate typed functions and a nati
 | [Rotary encoder](examples/encoder) | [GPIO](docs/gpios-guide.md) · [Hardware counters](docs/encoder-guide.md) |
 
 Browse the **[full documentation](docs/README.md)** and [example projects](examples/README.md). Check [language support](docs/feature-status.md) before porting a TypeScript package.
-
-## How it builds
-
-The compiler checks the selected board's pins and peripherals and resolves drivers on your computer. Each [chip core](docs/chip-cores.md) supplies the target settings and tools for its device.
-
-```mermaid
-flowchart LR
-    TS["TypeScript / TSX"] --> Compiler["SilicTS compiler"]
-    Board["Board + chip core"] --> Compiler
-    Compiler --> Package["Verified .uvm"]
-    Package --> Simulator["Desktop simulator"]
-    Package --> Native["Native code generation"]
-    Native --> ESP["ESP-IDF firmware"]
-    Native --> PJRC["Teensy firmware"]
-```
 
 ## Contribute
 

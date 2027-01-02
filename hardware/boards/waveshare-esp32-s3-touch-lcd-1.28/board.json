@@ -80,6 +80,7 @@
 	},
 	"defaultDisplay": {
 		"driver": "gc9a01",
+		"edge": "rounded",
 		"width": 240,
 		"height": 240,
 		"rotation": 0,

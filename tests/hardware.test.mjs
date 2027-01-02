@@ -41,6 +41,41 @@ test('driver transports, dimensions and addresses are validated independently of
 	assert.equal(validateHardwareConfig({ display: { driver: 'virtual', width: 800, height: 480 } }).display.connection, null);
 });
 
+test('simulator display edges follow the matching panel, including virtual board defaults', () => {
+	const target = 'waveshare-esp32-s3-touch-lcd-1.28';
+	const { buses, display } = validateHardwareConfig({ target, display: {} });
+	assert.equal(display.edge, 'rounded');
+	const panel = cs => validateHardwareConfig({ target, buses, display: {
+		width: 240, height: 240, connection: { ...display.connection, cs },
+	} }).display;
+	assert.equal(panel(display.connection.cs).edge, 'rounded');
+	assert.equal(panel(15).edge, undefined, 'An external panel using the same driver is rectangular by default');
+
+	const board = structuredClone(resolveTarget('desktop'));
+	Object.assign(board.defaultDisplay, { edge: 'fillet', cornerRadius: 17.5 });
+	const virtual = display => validateHardwareConfig({ target: board, display }).display;
+	assert.equal(virtual({}).edge, 'fillet');
+	assert.equal(virtual({}).cornerRadius, 17.5);
+	assert.equal(virtual({ cornerRadius: 11 }).cornerRadius, 11);
+	for (const edge of ['rect', 'rounded']) {
+		const override = virtual({ edge });
+		assert.equal(override.edge, edge);
+		assert.equal(override.cornerRadius, undefined);
+	}
+	assert.throws(() => virtual({ width: 34 }), /cornerRadius/);
+});
+
+test('simulator display edges validate the fillet radius against the shorter logical side', () => {
+	const panel = options => validateHardwareConfig({ display: { width: 91, height: 200, ...options } }).display;
+	assert.equal(panel({ edge: 'fillet' }).cornerRadius, 9.1);
+	assert.equal(panel({ edge: 'fillet', cornerRadius: 45.5 }).cornerRadius, 45.5);
+	for (const edge of ['circle', '', null, 1]) assert.throws(() => panel({ edge }), /Display edge/);
+	for (const edge of [undefined, 'rect', 'rounded'])
+		assert.throws(() => panel({ edge, cornerRadius: 1 }), /cornerRadius requires a fillet/);
+	for (const cornerRadius of [0, -1, 45.51, NaN, Infinity, null, '12'])
+		assert.throws(() => panel({ edge: 'fillet', cornerRadius }), /cornerRadius/);
+});
+
 test('GPIO input defaults and output resource limits are deterministic', () => {
 	const result = validateHardwareConfig({ target, gpios: [{ pin: 6, direction: 'input', pull: 'up' }, { pin: 7, direction: 'output' }] });
 	assert.deepEqual(result.gpios.map(gpio => gpio.initial), [true, false]);

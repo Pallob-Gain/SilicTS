@@ -6,7 +6,7 @@ import { spawnSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { compileSource } from '../compiler/index.mjs';
+import { compileSource, compileSourceArtifact } from '../compiler/index.mjs';
 import { validateHardwareConfig } from '../hardware/catalog.mjs';
 import { packageSections } from './package-sections.mjs';
 import { resolveDisplayDefaults, resolveDisplayOrientation } from '../hardware/gui-defaults.mjs';
@@ -42,6 +42,27 @@ function inspect(binary, commands) {
 	return decodeReplies(runtime, file, result.stdout);
 }
 const defaults = `const display=createDisplay({width:240,height:320,rotation:0});const touch=createTouch({});render(App,{display,touch});`;
+
+test('simulator display edges change preview metadata without changing package bytes', () => {
+	const build = options => compileSourceArtifact(`import {createDisplay} from '@silicts/display';
+		import {render,View} from '@silicts/ui';
+		const display=createDisplay(${options});function App(){return <View/>;}render(App,{display});`, {
+		fileName: join(temporary, 'edge.tsx'), target: 'waveshare-esp32-s3-touch-lcd-1.28',
+	});
+	const onboard = build('');
+	assert.deepEqual(onboard.sourceMap.simulator, { edge: 'rounded' });
+	for (const [options, expected] of [
+		["{edge:'rect'}", undefined],
+		["{edge:'fillet'}", { edge: 'fillet', cornerRadius: 24 }],
+		["{edge:'fillet',cornerRadius:14.5}", { edge: 'fillet', cornerRadius: 14.5 }],
+	]) {
+		const preview = build(options);
+		assert.deepEqual(preview.sourceMap.simulator, expected);
+		assert.deepEqual(preview.binary, onboard.binary);
+	}
+	assert.throws(() => build("{edge:'circle'}"), /Display edge|not assignable/);
+	assert.throws(() => build("{edge:'fillet',cornerRadius:121}"), /cornerRadius/);
+});
 
 test('display mirror options override board defaults per axis without changing the package contract', () => {
 	const source = options => `const touch=createTouch();const display=createDisplay({touch,${options}});render(App,{display});`;

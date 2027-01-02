@@ -51,9 +51,10 @@ node tools/silicts.mjs run out/round-display.uvm --gui
 ```
 
 The [round-display example](../../../examples/round-display/README.md) keeps
-controls inside the circular visible area. The simulator presents the logical
-240 x 240 square framebuffer; it does not simulate the panel's circular mask,
-electrical wiring, touch controller, or PSRAM.
+controls inside the circular visible area. The board sets `defaultDisplay.edge`
+to `"rounded"`. The simulator clips the 240 × 240 framebuffer and touch area to
+that circle. Electrical wiring, the physical touch controller and PSRAM still
+require testing on the device.
 
 Firmware configuration comes from the package's frozen board metadata:
 16 MiB flash, quad PSRAM at 80 MHz with capacity auto-detection, and UART console.

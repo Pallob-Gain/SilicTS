@@ -89,6 +89,26 @@ export function App() {
 }
 ```
 
+## Simulator display edges
+
+Set `defaultDisplay.edge` in the [board definition](board-and-driver-guide.md) to match the visible glass. An explicit `edge` in `createDisplay()` overrides the board for that application. External panels with their own wiring start with a rectangle.
+
+| `edge` | Visible area in the simulator |
+| --- | --- |
+| `'rect'` (default) | Full rectangle |
+| `'rounded'` | Centered circle with a diameter equal to the shorter side |
+| `'fillet'` | Rectangle with four rounded corners |
+
+For a fillet, set `cornerRadius` in logical pixels on the board or in the app. The radius must be positive and at most half the shorter side. If neither specifies a radius, it defaults to 10% of the shorter side. Only `'fillet'` accepts a radius.
+
+```ts
+const display = createDisplay({ touch, edge: 'fillet', cornerRadius: 16 });
+```
+
+The [Waveshare 1.28-inch board](../hardware/boards/waveshare-esp32-s3-touch-lcd-1.28/board.json) sets `"edge": "rounded"`, so `createDisplay({ touch })` already shows a circle. Use `edge: 'rect'` to inspect the pixels hidden by the glass.
+
+The simulator clips the picture and touch area together. The logical layout, framebuffer, firmware and driver stay unchanged. When copying a compiled app, keep its `.uvm.map.json` file beside the `.uvm` package. Without matching preview metadata the simulator uses a rectangle.
+
 ## Rotation and dimensions
 
 `rotation` optionally selects `0`, `90`, `180`, or `270` degrees clockwise relative

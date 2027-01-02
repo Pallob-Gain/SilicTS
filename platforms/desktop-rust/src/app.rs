@@ -239,6 +239,9 @@ impl Simulator {
             session.asset_descriptors(),
             options.asset_cache_mib as usize * 1024 * 1024,
         )?;
+        if preview.is_some() {
+            renderer.edge = crate::panel::load(&options.package).unwrap_or_default();
+        }
         session.install_fonts(&mut renderer)?;
         renderer.sync(&session.snapshot, session.scene)?;
         let descriptors = application["uarts"].as_array().cloned().unwrap_or_default();
@@ -1352,6 +1355,7 @@ fn build_widgets(window: &gtk::ApplicationWindow, model: &Model) -> Rc<Widgets> 
                 .and_then(|id| state.renderer.hit_rect(id))
             {
                 let _ = context.save();
+                state.renderer.clip_focus(context);
                 context.set_source_rgb(0.5, 0.95, 0.85);
                 context.set_line_width(2.0);
                 context.set_dash(&[4.0, 3.0], 0.0);
@@ -2050,13 +2054,23 @@ impl Widgets {
                     .ok_or("Smoke slider has no painted hit rectangle")?
             };
             let start = Point::new(rect.min.x, rect.center().y);
+            // Rectangular previews also exercise off-screen pointer capture.
+            // On shaped glass, leaving the panel cancels the gesture.
+            let (right, left) = {
+                let state = model.borrow();
+                if state.renderer.edge == crate::panel::Edge::Rect {
+                    (rect.width() * 2.0, -rect.width())
+                } else {
+                    ((rect.width() - state.renderer.scale).max(0.0), 0.0)
+                }
+            };
             match phase {
                 1 => self
                     .drag
                     .emit_by_name::<()>("drag-begin", &[&start.x, &start.y]),
                 2 => self
                     .drag
-                    .emit_by_name::<()>("drag-update", &[&(rect.width() * 2.0), &0.0f64]),
+                    .emit_by_name::<()>("drag-update", &[&right, &0.0f64]),
                 3 => {
                     let midpoint = rect.width() * 0.5 - model.borrow().renderer.scale * 0.5;
                     self.drag
@@ -2064,7 +2078,7 @@ impl Widgets {
                 }
                 4 => self
                     .drag
-                    .emit_by_name::<()>("drag-end", &[&(-rect.width()), &0.0f64]),
+                    .emit_by_name::<()>("drag-end", &[&left, &0.0f64]),
                 5 => self.reset.emit_clicked(),
                 _ => {}
             }

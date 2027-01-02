@@ -17,7 +17,7 @@ Board defaults supply the driver, geometry, rotation, bus wiring and touch
 calibration. To test another rotation, pass `rotation: 90` (or 180/270) to
 `createDisplay({ touch, rotation: 90 })` in main.ts and rebuild.
 
-The simulator displays a square framebuffer; the physical panel has a circular
-visible area. No physical board was available during development. See the
+The simulator uses the board's circular [display edge](../../docs/display-touch-guide.md#simulator-display-edges)
+for drawing and touch. The application still sees a 240 × 240 framebuffer. See the
 [board guide](../../hardware/boards/waveshare-esp32-s3-touch-lcd-1.28/README.md)
 for wiring, UART-console requirements and the pending hardware checklist.

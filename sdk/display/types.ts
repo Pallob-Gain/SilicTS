@@ -24,6 +24,10 @@ export type DisplayOptions = {
 	/** Final logical viewport dimensions; omitted values use the onboard display defaults. */
 	width?: u16;
 	height?: u16;
+	/** Simulator outline. Defaults to the board's edge or 'rect'. 'rounded' draws a centered circle. */
+	edge?: 'rect' | 'rounded' | 'fillet';
+	/** Positive fillet radius in logical pixels, up to half the shorter side. Defaults to the board radius or 10% of that side. */
+	cornerRadius?: f64;
 	/** Clockwise degrees from calibrated upright; omitted values use the board default. */
 	rotation?: 0 | 90 | 180 | 270;
 	/** Native panel X-axis correction before rotation; overrides the board default, including false. */

@@ -45,7 +45,13 @@ export class SourceMapCollector {
 		return at&&{...at,path:this.files[at.file].originalPath??this.files[at.file].path};
 	}
 	finish(compiler,binary){
-		return {format:'silicts-source-map-v1',packageSha256:hash(binary),files:this.files,
+		// The display aperture belongs to the desktop preview. Keep it in the
+		// package-bound host metadata, outside the UVM and firmware data.
+		const panel = compiler.application?.display;
+		const simulator = panel?.edge === 'rounded' ? {edge: 'rounded'} :
+			panel?.edge === 'fillet' ? {edge: 'fillet', cornerRadius: panel.cornerRadius} : undefined;
+		return {format:'silicts-source-map-v1',packageSha256:hash(binary),
+			...(simulator ? {simulator} : {}), files:this.files,
 			functions:compiler.functions.map(fn=>({id:fn.id,name:compiler.constants[fn.name],positions:this.positions.get(fn.id)??[]}))};
 	}
 }

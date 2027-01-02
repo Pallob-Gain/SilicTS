@@ -87,6 +87,24 @@ export function resolveDisplayDefaults(display, defaults, target) {
 	if (display.rotation === undefined) display.rotation = defaults?.rotation;
 }
 
+/** Simulator clipping uses logical pixels and leaves panel calibration unchanged. */
+export function resolveDisplayEdge(display, defaults = {}) {
+	const { edge = defaults.edge } = display;
+	const { cornerRadius = edge === defaults.edge ? defaults.cornerRadius : undefined } = display;
+	if (edge !== undefined && !['rect', 'rounded', 'fillet'].includes(edge))
+		throw new Error('Display edge must be rect, rounded, or fillet');
+	if (edge !== 'fillet') {
+		if (cornerRadius !== undefined) throw new Error('Display cornerRadius requires a fillet edge');
+		// Preserve the implicit rectangle when revalidating a decoded package.
+		return edge === undefined ? {} : { edge };
+	}
+	const shorter = Math.min(display.width, display.height);
+	const radius = cornerRadius === undefined ? shorter / 10 : cornerRadius;
+	if (!Number.isFinite(radius) || radius <= 0 || radius > shorter / 2)
+		throw new Error(`Display cornerRadius must be greater than 0 and at most ${shorter / 2} logical pixels`);
+	return { edge, cornerRadius: radius };
+}
+
 /** Calibration is in native portrait axes; application dimensions are logical. */
 export function resolveDisplayOrientation(display, calibration = {}, manifest = resolveDriver('display', display.driver)) {
 	const geometry = manifest.geometry;

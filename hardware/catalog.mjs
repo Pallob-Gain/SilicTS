@@ -3,7 +3,7 @@
 import { validatePeripherals } from './peripherals.mjs';
 import { resolveDrives } from './storage.mjs';
 import { resolveAudio } from './audio.mjs';
-import { resolveGuiDefaults, resolveDisplayDefaults, resolveDisplayOrientation } from './gui-defaults.mjs';
+import { resolveGuiDefaults, resolveDisplayDefaults, resolveDisplayEdge, resolveDisplayOrientation } from './gui-defaults.mjs';
 import { descriptionCatalog, freezeDescription, loadBoard, chipForBoard, boardOrigin } from './board-packages.mjs';
 import { resolveDriver } from './drivers.mjs';
 import { createPolicy, resolveHardwareBoard, resolveHardwareChip } from './board-policy.mjs';
@@ -152,7 +152,7 @@ export function validateHardwareConfig({ target = 'desktop', chip: chipId, revis
 		}
 		const calibration = usesOnboardDisplay(board, { ...display, connection }, buses) ? board.defaultDisplay.orientation : undefined;
 		const orientation = resolveDisplayOrientation(display, calibration, manifest);
-		display = { driver, width, height, connection, ...orientation };
+		display = { driver, width, height, connection, ...orientation, ...resolveDisplayEdge(display, defaults) };
 		if (usesOnboardDisplay(board, display, buses)) {
 			if (board.defaultDisplay.backlightPin != null) pin(board.defaultDisplay.backlightPin, 'Onboard display backlight', 'output');
 		}

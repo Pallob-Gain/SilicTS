@@ -3,7 +3,7 @@ import { fileURLToPath } from 'node:url';
 import { configuration } from '../hardware/configuration.mjs';
 
 export function configureDisplay(value, context) {
-	configuration(value, ['driver', 'width', 'height', 'rotation', 'mirrorX', 'mirrorY', 'mirrorXY', 'touch', 'connection']);
+	configuration(value, ['driver', 'width', 'height', 'edge', 'cornerRadius', 'rotation', 'mirrorX', 'mirrorY', 'mirrorXY', 'touch', 'connection']);
 	for (const key of ['mirrorX', 'mirrorY', 'mirrorXY'])
 		if (Object.hasOwn(value, key) && typeof value[key] !== 'boolean')
 			throw new Error(`Display ${key} must be boolean`);
@@ -35,7 +35,8 @@ export function configureDisplay(value, context) {
 			connection = { kind: 'i2c', bus: bus.index, address: info.address, reset: info.reset ?? null };
 		} else throw new Error('Unsupported display bus kind');
 	}
-	return { driver: value.driver, width: value.width, height: value.height, rotation: value.rotation, ...mirrors,
+	return { driver: value.driver, width: value.width, height: value.height, edge: value.edge, cornerRadius: value.cornerRadius,
+		rotation: value.rotation, ...mirrors,
 		...(touch ? { touch: touch.index } : {}), connection };
 }
 
