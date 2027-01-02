@@ -5,8 +5,9 @@ import { execFileSync } from 'node:child_process';
 import { existsSync, mkdtempSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
+import { defaultFirmwareCore } from '../hardware/cores.mjs';
 import { compileSourceArtifact } from '../compiler/index.mjs';
-import { asyncMemoryArgs, firmwareAsyncMemory, formatFirmwareAsyncMemory, validateFirmwareAsyncMemory } from '../tools/firmware-async-memory.mjs';
+import { asyncMemoryArgs, firmwareAsyncMemory, firmwareMemoryPlan, firmwareDisplayMemoryHeader, formatFirmwareAsyncMemory, validateFirmwareAsyncMemory } from '../tools/firmware-async-memory.mjs';
 
 const memory = { psram: { sizeMiB: 2 } };
 const internal = { regions: { dram: { usedBytes: 0 }, diram: { usedBytes: 82000 } } };
@@ -44,9 +45,11 @@ test('host planner uses target slots, counts aliasing views once and forgets dea
 	assert.ok(report.directSuspensions.liveSlotBytes < report.directSuspensions.denseBytes);
 	assert.equal(report.heapPeakBytes, null);
 	assert.match(formatFirmwareAsyncMemory(report), /3072 B proven/);
-	validateFirmwareAsyncMemory({ asyncMemory: report, memory }, pkg, internal, config);
+	const { ramPlan } = firmwareMemoryPlan(pkg, memory, internal, config);
+	validateFirmwareAsyncMemory({ asyncMemory: report, ramPlan, memory }, pkg, internal, config);
+	assert.throws(() => validateFirmwareAsyncMemory({ asyncMemory: report, memory }, pkg, internal, config), /RAM plan disagrees/);
 	report.functions[0].liveSlotBytes++;
-	assert.throws(() => validateFirmwareAsyncMemory({ asyncMemory: report, memory }, pkg, internal, config), /disagrees/);
+	assert.throws(() => validateFirmwareAsyncMemory({ asyncMemory: report, ramPlan, memory }, pkg, internal, config), /disagrees/);
 	assert.throws(() => validateFirmwareAsyncMemory({ memory }, pkg, internal, config), /disagrees/);
 });
 
@@ -116,6 +119,84 @@ test('async planning charges actual RAM only and rejects a single buffer crossin
 	// Simulate a core whose buffer limit exceeds its largest RAM region.
 	split.asyncInputs.bufferLimit = 4 * 1048576;
 	assert.throws(() => plan(split), /contiguous 2200000-byte/);
+});
+
+test('internal display budgeting accounts for DMA, a minimum stage and a separately timed LVGL draw', () => {
+	const pkg = describe('const a = new Uint8Array(1024); console.log(a[0]);');
+	pkg.application = { display: { width: 320, height: 240 } };
+	const local = { ...config, SPIRAM: false, SPIRAM_USE_MALLOC: false };
+	const { ramPlan, asyncMemory } = firmwareMemoryPlan(pkg, {}, internal, local);
+	assert.equal(asyncMemory, undefined);
+	assert.equal(ramPlan.startupBufferFloorBytes, 1024);
+	assert.equal(firmwareMemoryPlan(pkg, {}, internal, { ...local, LIBC_NEWLIB_NANO_FORMAT: false }).ramPlan.ownerStackBytes, 65536 + 512);
+	assert.equal(firmwareMemoryPlan(pkg, {}, internal, { ...local, LIBC_NEWLIB_NANO_FORMAT: true }).ramPlan.ownerStackBytes, 65536);
+	assert.throws(() => firmwareMemoryPlan(pkg, {}, internal,
+		{ ...local, ESP_MAIN_TASK_STACK_SIZE: 0, LIBC_NEWLIB_NANO_FORMAT: false }), /Invalid target memory/);
+	assert.deepEqual(ramPlan.display, {
+		dmaBytes: 20480, drawBytes: 20480, stageRegion: 'internal',
+		stageRows: 64, stageBytes: 41024, minimumStageBytes: 20544,
+	});
+	assert.equal(ramPlan.generalCeilingBytes, ramPlan.internalCeilingBytes - ramPlan.ownerStackBytes - 20480 - 20544);
+	assert.equal(firmwareDisplayMemoryHeader(pkg, {}), '#define UVM_DISPLAY_STAGE_ROWS 64\n#define UVM_STARTUP_BUFFER_BYTES 1024ULL\n');
+	assert.equal(firmwareDisplayMemoryHeader(pkg, memory), '');
+	const manifest = { memory: {}, ramPlan };
+	validateFirmwareAsyncMemory(manifest, pkg, internal, local);
+	ramPlan.display.stageBytes++;
+	assert.throws(() => validateFirmwareAsyncMemory(manifest, pkg, internal, local), /RAM plan disagrees/);
+	// A single strip may fit even though double staging would not.
+	const leave = bytes => ({ ...local, ESP_MAIN_TASK_STACK_SIZE: ramPlan.internalCeilingBytes - bytes });
+	const minimum = 20480 + 20544 + 20480;
+	assert.doesNotThrow(() => firmwareMemoryPlan(pkg, {}, internal, leave(minimum)));
+	assert.throws(() => firmwareMemoryPlan(pkg, {}, internal, leave(minimum - 1)), /LVGL needs/);
+	assert.throws(() => firmwareMemoryPlan(pkg, {}, internal, leave(20480)), /display buffers require/);
+	pkg.application.display.height = 10;
+	assert.match(firmwareDisplayMemoryHeader(pkg, {}), /STAGE_ROWS 10\n/);
+	assert.equal(firmwareMemoryPlan(pkg, {}, internal, local).ramPlan.display.drawBytes, 6400);
+});
+
+test('external staging remains separate from internal DMA, worker stacks and startup payloads', () => {
+	const pkg = describe('const a = new Uint8Array(8192); console.log(a[0]);');
+	pkg.application = { display: { width: 320, height: 240 } };
+	pkg.audioDecoders = { codecs: ['mp3', 'aac'] };
+	pkg.videoDecoder = { jpeg: true, h264: true, openh264: true };
+	const { ramPlan } = firmwareMemoryPlan(pkg, memory, internal, config);
+	assert.equal(ramPlan.audioStackBytes, 8192);
+	assert.equal(ramPlan.videoStackBytes, 32768);
+	assert.equal(ramPlan.display.stageRegion, 'external');
+	assert.equal(ramPlan.display.stageBytes, 153664);
+	assert.equal(ramPlan.generalCeilingBytes, ramPlan.internalCeilingBytes - 65536 - 8192 - 32768 - 20480 + 2097152 - 153664);
+	assert.throws(() => firmwareMemoryPlan(pkg, memory, internal,
+		{ ...config, ESP_MAIN_TASK_STACK_SIZE: ramPlan.internalCeilingBytes - 61439 }), /internal bytes/);
+	pkg.application.display = { width: 1024, height: 1024 };
+	assert.throws(() => firmwareMemoryPlan(pkg, memory, internal, config), /Display staging requires/);
+	delete pkg.application.display;
+	assert.equal(firmwareMemoryPlan(pkg, {}, internal, config).ramPlan.display, null);
+	assert.equal(firmwareDisplayMemoryHeader(pkg, {}), '');
+});
+
+test('the core can expose separate heap and display banks without treating every bank as PSRAM', () => {
+	const pkg = describe('const a = new Uint8Array(150000); console.log(a[0]);');
+	pkg.application = { display: { width: 320, height: 240 } };
+	const local = { ...config, SPIRAM: false, SPIRAM_USE_MALLOC: false };
+	const banks = [
+		{ id: 'sdram-a', bytes: 160000, heap: true, displayStaging: false },
+		{ id: 'sdram-b', bytes: 100000, heap: true, displayStaging: false },
+		{ id: 'panel', bytes: 160000, heap: false, displayStaging: true },
+	];
+	const core = { ...defaultFirmwareCore, resolveExternalRam: () => banks };
+	const remaining = firmwareMemoryPlan(pkg, {}, internal, local, core).ramPlan.internalCeilingBytes;
+	local.ESP_MAIN_TASK_STACK_SIZE = remaining - 32000;
+	const { ramPlan } = firmwareMemoryPlan(pkg, {}, internal, local, core);
+	assert.equal(ramPlan.externalBytes, 420000);
+	assert.equal(ramPlan.display.stageRegion, 'external');
+	assert.equal(ramPlan.generalCeilingBytes, 32000 - 20480 + 260000);
+	assert.equal(ramPlan.largestRegionBytes, 160000);
+	assert.equal(firmwareDisplayMemoryHeader(pkg, {}, core), '');
+	// Plenty of aggregate memory cannot satisfy a single large request.
+	banks[0].bytes = 120000;
+	assert.throws(() => firmwareMemoryPlan(pkg, {}, internal, local, core), /contiguous 150000/);
+	banks[0].id = 'sdram-b';
+	assert.throws(() => firmwareMemoryPlan(pkg, {}, internal, local, core), /duplicate external RAM bank/);
 });
 
 test('all typed widths, trailing mask words and the non-fixed description agree', () => {

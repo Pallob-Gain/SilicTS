@@ -17,6 +17,7 @@ test('standalone core inventory includes the registry, descriptors, resolvers an
 		const base = 'cores/' + core.vendor + '/' + core.id;
 		assert.ok(inventory.has(base + '/core.json'));
 		assert.ok(inventory.has(base + '/peripherals.mjs'));
+		if (core.resolveExternalRam) assert.ok(inventory.has(base + '/memory.mjs'));
 		if (core.build.backend === 'teensy') assert.ok(inventory.has(core.platformSources + '/lowering.mjs'));
 		assert.ok(inventory.has(core.build.backend === 'teensy' ? 'tools/setup-teensy.mjs' : core.platformSources + '/Cargo.lock'));
 	}

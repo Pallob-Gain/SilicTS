@@ -122,7 +122,7 @@ For a board with 4 MiB flash and no PSRAM, declare just the flash.
 }
 ```
 
-Omitting `memory.psram` or setting it to `null` selects internal RAM. The builder disables external RAM initialization and its atomic workaround. It checks static regions, the main task stack and any startup buffers whose sizes it can prove. Peak dynamic heap usage still needs measurement on the board. See [internal RAM firmware](chip-cores.md#board-selection-and-memory) for the available drivers.
+Omitting `memory.psram` or setting it to `null` selects internal RAM. The builder disables external RAM initialization and its atomic workaround. It checks static regions, required stacks, display buffers and any startup allocations whose sizes it can prove. A touchscreen app can use internal RAM when the core has the drivers and the buffers fit. Peak dynamic heap usage still needs measurement on the board. See [internal RAM firmware](chip-cores.md#board-selection-and-memory) for the available drivers.
 
 For new boards always include `memory`. Legacy ESP32-S3 descriptions with only `firmware.flashSizeMiB` retain their 8 MiB octal PSRAM default. If both flash fields exist, their values must agree.
 

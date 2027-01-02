@@ -40,6 +40,9 @@
 				"0x40020000",
 				"0x40070000"
 			],
+			"heapAlignment": {
+				".dram0.heap_start": 8
+			},
 			"heapStarts": [
 				"_heap_low_start"
 			],
@@ -77,6 +80,7 @@
 		"baudRate": 115200
 	},
 	"features": {
+		"wifi": true,
 		"gpio": true,
 		"storage": false,
 		"audio": false

@@ -13,8 +13,15 @@ const sha256 = bytes => createHash('sha256').update(bytes).digest('hex');
 const members = ['await', 'general', 'advance', 'admit', 'finish', 'text', 'checkpoint'];
 const sections = members.flatMap(name => ['.uvm_async_hot.' + name, '.uvm_async_hot.' + name + '.literal']);
 
-function checkPlacement(placement) {
+// The linker ranges, Xtensa literal sections and relocation checks below
+// describe one layout. Other cores use normal native function placement.
+function supportsPlacement(core) {
+	return core.architecture === 'xtensa' && core.build.asyncHotLayout === 'xtensa-s3-v1';
+}
+
+function checkPlacement(placement, core) {
 	if (!placements.includes(placement)) throw new Error('--async-hot-path must be flash or iram');
+	if (core && !supportsPlacement(core)) throw new Error('--async-hot-path is not supported by ' + core.name);
 }
 
 /**
@@ -23,8 +30,9 @@ function checkPlacement(placement) {
  * and callbacks without a single await. Networking and threads need the
  * internal RAM for their own buffers and stacks, so they start with flash.
  */
-export function asyncHotPlacement({ asyncHotPath }, { fastOnly, llvm, features = {} }) {
-	if (asyncHotPath !== undefined) checkPlacement(asyncHotPath);
+export function asyncHotPlacement({ asyncHotPath }, { fastOnly, llvm, features = {}, core = defaultFirmwareCore }) {
+	if (asyncHotPath !== undefined) checkPlacement(asyncHotPath, core);
+	if (!supportsPlacement(core)) return;
 	if (fastOnly === true && /\bcall i32 @uvm_aot_await\(/.test(llvm))
 		return asyncHotPath ?? (features.network || features.threading ? 'flash' : 'iram');
 	if (asyncHotPath !== undefined) throw new Error('--async-hot-path needs an AOT application that awaits');
@@ -34,7 +42,7 @@ export function asyncHotPlacement({ asyncHotPath }, { fastOnly, llvm, features =
 // before its function in .uvm_async_hot.NAME.literal. Neither placement
 // uses KEEP or changes retention of unreachable code.
 export function asyncHotFragment(placement, core = defaultFirmwareCore) {
-	checkPlacement(placement);
+	checkPlacement(placement, core);
 	const segment = placement === 'iram' ? 'iram0_text' : 'flash_text';
 	return `[sections:uvm_async_hot]
 entries:

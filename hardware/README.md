@@ -19,7 +19,7 @@ Board JSON declares physical memory separately from console/build policy:
 }
 ```
 
-A 2 MiB quad-PSRAM board instead declares `{ "sizeMiB": 2, "interface": "quad" }`. The builder selects that interface at 80 MHz and keeps ESP-IDF capacity auto-detection and the PSRAM atomic workaround. Capacity is declared hardware information, not a host measurement or a guarantee that an application fits. For headless applications on boards without PSRAM, omit the PSRAM entry. The firmware builder selects internal RAM and disables external RAM initialization.
+A 2 MiB quad-PSRAM board instead declares `{ "sizeMiB": 2, "interface": "quad" }`. The builder selects that interface at 80 MHz and keeps ESP-IDF capacity auto-detection and the PSRAM atomic workaround. Capacity is declared hardware information, not a host measurement or a guarantee that an application fits. On boards without PSRAM, omit the PSRAM entry even for a [touchscreen application](../docs/chip-cores.md#board-selection-and-memory). The firmware builder selects internal RAM and disables external RAM initialization.
 
 New references use `memory.flash.sizeMiB`; the deprecated `firmware.flashSizeMiB` remains compatible and must agree if both are supplied. Legacy ESP32-S3 descriptions without memory metadata retain the 8 MiB octal assumption. Board-policy version 3 freezes explicit memory into the package, avoiding runtime board JSON lookup and preserving firmware rebuilds without source files. See [physical memory](../docs/board-and-driver-guide.md#describe-physical-memory) for the full contract.
 

@@ -2,6 +2,7 @@
 import { readFileSync } from 'node:fs';
 import { hostWordBits } from './host.mjs';
 import { resolvePeripherals } from '../cores/espressif/esp32s3/peripherals.mjs';
+import { resolveExternalRam } from '../cores/espressif/esp32s3/memory.mjs';
 
 import { resolvePeripherals as esp32c2Peripherals } from '../cores/espressif/esp32c2/peripherals.mjs';
 import { resolvePeripherals as esp32c5Peripherals } from '../cores/espressif/esp32c5/peripherals.mjs';
@@ -52,7 +53,7 @@ function register(file, resolvers) {
 	return freeze({ ...spec, ...resolvers });
 }
 
-const esp32s3 = register('../cores/espressif/esp32s3/core.json', { peripherals });
+const esp32s3 = register('../cores/espressif/esp32s3/core.json', { peripherals, resolveExternalRam });
 export const firmwareCores = Object.freeze([
 	esp32s3,
 	register('../cores/espressif/esp32c2/core.json', { peripherals: { resolvePeripherals: esp32c2Peripherals } }),

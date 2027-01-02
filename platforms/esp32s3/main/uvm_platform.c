@@ -63,11 +63,11 @@ static uint32_t panel_width, panel_height;
 static int panel_bus = -1;
 static bool panel_backlight;
 static int panel_pins[6] = {-1, -1, -1, -1, -1, -1};
-/* The owner copies each rendered band into a frame-sized PSRAM stage and
- * queues it; the display sender byte-swaps it into the DMA buffer and waits
- * for the SPI transfer, so the execution owner neither swaps pixels nor waits
- * for the panel. The sender and its queue are created once and outlive
- * display resets. */
+/* The owner queues dirty bands in a full frame of PSRAM or a bounded
+ * internal stage. The sender byte-swaps each band into the DMA buffer
+ * and waits for SPI. The owner waits only when the stage or queue fills.
+ * The sender and its queue are created once and outlive display resets.
+ */
 typedef struct { int32_t x1, y1, x2, y2; uint32_t offset, length; } display_band;
 #define DISPLAY_BAND_SLOTS 32
 #define DISPLAY_SENDER_STACK 3072
@@ -550,6 +550,46 @@ int32_t uvm_display_open(uint32_t driver, uint32_t port, uint32_t width, uint32_
     int pins[6] = {sck, mosi, miso, cs, dc, reset};
     memcpy(panel_pins, pins, sizeof(pins));
     spi_host_device_t host = port == 2 ? SPI2_HOST : UVM_SPI_3;
+#if !CONFIG_SPIRAM
+#ifndef UVM_DISPLAY_STAGE_ROWS
+#define UVM_DISPLAY_STAGE_ROWS 64
+#endif
+#ifndef UVM_STARTUP_BUFFER_BYTES
+#define UVM_STARTUP_BUFFER_BYTES 0
+#endif
+    /* Match the LVGL RGB565 partial draw buffer. Every legal flush must
+     * fit even when the internal heap can only stage one strip. */
+    const size_t draw_rows = height < 32 ? height : 32;
+    const size_t stage_rows = height < UVM_DISPLAY_STAGE_ROWS ? height : UVM_DISPLAY_STAGE_ROWS;
+    if (stage_rows < draw_rows) { uvm_display_close(); return ESP_ERR_INVALID_ARG; }
+    transfer_capacity = width * draw_rows * 2;
+    panel_width = width; panel_height = height;
+    transfer_pixels = heap_caps_malloc(transfer_capacity, MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL);
+    transfer_done = xSemaphoreCreateBinary();
+    const uint32_t caps = MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT;
+    const size_t single_strip = transfer_capacity + DISPLAY_BAND_SLOTS * 2;
+    stage_capacity = width * stage_rows * 2 + DISPLAY_BAND_SLOTS * 2;
+    if (stage_capacity > single_strip) {
+        /* The panel opens before LVGL. Only spend optional staging bytes
+         * if the same block can still fit its draw strip and the heap
+         * has room for the compiler's startup buffers at the same time. */
+        multi_heap_info_t heap;
+        heap_caps_get_info(&heap, caps);
+        const size_t strips = stage_capacity + transfer_capacity;
+        if (heap.largest_free_block < strips ||
+            heap.total_free_bytes < (uint64_t)strips + UVM_STARTUP_BUFFER_BYTES)
+            stage_capacity = single_strip;
+    }
+    stage_pixels = heap_caps_malloc(stage_capacity, caps);
+    if (!stage_pixels && stage_capacity > single_strip) {
+        /* Fragmentation can leave room for only a single strip. The sender
+         * already drains before reuse, so this needs no special flush path. */
+        stage_capacity = single_strip;
+        stage_pixels = heap_caps_malloc(stage_capacity, caps);
+    }
+#else
+    /* Keep existing PSRAM images reproducible, including debug locations. */
+#line 553
     transfer_capacity = width * 32 * 2;
     panel_width = width; panel_height = height;
     transfer_pixels = heap_caps_malloc(transfer_capacity, MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL);
@@ -558,6 +598,10 @@ int32_t uvm_display_open(uint32_t driver, uint32_t port, uint32_t width, uint32_
      * full redraw is queued without waiting for the panel. */
     stage_capacity = (size_t)width * height * 2 + DISPLAY_BAND_SLOTS * 2;
     stage_pixels = heap_caps_malloc(stage_capacity, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+#endif
+#if CONFIG_SPIRAM
+#line 560
+#endif
     if (!transfer_pixels || !transfer_done || !stage_pixels || !display_sender_start()) { uvm_display_close(); return ESP_ERR_NO_MEM; }
     spi_bus_config_t bus = { .mosi_io_num = mosi, .miso_io_num = miso, .sclk_io_num = sck, .quadwp_io_num = -1, .quadhd_io_num = -1, .max_transfer_sz = (int)(transfer_capacity < 4096 ? 4096 : transfer_capacity) };
     esp_err_t error = spi_bus_initialize(host, &bus, SPI_DMA_CH_AUTO);
@@ -590,10 +634,10 @@ int32_t uvm_display_flush(int32_t x1, int32_t y1, int32_t x2, int32_t y2, const 
     if (!panel || !pixels || x1 < 0 || y1 < 0 || x2 < x1 || y2 < y1 || x2 >= panel_width || y2 >= panel_height || length > transfer_capacity || length != (uint32_t)(x2 - x1 + 1) * (uint32_t)(y2 - y1 + 1) * 2) return ESP_ERR_INVALID_ARG;
     int32_t error = __atomic_load_n(&sender_error, __ATOMIC_ACQUIRE);
     if (error != ESP_OK) return error;
-    /* Bands of one frame follow each other in the stage, each starting on a
-     * word so both copies move whole words. It restarts once the sender has
-     * caught up, normally at the next frame; a frame of overlapping areas
-     * larger than the panel waits for the sender instead. */
+    /* Keep each band word aligned. A full-frame PSRAM stage normally
+     * wraps at a frame boundary. A smaller internal stage or overlapping
+     * dirty areas may need to wrap earlier. Never reuse bytes until the
+     * sender has consumed every queued band. */
     size_t offset = (stage_used + 3) & ~(size_t)3;
     if (display_idle()) offset = 0;
     else if (offset + length > stage_capacity) {
@@ -642,6 +686,10 @@ int32_t uvm_display_benchmark(uint32_t iterations, uint64_t *metrics) {
 
 #endif /* UVM_WITH_GUI */
 
+/* Preserve source locations for headless builds as well. */
+#if CONFIG_SPIRAM || !defined(UVM_WITH_GUI)
+#line 644
+#endif
 int32_t uvm_asset_read(uint32_t offset, uint8_t *bytes, uint32_t length) {
     if (!asset_partition) asset_partition = esp_partition_find_first(ESP_PARTITION_TYPE_DATA, ESP_PARTITION_SUBTYPE_ANY, "uvm_assets");
     if (!asset_partition || offset > asset_partition->size || length > asset_partition->size - offset) return ESP_ERR_INVALID_SIZE;

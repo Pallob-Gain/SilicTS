@@ -24,10 +24,11 @@ export function ensureCoreTools(core, options = {}) {
 // This list belongs to the engine, so older releases keep their own inventory.
 export function coreBundleFiles() {
 	const files = new Set(['hardware/cores.mjs', 'hardware/host.mjs', 'hardware/decoders.mjs']);
-	for (const { vendor, id, platformSources, build } of firmwareCores) {
+	for (const { vendor, id, platformSources, build, resolveExternalRam } of firmwareCores) {
 		const base = 'cores/' + vendor + '/' + id;
 		files.add(base + '/core.json');
 		files.add(base + '/peripherals.mjs');
+		if (resolveExternalRam) files.add(base + '/memory.mjs');
 		if (build.backend === 'esp-idf-basic') files.add('cores/espressif/basic-peripherals.mjs');
 		if (build.backend === 'teensy') {
 			files.add('tools/setup-teensy.mjs');

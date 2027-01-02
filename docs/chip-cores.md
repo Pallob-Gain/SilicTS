@@ -31,7 +31,7 @@ The firmware builder checks the package target before selecting native tools, so
 
 | Core | Build path | Current scope |
 | --- | --- | --- |
-| `esp32s3` | Xtensa, ESP-IDF | Existing S3 driver packages. Flash-only headless boards use internal RAM. |
+| `esp32s3` | Xtensa, ESP-IDF | Existing S3 driver packages with internal RAM or declared PSRAM. |
 | `esp32`, `esp32s2` | Xtensa, ESP-IDF | Headless GPIO, ADC1, buses, timers and serial |
 | `esp32c2`, `esp32c3`, `esp32c5`, `esp32c6`, `esp32h2`, `esp32p4` | RV32, ESP-IDF | Headless GPIO, ADC1, buses, timers and serial |
 | `imxrt1062` | Cortex-M7, PJRC Teensy 4.1 | GPIO, ADC1, boolean captures, serial messages with readings and fixed timer callbacks |
@@ -58,7 +58,17 @@ On Teensy 4.1, use physical pins 14–25, 40 or 41 for ADC1. For example, `silic
 
 The [board directory](../hardware/boards) includes all 346 named board definitions in the pinned [Arduino-ESP32 3.3.0 catalog](../hardware/boards/README.md). This count excludes the hidden family menu. Users do not need the Arduino IDE. Run `silicts targets --all` to see references that need a chip implementation or a verified pin map. Only usable targets appear in the default picker. Check your board's revision, flash, pinout and console wiring. Some product families ship multiple configurations under one name.
 
-A board can specify only flash in its `memory` block. The build then uses internal RAM and disables external RAM initialization. Confirm PSRAM capacity and interface before declaring them. The internal-only ESP-IDF profile runs headless AOT applications. It supports GPIO, ADC1, serial, hardware buses and timers. The current GUI, networking, storage, audio and threading integrations require a different memory profile. An incompatible application fails during the build. For 2 MiB targets, the partition table allows 1,536 KiB for the application and 448 KiB for external assets. The rest holds the bootloader, partition table and system data. An installation of a chip core does not confer support for every peripheral on that chip.
+Omit `memory.psram` from an explicit `memory` block when the board has no external RAM. The builder disables PSRAM initialization and selects internal allocations for the drivers the application uses. Neither the TS/TSX source nor the SDK changes. A board with declared PSRAM keeps its existing external allocation policy. Use the actual size and interface fitted to the board.
+
+A core that initializes external RAM can expose its usable banks through `resolveExternalRam`. The [ESP32-S3 provider](../cores/espressif/esp32s3/memory.mjs) describes PSRAM. Each bank has a unique ID, a usable byte count and flags for general heap access and display staging. A core can dedicate a bank to the display while leaving faster internal memory available for stacks and DMA. The builder checks contiguous allocations against individual banks. Report only non-overlapping regions that the core actually initializes and its native allocator can use. A new type of memory such as SDRAM needs that board and backend support before it can be selected.
+
+The chip core determines which drivers are available. The ESP32-S3 can build a display, audio, storage, networking or threaded application with internal RAM. The other ESP-IDF ports still need their own display, audio and storage integrations. The current Wi-Fi backend needs an onboard radio. ESP32-H2 and ESP32-P4 boards would need a separate network adapter.
+
+The builder reads the linked ELF and ESP-IDF memory map. It accounts for the owner stack, eager decoder tasks, DMA buffers, display staging and provable startup allocations in `firmware.json` under `ramPlan`. Each contiguous allocation must fit a suitable region. A known shortfall fails the build. The upload verifier recomputes this plan. Dynamic heap peaks remain unknown until the app runs.
+
+For example, a 320 × 240 RGB565 display uses a 20,480-byte DMA buffer, a 20,480-byte LVGL draw buffer and 20,544 to 41,024 bytes of internal staging on a board without PSRAM. The driver chooses one or two strips when the panel opens, depending on available heap space. It sends the same changed regions through the existing asynchronous queue. A board with PSRAM keeps its full-frame external staging buffer. Canvas surfaces, video frames, decoded media, thread stacks and other demand-driven allocations can increase the required memory considerably.
+
+The flash partition table limits the linked image independently of RAM. A 2 MiB board has 1,536 KiB for the application and 448 KiB for external assets. A 4 MiB board has 3 MiB for the application and 960 KiB for assets.
 
 ## Checking a migration
 

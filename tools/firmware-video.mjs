@@ -4,6 +4,15 @@ import { VIDEO_CODEC_VERSION, VIDEO_CODEC_SHA256 } from './video-codec.mjs';
 import { H264_CODEC_VERSION, H264_CODEC_SHA256 } from './h264-codec.mjs';
 import { OPENH264_VERSION, OPENH264_SHA256, OPENH264_TREE_SHA256 } from './openh264-codec.mjs';
 
+// Only for builds without external memory. The pinned allocator has two paths,
+// SPIRAM-only under ESP_PLATFORM and standard malloc/free otherwise. Select the
+// latter for that translation unit alone. IDF malloc then uses internal RAM.
+export function openH264MemoryOptions(dependency, quote) {
+	const allocators = dependency.sources.filter(file => file.replaceAll('\\', '/').endsWith('/codec/common/src/memory_align.cpp'));
+	if (allocators.length !== 1) throw new Error('Expected one pinned OpenH264 allocator source');
+	return 'set_property(SOURCE ' + quote(allocators[0]) + ' APPEND PROPERTY COMPILE_OPTIONS -UESP_PLATFORM)\n';
+}
+
 export function firmwareVideoDecoder(description, decoder) {
 	if (decoder !== undefined && !['esp-h264', 'openh264'].includes(decoder)) throw new Error('--h264-decoder must be esp-h264 or openh264');
 	const jpeg = (description.nativeImports ?? []).some(binding => binding.name === 'silicts.video.jpeg.present');
@@ -47,14 +56,14 @@ export function validateVideoDecoderManifest(manifest, description) {
 	} else if (manifest.h264Version !== undefined || manifest.h264Sha256 !== undefined) throw new Error('Unused H.264 dependency');
 	return expected;
 }
-export function validateVideoDecoderSymbols(symbols, selection, { nativeLibraries = [] } = {}) {
+export function validateVideoDecoderSymbols(symbols, selection, { nativeLibraries = [], internalOnly = false } = {}) {
 	validateVideoDecoderSelection(selection);
 	const providers = {
 		'esp_new_jpeg-software': ['jpeg_dec_open', 'jpeg_dec_process'],
 		'esp_driver_jpeg-hardware': ['jpeg_new_decoder_engine', 'jpeg_alloc_decoder_mem', 'jpeg_decoder_process', 'jpeg_del_decoder_engine'],
 	};
 	for (const [backend, names] of Object.entries(providers)) for (const name of names) {
-		const selected = selection.backend === backend;
+		const selected = selection.backend === backend && !(internalOnly && name === 'jpeg_alloc_decoder_mem');
 		const present = new RegExp(`\\b[Tt] ${name}\\b`).test(symbols);
 		if ((selected && !present) || (!selected && !nativeLibraries.length && present)) throw new Error(`Native video decoder selection disagrees with linked ${name}`);
 	}

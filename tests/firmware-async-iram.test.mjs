@@ -2,6 +2,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
+import { firmwareCore } from '../hardware/cores.mjs';
 import { parseFirmware } from '../tools/firmware.mjs';
 import { asyncHotDumpArgs, asyncHotFragment, asyncHotPlacement, asyncHotOverflow, asyncHotRecord, asyncHotRefusal, checkAsyncHotReserve, linkAsyncHot } from '../tools/firmware-async-iram.mjs';
 
@@ -27,6 +28,26 @@ test('the await group of a fixed build starts in IRAM unless a feature needs tha
 		{ llvm: 'declare i32 @uvm_aot_await(ptr, i32, i32, i32)\n %x = call i32 @uvm_aot_promise_op(ptr %ctx)' }]) {
 		assert.equal(asyncHotPlacement({}, { ...awaits, ...change }), undefined);
 		assert.throws(() => asyncHotPlacement({ asyncHotPath: 'iram' }, { ...awaits, ...change }), /awaits/);
+	}
+});
+
+test('special await placement requires the matching core layout and object format', () => {
+	const s3 = firmwareCore('esp32s3'), c3 = firmwareCore('esp32c3');
+	assert.equal(asyncHotPlacement({}, { ...awaits, core: s3 }), 'iram');
+	assert.equal(asyncHotPlacement({}, { ...awaits, core: s3, features: { network: true } }), 'flash');
+	assert.equal(asyncHotFragment('flash', s3), asyncHotFragment('flash'));
+
+	// A RISC-V Wi-Fi application has no Xtensa literal pool. Classic Xtensa
+	// and S2 support literal pools, but have different flash and IRAM ranges.
+	for (const core of [c3, firmwareCore('esp32'), firmwareCore('esp32s2'),
+		{ ...c3, build: { ...c3.build, asyncHotLayout: s3.build.asyncHotLayout } }]) {
+		assert.equal(asyncHotPlacement({}, { ...awaits, core }), undefined);
+		const input = { ...awaits, core, features: { network: true } };
+		assert.equal(asyncHotPlacement({}, input), undefined);
+		for (const asyncHotPath of ['flash', 'iram']) {
+			assert.throws(() => asyncHotPlacement({ asyncHotPath }, input), /--async-hot-path is not supported/);
+			assert.throws(() => asyncHotFragment(asyncHotPath, core), /--async-hot-path is not supported/);
+		}
 	}
 });
 

@@ -67,6 +67,7 @@
 		"baudRate": 115200
 	},
 	"features": {
+		"wifi": true,
 		"gpio": true,
 		"storage": false,
 		"audio": false

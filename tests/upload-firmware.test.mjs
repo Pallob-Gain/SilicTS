@@ -16,7 +16,8 @@ test('small internal-RAM targets fit application and assets within physical flas
 		assert.equal(layout.assetsOffset + layout.assetsBytes, bytes);
 		validateFirmwarePartitionLayout(partitionTable(name), name, [], bytes);
 		assert.throws(() => validateFirmwarePartitionLayout(partitionTable(name), name, [], bytes - 4096), /flash capacity/);
-		assert.throws(() => selectFirmwareFlashLayout({ network: true }, { flashSizeMiB }), /require more/);
+		assert.equal(selectFirmwareFlashLayout({ network: true }, { flashSizeMiB }).name, name);
+		assert.equal(selectFirmwareFlashLayout({ gui: true }, { flashSizeMiB, audioDecoders: { codecs: ['mp3'] } }).name, name);
 	}
 });
 

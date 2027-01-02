@@ -205,10 +205,13 @@ static void memory_diagnostics(const char *stage) {
 }
 
 static void *payload_allocate(size_t size) {
-    /* Byte copies may use external RAM when it actually exists. The fallback
-     * remains ordinary 8-bit memory, without consuming the INTERNAL-only
-     * reserve intended for Wi-Fi/DMA and FreeRTOS stacks. */
+#if !CONFIG_SPIRAM_USE_MALLOC
+    return malloc(size);
+#else /* Keep the INTERNAL-only reserve for Wi-Fi/DMA and stacks. */
     return heap_caps_malloc_prefer(size,2,MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT,MALLOC_CAP_DEFAULT|MALLOC_CAP_8BIT);
+#endif
+/* Preserve the PSRAM build's source positions in the reproducible ELF. */
+#line 212
 }
 static int64_t now_ms(void) { return esp_timer_get_time()/1000; }
 static void lock(void) { xSemaphoreTake(resources_lock, portMAX_DELAY); }

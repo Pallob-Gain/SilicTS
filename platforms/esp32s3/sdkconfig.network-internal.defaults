@@ -1,0 +1,3 @@
+# Keep the same socket ceiling. Let ESP-IDF size TCP windows, mailboxes and
+# Wi-Fi buffers for its internal heap instead of using the PSRAM streaming profile.
+CONFIG_LWIP_MAX_SOCKETS=32

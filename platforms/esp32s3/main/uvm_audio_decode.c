@@ -7,7 +7,7 @@
 #include <string.h>
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
-#include "esp_heap_caps.h"
+#include "uvm_media_heap.h"
 #include "esp_timer.h"
 #include "uvm_audio_decode.h"
 #include "uvm_audio_frames.h"
@@ -163,8 +163,8 @@ static bool emit_pcm(uvm_audio_decoder *s,uint8_t *pcm,size_t bytes,const esp_au
 }
 static void decode_run(uvm_audio_decoder *s){
     void *decoder=NULL;
-    uint8_t *frame=heap_caps_malloc(UVM_AUDIO_FRAME_MAX,MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT);
-    uint8_t *pcm=heap_caps_malloc(PCM_CAPACITY,MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT);
+    uint8_t *frame=heap_caps_malloc(UVM_AUDIO_FRAME_MAX,UVM_CAP_CODEC_RAM|MALLOC_CAP_8BIT);
+    uint8_t *pcm=heap_caps_malloc(PCM_CAPACITY,UVM_CAP_CODEC_RAM|MALLOC_CAP_8BIT);
     if(!frame||!pcm)set_error(s,ESP_ERR_NO_MEM,"Decoder frame allocation failed");
     else if(codec_open(s->format,&decoder)!=ESP_AUDIO_ERR_OK)set_error(s,ESP_FAIL,"Native decoder initialization failed");
     portENTER_CRITICAL(&s->mux);s->initialized=true;portEXIT_CRITICAL(&s->mux);
@@ -254,7 +254,7 @@ esp_err_t uvm_audio_decode_open(unsigned format,const uvm_audio_driver *driver,c
     if(!supported)return ESP_ERR_NOT_SUPPORTED;
     uvm_audio_decoder *s=heap_caps_calloc(1,sizeof(*s),MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT);if(!s)return ESP_ERR_NO_MEM;
     s->mux=(portMUX_TYPE)portMUX_INITIALIZER_UNLOCKED;s->driver=driver;s->config=*config;s->format=format;s->volume=volume;s->buffering=true;
-    s->ring=heap_caps_malloc(ENCODED_CAPACITY,MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT);
+    s->ring=heap_caps_malloc(ENCODED_CAPACITY,UVM_CAP_CODEC_RAM|MALLOC_CAP_8BIT);
     if(!s->ring){free(s);return ESP_ERR_NO_MEM;}
     *owner=s;
     /* Internal stack: external stacks are unsafe when flash disables caches. */

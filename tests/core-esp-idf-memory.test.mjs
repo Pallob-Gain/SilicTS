@@ -5,7 +5,7 @@ import { firmwareCore } from '../hardware/cores.mjs';
 import { loadBoard, loadChip } from '../hardware/board-packages.mjs';
 import { createBoardPolicy, validateHardwareConfig } from '../hardware/catalog.mjs';
 import { internalDataCeiling, validateFirmwareInternalBytes, validateFirmwareMapEnd, validateFirmwareMapSections } from '../tools/firmware-size.mjs';
-import { firmwareAsyncMemory, validateFirmwareAsyncMemory } from '../tools/firmware-async-memory.mjs';
+import { firmwareMemoryPlan, validateFirmwareAsyncMemory } from '../tools/firmware-async-memory.mjs';
 import { OP } from '../compiler/opcodes.mjs';
 
 // From the installed IDF's esp_system/ld/<chip>/{memory,sections}.ld.in.
@@ -68,10 +68,10 @@ for (const [chip, expected] of Object.entries(targets)) {
 		const config = { ...expected.config, ESP_MAIN_TASK_STACK_SIZE: 4096 };
 		const internal = { regions: { dram: { usedBytes: 0 }, diram: { usedBytes: 8192 }, iram: { usedBytes: 4096 } } };
 		assert.equal(internalDataCeiling(internal, config, core), expected.ram - 8192);
-		const asyncMemory = firmwareAsyncMemory(description, {}, internal, config, core);
+		const { asyncMemory, ramPlan } = firmwareMemoryPlan(description, {}, internal, config, core);
 		assert.equal(asyncMemory.generalCeilingBytes, expected.ram - 8192 - 4096);
 		assert.equal(asyncMemory.psramEligibleBytes, 0);
-		validateFirmwareAsyncMemory({ asyncMemory, memory: {} }, description, internal, config, core);
+		validateFirmwareAsyncMemory({ asyncMemory, ramPlan, memory: {} }, description, internal, config, core);
 	});
 }
 
@@ -91,6 +91,22 @@ test('C2, C5 and H2 describe their own flash offsets, GPIO protections and ADC1 
 		assert.deepEqual(chip.pins.filter(pin => pin.capabilities.includes('adc')).map(pin => pin.number), adc);
 		assert.deepEqual(chip.pins.map(pin => pin.number).filter(pin =>
 			!board.exposedPins.includes(pin) || Object.hasOwn(board.reservedPins, pin)), blocked);
+	}
+});
+
+test('ESP-IDF heap alignment is excluded only for a valid bounded linker gap', () => {
+	for (const chip of ['esp32', 'esp32s2', 'esp32c2', 'esp32c3', 'esp32c5', 'esp32c6', 'esp32h2']) {
+		const core = firmwareCore(chip);
+		const alignment = chip === 'esp32' || chip === 'esp32s2' ? 8 : 16;
+		const address = Number(core.memory.internal.data[0]) + 0x1000;
+		const pad = alignment / 2;
+		const headers = [
+			' 0 .dram0.data 00000004 ' + address.toString(16),
+			' 1 .dram0.heap_start ' + pad.toString(16).padStart(8, '0') + ' ' + (address + alignment - pad).toString(16),
+		].join('\n');
+		validateFirmwareInternalBytes({ usedBytes: 4 }, headers, core);
+		assert.throws(() => validateFirmwareInternalBytes({ usedBytes: 4 }, headers.replace(
+			(address + alignment - pad).toString(16), (address + 1).toString(16)), core), /alignment/);
 	}
 });
 

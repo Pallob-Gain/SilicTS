@@ -19,6 +19,18 @@ export function mergeFirmwareSdkconfig(base, overrides) {
 		+ '\n\n' + overrides.trimEnd() + '\n';
 }
 
+// Keep the established PSRAM profiles intact. Only the overlays that select
+// a heap or tune buffers for external RAM need an internal-memory variant.
+const internalDefaults = new Map([
+	['sdkconfig.network.defaults', 'sdkconfig.network-internal.defaults'],
+	['sdkconfig.threading.defaults', 'sdkconfig.threading-internal.defaults'],
+	['sdkconfig.tls.defaults', 'sdkconfig.tls-internal.defaults'],
+]);
+
+export function firmwareMemoryOverlay(file, board) {
+	return resolveBoardMemory(board).psram ? file : internalDefaults.get(file) ?? file;
+}
+
 export function firmwareBoardSdkconfig(board, console, buildOptions = resolveFirmwareOptions({}, board)) {
 	const memory = resolveBoardMemory(board);
 	const basic = !memory.psram;
@@ -64,7 +76,7 @@ export function firmwareBoardSdkconfig(board, console, buildOptions = resolveFir
 	settings.CONFIG_LOG_MAXIMUM_EQUALS_DEFAULT = 'y';
 	for (const level of CORE_DEBUG_LEVELS.slice(1)) settings[`CONFIG_LOG_MAXIMUM_LEVEL_${level.toUpperCase()}`] = 'n';
 	for (const frequency of basic ? [buildOptions.cpuFrequencyMHz] : [80, 160, 240]) settings[`CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ_${frequency}`] = frequency === buildOptions.cpuFrequencyMHz ? 'y' : 'n';
-	if (!basic && buildOptions.performance) {
+	if (buildOptions.performance && (!basic || firmwareCore(board.chip).build.backend === 'esp-idf')) {
 		for (const size of [16, 32]) {
 			settings['CONFIG_ESP32S3_INSTRUCTION_CACHE_' + size + 'KB'] = buildOptions.performance.instructionCacheKiB === size ? 'y' : 'n';
 		}
@@ -78,7 +90,7 @@ export function validateFirmwareMemoryConfig(config, board) {
 	const psram = board ? resolveBoardMemory(board).psram : { interface: 'octal' };
 	if (!psram) {
 		if (config.IDF_TARGET !== board.chip || ['SPIRAM', 'SPIRAM_USE_MALLOC', 'SPIRAM_BOOT_INIT',
-			'SPIRAM_MODE_OCT', 'SPIRAM_MODE_QUAD', 'SPIRAM_XIP_FROM_PSRAM'].some(key => config[key]))
+			'SPIRAM_MODE_OCT', 'SPIRAM_MODE_QUAD', 'SPIRAM_XIP_FROM_PSRAM', 'MBEDTLS_EXTERNAL_MEM_ALLOC'].some(key => config[key]))
 			throw new Error('Resolved chip or PSRAM settings disagree with the internal RAM only firmware target');
 		return;
 	}
@@ -102,15 +114,22 @@ export function validateFirmwareMemoryConfig(config, board) {
 // `selection` is the manifest's network selection. It decides the HTTP server's
 // sdkconfig overlay, the mbedTLS roles and whether the image keeps lwIP's IPv6
 // and the Wi-Fi driver's SoftAP. Packages without networking have none.
-export function validateFirmwareProtocolConfig(config, features, selection) {
+export function validateFirmwareProtocolConfig(config, features, selection, board) {
 	if (selection?.httpServer && (config.HTTPD_MAX_REQ_HDR_LEN !== 4096 || config.HTTPD_MAX_URI_LEN !== 1024
 		|| config.HTTPD_QUEUE_WORK_BLOCKING === true)) {
 		throw new Error('Generated HTTP server configuration must allow 4 KiB request headers, 1 KiB URIs and nonblocking control work');
 	}
-	if (features.networkApis.includes('tls') && (config.MBEDTLS_HAVE_TIME_DATE !== true
-		|| config.MBEDTLS_EXTERNAL_MEM_ALLOC !== true || config.MBEDTLS_TLS_CLIENT !== true
-		|| Boolean(config.MBEDTLS_TLS_SERVER) !== (selection?.tlsServer === true))) {
-		throw new Error('Generated TLS configuration must enable certificate-date checks, the client role, the server role exactly when a TLS listener is linked, and PSRAM allocation');
+	if (features.networkApis.includes('tls')) {
+		const internal = Boolean(board && !resolveBoardMemory(board).psram);
+		const allocatorMatches = internal
+			? config.MBEDTLS_INTERNAL_MEM_ALLOC === true && !config.MBEDTLS_EXTERNAL_MEM_ALLOC
+			: config.MBEDTLS_EXTERNAL_MEM_ALLOC === true && !config.MBEDTLS_INTERNAL_MEM_ALLOC;
+		if (!allocatorMatches || config.MBEDTLS_HAVE_TIME_DATE !== true || config.MBEDTLS_TLS_CLIENT !== true
+			|| Boolean(config.MBEDTLS_TLS_SERVER) !== (selection?.tlsServer === true)
+			|| config.MBEDTLS_DEFAULT_MEM_ALLOC || config.MBEDTLS_CUSTOM_MEM_ALLOC || config.MBEDTLS_IRAM_8BIT_MEM_ALLOC) {
+			throw new Error('Generated TLS configuration must enable certificate-date checks, the client role, the server role exactly when a TLS listener is linked, and '
+				+ (internal ? 'internal RAM' : 'PSRAM') + ' allocation');
+		}
 	}
 	if (selection?.tlsBundle && (config.MBEDTLS_CERTIFICATE_BUNDLE !== true || config.MBEDTLS_CERTIFICATE_BUNDLE_DEFAULT_FULL !== true))
 		throw new Error('Selected public TLS trust requires the full ESP-IDF certificate bundle');
@@ -160,7 +179,7 @@ export function validateFirmwareBuildConfig(config, board, console, buildOptions
 	}
 	if (buildOptions) {
 		const performance = buildOptions.performance;
-		if (performance && !basic) {
+		if (performance && (!basic || firmwareCore(board.chip).build.backend === 'esp-idf')) {
 			const size = performance.instructionCacheKiB;
 			if (config.ESP32S3_INSTRUCTION_CACHE_SIZE !== size * 1024
 				|| [16, 32].some(kib => config['ESP32S3_INSTRUCTION_CACHE_' + kib + 'KB'] !== (kib === size))) {

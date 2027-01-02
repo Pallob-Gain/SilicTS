@@ -2,7 +2,7 @@
 import { defaultFirmwareCore } from '../hardware/cores.mjs';
 import { isDeepStrictEqual } from 'node:util';
 import { OP, writes } from '../compiler/opcodes.mjs';
-import { internalDataCeiling } from './firmware-size.mjs';
+import { displayMemoryHeader, firmwareRamPlan } from './firmware-memory.mjs';
 
 // The package verifier supplies the final register allocation, constants and
 // catch-aware suspension masks. No printer or runtime instrumentation is linked.
@@ -137,36 +137,35 @@ function overlap(frames, startup, stride) {
 	return peaks.get(startup);
 }
 
-export function firmwareAsyncMemory(description, memory, internal, config, core = defaultFirmwareCore) {
+export function firmwareDisplayMemoryHeader({ application, asyncInputs, startup }, memory, core = defaultFirmwareCore) {
+	if (!application?.display) return '';
+	const entry = asyncInputs.functions.find(fn => fn.id === startup);
+	const bytes = entry ? frame(entry, asyncInputs.stride, true).required : 0;
+	return displayMemoryHeader(application.display, memory, core, bytes);
+}
+
+export function firmwareMemoryPlan(description, memory, internal, config, core = defaultFirmwareCore) {
 	const { asyncInputs: inputs, startup, ownerTurn } = description;
 	if (!inputs || !Number.isSafeInteger(inputs.stride) || inputs.stride <= 0)
 		throw new Error('Missing verified target input for async memory planning');
 	const frames = new Map(inputs.functions.map(fn => [fn.id, frame(fn, inputs.stride, fn.id === startup)]));
 	const functions = [...frames.values()].map(f => f.details).filter(f => f.awaits);
-	// This cross-check also applies to a synchronous entry point. It needs
-	// the same internal stack but doesn't add an async report to the manifest.
-	// The internal reserve can fund stacks, so don't subtract both it and
-	// the stack again. The malloc preference threshold is not a hard limit.
-	const stack = config.ESP_MAIN_TASK_STACK_SIZE;
-	const internalCeiling = internalDataCeiling(internal, config, core);
-	const external = config.SPIRAM_USE_MALLOC && config.SPIRAM !== false ? (memory.psram?.sizeMiB ?? 0) * 1048576 : 0;
-	if (internalCeiling < 0) throw new Error('Static allocations exceed the target internal RAM by ' + -internalCeiling + ' bytes');
-	if (![internalCeiling, stack, external].every(n => Number.isSafeInteger(n) && n >= 0) || !stack)
-		throw new Error('Invalid target memory regions for firmware planning');
-	if (stack > internalCeiling)
-		throw new Error('The owner stack requires ' + stack + ' bytes, but at most ' + internalCeiling + ' bytes of internal RAM remain after static allocations');
-	const generalCeiling = internalCeiling - stack + external;
 	const { required = 0, largest = 0 } = frames.get(startup) ?? {};
+	const ramPlan = firmwareRamPlan(description, memory, internal, config, core, required);
+	const { internalCeilingBytes: internalCeiling, ownerStackBytes: stack, generalCeilingBytes: generalCeiling } = ramPlan;
+	// The async report names PSRAM explicitly. Other banks contribute to
+	// the general ceiling without being mislabeled as PSRAM.
+	const external = config.SPIRAM_USE_MALLOC && config.SPIRAM !== false ? (memory.psram?.sizeMiB ?? 0) * 1048576 : 0;
 	if (largest > inputs.bufferLimit)
 		throw new Error(`Startup requires a ${largest}-byte buffer, exceeding the ${inputs.bufferLimit}-byte buffer limit`);
 	const ceiling = Math.min(inputs.payloadLimit, generalCeiling);
 	if (required > ceiling)
 		throw new Error(`Firmware startup requires at least ${required} simultaneous buffer bytes, exceeding the target ceiling of ${ceiling}`);
 	// A single typed buffer cannot span the internal/PSRAM boundary.
-	if (largest > Math.max(internalCeiling - stack, external))
-		throw new Error('Startup requires a contiguous ' + largest + '-byte buffer, larger than either available RAM region');
-	if (!functions.length) return undefined;
-	return {
+	if (largest > ramPlan.largestRegionBytes)
+		throw new Error('Startup requires a contiguous ' + largest + '-byte buffer, larger than any available RAM region');
+	if (!functions.length) return { ramPlan };
+	const asyncMemory = {
 		version: 1, slotBytes: inputs.stride, functions,
 		internalCeilingBytes: internalCeiling, ownerStackBytes: stack,
 		psramEligibleBytes: external, generalCeilingBytes: generalCeiling,
@@ -175,10 +174,18 @@ export function firmwareAsyncMemory(description, memory, internal, config, core 
 		directSuspensions: ownerTurn?.events ? null : overlap(frames, startup, inputs.stride),
 		heapPeakBytes: null,
 	};
+	return { ramPlan, asyncMemory };
+}
+
+export function firmwareAsyncMemory(...args) {
+	return firmwareMemoryPlan(...args).asyncMemory;
 }
 
 export function validateFirmwareAsyncMemory(manifest, description, internal, config, core = defaultFirmwareCore) {
-	if (!isDeepStrictEqual(manifest.asyncMemory, firmwareAsyncMemory(description, manifest.memory, internal, config, core)))
+	const { ramPlan, asyncMemory } = firmwareMemoryPlan(description, manifest.memory, internal, config, core);
+	if (!isDeepStrictEqual(manifest.ramPlan, ramPlan))
+		throw new Error('Firmware RAM plan disagrees with the verified package or linked memory regions');
+	if (!isDeepStrictEqual(manifest.asyncMemory, asyncMemory))
 		throw new Error('Firmware async memory plan disagrees with the verified package or target');
 }
 

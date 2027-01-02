@@ -51,7 +51,14 @@ Board files describe physical memory at the root, for example:
 
 The compiler freezes these declarations into the package. The firmware builder
 selects quad or octal PSRAM at 80 MHz with ESP-IDF capacity auto-detection.
-Legacy descriptions without this section keep their existing octal defaults;
+When an explicit `memory` block contains only flash, the builder selects
+[internal RAM](chip-cores.md#board-selection-and-memory) and checks the linked
+memory layout and required drivers. The `ramPlan` entry in `firmware.json`
+records the ceilings and known allocation sizes. Test dynamic workloads on
+the device to measure actual peak usage. Rebuild older output directories
+before uploading if their manifests predate the RAM plan.
+
+Legacy descriptions without this section keep their existing octal defaults,
 see the [board memory guide](board-and-driver-guide.md#describe-physical-memory)
 for compatibility and supported capacities. Recompile the package when changing
 hardware declarations.
@@ -785,7 +792,7 @@ see the [async guide](async-guide.md) for commands and implemented API limits.
 
 ## Wi-Fi startup and RAM
 
-Network-enabled firmware applies [additional reference defaults](../platforms/esp32s3/sdkconfig.network.defaults): ordinary allocations larger than 256 bytes prefer PSRAM, 128 KiB of internal memory is reserved for allocations that require it, and eligible Wi-Fi/lwIP allocations prefer PSRAM. TCP sockets use 32 KiB receive windows and send buffers instead of ESP-IDF's 5760 bytes, which would limit a 200 ms round trip to about 28 KB/s per direction; lwIP allocates segments only while data is in flight, from PSRAM. Each open socket's 25-slot receive mailbox (window / MSS + 2) uses 100 bytes of internal RAM. Received Wi-Fi frames reach lwIP without a copy, so a segment waiting for an application read holds a Wi-Fi RX buffer; network firmware allows 64 dynamic RX buffers, from PSRAM, so one slow reader's full window cannot starve other connections. This network profile requires PSRAM. For a headless board without external RAM, see the [internal RAM profile](chip-cores.md#board-selection-and-memory).
+Network-enabled firmware applies [additional reference defaults](../platforms/esp32s3/sdkconfig.network.defaults): ordinary allocations larger than 256 bytes prefer PSRAM, 128 KiB of internal memory is reserved for allocations that require it, and eligible Wi-Fi/lwIP allocations prefer PSRAM. TCP sockets use 32 KiB receive windows and send buffers instead of ESP-IDF's 5760 bytes, which would limit a 200 ms round trip to about 28 KB/s per direction; lwIP allocates segments only while data is in flight, from PSRAM. Each open socket's 25-slot receive mailbox (window / MSS + 2) uses 100 bytes of internal RAM. Received Wi-Fi frames reach lwIP without a copy, so a segment waiting for an application read holds a Wi-Fi RX buffer; network firmware allows 64 dynamic RX buffers, from PSRAM, so one slow reader's full window cannot starve other connections. Boards without PSRAM use the [internal RAM profile](chip-cores.md#board-selection-and-memory). It keeps the socket limit, uses ESP-IDF's internal Wi-Fi and TCP buffer defaults, and allocates TLS state in internal memory. The same certificate checks apply.
 
 Task stacks and Wi-Fi/DMA allocations still need internal SRAM. The reserve is a shared pool that these allocations consume, not a promise of 128 KiB remaining free. See [ESP-IDF external RAM allocation](https://docs.espressif.com/projects/esp-idf/en/v5.5/esp32s3/api-guides/external-ram.html). The application stack remains 64 KiB; the network backend starts one worker and adds workers only when blocked I/O needs concurrency.
 

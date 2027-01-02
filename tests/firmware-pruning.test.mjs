@@ -739,7 +739,7 @@ function currentFirmwareRecords(description, mode) {
 		cycleCollector: 'retained', entryScratch: true, ownerTurn: {}, fixedSections: {}, nativeLibraryNeeds: [], nativeData: false,
 		audioDecoders: {}, videoDecoder: {}, guiWidgets: firmwareWidgets(description), fonts: description.fonts ?? [],
 		fontValidation: 'build-time', fontCacheBytesPerInstance: 0, storage: [] };
-	Object.assign(manifest, { hardware: description.application, memory: {}, flashSizeMiB: 16 });
+	Object.assign(manifest, { hardware: description.application, memory: {}, ramPlan: {}, flashSizeMiB: 16 });
 	const ownerJobs = firmwareOwnerJobs(fixed, description), io = firmwareIoSelection(fixed, description, []);
 	if (ownerJobs) manifest.ownerJobs = ownerJobs;
 	if (io) manifest.ioSelection = io;

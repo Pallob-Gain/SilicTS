@@ -18,15 +18,21 @@ export function firmwareBoard(target) {
 
 // Check the reachable features both before linking and during independent verification.
 export function validateEspMemoryProfile(board, features, { mode, usbDfuOnBoot, icache } = {}) {
-	if (resolveBoardMemory(board).psram) return;
-	const unavailable = ['gui', 'network', 'audio', 'filesystem', 'threading'].filter(key => features[key]);
-	if (mode && mode !== 'aot') unavailable.push('interpreter mode');
-	if (usbDfuOnBoot) unavailable.push('USB DFU on boot');
-	if (icache) unavailable.push('custom instruction cache');
-	if (unavailable.length) {
-		throw new Error(board.id + ' uses internal RAM only. The headless AOT profile does not support ' +
-			unavailable.join(', ') + '. Choose a compatible board or remove these features.');
+	const core = firmwareCore(board.chip);
+	// A missing driver is a property of the core. Heap capacity depends on the
+	// application's actual allocations and on the final linked sections.
+	const unavailable = [];
+	if (features.gui && !core.features.displayInterface) unavailable.push('display');
+	if (features.audio && !core.features.audio) unavailable.push('audio');
+	if (features.filesystem && !core.features.storage) unavailable.push('storage');
+	if (features.network && !core.features.wifi) unavailable.push('Wi-Fi');
+	if (core.build.backend === 'esp-idf-basic') {
+		if (mode && mode !== 'aot') unavailable.push('interpreter mode');
+		if (usbDfuOnBoot) unavailable.push('USB DFU on boot');
+		if (icache) unavailable.push('custom instruction cache');
 	}
+	if (unavailable.length) throw new Error(board.id + ' (' + core.name +
+		') has no firmware support for ' + unavailable.join(', ') + '.');
 }
 
 export function firmwareConsole(mode, board) {

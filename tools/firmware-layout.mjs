@@ -15,8 +15,7 @@ export function firmwareFlashLayout(name) {
 
 export function selectFirmwareFlashLayout(features, { audioDecoders, flashSizeMiB } = {}) {
 	if (flashSizeMiB === 2 || flashSizeMiB === 4) {
-		if (features.network || (features.gui && audioDecoders?.codecs?.length))
-			throw new Error(`Selected firmware features require more than ${flashSizeMiB} MiB flash`);
+		// The linker and image verifier enforce the actual partition capacity.
 		return firmwareFlashLayout(flashSizeMiB === 2 ? 'compact-1536k' : 'compact-3m');
 	}
 	const media = features.gui && Boolean(audioDecoders?.codecs?.length);

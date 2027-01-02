@@ -1,4 +1,4 @@
-# SilicTS ESP-IDF headless targets. MIT licensed.
+# SilicTS ESP-IDF targets without external RAM. MIT licensed.
 CONFIG_APP_REPRODUCIBLE_BUILD=y
 CONFIG_APP_PROJECT_VER_FROM_CONFIG=y
 CONFIG_APP_PROJECT_VER="1"

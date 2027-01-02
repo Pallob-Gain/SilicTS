@@ -789,7 +789,7 @@ const CURRENT_FIRMWARE_RECORDS = Object.freeze([
 	'flashLayout', 'console', 'driverPackages', 'packageValidation', 'cxxRuntime', 'runtimeExecution', 'buildOptions',
 	'testMode', 'consoleInput', 'features', 'cycleCollector', 'entryScratch', 'ownerTurn', 'fixedSections',
 	'nativeLibraryNeeds', 'nativeData', 'audioDecoders', 'videoDecoder', 'guiWidgets', 'fonts', 'fontValidation',
-	'fontCacheBytesPerInstance', 'storage', 'memory', 'flashSizeMiB', 'hardware',
+	'fontCacheBytesPerInstance', 'storage', 'memory', 'ramPlan', 'flashSizeMiB', 'hardware',
 ]);
 
 function requireRecords(missing) {

@@ -5,7 +5,7 @@
 #include "uvm_owner.h"
 #include "soc/soc_caps.h"
 #include "driver/jpeg_decode.h"
-#include "esp_heap_caps.h"
+#include "uvm_media_heap.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include <stdbool.h>
@@ -96,8 +96,17 @@ static const char *decode(const request_t *input, frame_t *frame) {
     const uint32_t required = output > count*2 ? output : count*2;
     if (frame->capacity < required) {
         heap_caps_free(frame->pixels);
+#if UVM_CODEC_INTERNAL
+        /* IDF's jpeg_alloc_decoder_mem always allocates in SPIRAM. Match
+         * its DMA output alignment so cache invalidation stays in bounds. */
+        const size_t line = CONFIG_CACHE_L2_CACHE_LINE_SIZE;
+        frame->capacity = (required + line - 1) & ~(line - 1);
+        frame->pixels = heap_caps_aligned_calloc(line, 1, frame->capacity,
+                                                  MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+#else
         const jpeg_decode_memory_alloc_cfg_t alloc = { .buffer_direction = JPEG_DEC_ALLOC_OUTPUT_BUFFER };
         frame->pixels = jpeg_alloc_decoder_mem(required, &alloc, &frame->capacity);
+#endif
         if (!frame->pixels || frame->capacity < required) {
             heap_caps_free(frame->pixels);
             frame->pixels = NULL;
@@ -200,7 +209,7 @@ int uvm_video_submit(uint64_t token, uint32_t widget, uint32_t width, uint32_t h
     if (!token || widget >= 4096 || !width || width > 640 || !height || height > 480
         || width*height > 153600 || (width*height)%8 || !data || length < 4 || length > 61440
         || uvm_video_prepare()) return -1;
-    uint8_t *copy = heap_caps_malloc(length, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    uint8_t *copy = heap_caps_malloc(length, UVM_CAP_CODEC_RAM | MALLOC_CAP_8BIT);
     if (!copy) return -1;
     memcpy(copy, data, length);
     portENTER_CRITICAL(&lock);

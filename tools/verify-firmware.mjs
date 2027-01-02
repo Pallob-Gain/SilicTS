@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // uVM linked-firmware artifact verification. Project license not selected.
 // Inspects files only; this tool never connects to or flashes hardware.
-import { asyncMemoryArgsFor, validateFirmwareAsyncMemory } from './firmware-async-memory.mjs';
+import { asyncMemoryArgsFor, firmwareDisplayMemoryHeader, validateFirmwareAsyncMemory } from './firmware-async-memory.mjs';
 import { directCallbackArgs, directCallbackEntries, validateFirmwareNativeCallbacks } from './firmware-native-callbacks.mjs';
 import { selectEmitter } from './ownership-audit.mjs';
 import { emittedFunction, requireCurrentPackage, TYPED_AOT_ABI_VERSION } from './aot-lowering.mjs';
@@ -18,7 +18,7 @@ import { ensureEspTools } from './setup-esp.mjs';
 import { crc32 } from '../compiler/bytecode.mjs';
 import { firmwareFlashLayout, validateFirmwarePartitionLayout, validateFirmwareFlashSelection } from './firmware-layout.mjs';
 import { assertFirmwareOutputPath, validateFirmwareHardware } from './firmware-validation.mjs';
-import { firmwareBoard, firmwareConsole, validateEspMemoryProfile } from './firmware-boards.mjs';
+import { firmwareBoard, firmwareConsole, firmwareBoardHeader, validateEspMemoryProfile } from './firmware-boards.mjs';
 import { validateFirmwareHeapCommands, validateFirmwareBuildConfig, validateFirmwareMemoryConfig, validateFirmwareProtocolConfig } from './firmware-config.mjs';
 import { validateFirmwareOptions } from './firmware-options.mjs';
 import { USB_DFU_COMPONENT } from './setup-usb-dfu.mjs';
@@ -292,7 +292,7 @@ export async function verifyFirmware(directory,tools) {
 	validateFirmwareCxxConfig(resolvedConfig,manifest.cxxRuntime,{chip:board.chip,nativeLibraries:projectLibraries,driverPackages:manifest.driverPackages,arduino:manifest.arduino!==null&&manifest.arduino!==undefined,canvas2d:guiWidgets?.canvas2d===true});
 	const fontCacheBytesPerInstance=validateFirmwareFontCacheBytes(manifest.fontCacheBytesPerInstance,features);
 	let externalBytes=0;const externalAssets=[];
-	validateFirmwareProtocolConfig(resolvedConfig,features,manifest.networkSelection);
+	validateFirmwareProtocolConfig(resolvedConfig,features,manifest.networkSelection,board);
 	validateFirmwareFilesystemConfig(resolvedConfig,features);
 	if(manifest.externalAssetBytes) {
 		const assets=await readFile(join(directory,'assets.bin'));externalBytes=assets.length;
@@ -323,13 +323,17 @@ export async function verifyFirmware(directory,tools) {
 	const staticInternal=staticInternalUsage(readEspIdfSize({core,python:tools.python,env:tools.env,mapFile}));
 	validateFirmwareInternalBytes(staticInternal,sections,core);
 	validateFirmwareStaticInternal(manifest.sizeReport,staticInternal);
-	validateFirmwareAsyncMemory(manifest,{asyncInputs,startup:description.startup,ownerTurn:description.ownerTurn},staticInternal,resolvedConfig,core);
+	const memoryInput={asyncInputs,startup:description.startup,ownerTurn:description.ownerTurn,application:description.application,audioDecoders,videoDecoder};
+	validateFirmwareAsyncMemory(manifest,memoryInput,staticInternal,resolvedConfig,core);
+	const memoryHeader=firmwareDisplayMemoryHeader(memoryInput,manifest.memory,core);
+	if(memoryHeader)check(await readFile(await assertFirmwareOutputPath(directory,join(directory,'project/main/uvm_board_config.h')),'utf8')
+		===firmwareBoardHeader(board)+memoryHeader,'Internal display memory configuration disagrees with verified package');
 	const hot=manifest.asyncHotPath;
 	check((hot!==undefined)===/\b_uvm_async_hot_(?:start|end)\b/.test(symbols),'Await group metadata disagrees with linked sections');
 	if(hot!==undefined) {
 		check(hot?.placement && resolvedConfig && manifest.mode==='aot','Invalid await group inputs');
 		const llvm=await readFile(await assertFirmwareOutputPath(directory,join(directory,'application.ll')),'utf8');
-		const placement=asyncHotPlacement({asyncHotPath:hot.placement},{fastOnly:manifest.nativeDispatch==='fast-only',llvm});
+		const placement=asyncHotPlacement({asyncHotPath:hot.placement},{fastOnly:manifest.nativeDispatch==='fast-only',llvm,core});
 		checkAsyncHotReserve(placement,resolvedConfig,staticInternal);
 		const library=await assertFirmwareOutputPath(directory,join(directory,core.build.rustLibrary));
 		const measured=asyncHotRecord(placement,run(nm,['-S','--defined-only',join(directory,'firmware.elf')],tools.env),
@@ -413,7 +417,7 @@ export async function verifyFirmware(directory,tools) {
 	const driverSymbols=validateFirmwareDriverSymbols(symbols,features,{chip:board.chip,nativeLibraries:projectLibraries,driverSnapshots});
 	const peripheralSymbols=validateFirmwarePeripheralSymbols(symbols,features,{nativeLibraries:projectLibraries});
 	const widgetSymbols=validateFirmwareWidgetSymbols(symbols,guiWidgets,{nativeLibraries:projectLibraries,libraryNeeds});
-	validateVideoDecoderSymbols(symbols,videoDecoder,{nativeLibraries:projectLibraries});
+	validateVideoDecoderSymbols(symbols,videoDecoder,{nativeLibraries:projectLibraries,internalOnly:!manifest.memory.psram});
 	validateAudioDecoderSymbols(symbols,audioDecoders,{nativeLibraries:projectLibraries});
 	const nativeFunctions=(symbols.match(/\bT uvm_library_[A-Za-z0-9_]+/g)??[]).length;
 	const networkingLinked=['uvm_network_submit','uvm_network_acknowledge','esp_wifi_start'].every(name=>symbols.includes(` T ${name}`));
@@ -428,7 +432,7 @@ export async function verifyFirmware(directory,tools) {
 	if(features.audio)check(audioDriver&&symbols.includes(` T ${nativeDriverPlatform(audioDriver.manifest,board.chip).factory}`),'Missing selected audio driver factory');
 	else check(!/\b[ Tt] (?:uvm_audio_|es8311_codec_new)/.test(symbols),'Unused native audio implementation was linked');
 	validateFirmwareFlashSelection(layout.name,features,{audioDecoders,videoDecoder,flashSizeMiB:board.firmware.flashSizeMiB});
-	if(layout.name==='network-4m')check(networkingLinked,'Missing linked ESP networking backend');
+	if(features.network)check(networkingLinked,'Missing linked ESP networking backend');
 	// Firmware reads compiled widget records and typed native results, so
 	// neither JSON parser may be linked.
 	check(!/\bserde_json::/.test(symbols),'Firmware must not link serde_json');

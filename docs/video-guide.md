@@ -257,7 +257,7 @@ selects a dependency. JPEG-only builds omit both H.264 decoders.
 | Backend | When to use it |
 | --- | --- |
 | `esp-h264` (default) | Small [Espressif decoder](https://components.espressif.com/components/espressif/esp_h264/versions/1.1.3) for Constrained Baseline clips. |
-| `openh264` | [Pinned OpenH264 port](https://github.com/jonasborn/openh264-esp32/tree/4a7856e61919d2c7b580413151f3cfb1323a3585) for 8-bit 4:2:0 Baseline, Main or High, including B pictures. Select a board with at least 8 MiB of PSRAM. |
+| `openh264` | [Pinned OpenH264 port](https://github.com/jonasborn/openh264-esp32/tree/4a7856e61919d2c7b580413151f3cfb1323a3585) for 8-bit 4:2:0 Baseline, Main or High, including B pictures. 8 MiB of PSRAM is recommended. Actual needs depend on the picture size, reference frames and free contiguous memory. |
 
 Both ESP32-S3 backends use even dimensions up to 640×480 and a 256 KiB
 limit per access unit. The output is fitted and letterboxed to the surface
@@ -278,7 +278,7 @@ for converting phone videos or splitting long clips on a computer.
 
 ## Current limits and verification
 
-Progressive JPEG, H.265, fragmented MP4, frame-exact A/V synchronization, frame-rate conversion and on-device video encoding are unsupported. JPEG dimensions cannot change during playback. Native firmware requires PSRAM for frame storage. The desktop simulator can mount the Video placeholder and run the MP4 reader with a custom sink. JPEG and H.264 presentation reject with `ENOTSUP`.
+Progressive JPEG, H.265, fragmented MP4, frame-exact A/V synchronization, frame-rate conversion and on-device video encoding are unsupported. JPEG dimensions cannot change during playback. Native firmware uses PSRAM for frame storage when available. Without it, frame buffers and decoder workspace must fit in internal RAM. A stream can fail to open even when the application itself fits. The desktop simulator can mount the Video placeholder and run the MP4 reader with a custom sink. JPEG and H.264 presentation reject with `ENOTSUP`.
 
 Focused tests cover multipart marker boundaries at every chunk split, malformed and oversized input, stale refs, compiler contracts, double-buffer leasing, cancellation, reset and LVGL RGB565 ownership. Measure completed frame playback on the device for an end-to-end rate: a vendor decode-only benchmark excludes TS framing, flash/network reads, LVGL drawing and SPI transfers.
 

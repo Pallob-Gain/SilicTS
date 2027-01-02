@@ -12,6 +12,7 @@
 	"romFile": "esp32s3_rev0_rom.elf",
 	"build": {
 		"backend": "esp-idf",
+		"asyncHotLayout": "xtensa-s3-v1",
 		"imageChipId": 9,
 		"bootloaderOffset": 0,
 		"targetTriple": "xtensa-esp-elf",
@@ -49,6 +50,7 @@
 		"baudRate": 115200
 	},
 	"features": {
+		"wifi": true,
 		"storage": true,
 		"audio": true,
 		"displayInterface": "esp-lcd-spi-rgb565-v1",

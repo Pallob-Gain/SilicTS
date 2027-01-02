@@ -84,6 +84,7 @@ for (const profile of [false, true]) test(`FT6336G interrupts acquire independen
 #define I2C_ADDR_BIT_LEN_7 0
 #define SPI2_HOST 2
 #define SPI3_HOST 3
+#define UVM_SPI_3 SPI3_HOST
 typedef int i2c_port_num_t;
 typedef int gpio_num_t;
 typedef void *i2c_master_bus_handle_t;
@@ -573,6 +574,10 @@ const displayStubs = common + orientation + String.raw`
 #define UVM_BOARD_BACKLIGHT_PIN 45
 #define SPI2_HOST 2
 #define SPI3_HOST 3
+#define UVM_SPI_3 SPI3_HOST
+#ifndef CONFIG_SPIRAM
+#define CONFIG_SPIRAM 1
+#endif
 #define SPI_DMA_CH_AUTO 0
 #define MALLOC_CAP_DMA 1
 #define MALLOC_CAP_INTERNAL 2
@@ -648,7 +653,20 @@ static void uvm_backlight_close(void) { backlight_closes++; }
 static int configure_step(void) { return ++setup_stage==fail_stage?ESP_FAIL:ESP_OK; }
 static bool valid_pin(uint32_t pin) { return pin<=48&&pin!=19&&pin!=20; }
 static void color_done(void) {}
-static void *heap_caps_malloc(size_t n,unsigned caps) { assert(n&&(caps==3||caps==12));live_allocs++;return malloc(n); }
+static size_t max_stage_bytes=SIZE_MAX;
+static unsigned heap_checks;
+#if !CONFIG_SPIRAM
+typedef struct { size_t largest_free_block,total_free_bytes; } multi_heap_info_t;
+static multi_heap_info_t heap_info={SIZE_MAX,SIZE_MAX};
+static void heap_caps_get_info(multi_heap_info_t *out,unsigned caps) {
+    assert(caps==10&&live_allocs==1);heap_checks++;*out=heap_info;
+}
+#endif
+static void *heap_caps_malloc(size_t n,unsigned caps) {
+    assert(n&&(caps==3||caps==(CONFIG_SPIRAM?12:10)));
+    if(caps!=3&&n>max_stage_bytes)return NULL;
+    live_allocs++;return malloc(n);
+}
 static void heap_caps_free(void *p) { assert(p&&live_allocs);live_allocs--;free(p); }
 static void *xSemaphoreCreateBinary(void) { live_sems++;return (void*)4; }
 static void vSemaphoreDelete(void *s) { assert(s&&live_sems);live_sems--; }
@@ -757,6 +775,77 @@ int main(void) {
 }
 `, displayImplementation);
 });
+
+test('an internal panel shorter than a draw strip sizes all bands to its actual height', options, () => {
+	const config = '#define UVM_DISPLAY_ST7789\n#define CONFIG_SPIRAM 0\n#define UVM_DISPLAY_STAGE_ROWS 16\n';
+	check('display-short-', 'uvm_platform.c', config + selectedHeader('st7789') + displayStubs, String.raw`
+int main(void) {
+    static uint8_t strip[128*16*2];
+    assert(uvm_display_open(0,2,128,16,12,11,13,10,46,-1,20000000,0,90,1,0,1)==ESP_OK);
+    assert(transfer_capacity==sizeof(strip)&&stage_capacity==sizeof(strip)+64);
+    assert(uvm_display_flush(0,0,127,15,strip,sizeof(strip))==ESP_OK);
+    uvm_display_close();
+    assert(draw_calls==1&&!live_allocs&&!live_sems);
+    /* A malformed plan must never leave less than one drawable strip. */
+    assert(uvm_display_open(0,2,128,32,12,11,13,10,46,-1,20000000,0,90,1,0,1)==ESP_ERR_INVALID_ARG);
+    assert(!live_allocs&&!live_sems&&!live_bus&&!live_panel);
+    return 0;
+}
+`, displayImplementation);
+});
+
+for (const rows of [32, 64, 240]) {
+	test(`internal display stage queues ${rows} rows and drains before reuse`, options, () => {
+		const config = `#define UVM_DISPLAY_ILI9341\n#define CONFIG_SPIRAM 0\n#define UVM_DISPLAY_STAGE_ROWS ${rows}\n#define UVM_STARTUP_BUFFER_BYTES 8192\n`;
+		check('display-internal-', 'uvm_platform.c', config + selectedHeader('ili9341') + displayStubs, String.raw`
+static int open_display(void) {
+    return uvm_display_open(1,2,320,240,12,11,13,10,46,-1,20000000,0,90,1,0,1);
+}
+int main(void) {
+    static uint8_t strip[320*32*2] = {1,2};
+    assert(open_display()==ESP_OK);
+    assert(transfer_capacity==sizeof(strip)&&stage_capacity==320*UVM_DISPLAY_STAGE_ROWS*2+64);
+    const unsigned count = UVM_DISPLAY_STAGE_ROWS/32;
+    for(unsigned i=0;i<count;i++) assert(uvm_display_flush(0,i*32,319,i*32+31,strip,sizeof(strip))==ESP_OK);
+    assert(draw_calls==0&&queued_count==count&&stage_used==count*sizeof(strip));
+    strip[0]=3;
+    assert(uvm_display_flush(0,0,319,31,strip,sizeof(strip))==ESP_OK);
+    assert(draw_calls==count&&queued_count==1&&queued[0].offset==0&&stage_used==sizeof(strip));
+    assert(drawn[0]==2&&drawn[1]==1);
+    uvm_display_close();
+    assert(!queued_count&&!live_allocs&&!live_sems&&drawn[1]==3);
+
+    /* No heap queries during a flush, or at all for a one-strip plan. */
+    assert(heap_checks==(count>1));
+    if(count>1) {
+        const size_t preferred=320*UVM_DISPLAY_STAGE_ROWS*2+64;
+        const size_t strips=preferred+sizeof(strip);
+        heap_info.largest_free_block=strips-1;
+        assert(open_display()==ESP_OK&&stage_capacity==sizeof(strip)+64);
+        uvm_display_close();
+        heap_info.largest_free_block=strips;
+        heap_info.total_free_bytes=strips+UVM_STARTUP_BUFFER_BYTES-1;
+        assert(open_display()==ESP_OK&&stage_capacity==sizeof(strip)+64);
+        uvm_display_close();
+        heap_info.total_free_bytes++;
+        assert(open_display()==ESP_OK&&stage_capacity==preferred);
+        uvm_display_close();
+        assert(heap_checks==4);
+    }
+
+    /* One free strip is sufficient even when the preferred allocation fails. */
+    max_stage_bytes=sizeof(strip)+64;
+    assert(open_display()==ESP_OK&&stage_capacity==max_stage_bytes);
+    assert(uvm_display_flush(0,0,319,31,strip,sizeof(strip))==ESP_OK);
+    uvm_display_close();
+    max_stage_bytes--;
+    assert(open_display()==ESP_ERR_NO_MEM);
+    assert(!live_allocs&&!live_sems&&!live_bus&&!live_panel&&!stage_pixels&&!stage_capacity);
+    return 0;
+}
+`, displayImplementation);
+	});
+}
 
 for (const [driver, name] of [[0, 'ST7789'], [1, 'ILI9341']]) {
 	test(`${name}-only firmware rejects uncompiled drivers without allocating or changing the live display`, options, () => {

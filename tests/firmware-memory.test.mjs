@@ -103,7 +103,13 @@ test('explicit boards without PSRAM use the internal heap and clear stale PSRAM 
 test('internal-only builds identify incompatible reachable features and keep simple GPIO and ADC applications available', () => {
 	const small = firmwareBoard('esp32c2');
 	validateEspMemoryProfile(small, { gpio: true, peripherals: true }, { mode: 'aot' });
-	assert.throws(() => validateEspMemoryProfile(small, { gui: true, network: true }), /esp32c2 uses internal RAM only.*gui, network/);
+	validateEspMemoryProfile(small, { network: true, threading: true });
+	assert.throws(() => validateEspMemoryProfile(small, { gui: true, network: true }), /no firmware support for display/);
+	assert.throws(() => validateEspMemoryProfile(firmwareBoard('esp32h2'), { network: true }), /Wi-Fi/);
+	const internal = structuredClone(firmwareBoard('ES3C28P'));
+	delete internal.memory.psram;
+	validateEspMemoryProfile(internal, { gui: true, network: true, threading: true, audio: true, filesystem: true }, { icache: '32k' });
+	assert.throws(() => validateEspMemoryProfile(small, {}, { icache: '32k' }), /custom instruction cache/);
 	assert.throws(() => validateEspMemoryProfile(small, {}, { mode: 'vm' }), /interpreter mode/);
 	validateEspMemoryProfile(firmwareBoard('ES3C28P'), { gui: true, network: true });
 });

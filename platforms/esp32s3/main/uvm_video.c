@@ -11,7 +11,7 @@
 #include "esp_jpeg_dec.h"
 #define HAVE_JPEG 1
 #endif
-#include "esp_heap_caps.h"
+#include "uvm_media_heap.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include <stdbool.h>
@@ -104,7 +104,7 @@ static void worker_step(void){
   else
 #endif
   {
-   if(frame->capacity<required){heap_caps_free(frame->pixels);frame->pixels=heap_caps_aligned_alloc(16,required,MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT);frame->capacity=frame->pixels?required:0;}
+   if(frame->capacity<required){heap_caps_free(frame->pixels);frame->pixels=heap_caps_aligned_alloc(16,required,UVM_CAP_CODEC_RAM|MALLOC_CAP_8BIT);frame->capacity=frame->pixels?required:0;}
    if(!frame->pixels)snprintf(error,sizeof(error),"ENOMEM: video frame allocation failed");
 #ifdef UVM_VIDEO_H264
    else if(job.h264){
@@ -150,7 +150,7 @@ static int submit(uint64_t token,uint32_t widget,uint32_t width,uint32_t height,
     (!(h264&&!length)&&(!data||length<4))||length>(h264?262144:ENCODED_LIMIT)||uvm_video_prepare())return -1;
  uint8_t *copy=NULL;
  if(length){
-  copy=heap_caps_malloc(length,MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT);
+  copy=heap_caps_malloc(length,UVM_CAP_CODEC_RAM|MALLOC_CAP_8BIT);
   if(!copy)return -1;
   memcpy(copy,data,length);
  }

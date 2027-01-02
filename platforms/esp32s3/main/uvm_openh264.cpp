@@ -5,7 +5,7 @@
 #include <stdio.h>
 #include "uvm_video_yuv.h"
 #include "codec_api.h"
-#include "esp_heap_caps.h"
+#include "uvm_media_heap.h"
 
 static ISVCDecoder *decoder;
 static bool draining;
@@ -24,7 +24,7 @@ extern "C" bool uvm_openh264_fits(int mbWidth, int mbHeight, int pictures, bool 
     const unsigned perPicture = planes + blocks * 165 + 1024;
     const unsigned coefficients = scratch ? blocks * 768 : 0;
     const unsigned working = scratch ? blocks * 1200 : 0; // Includes coefficients and prediction data.
-    const unsigned caps = MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT;
+    const unsigned caps = UVM_CAP_CODEC_RAM | MALLOC_CAP_8BIT;
     const size_t largest = heap_caps_get_largest_free_block(caps);
     return largest >= planes && largest >= coefficients &&
            heap_caps_get_free_size(caps) >= perPicture * pictures + working;
@@ -81,7 +81,7 @@ static int decode(uint8_t *data, size_t length, uint16_t *pixels, unsigned width
         status = decoder->FlushFrame(planes, &info);
     }
 
-    if (status & dsOutOfMemory) return fail(error, "ENOMEM: insufficient PSRAM for H.264 reference pictures and decoding workspace");
+    if (status & dsOutOfMemory) return fail(error, "ENOMEM: insufficient " UVM_CODEC_RAM_NAME " for H.264 reference pictures and decoding workspace");
     if (status != dsErrorFree && status != dsFramePending) {
         // Only the video worker owns the decoder. The caller copies this
         // diagnostic before the next submission.

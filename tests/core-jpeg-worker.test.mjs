@@ -7,7 +7,8 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { findClang } from '../tools/clang.mjs';
 
-test('P4 JPEG packs MCU-padded DMA frames in place and releases each allocation after cancellation', t => {
+for (const internal of [false, true]) test('P4 JPEG packs padded DMA frames and frees allocations on cancellation with ' +
+	(internal ? 'internal RAM' : 'PSRAM'), t => {
 	let clang;
 	try { clang = findClang(); }
 	catch (error) { if (process.env.UVM_REQUIRE_LLVM === '1') throw error; return t.skip(error.message); }
@@ -15,6 +16,7 @@ test('P4 JPEG packs MCU-padded DMA frames in place and releases each allocation 
 	t.after(() => rmSync(dir, { recursive: true, force: true }));
 	for (const path of ['soc', 'freertos', 'driver']) mkdirSync(join(dir, path));
 	const put = (path, body) => writeFileSync(join(dir, path), body);
+	put('sdkconfig.h', internal ? '#define CONFIG_CACHE_L2_CACHE_LINE_SIZE 128\n' : '#define CONFIG_SPIRAM 1\n');
 	put('soc/soc_caps.h', '#define SOC_JPEG_DECODE_SUPPORTED 1\n');
 	put('freertos/FreeRTOS.h', `
 typedef int portMUX_TYPE;
@@ -33,9 +35,27 @@ typedef void* TaskHandle_t;
 `);
 	put('esp_heap_caps.h', `
 #include <stdlib.h>
-static int blocks;
+#define MALLOC_CAP_8BIT 1
+#define MALLOC_CAP_INTERNAL 2
+#define MALLOC_CAP_SPIRAM 4
+#define MALLOC_CAP_DMA 8
+static int blocks, fail_alloc;
 static void *alloc(size_t n) { void *p = malloc(n); if (p) blocks++; return p; }
-#define heap_caps_malloc(n,c) alloc(n)
+static void *heap_caps_malloc(size_t n, unsigned caps) {
+#ifdef CONFIG_SPIRAM
+    assert(caps == (MALLOC_CAP_8BIT | MALLOC_CAP_SPIRAM));
+#else
+    assert(caps == (MALLOC_CAP_8BIT | MALLOC_CAP_INTERNAL));
+#endif
+    return alloc(n);
+}
+#ifndef CONFIG_SPIRAM
+static void *heap_caps_aligned_calloc(size_t alignment, size_t n, size_t size, unsigned caps) {
+    assert(caps == (MALLOC_CAP_8BIT | MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL));
+    assert(alignment == 128 && n == 1 && size%alignment == 0);
+    return fail_alloc ? NULL : alloc(size);
+}
+#endif
 static void heap_caps_free(void *p) { if (p) blocks--; free(p); }
 `);
 	put('driver/jpeg_decode.h', `
@@ -54,17 +74,19 @@ int jpeg_decoder_process(jpeg_decoder_handle_t,const jpeg_decode_cfg_t *,const u
 #include <assert.h>
 #define UVM_VIDEO_JPEG 1
 #include "uvm_video_p4.c"
-static int opens, closes, notices, calls, abort_decode, fail_alloc, short_output;
+static int opens, closes, notices, calls, abort_decode, short_output;
 void uvm_owner_notify(void) { notices++; }
 int jpeg_new_decoder_engine(const jpeg_decode_engine_cfg_t *cfg, jpeg_decoder_handle_t *handle) {
     assert(cfg->timeout_ms > 0); opens++; *handle = &opens; return ESP_OK;
 }
 int jpeg_del_decoder_engine(jpeg_decoder_handle_t handle) { assert(handle == &opens); closes++; return ESP_OK; }
+#ifdef CONFIG_SPIRAM
 void *jpeg_alloc_decoder_mem(size_t n,const jpeg_decode_memory_alloc_cfg_t *cfg,size_t *size) {
     assert(cfg->buffer_direction == JPEG_DEC_ALLOC_OUTPUT_BUFFER);
     if (fail_alloc) return NULL;
     *size = (n+63)&~63u; return alloc(*size);
 }
+#endif
 int jpeg_decoder_process(jpeg_decoder_handle_t handle,const jpeg_decode_cfg_t *cfg,const uint8_t *input,
                          uint32_t n,uint8_t *dst,uint32_t bytes,uint32_t *out) {
     calls++;
@@ -122,7 +144,7 @@ int main(void) {
 	const root = resolve(import.meta.dirname, '..');
 	const exe = join(dir, process.platform === 'win32' ? 'p4.exe' : 'p4');
 	const options = { cwd: dir, encoding: 'utf8', windowsHide: true, timeout: 30000 };
-	const built = spawnSync(clang, ['-std=c11', '-I', dir, '-I', join(root, 'platforms/esp32s3/main'),
+	const built = spawnSync(clang, ['-std=c11', '-DESP_PLATFORM', '-I', dir, '-I', join(root, 'platforms/esp32s3/main'),
 		'-I', join(root, 'platforms/esp-idf/media'), 'test.c', '-o', exe], options);
 	assert.equal(built.status, 0, built.stderr);
 	const ran = spawnSync(exe, [], options);

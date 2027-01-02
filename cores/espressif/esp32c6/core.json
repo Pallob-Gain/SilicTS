@@ -39,6 +39,9 @@
 				"0x40800000",
 				"0x40880000"
 			],
+			"heapAlignment": {
+				".dram0.heap_start": 16
+			},
 			"heapStarts": [
 				"_heap_start"
 			],
@@ -58,6 +61,7 @@
 		"baudRate": 115200
 	},
 	"features": {
+		"wifi": true,
 		"gpio": true,
 		"storage": false,
 		"audio": false
