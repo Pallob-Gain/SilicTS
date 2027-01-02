@@ -13,7 +13,9 @@ function hostEnvironment({ engineRoot, outputDir, mode, simulator }, executable)
 		return {
 			SystemRoot: windows, WINDIR: windows,
 			PATH: [join(engineRoot, 'bin'), join(windows, 'System32'), windows].join(';'),
-			TEMP: outputDir, TMP: outputDir, HOME: outputDir,
+			// Let GTK resolve the Windows home. Treating a build folder as HOME
+			// can stall startup before GTK's first frame. Keep writable data local.
+			TEMP: outputDir, TMP: outputDir,
 			XDG_CACHE_HOME: outputDir, XDG_CONFIG_HOME: outputDir, XDG_DATA_HOME: outputDir,
 			XDG_DATA_DIRS: share, GTK_DATA_PREFIX: engineRoot,
 			GSETTINGS_SCHEMA_DIR: join(share, 'glib-2.0', 'schemas'), GSETTINGS_BACKEND: 'memory',

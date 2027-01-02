@@ -1,7 +1,7 @@
 # SilicTS Windows release bootstrap.
 [package]
 name = "silicts-init"
-version = "0.1.3"
+version = "0.1.4"
 license = "MIT"
 edition = "2024"
 rust-version = "1.95"

@@ -1,5 +1,10 @@
 # SilicTS for VS Code
 
+## 0.1.4
+
+- Install SilicTS 0.1.3 with the verified Windows installer. Earlier versions remain available for existing projects.
+- Preview circular screens and rounded corners in the simulator. Set `edge` and `cornerRadius` in `createDisplay()` or use the board defaults.
+
 ## 0.1.3
 
 - Start with **Blink** or **Analog Read**. Choose a chip and board to see which pins you can use.

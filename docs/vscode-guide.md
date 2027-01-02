@@ -47,7 +47,7 @@ On CLI versions 0.1.0 and 0.1.1, a custom GUI alone can open apps such as Touch 
 
 Both local and Marketplace builds render the [SilicTS logo](assets/silicts.svg) as a 256 × 256 PNG. After changing the SVG, run `npm run build:editor -- --update-icon` and commit the refreshed `tools/vscode-extension/icon.png` for the Extension Development Host. CI checks that this copy matches the packaged logo.
 
-Run `npm run build:editor` from the checkout. It uses Microsoft's [VSIX packaging tool](https://code.visualstudio.com/api/working-with-extensions/publishing-extension) via npm. The first run requires an internet connection. The output is `out/silicts-local-0.1.3.vsix`. In a test profile, run **Extensions: Install from VSIX…** and select the file.
+Run `npm run build:editor` from the checkout. It uses Microsoft's [VSIX packaging tool](https://code.visualstudio.com/api/working-with-extensions/publishing-extension) via npm. The first run requires an internet connection. The output is `out/silicts-local-0.1.4.vsix`. In a test profile, run **Extensions: Install from VSIX…** and select the file.
 
 The VSIX contains the project commands. It uses a separate installation of the compiler, SDK and simulator. The [VS Code Marketplace workflow](https://github.com/Pallob-Gain/SilicTS/actions/workflows/vscode-marketplace.yml) also produces a `silicts-vscode` artifact on branches that contain the workflow. Download the ZIP from the trusted run and extract the VSIX before installing.
 
@@ -69,7 +69,7 @@ The local installer checks every copied file and refuses to replace an existing 
 
 ## Update, repair or roll back
 
-SilicTS installs releases side by side in `%LOCALAPPDATA%\Programs\SilicTS\releases`. Extension **0.1.3** includes the Windows **0.1.2** installer checksum and can reuse **0.1.0** and **0.1.1** for older projects. The extension and compiler have independent version numbers. The extension includes trusted checksums for known installers and file inventories. Starting with extension 0.1.2, it checks newer GitHub Releases using [the same verification logic as the CLI](portable-preview.md#manage-terminal-installations). Install GitHub CLI in its default Windows location to verify new releases.
+SilicTS installs releases side by side in `%LOCALAPPDATA%\Programs\SilicTS\releases`. Extension **0.1.4** includes the Windows **0.1.3** installer checksum and keeps the checksums for **0.1.0**, **0.1.1** and **0.1.2** for older projects. The extension and compiler have independent version numbers. The extension includes trusted checksums for known installers and file inventories. Starting with extension 0.1.2, it checks newer GitHub Releases using [the same verification logic as the CLI](portable-preview.md#manage-terminal-installations). Install GitHub CLI in its default Windows location to verify new releases.
 
 | Command or user setting | Effect |
 | --- | --- |

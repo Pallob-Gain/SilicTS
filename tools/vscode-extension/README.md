@@ -21,6 +21,8 @@ The installer downloads a verified [Windows release](https://github.com/Pallob-G
 
 ## Simulate hardware
 
+With SilicTS 0.1.3, the simulator shows the circular screen on the Waveshare 1.28-inch board. To try rounded corners in Touch Counter, use `createDisplay({ touch, edge: 'fillet', cornerRadius: 16 })` in `src/main.ts`. The [display outline](https://github.com/Pallob-Gain/SilicTS/blob/main/docs/display-touch-guide.md#simulator-display-edges) clips the picture and touch area in the simulator only.
+
 Create an **Analog Read** project for **desktop**, select pin 1 and click **Simulate**. In **Peripherals**, drag the ADC slider to change the reading in the console. The [Studio Light example](https://github.com/Pallob-Gain/SilicTS/blob/main/readme.md#simulate-the-touchscreen-and-hardware) shows how two inputs can control a touchscreen and PWM outputs together.
 
 ![SilicTS Simulator with two ADC controls, a live TSX touchscreen and PWM outputs](https://raw.githubusercontent.com/Pallob-Gain/SilicTS/main/docs/assets/simulator-studio-light.png)

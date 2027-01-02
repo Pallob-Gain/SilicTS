@@ -58,12 +58,18 @@ test('a custom GUI gets the normal package, native registry and preview GTK envi
 		console.log(JSON.stringify({
 			ok: true, gtkSignalsVerified: true, resetVerified: true,
 			args: process.argv.slice(1), gtk: process.env.GTK_DATA_PREFIX,
+			home: process.env.HOME, cache: process.env.XDG_CACHE_HOME, data: process.env.XDG_DATA_HOME,
 		}));
 	`);
 	const report = await runSimulation({ ...request, packageFile, registry, simulator: process.execPath,
 		mode: 'preview', headless: false, smoke: true });
 	assert.deepEqual(report.args, [packageFile, '--gui', '--smoke-test', '--native-registry', registry]);
-	if (process.platform === 'win32') assert.equal(report.gtk, engineRoot);
+	if (process.platform === 'win32') {
+		assert.equal(report.gtk, engineRoot);
+		assert.equal(report.home, undefined);
+		assert.equal(report.cache, request.outputDir);
+		assert.equal(report.data, request.outputDir);
+	}
 });
 
 test('managed hosts reject missing tools, invalid modes, corrupt packages and misplaced output', async t => {
