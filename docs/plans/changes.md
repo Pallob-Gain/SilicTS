@@ -2,6 +2,12 @@
 
 # Change log: native-performance work
 
+## Chip core integration
+
+- Shared driver code now lives in `hardware/drivers`. The selected core supplies its HAL through `SilicTS.h`, including ESP-IDF audio transport for ES8311. The Waveshare SKU 25098 board uses a 40 MHz display clock across all rotations. Its quad PSRAM setting is unchanged.
+- Added a [simulator walkthrough](../../readme.md#simulate-the-touchscreen-and-hardware) with live ADC inputs, a TSX display and PWM output. Linked checkouts can reuse the primary checkout’s LLVM 20 installation. Windows source launches prioritize GTK’s companion DLLs in the simulator process.
+- Corrected firmware loop verification when inspection supplies no package description. Added checks for pruned directory handles, completed the Core Blink editor files and documented the [binding setup for workspace tests](../../CONTRIBUTING.md#tests).
+
 ## Chip core development branch
 
 - The [chip core guide](../chip-cores.md) covers nine ESP-IDF chip targets and the experimental Teensy 4.1 backend. Board memory determines which ESP-IDF profile is linked. Internal-only builds use the system heap and omit PSRAM initialization. GPIO and ADC channel selection happens on the host.

@@ -12,6 +12,7 @@
 
 <p align="center">
   <a href="#quick-start">Get started</a> ·
+  <a href="#simulate-the-touchscreen-and-hardware">Simulator</a> ·
   <a href="#supported-hardware">Hardware</a> ·
   <a href="#performance-on-the-esp32-s3">Benchmarks</a> ·
   <a href="examples/README.md">Examples</a> ·
@@ -58,6 +59,14 @@ export function App() {
 ```
 
 Try it in `src/app.tsx` of the [Touch Counter starter](templates/touch-counter/src). Its [entry point](templates/touch-counter/src/main.ts) connects the display and touch controller. For more controls, see [Widgets](examples/widgets) for tabs, charts, forms and an on-screen keyboard.
+
+## Simulate the touchscreen and hardware
+
+In [Studio Light](docs/examples/studio-light.tsx), drag either **ADC input** slider in **Peripherals**. The app reads the virtual knob, updates the touchscreen and sets the corresponding PWM output. Tap **Turn off** on the virtual display to see both outputs drop to zero.
+
+[![SilicTS Simulator showing warm and cool light levels of 75% and 35% on the touchscreen, with matching PWM outputs on GPIO6 and GPIO7 beside the two analog inputs.](docs/assets/simulator-studio-light.png)](docs/assets/simulator-studio-light.png)
+
+To try it without a board, run `silicts new studio-light --template touch-counter --target uvm-esp32s3-reference`. Replace `studio-light/src/app.tsx` with the [example code](docs/examples/studio-light.tsx), then run `silicts sim` inside `studio-light`.
 
 ## Performance on the ESP32-S3
 
