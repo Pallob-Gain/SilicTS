@@ -292,6 +292,29 @@ fn uninstall_rejects_shared_files_and_busy_installs_and_rolls_back_path_failure(
 
 #[cfg(windows)]
 #[test]
+fn uninstall_tolerates_a_brief_directory_lock_after_exit() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let (root, release, dest) = installed_fixture();
+    let busy = fs::OpenOptions::new()
+        .read(true)
+        .share_mode(1)
+        .custom_flags(0x02000000) // FILE_FLAG_BACKUP_SEMANTICS opens the directory.
+        .open(&dest)
+        .unwrap();
+    assert!(fs::rename(&dest, dest.with_file_name("blocked")).is_err());
+    let unlock = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        drop(busy);
+    });
+    release
+        .uninstall(root.path(), true, false, |_| panic!("PATH changed"))
+        .unwrap();
+    unlock.join().unwrap();
+    assert!(!dest.exists());
+}
+
+#[cfg(windows)]
+#[test]
 fn uninstall_does_not_remove_a_busy_release() {
     use std::os::windows::fs::OpenOptionsExt;
     let (root, release, dest) = installed_fixture();

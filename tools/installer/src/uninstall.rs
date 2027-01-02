@@ -36,6 +36,22 @@ struct Inventory {
     bytes: u64,
 }
 
+// Windows can briefly keep a directory busy after a simulator process exits.
+// Retry only the rename while the install lock is held. Inventory validation,
+// deactivation and removal must each run exactly once.
+fn move_release(from: &Path, to: &Path) -> io::Result<()> {
+    #[cfg(windows)]
+    for delay in [25, 50, 100, 200, 400, 800] {
+        match fs::rename(from, to) {
+            Err(e) if matches!(e.raw_os_error(), Some(5 | 32 | 33)) => {
+                std::thread::sleep(std::time::Duration::from_millis(delay));
+            }
+            result => return result,
+        }
+    }
+    fs::rename(from, to)
+}
+
 fn metadata(path: &Path) -> Result<fs::Metadata> {
     let info = path
         .symlink_metadata()
@@ -257,7 +273,7 @@ impl Release {
             .map_err(io_error)?
             .keep();
         let moved = stage.join("bundle");
-        if let Err(e) = fs::rename(&dest, &moved) {
+        if let Err(e) = move_release(&dest, &moved) {
             let _ = fs::remove_dir(&stage);
             return Err(format!(
                 "Close SilicTS and retry. Could not move {}: {e}",
@@ -273,7 +289,7 @@ impl Release {
         let tree = match checked {
             Ok(tree) => tree,
             Err(reason) => {
-                fs::rename(&moved, &dest)
+                move_release(&moved, &dest)
                     .map_err(|e| format!("{reason} Could not restore {}: {e}", moved.display()))?;
                 let _ = fs::remove_dir(stage);
                 return Err(reason);
