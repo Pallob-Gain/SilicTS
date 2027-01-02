@@ -1,11 +1,11 @@
 # Waveshare ESP32-S3-Touch-LCD-1.28 - SKU 25098
 
-SilicTS board reference. Project license not yet selected.
+SilicTS board reference. MIT licensed.
 
 [board.json](board.json) is selectable as `waveshare-esp32-s3-touch-lcd-1.28`.
 This reference targets **SKU 25098**, the touch model, using the manufacturer's
-Rev3 schematics and pinned example sources. It is not a claim of hardware
-validation: no physical Waveshare board was available during implementation.
+Rev3 schematics and pinned example sources. The display has been confirmed
+on a physical board at 40 MHz. Other hardware checks are listed below.
 
 ## Hardware and wiring
 
@@ -29,11 +29,10 @@ outputs. The IMU shares the touch I2C wiring, but its dedicated SDK driver is
 not implemented here. The exposed-pin list includes actual onboard resources,
 UART, and connector pins; it is not a list of free external GPIOs.
 
-Display defaults follow the vendor rotation-0 setup: BGR, inversion enabled,
-no native-axis mirrors, and identity touch calibration. SPI writes use the
-vendor's 80 MHz setting. The existing display rotation transform also applies
-to touch; no per-pixel software rotation is added. If physical bring-up shows
-signal instability, lower `defaultDisplay.connection.frequencyHz` and rebuild.
+The display uses BGR, inversion, no native-axis mirrors and identity touch
+calibration at rotation 0. This board sets `defaultDisplay.connection.frequencyHz`
+to **40 MHz** for reliable SPI writes. The display rotation transform also
+applies to touch without per-pixel software rotation.
 
 The GC9A01 and CST816S native packages are selected only when used. Headless
 programs omit both, and applications without touch omit CST816S. Pixel data
@@ -75,14 +74,13 @@ linked static internal RAM was 85,503 bytes (23.87% of linker-usable regions).
 These build-time figures do not measure runtime heap, task stacks, actual PSRAM
 capacity, touch latency, or physical display speed.
 
-## First physical test
+## Hardware checks
 
 Check the delivered SKU, PCB revision and SoC marking before flashing. Both
-current schematic downloads are labelled Rev3; SKU alone does not establish
-the revision. No image should be flashed to the existing ES3C28P on COM46.
+current schematic downloads are labelled Rev3. Use the Waveshare board's
+serial port with the generated firmware directory.
 
-When the Waveshare board arrives, use its own serial port with the generated
-firmware directory. Confirm detected 2 MiB PSRAM, RGB bars, readable upright
+Confirm detected 2 MiB PSRAM, RGB bars, readable upright
 text, Tap/Reset response, slider drag and release, and brightness endpoints.
 Then test display rotations 90/180/270 and the four visible cardinal points.
 Check long presses, fast repeated taps, reset/disposal and reboot. Record

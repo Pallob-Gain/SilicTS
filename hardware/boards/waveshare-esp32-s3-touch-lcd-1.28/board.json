@@ -105,7 +105,7 @@
 			"cs": 9,
 			"dc": 8,
 			"reset": 14,
-			"frequencyHz": 80000000,
+			"frequencyHz": 40000000,
 			"mode": 0
 		}
 	},
