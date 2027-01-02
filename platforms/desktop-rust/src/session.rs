@@ -109,7 +109,7 @@ impl Session {
         audio: crate::audio::Settings,
         natives: &'static [Binding],
     ) -> Result<Self, String> {
-        Self::load_worker(path, budget, audio, natives, false)
+        Self::load_worker(path, budget, audio, natives, false, false)
     }
 
     /// Only the profiling CLI may turn off repeated interpreter value checks.
@@ -119,6 +119,7 @@ impl Session {
         audio: crate::audio::Settings,
         natives: &'static [Binding],
         unchecked_types: bool,
+        interactive_storage: bool,
     ) -> Result<Self, String> {
         let package = load_package(path, natives)?;
         let metadata = package.description_json();
@@ -132,6 +133,7 @@ impl Session {
             audio,
             natives,
             unchecked_types,
+            crate::storage::Settings::load(path, &application, interactive_storage),
         )?;
         Ok(Self {
             runtime: None,
@@ -148,6 +150,10 @@ impl Session {
             pending_tx: Vec::new(),
             log_chars: 0,
         })
+    }
+
+    pub(crate) fn storage(&self) -> Option<&crate::storage::Settings> {
+        self.worker.as_ref().map(|worker| &worker.storage)
     }
 
     pub fn is_busy(&self) -> bool {

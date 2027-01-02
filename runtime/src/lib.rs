@@ -716,7 +716,7 @@ fn external_entries<'a>(
 pub struct Package {
     identity: aot::Identity,
     #[cfg(not(target_os = "espidf"))]
-    filesystem_source: Option<std::path::PathBuf>,
+    filesystem_source: Option<filesystem::Source>,
     constants: Vec<Value>,
     fixed_constants: Option<&'static [Value]>,
     states: Vec<State>,
@@ -1325,7 +1325,7 @@ impl Package {
         let origin = std::fs::canonicalize(origin).map_err(|error| error.to_string())?;
         let mut source = origin.into_os_string();
         source.push(".storage");
-        self.filesystem_source = Some(source.into());
+        self.filesystem_source = Some(filesystem::Source::new(source.into()));
         Ok(())
     }
 
@@ -4121,7 +4121,7 @@ impl Runtime {
             #[cfg(not(target_os = "espidf"))]
             self.native
                 .filesystem
-                .configure(self.package.filesystem_source.clone(), &hardware.drives);
+                .configure_source(self.package.filesystem_source.clone(), &hardware.drives);
             #[cfg(not(target_os = "espidf"))]
             self.native.audio.configure(hardware.audio.as_ref());
             self.native.display_brightness = hardware.display.as_ref().map(|_| 100.0);

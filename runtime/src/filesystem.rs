@@ -59,4 +59,6 @@ pub static BINDINGS: &[Binding] = &[
 #[path = "filesystem_host.rs"]
 mod host;
 #[cfg(not(target_os = "espidf"))]
-pub use host::Service;
+pub(crate) use host::Source;
+#[cfg(not(target_os = "espidf"))]
+pub use host::{DriveFolder, Service};

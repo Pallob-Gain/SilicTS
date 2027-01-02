@@ -162,7 +162,7 @@ To inspect this display-free application interactively, open the host's hardware
 node tools/silicts.mjs run out/headless.uvm --gui
 ```
 
-This uses the native Rust simulator. The window shows Runtime, GPIO, Peripherals, Wiring, and Serial inspector tabs plus the bottom Console pane, with no application display or display-size controls. Changing GPIO6 updates its simulated input level; the existing startup logs and GPIO7 output stay unchanged until application code executes. UART callbacks and [timers](async-guide.md) are implemented event sources; GPIO edge callbacks are available when explicitly registered; see the [GPIO workbench](gpios-guide.md). Application execution runs on a worker, keeping Stop/Reset and GTK responsive. Optional `scheduler.yield()` gives platform work time to run synchronously; an `await` lets other application tasks execute. Callbacks remain serialized between suspension points. See [execution and watchdogs](system-guide.md).
+This uses the native Rust simulator. The window shows Runtime, GPIO, Peripherals, Wiring, Serial and Storage tabs plus the bottom Console pane, with no application display or display-size controls. Changing GPIO6 updates its simulated input level; the existing startup logs and GPIO7 output stay unchanged until application code executes. UART callbacks and [timers](async-guide.md) are implemented event sources; GPIO edge callbacks are available when explicitly registered; see the [GPIO workbench](gpios-guide.md). Application execution runs on a worker, keeping Stop/Reset and GTK responsive. Optional `scheduler.yield()` gives platform work time to run synchronously; an `await` lets other application tasks execute. Callbacks remain serialized between suspension points. See [execution and watchdogs](system-guide.md).
 
 For direct JSON-line protocol access, run the Rust host on Windows after building it:
 
@@ -195,7 +195,7 @@ node tools/silicts.mjs run out/peripherals.uvm
 2. Click GPIO6's input square to request the opposite level. You can also focus it and press Space or Enter. Wait for the runtime-confirmed value; the square keeps its previous level and controls are disabled while the command is pending.
 3. Click **Read input and drive LED** in the application display. Its bytecode handler reads GPIO6, writes that value to GPIO7, updates the last-sample text and sample count, and logs both values.
 4. Read the resulting message in the bottom **Console** pane and observe GPIO7's read-only output square. Toggle the input square again: the application's sampled text and output remain at their previous values until you click its button again.
-5. Use **Reset application** to restore initial state and GPIO levels and rerun startup.
+5. Use **Reset** to restore initial state and GPIO levels and rerun startup.
 
 Every pin keeps a textual High/Low label alongside its square. Green `1` means High, slate blue `0` means Low, and a gray dash with Unavailable means no active level is available. Output squares are indicators only; clicking them cannot drive an output.
 
@@ -206,9 +206,11 @@ The inspector tabs have distinct responsibilities:
 | Runtime | Shows scalar state and execution counters |
 | GPIO | Clickable input squares request a toggle; squares and text show confirmed levels, and outputs are read-only |
 | Wiring | Shows the compiled target, ports, bus pins, display connection, and applicable address/frequency/mode; configuration is read-only |
-| Serial | Shows declared UARTs, native COM/PTY devices, and explicitly selected TCP attachments |
+| Peripherals | Adjust ADC samples with a slider or numeric field and inspect PWM and counters |
+| Serial | Attach a native COM/PTY endpoint or [mirror UART traffic to PuTTY](serial-guide.md#try-putty-without-a-com-driver) |
+| Storage | [Choose host folders for the app’s drives](filesystem-guide.md#select-folders-in-the-desktop-simulator) and press **Reset** to apply |
 
-The resizable Console pane below the main workspace collects application log messages across commands. It stays visible independently of the selected inspector tab. **Clear console** clears only the displayed history.
+The resizable Console pane below the main workspace collects application log messages across commands. It stays visible independently of the selected inspector tab. Use **Copy** to copy the current log and **Clear** to clear the displayed history. **Stop** leaves the window open and releases the app’s resources. **Reset** runs startup again.
 
 GPIO input changes use the existing `gpio PIN 0|1` command. In this example, only the application button's `click` command executes its handler. No GPIO interrupt, automatic polling, or timer callback is implied. General SPI/I2C transfers and explicit simulated replies are demonstrated by the separate [bus driver example](bus-libraries-guide.md). The Wiring tab does not provide a bus-response editor. ADC/PWM/PCNT/MCPWM/RMT interaction is demonstrated by the [GPIO workbench](gpios-guide.md). UART callbacks are supported separately. Wiring describes declarations, and GPIO7 represents a virtual output rather than a connected LED.
 
@@ -222,7 +224,7 @@ The [Smart Hub showcase](smart-hub-guide.md) is the larger UI example:
 npm run sim:smart-hub
 ```
 
-Its display-sized overview opens EV charging, Smart Home, Smart Meter, and Climate screens. Layout constants derived from `display.getWidth()` and `display.getHeight()` choose compact or larger arrangements during compilation. Start/pause and manually advance charging, toggle home controls, switch energy fixtures, or adjust temperature. Returning to Overview preserves state; **Reset application** restores the complete initial application. Clock/date/weather/chart values are fixtures, charging advances only after a button event, and no real device or audio playback is involved.
+Its display-sized overview opens EV charging, Smart Home, Smart Meter, and Climate screens. Layout constants derived from `display.getWidth()` and `display.getHeight()` choose compact or larger arrangements during compilation. Start/pause and manually advance charging, toggle home controls, switch energy fixtures, or adjust temperature. Returning to Overview preserves state; **Reset** restores the complete initial application. Clock/date/weather/chart values are fixtures, charging advances only after a button event, and no real device or audio playback is involved.
 
 Use `visible={booleanExpression}` on a non-root View to switch retained pages. The root is always visible. Hidden pages leave the layout and reject input, but their widgets, state, bindings, subscriptions, and images stay allocated; hidden bindings can still update. Navigation does not rerun startup or mount new components. Both the renderer and Rust runtime reject clicks through hidden ancestors. This does not implement structural conditional JSX or lazy loading.
 
@@ -271,7 +273,7 @@ npm run build:exceptions
 node tools/silicts.mjs run out/exceptions.uvm
 ```
 
-Click **Catch an error** to run a handler that throws, catches, updates state, writes a red error log, and logs its `finally` cleanup while the application stays usable. **Throw uncaught error** logs its `finally` cleanup before panicking the application: Console shows the failure, active widgets/resources are released, and input controls stop. **Reset application** recreates the initial state and reruns startup.
+Click **Catch an error** to run a handler that throws, catches, updates state, writes a red error log, and logs its `finally` cleanup while the application stays usable. **Throw uncaught error** logs its `finally` cleanup before panicking the application: Console shows the failure, active widgets/resources are released, and input controls stop. **Reset** recreates the initial state and reruns startup.
 
 Bootstrap applications support `throw`, nested `try/catch`, `try/finally`, `try/catch/finally`, `new Error()` or `new Error(string)`, read-only Error `.name`/`.message`, `instanceof Error`, and `console.error`. A catch variable is `unknown`; pass it directly to `console.error` or narrow it before reading properties. Finalizers run after normal completion, explicit throws/rethrows, and function returns; a finalizer return/throw replaces the pending result. Explicit throws and supported Promise rejections use catch/finally handling. Runtime type/native traps and exhausted budgets remain fatal and bypass application catch/finally, while compilation, package validation, and static resource errors happen before application execution.
 
@@ -291,7 +293,7 @@ These calls append `"Count: 3 true null"`, `""`, and `"An operation failed"` to 
 
 Logs remain structured protocol data, not raw stdout lines. Both severities share at most 256 entries and 65,536 aggregate UTF-8 bytes per command; exceeding either limit panics the application. The ordinary produced-string and instruction limits also apply. Normal snapshot/dispose commands clear pending logs, and reset returns any new startup logs. The read-only `assets` command preserves logs and other pending output without executing instructions. A panic retains bounded logs from the failing command and stores its failure separately, independent of the log quota. Reactive bindings cannot log. `console.error` itself does not throw or panic.
 
-The simulator's bottom Console pane displays both methods in display and hardware-only GUI sessions, with error-level messages in red. It retains a separate history across commands, capped at 256 display lines and 65,536 decoded characters including its line-break budget. Multiline messages are split into display lines; old history is discarded to stay within these bounds. **Clear console** clears this local history without sending a runtime command. **Reset application** clears it, then displays the new startup logs or panic. These display limits do not change runtime log limits or suppress its separate structured failure diagnostic.
+The simulator's bottom Console pane displays both methods in display and hardware-only GUI sessions, with error-level messages in red. It retains a separate history across commands, capped at 256 display lines and 65,536 decoded characters including its line-break budget. Multiline messages are split into display lines; old history is discarded to stay within these bounds. **Clear** clears this local history without sending a runtime command. **Reset** clears it, then displays the new startup logs or panic. These display limits do not change runtime log limits or suppress its separate structured failure diagnostic.
 
 The older `log(value)` import from `@silicts/core` remains as deprecated single-argument compatibility; new code should use global `console.log`.
 

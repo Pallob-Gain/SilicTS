@@ -227,9 +227,75 @@ fn open_read(dir: &Dir, path: impl AsRef<std::path::Path>) -> Result<File, Strin
     dir.open_with(path, &options).map_err(io_error)
 }
 
+/// Desktop-only host choices. A package cannot request a host path itself.
+#[derive(Clone, Debug)]
+pub struct DriveFolder {
+    pub path: PathBuf,
+    pub writable: bool,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct Source {
+    root: PathBuf,
+    folders: BTreeMap<String, DriveFolder>,
+}
+
+impl Source {
+    pub(crate) fn new(root: PathBuf) -> Self {
+        Self {
+            root,
+            folders: BTreeMap::new(),
+        }
+    }
+}
+
+impl crate::Package {
+    /// Host configuration for the next mount. Keep the default private directory
+    /// for every declared volume that doesn't have an explicit selection.
+    pub fn set_drive_folders(&mut self, folders: BTreeMap<String, DriveFolder>) {
+        if let Some(source) = &mut self.filesystem_source {
+            source.folders = folders;
+        }
+    }
+}
+
+impl crate::Runtime {
+    /// Changes only the next generation. Existing handles stay on the
+    /// filesystem worker's original capability until reset retires them.
+    pub fn set_drive_folders(&mut self, folders: BTreeMap<String, DriveFolder>) {
+        self.package.set_drive_folders(folders);
+    }
+}
+
+impl DriveFolder {
+    fn open(&self) -> Result<Dir, String> {
+        // Walk from the filesystem root using directory capabilities. Reject a
+        // selected directory or ancestor replaced with a link since selection.
+        let mut path = self.path.as_path();
+        if !path.is_absolute() || path.parent().is_none() {
+            return Err(error("EACCES", "Select a dedicated absolute directory"));
+        }
+        let mut parts = Vec::new();
+        while let Some(parent) = path.parent() {
+            parts.push(
+                path.file_name()
+                    .ok_or_else(|| error("EINVAL", "Invalid drive folder"))?,
+            );
+            path = parent;
+        }
+        let mut dir =
+            Dir::open_ambient_dir(path, cap_std::ambient_authority()).map_err(io_error)?;
+        for part in parts.into_iter().rev() {
+            regular(&dir.symlink_metadata(part).map_err(io_error)?)?;
+            dir = dir.open_dir_nofollow(part).map_err(io_error)?;
+        }
+        Ok(dir)
+    }
+}
+
 #[derive(Default)]
 pub struct Service {
-    source: Option<PathBuf>,
+    source: Option<Source>,
     drives: Vec<DriveConfig>,
     worker: Option<Worker>,
     pending: BTreeMap<OperationId, Pending>,
@@ -251,6 +317,9 @@ struct Job {
 }
 impl Service {
     pub fn configure(&mut self, source: Option<PathBuf>, drives: &[DriveConfig]) {
+        self.configure_source(source.map(Source::new), drives);
+    }
+    pub(crate) fn configure_source(&mut self, source: Option<Source>, drives: &[DriveConfig]) {
         self.shutdown();
         self.source = source;
         self.drives = drives.to_vec();
@@ -356,7 +425,7 @@ impl Drop for Service {
     }
 }
 impl Worker {
-    fn start(source: PathBuf, drives: Vec<DriveConfig>) -> Result<Self, String> {
+    fn start(source: Source, drives: Vec<DriveConfig>) -> Result<Self, String> {
         if WORKERS
             .fetch_update(Ordering::AcqRel, Ordering::Acquire, |value| {
                 (value < 2).then_some(value + 1)
@@ -391,7 +460,7 @@ impl Worker {
     }
 }
 fn run_worker(
-    source: PathBuf,
+    source: Source,
     drives: Vec<DriveConfig>,
     receive: Receiver<Job>,
     stopped: Arc<AtomicBool>,
@@ -483,7 +552,7 @@ fn directory_entry(listing: &Dir, entry: DirEntry) -> Result<(String, Metadata),
 }
 
 struct Disk {
-    source: PathBuf,
+    source: Source,
     drives: Vec<DriveConfig>,
     root: Option<Dir>,
     mounted: BTreeMap<String, Dir>,
@@ -493,7 +562,7 @@ struct Disk {
     next: u64,
 }
 impl Disk {
-    fn new(source: PathBuf, drives: Vec<DriveConfig>) -> Self {
+    fn new(source: Source, drives: Vec<DriveConfig>) -> Self {
         Self {
             source,
             drives,
@@ -509,10 +578,12 @@ impl Disk {
         if self.root.is_none() {
             let parent = self
                 .source
+                .root
                 .parent()
                 .ok_or_else(|| error("EINVAL", "Invalid filesystem root"))?;
             let name = self
                 .source
+                .root
                 .file_name()
                 .ok_or_else(|| error("EINVAL", "Invalid filesystem root"))?;
             let parent =
@@ -537,6 +608,17 @@ impl Disk {
         self.mounted
             .get(name)
             .ok_or_else(|| error("ENODEV", "Storage drive is not mounted"))
+    }
+    fn require_writable(&self, drive: &str) -> Result<(), String> {
+        if self
+            .source
+            .folders
+            .get(drive)
+            .is_some_and(|folder| !folder.writable)
+        {
+            return Err(error("EROFS", "The selected drive folder is read-only"));
+        }
+        Ok(())
     }
     fn busy(&self, drive: &str, path: &str) -> bool {
         let path = path_key(path);
@@ -624,6 +706,9 @@ impl Disk {
                     if self.mounted.contains_key(name) || self.busy(name, "") {
                         return Err(error("EBUSY", "Unmount before formatting"));
                     }
+                    if self.source.folders.contains_key(name) {
+                        return Err(error("EACCES", "Cannot format a selected host folder"));
+                    }
                     let root = self.root()?;
                     match root.symlink_metadata(name) {
                         Ok(metadata) => {
@@ -640,6 +725,10 @@ impl Disk {
                 } else {
                     if self.mounted.contains_key(name) {
                         return Err(error("EBUSY", "Storage drive is already mounted"));
+                    }
+                    if let Some(folder) = self.source.folders.get(name) {
+                        self.mounted.insert(name.to_owned(), folder.open()?);
+                        return Ok(OwnedValue::Null);
                     }
                     let root = self.root()?;
                     let metadata = root.symlink_metadata(name).map_err(|e| {
@@ -682,6 +771,7 @@ impl Disk {
                 if from.is_empty() || to.is_empty() {
                     return Err(error("EBUSY", "Cannot rename a volume root"));
                 }
+                self.require_writable(drive)?;
                 self.validate(drive, from, false)?;
                 self.validate(drive, to, true)?;
                 if from == to {
@@ -809,6 +899,9 @@ impl Disk {
             "ax+" => (true, true, true, true, false, true),
             _ => return Err(error("EINVAL", "Unsupported file open flag")),
         };
+        if write {
+            self.require_writable(drive)?;
+        }
         self.validate(drive, path, create)?;
         if self
             .mounted(drive)?
@@ -939,6 +1032,9 @@ impl Disk {
     fn path_operation(&self, operation: &str, args: &[OwnedValue]) -> Result<OwnedValue, String> {
         use crate::native_async::OwnedData;
         let (drive, path) = path(text(args, 0)?)?;
+        if !matches!(operation, "silicts.fs.stat" | "silicts.fs.readdir") {
+            self.require_writable(drive)?;
+        }
         self.validate(drive, path, operation == "silicts.fs.mkdir")?;
         let dir = self.mounted(drive)?;
         let relative = if path.is_empty() { "." } else { path };
@@ -1109,7 +1205,7 @@ mod tests {
                 })
                 .to_vec();
             Self {
-                disk: Some(Disk::new(base.join("app.uvm.storage"), drives)),
+                disk: Some(Disk::new(Source::new(base.join("app.uvm.storage")), drives)),
                 base,
             }
         }
@@ -1175,6 +1271,97 @@ mod tests {
     }
     fn code(result: Result<OwnedValue, String>, expected: &str) {
         assert!(result.unwrap_err().starts_with(&format!("{expected}:")));
+    }
+
+    #[test]
+    fn filesystem_mapped_folder_reads_are_confined_and_writes_require_permission() {
+        let mut fixture = Fixture::new();
+        fixture.mount(); // Private flash remains independent of the selected SD folder.
+        let folder = fixture.base.join("card");
+        std::fs::create_dir(&folder).unwrap();
+        std::fs::write(folder.join("item"), b"abc").unwrap();
+        fixture.disk.as_mut().unwrap().source.folders.insert(
+            "sd".into(),
+            DriveFolder {
+                path: std::fs::canonicalize(&folder).unwrap(),
+                writable: false,
+            },
+        );
+        fixture.call("silicts.fs.mount", vec![s("sd")]).unwrap();
+        let handle = fixture.open("/sd/item", "r");
+        assert_eq!(
+            fixture
+                .call("silicts.fs.read", vec![h(handle), n(3), n(0)])
+                .unwrap(),
+            b(b"abc")
+        );
+        fixture.call("silicts.fs.close", vec![h(handle)]).unwrap();
+        for flag in ["r+", "w", "a", "wx", "ax+"] {
+            code(
+                fixture.call("silicts.fs.open", vec![s("/sd/item"), s(flag)]),
+                "EROFS",
+            );
+        }
+        for operation in ["silicts.fs.mkdir", "silicts.fs.rmdir", "silicts.fs.unlink"] {
+            code(fixture.call(operation, vec![s("/sd/item")]), "EROFS");
+        }
+        code(
+            fixture.call("silicts.fs.rename", vec![s("/sd/item"), s("/sd/b")]),
+            "EROFS",
+        );
+        fixture.call("silicts.fs.unmount", vec![s("sd")]).unwrap();
+        fixture
+            .disk
+            .as_mut()
+            .unwrap()
+            .source
+            .folders
+            .get_mut("sd")
+            .unwrap()
+            .writable = true;
+        code(fixture.call("silicts.fs.format", vec![s("sd")]), "EACCES");
+        assert_eq!(std::fs::read(folder.join("item")).unwrap(), b"abc");
+        fixture.call("silicts.fs.mount", vec![s("sd")]).unwrap();
+        fixture
+            .call("silicts.fs.mkdir", vec![s("/sd/test")])
+            .unwrap();
+        assert!(folder.join("test").is_dir());
+        assert!(fixture.volume().is_dir());
+        assert!(!fixture.base.join("app.uvm.storage/sd").exists());
+    }
+
+    #[test]
+    fn filesystem_missing_mapped_folder_never_falls_back_to_private_drive() {
+        let mut fixture = Fixture::new();
+        fixture.call("silicts.fs.format", vec![s("flash")]).unwrap();
+        fixture.disk.as_mut().unwrap().source.folders.insert(
+            "flash".into(),
+            DriveFolder {
+                path: std::fs::canonicalize(&fixture.base)
+                    .unwrap()
+                    .join("missing"),
+                writable: true,
+            },
+        );
+        code(fixture.call("silicts.fs.mount", vec![s("flash")]), "ENOENT");
+        assert!(!fixture.base.join("missing").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn filesystem_rejects_replaced_mapped_folder_ancestors() {
+        let fixture = Fixture::new();
+        let parent = fixture.base.join("parent");
+        let folder = parent.join("child");
+        std::fs::create_dir_all(&folder).unwrap();
+        let drive = DriveFolder {
+            path: std::fs::canonicalize(&folder).unwrap(),
+            writable: false,
+        };
+        let moved = fixture.base.join("moved");
+        std::fs::rename(&parent, &moved).unwrap();
+        std::os::unix::fs::symlink(&moved, &parent).unwrap();
+        assert!(drive.open().unwrap_err().starts_with("EACCES:"));
     }
 
     #[test]

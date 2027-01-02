@@ -513,7 +513,15 @@ impl std::fmt::Display for Scalar {
             Self::Bool(value) => write!(f, "{value}"),
             Self::Number(value) => write!(f, "{value}"),
             Self::Text(value) => write!(f, "{value:?}"),
-            Self::Primitive { kind, bits } => write!(f, "<numeric kind {kind}: {bits:#x}>"),
+            Self::Primitive { kind, bits } => {
+                // Show the actual typed value in the desktop inspector without
+                // changing the encoded kind, bit pattern or firmware formatter.
+                #[cfg(not(target_os = "espidf"))]
+                if let Ok(value) = crate::primitives::Primitive::new(*kind, *bits) {
+                    return f.write_str(&value.display());
+                }
+                write!(f, "<numeric kind {kind}: {bits:#x}>")
+            }
             Self::Chart(rows) => write!(f, "{rows:?}"),
             Self::Canvas { commands, .. } => write!(f, "<{} canvas commands>", commands.len()),
         }

@@ -37,12 +37,12 @@ For reference wiring, connect the button between GPIO6 and GND, an appropriate s
 
 The **GPIO** tab retains clickable input squares and colored digital output states. The **Peripherals** tab adds:
 
-1. An ADC value field and **Apply ADC input** button. Set 2048 to obtain roughly half-scale PWM.
+1. A live ADC slider and numeric field share the same 12-bit sample. Drag the slider or type a value from 0 to 4095 and press Enter or move focus away. Try 2048 for roughly half-scale PWM. Rapid changes keep the latest pending sample per pin.
 2. A PCNT pulse field and **Inject rising pulses** button for synthetic counter input.
 3. Requested-duty indicators for LEDC and MCPWM outputs.
 4. RMT transmission statistics and **Connect loopback** / **Disconnect** controls. Connect RMT GPIO16 to PCNT GPIO15, then press the GPIO6 square; the counter reads eight after the application's clear/transmit sequence.
 
-Release GPIO6 by clicking again before the next press. **Reset application** restores the initial input levels, zero ADC/count values, initial duties, disabled motor state, and empty simulated wiring. The always-visible **Console** displays application messages.
+Release GPIO6 by clicking again before the next press. **Reset** restores the initial input levels, zero ADC/count values, initial duties, disabled motor state, and empty simulated wiring. The always-visible **Console** displays application messages.
 
 Simulation models resource state and explicit pulse events. It does not reproduce analog noise, electrical voltage, motor mechanics, DMA throughput, or real-time waveform timing. Continuous PWM does not automatically synthesize PCNT events. RMT loopback uses the submitted finite waveform; on physical hardware the jumper connection is required.
 

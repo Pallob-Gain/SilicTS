@@ -1,0 +1,129 @@
+/* SilicTS GTK desktop simulator. MIT. */
+window.uvm-host {
+    background: #10151b;
+    color: #e6edf4;
+    font-size: 14px;
+}
+.uvm-host headerbar.simulator-header {
+    min-height: 54px;
+    background: #192129;
+    border-bottom: 1px solid #2d3843;
+    box-shadow: none;
+    color: #e6edf4;
+}
+.uvm-host .topbar { margin: 4px 6px; }
+.uvm-host .console-bar {
+    background: #192129;
+    border-bottom: 1px solid #2d3843;
+
+    border-top: 1px solid #2d3843;
+    padding: 8px 16px;
+}
+.uvm-host .board { font-weight: 700; font-size: 15px; margin-right: 4px; }
+.uvm-host .section-title { color: #eaf1f8; font-size: 15px; font-weight: 700; }
+.uvm-host .key { color: #abbac8; }
+.uvm-host .value { font-weight: 500; font-feature-settings: "tnum"; }
+.uvm-host .accent { color: #c3e6b2; font-weight: 600; }
+.uvm-host .muted { color: #a5b6c6; font-size: 13px; }
+.uvm-host .monospace { font-family: monospace; font-size: 13px; }
+.uvm-host .error { color: #ffa49e; }
+.uvm-host .message { color: #f4cc8a; padding: 6px 16px; }
+.uvm-host .status { padding: 4px 12px; border-radius: 16px; font-size: 13px; font-weight: 600; }
+.uvm-host .status.running { background: #243c32; color: #bbeab9; }
+.uvm-host .status.idle { background: #303943; color: #ced6df; }
+.uvm-host .status.error { background: #482b30; }
+.uvm-host separator { background: #33404b; min-width: 1px; min-height: 1px; }
+.uvm-host paned > separator { background: #2d3843; }
+.uvm-host paned > separator:hover { background: #9ec994; }
+.uvm-host popover > contents { background: #1a232d; color: #e6edf4; padding: 4px; }
+.uvm-host button, .uvm-host entry, .uvm-host spinbutton {
+    background: #25313d;
+    border: 1px solid #374553;
+    border-radius: 7px;
+    color: #e5edf5;
+    box-shadow: none;
+    text-shadow: none;
+    min-height: 30px;
+    padding: 0 10px;
+}
+.uvm-host button:hover { background: #314152; border-color: #566a7b; }
+.uvm-host button:active, .uvm-host button:checked { background: #364c49; color: #c3e6b2; }
+.uvm-host button:disabled { opacity: 0.5; }
+.uvm-host button.image-button { padding: 0 7px; }
+.uvm-host button.primary, .uvm-host button.reset {
+    background: #c3e6b2;
+    border-color: #c3e6b2;
+    color: #203723;
+    font-weight: 600;
+}
+.uvm-host button.primary:hover, .uvm-host button.reset:hover { background: #d6f7c5; }
+.uvm-host button.stop { background: #39282e; color: #ffafa8; border-color: #633941; }
+.uvm-host button.stop:hover { background: #533139; }
+.uvm-host .console-bar > separator { margin-left: 4px; margin-right: 4px; }
+.uvm-host .console-bar .section-title { margin-right: 6px; }
+.uvm-host entry, .uvm-host spinbutton { background: #111920; }
+.uvm-host entry:focus-within, .uvm-host spinbutton:focus-within { border-color: #a7d79b; }
+.uvm-host spinbutton { padding: 0; }
+.uvm-host spinbutton button { padding: 0 6px; border: none; border-radius: 0; background: transparent; }
+.uvm-host spinbutton button:hover { color: #c3e6b2; }
+.uvm-host scale trough, .uvm-host progressbar trough {
+    min-height: 6px;
+    background: #394b5d;
+    border: none;
+    margin: 0;
+}
+.uvm-host scale highlight, .uvm-host progressbar progress {
+    margin: 0;
+    min-height: 6px;
+    min-width: 0;
+}
+.uvm-host scale slider { min-width: 18px; min-height: 18px; margin: -6px; }
+.uvm-host scale slider:hover { background: #d4f6c7; }
+.uvm-host scale highlight, .uvm-host scale slider, .uvm-host progressbar progress {
+    background: #b4dea6;
+    border: none;
+}
+.uvm-host checkbutton check:checked { background: #b4dea6; color: #16251a; }
+.uvm-host button.pin-high { background: #c3e6b2; color: #203723; font-size: 21px; font-weight: 700; }
+.uvm-host button.pin-low { background: #324558; color: #e4eef5; font-size: 21px; font-weight: 700; }
+.uvm-host button.pin-off { background: #303840; color: #9aa4ad; font-size: 21px; }
+.uvm-host textview text { background: #0e141a; color: #d3e2ec; font-size: 13px; }
+.uvm-host .device-stage {
+    background: #10161d;
+    background-image: radial-gradient(circle, #293644 1px, transparent 1px);
+    background-size: 22px 22px;
+}
+.uvm-host notebook, .uvm-host notebook > stack, .uvm-host notebook viewport { background: #182029; border: none; }
+.uvm-host notebook > header {
+    background: #192129;
+    border: none;
+    border-bottom: 1px solid #303c47;
+    padding: 0;
+}
+.uvm-host notebook > header > tabs { margin: 0; padding: 0; }
+.uvm-host notebook > header tab {
+    padding: 10px 7px 9px;
+    margin: 0;
+    color: #9daebe;
+    font-size: 12px;
+    font-weight: 500;
+    min-height: 32px;
+    min-width: 42px;
+}
+.uvm-host notebook > header tab:hover { color: #fff; background: #222f3b; }
+.uvm-host notebook > header tab:checked {
+    background: #24332f;
+    color: #c3e6b2;
+    box-shadow: inset 0 -2px #b7dfa5;
+}
+
+.uvm-host windowcontrols button {
+    background: transparent;
+    border: none;
+    padding: 0 4px;
+    min-height: 28px;
+    min-width: 28px;
+    border-radius: 16px;
+}
+.uvm-host windowcontrols button:hover { background: #32404e; }
+.uvm-host windowcontrols button.close:hover { background: #8c3841; }

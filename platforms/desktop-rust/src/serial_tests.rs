@@ -177,6 +177,28 @@ fn tcp_receive_backpressure_and_bounded_transmit_are_lossless() {
 }
 
 #[test]
+fn serial_mirror_retains_a_bounded_queue_and_releases_the_listener() {
+    let mut mirror = TcpMirror::default();
+    assert!(mirror.bridge().is_none());
+    mirror.enable(&config());
+    let address = mirror.bridge().unwrap().simulator_endpoint().to_owned();
+    mirror.send(&vec![23; MAX_TX_BYTES]);
+    mirror.send(&[10, 20, 30]);
+    assert_eq!(mirror.dropped(), 3);
+    let mut client = client(mirror.bridge().unwrap());
+    let mut bytes = vec![0; MAX_TX_BYTES];
+    client.read_exact(&mut bytes).unwrap();
+    assert_eq!(bytes, vec![23; MAX_TX_BYTES]);
+    mirror.send(&[42]);
+    client.read_exact(&mut bytes[..1]).unwrap();
+    assert_eq!(bytes[0], 42);
+    mirror.disable();
+    assert_eq!(mirror.dropped(), 0);
+    assert!(!mirror.requested());
+    assert!(TcpStream::connect(address).is_err());
+}
+
+#[test]
 fn tcp_disconnect_discards_queues_and_accepts_a_new_client() {
     let mut bridge = SerialBridge::open(config(), "tcp:0").unwrap();
     let mut peer = client(&bridge);

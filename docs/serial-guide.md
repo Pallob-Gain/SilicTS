@@ -1,6 +1,6 @@
 # UART and PuTTY in the desktop simulator
 
-SilicTS applications declare UART resources, receive byte buffers with `serial.onData(buffer => { ... })`, and write buffers, individual bytes, or UTF-8 strings. The desktop simulator exposes these bytes through native serial endpoints: a virtual COM pair on Windows or an automatically created pseudo-terminal (PTY) on Linux/POSIX. The Rust VM executes application bytecode; the native Rust host transports bytes.
+SilicTS applications declare UART resources, receive byte buffers with `serial.onData(buffer => { ... })`, and write buffers, individual bytes, or UTF-8 strings. The desktop simulator can send and receive these bytes through a local TCP connection, a Windows COM pair, or a Linux/POSIX pseudo-terminal (PTY). You can also keep a native terminal open and mirror the same UART to PuTTY over TCP.
 
 The package is a `.uvm` intermediate program for SilicTS, rather than a ready-to-flash ESP32 image. This guide covers desktop serial simulation. The [firmware guide](firmware-guide.md) explains native firmware builds and the reference ESP32-S3 UART drivers.
 
@@ -13,11 +13,22 @@ npm run build:serial
 node tools/silicts.mjs run out/serial.uvm
 ```
 
-Use `npm.cmd` on Windows if PowerShell blocks `npm.ps1`. The display-free serial example opens the native simulator automatically so its endpoints remain available. Its Serial tab shows separate **Simulator device** and **Monitor device** fields. The Console pane shows application logs; transmitted serial bytes go to the selected serial endpoint.
+Use `npm.cmd` on Windows if PowerShell blocks `npm.ps1`. The simulator opens the **Serial** tab for the echo example. The **Console** shows diagnostic logs. Use a terminal to send and receive UART data.
 
-On Windows, first follow [COM pair setup](#connect-through-windows-com-ports), then select the pair and press **Connect**. The default `auto` selection shows setup required until a pair is selected; it never opens TCP or picks an arbitrary physical port. On Linux, `auto` creates a PTY immediately; open the displayed `/dev/pts/N` path in a serial monitor. Use the **Monitor device**, not the simulator-side port. The example writes `SilicTS serial ready` followed by CR/LF and echoes bytes received through its compiled callback.
+### Try PuTTY without a COM driver
 
-The endpoint selector accepts `auto`, `pty`, `COM11:COM12`, a bare `COM11`, or explicitly requested `tcp:9001`. **Connect** replaces that UART's current transport; **Close** closes it. Changing an endpoint does not rerun application startup. Selections remain in memory for the session and are not saved in the display settings sidecar. While Windows is waiting for pair setup, startup output stays in a bounded queue and is sent when you connect.
+1. Under **UART1**, check **Mirror UART over TCP**. The simulator displays a local address such as `127.0.0.1:51876`.
+2. Open PuTTY on the same computer. Select **Raw**, enter `127.0.0.1` in **Host Name**, then enter the displayed port in **Port**. In this example the port is `51876`.
+3. Click **Open**, type `Hello` and press Enter. The application echoes those bytes. The RX and TX counters in the simulator show the traffic in each direction.
+4. To stop the listener, clear **Mirror UART over TCP**. You can also close PuTTY and reconnect to the same address while the mirror remains enabled.
+
+TCP starts only on request. The mirror accepts one client at a time on this computer. A connected COM pair or PTY stays active. Both endpoints receive application writes and can send bytes to the application. Input from either endpoint reaches the other only if the application writes it back. Enabling a mirror after startup sends any output still waiting for its first connection. Use **Reset** to run startup again, then reconnect to the displayed port.
+
+### Choose a primary endpoint
+
+On Windows, follow [COM pair setup](#connect-through-windows-com-ports), select a pair and press **Connect**. Windows `auto` leaves the COM port unassigned. On Linux/POSIX, `auto` creates a PTY immediately. The device after the arrow is the one to open in your serial monitor. The example writes `SilicTS serial ready` followed by CR/LF and echoes bytes through its compiled callback.
+
+The endpoint field accepts `auto`, `pty`, `COM11:COM12`, a bare `COM11`, or `tcp:9001`. **Connect** replaces the primary endpoint. **Close** shuts it down. A separate mirror stays active across native endpoint changes. When TCP is the primary endpoint, the checkbox reflects that connection and a second listener is disabled. Selections last for the session.
 
 ## TypeScript API
 
@@ -106,13 +117,13 @@ node tools/silicts.mjs run out/serial.uvm
 node tools/silicts.mjs run out/serial.uvm --serial UART1=pty
 ```
 
-The simulator owns the PTY master and shows the slave device path, usually `/dev/pts/N` on Linux, under **Monitor device**. Enter that exact path in PuTTY's Serial mode or another terminal that accepts a device path. PTYs might not appear in software that lists only USB or physical serial devices; use its manual device-path option. Open one monitor per endpoint.
+The simulator owns the PTY master and shows the slave device path, usually `/dev/pts/N` on Linux, after the arrow in the **Serial** tab. Enter that exact path in PuTTY's Serial mode or another terminal that accepts a device path. PTYs might not appear in software that lists only USB or physical serial devices; use its manual device-path option. Open one monitor per endpoint.
 
 The PTY starts in raw mode: binary bytes, CR/LF, and control characters pass without line editing or terminal echo. A held slave descriptor preserves queued startup output before a monitor opens and permits reopening the same endpoint. Monitor disconnects do not reset the application or replay startup. The monitor must also use raw serial mode. The device disappears when the simulator closes it; reset creates a new PTY, so use the newly displayed path. Baud/framing settings are metadata for PTYs and do not emulate electrical timing.
 
 ## Optional explicit TCP transport
 
-TCP remains available for transport tests and clients that deliberately use sockets:
+To start with a specific port, select TCP as the primary endpoint at launch.
 
 ```sh
 node tools/silicts.mjs run out/serial.uvm --serial UART1=tcp:9001
@@ -133,11 +144,11 @@ This listens on `127.0.0.1` for one client; `tcp:0` chooses an available port. P
 
 `--serial` cannot be combined with `--headless`. The Serial tab and host endpoints do not add an application display or modify the package's target. `inspect` validates and prints UART metadata without executing startup or opening a transport.
 
-**Reset application** closes all endpoint connections, discards queued host bytes, resets runtime state, and opens the selected endpoints again with fresh startup output. A PTY path or explicit `tcp:0` port may change, so reconnect the monitor using the displayed address. COM endpoints are closed and reopened using the declared framing; the provider's pair continues to exist until removed through its own setup utility.
+**Reset** closes all endpoint connections, discards queued host bytes, resets runtime state, and opens the selected endpoints again with fresh startup output. The TCP mirror requests its previous port if available. Check the displayed address after a reset because an automatic port or PTY path can change. COM endpoints are closed and reopened using the declared framing; the provider's pair continues to exist until removed through its own setup utility.
 
 A TCP client disconnect discards pending host RX/TX and leaves the endpoint listening for a new client. Startup output is not replayed on reconnect. **Close** or switching an active endpoint also discards queued host bytes; setup-pending startup bytes are retained until initial connection. Use whole-application reset to clear runtime RX and resend startup output. Execution faults, disposal, and closing the simulator release endpoint connections, pending setup bytes, and transport threads. Connection and transport errors are shown in the Serial tab.
 
-The host bounds each endpoint's RX buffer to 4,096 bytes and TX buffer to 65,536 bytes. The Windows setup-pending TX queue is also capped at 65,536 bytes per UART; overflow is visible in the Serial tab. PTY/TCP reads pause when host RX is full, applying operating-system backpressure; COM receive overflow closes the transport with an error. These host queues are separate from the VM limits below and from bounded device-driver buffers. They are not a durable log or a guarantee that a COM provider retains bytes before the monitor opens.
+The host bounds each endpoint's RX buffer to 4,096 bytes and TX buffer to 65,536 bytes. If a slow or absent TCP mirror client fills its TX queue, additional writes to that mirror are dropped and counted in the **Serial** tab. The primary endpoint continues independently. The Windows setup-pending TX queue is also capped at 65,536 bytes per UART; overflow is visible in the Serial tab. PTY/TCP reads pause when host RX is full, applying operating-system backpressure; COM receive overflow closes the transport with an error. These host queues are separate from the VM limits below and from bounded device-driver buffers. They are not a durable log or a guarantee that a COM provider retains bytes before the monitor opens.
 
 The runtime limits legacy receive queues to 4,096 bytes per UART, incoming protocol chunks to 1..256 bytes, and aggregate serial TX to 65,536 bytes per command. `onData` receives the chunk directly, leaving the legacy queue empty. Invalid injections and legacy RX overflow are rejected atomically. Execution failures, including invalid writes or TX-budget overflow, panic the application and discard its unsent command output. The panic snapshot retains bounded diagnostic logs and a separate failure, while the GUI closes endpoints and keeps Reset available. Reset clears runtime RX/TX and event context, reruns startup, and produces fresh startup output; disposal releases serial resources. See [data-event semantics](spec/package-v7.md) and the [legacy FIFO contract](spec/package-v3.md).
 

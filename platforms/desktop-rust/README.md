@@ -80,7 +80,7 @@ serial endpoint open.
 Application startup and callbacks execute on a dedicated worker, with no default
 instruction cap. `--budget N` supplies an optional positive instruction limit.
 The GTK thread remains responsive during a long or infinite computation;
-**Stop application**, **Reset application**, and window close cancel execution
+**Stop**, **Reset** and closing the window cancel execution
 at VM/AOT instruction boundaries and release its resources. Reset installs a
 fresh cancellation token and reruns the same loaded package. Host message queues
 remain bounded, and GTK objects never move to the execution worker.
@@ -130,7 +130,7 @@ build output: loading it runs its initializers in the simulator process.
 ## Window and display
 
 The application framebuffer keeps the selected display resolution, with a visible
-frame outside its pixel area. **1× · native pixels** is the default: one simulated
+frame outside its pixel area. At **1×** (the default), one simulated
 display pixel maps to one device pixel using the display scale reported by GTK/GDK.
 This accounts for reported HiDPI scaling; additional operating-system or compositor
 scaling can still affect the final image on the monitor. It does not reproduce the
@@ -143,10 +143,11 @@ coordinates follow the same transform as the displayed pixels. Window resizing
 keeps native/enlarged pixel scale fixed; only **Fit** changes scale automatically.
 None of these zoom controls changes application layout or compiled dimensions.
 
-Hardware selection, display presets, custom dimensions, rotation, and saved preview
-overrides are separate host controls. They change the preview resolution rather
-than its zoom. A compiled target remains fixed; preview settings cannot retarget
-its GPIOs or firmware.
+Click the dimensions beside the board name to choose a display preset, apply a
+custom size or save your preview. **Rotate** swaps the width and height. These
+controls change the logical preview size. The board and pin assignments remain
+fixed. Use the sidebar button by the status indicator to hide or show the
+inspector without changing the app layout.
 
 Saved previews use the same bounded `.simulator.json` sidecars as the earlier
 host. **Save preview** persists the resolution/hardware preview settings, while zoom
@@ -176,16 +177,34 @@ The shared LVGL renderer also supplies partial RGB565 flushes to the firmware ho
 
 ## Inspectors and console
 
-The Runtime, GPIO, Wiring, and Serial tabs accompany the application preview.
+Try these commands from the source checkout.
+
+| Command | What to try |
+| --- | --- |
+| `npm run sim:widgets` | Open the display size menu or collapse the inspector |
+| `npm run sim:gpios` | In **Peripherals**, drag the ADC slider or enter a value from 0 to 4095 |
+| `npm run sim:serial` | In **Serial**, enable the TCP mirror for the UART echo example |
+| `npm run sim:filesystem:gui` | In **Storage**, select a dedicated writable test folder for `/flash` and press **Reset** |
+
+The inspector has Runtime, GPIO, Peripherals, Wiring, Serial and Storage tabs.
+Runtime shows application counters, image usage and live state. The inspector
+masks common password and token names. Review screenshots and console text
+before sharing them, since other fields and logs can still contain private data.
 GPIO outputs show their confirmed levels with color. Input pin squares can be
 clicked to inject a new simulated level; outputs remain application-controlled.
 Wiring shows the compiled GPIO, SPI, I2C, display, and UART declarations.
 GPIO edge callbacks, ADC input, PWM duty indicators, PCNT pulse injection, and explicit RMT loopback are implemented; see the [GPIO workbench](../../docs/gpios-guide.md). The Peripherals tab operates on compiled declarations. Raw SPI/I2C transfer emulation remains future work. Async functions and timers execute on the VM worker; see the [async guide](../../docs/async-guide.md). Timer output appears in the Console pane and reset/disposal cancels pending work.
 
-The bottom Console retains bounded `console.log` and `console.error` history.
+Use **Storage** to map a folder to each declared drive. For an app opening
+`/sd/music`, choose the folder containing `music` for `/sd`. Select **Read only**
+for playback and press **Reset** to apply. See [folder permissions and defaults](../../docs/filesystem-guide.md#select-folders-in-the-desktop-simulator).
+
+The bottom **Console** bar holds **Copy**, **Clear**, **Reset** and **Stop**.
+Copy puts the current console text on the clipboard. Clear removes the displayed
+history. Stop releases the app’s resources and keeps the simulator open.
 Errors and uncaught application failures are visible. Panic or disposal closes
 serial endpoints and disables application input; Reset recreates application
-resources and runs startup again. Clear console affects host history only.
+resources and runs startup again.
 
 ## Native serial devices
 
@@ -209,13 +228,18 @@ are host settings, independent of the compiled UART controller and pin numbers.
 Rust handles COM access directly; pyserial is not required. A compatible Windows
 virtual-port provider is still a separate operating-system dependency.
 
-TCP remains explicit through `--serial UART1=tcp:PORT`; `tcp:0` chooses an available
-loopback port. It is not an OS serial device. Native PTY/COM and optional TCP
-workers only move bytes; callbacks execute in the portable VM on its execution
-worker, with an instruction budget only when explicitly requested. The host bounds queues, buffers startup
-output while setup is pending, and closes workers/handles on replacement, reset,
-fault, disposal, or window closure. Reset can change a PTY path or automatic TCP
-port, so reconnect using the displayed monitor address.
+For a local terminal without a COM driver, check **Mirror UART over TCP** in
+the **Serial** tab. In PuTTY select **Raw** and enter `127.0.0.1` and the displayed
+port. This accepts one local client and works alongside any active COM or PTY
+connection. Both endpoints receive UART output and can send bytes to the app.
+Clear the checkbox to stop the listener.
+
+Use `--serial UART1=tcp:PORT` to open TCP as the primary connection instead.
+Choose `tcp:0` for an available port. The mirror checkbox then reflects this
+connection, with no additional listener. Each transport has bounded queues.
+The host closes workers and handles on reset, fault, disposal or window closure.
+After reset, reconnect using the displayed address. The mirror reuses its
+previous port when available.
 
 See the [serial guide](../../docs/serial-guide.md) for source APIs, queue limits,
 and terminal setup. The driver requirement is unchanged by moving the host to Rust.

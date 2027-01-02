@@ -171,9 +171,23 @@ For large media, use `await fs.open(path, 'r')` and read individual chunks. A re
 
 Whole-file reads use a bounded 64 KiB scratch buffer and compact the result for small files; they are conveniences, not streaming APIs. FAT timestamp precision and clock availability depend on the device; `mtimeMs` is metadata, not a monotonic timer. Directory ordering is unspecified, and file-name case behavior follows the underlying filesystem.
 
+## Select folders in the desktop simulator
+
+Use the **Storage** tab to map a folder on this computer to a drive in a compiled app. Each declared drive has its own selection. If the tab lists no drives, check that the board defines storage and the app calls a filesystem API.
+
+For an app that reads `/sd/music/song.mp3`, create a dedicated folder such as `D:\SimCard` and place the file at `D:\SimCard\music\song.mp3`.
+
+1. Under `/sd`, click **Choose folder…** and select `D:\SimCard`. Select the parent of `music` so the app sees the expected directory layout.
+2. Choose **Read only** for playback or browsing. **Allow changes** lets the app create, overwrite and delete host files, including files in subfolders. Use a dedicated test folder.
+3. Click **Reset** in the console bar. The app still needs to call `await fs.mount('sd')`. The selected folder acts as the drive root, so it needs no formatting.
+
+Repeat for flash, eMMC or other declared drives. Keep folders separate from one another and from the simulator's private storage. The running app keeps its old folders until reset. To revert a selection, click **Use default**, then **Reset**. Files stay where they are.
+
+The simulator saves selections in your user profile for this package path, board revision and drive configuration. A rebuild at the same location can reuse them. Smoke tests, screenshot runs and the headless runtime ignore these permissions. If a selected folder is missing, mounting fails and the simulator leaves the private drive untouched. Attempts to write to read-only folders return `EROFS`, and formatting a selected folder is always denied.
+
 ## Paths, errors and lifecycle
 
-Only canonical absolute paths are accepted. Root volumes use `/flash`, not `/flash/`. Empty components, `.`, `..`, backslashes, colons, control characters, FAT-reserved characters (`?*<>|"`), trailing spaces/dots, and Windows device names such as `CON` or `COM1.txt` are rejected. Native checks repeat SDK validation. Desktop storage is confined to `<package>.storage/<drive>` or `<executable>.storage/<drive>`; links and unsupported special files are rejected. It cannot reach arbitrary computer files.
+Only canonical absolute paths are accepted. Root volumes use `/flash`, not `/flash/`. Empty components, `.`, `..`, backslashes, colons, control characters, FAT-reserved characters (`?*<>|"`), trailing spaces/dots, and Windows device names such as `CON` or `COM1.txt` are rejected. Native checks repeat SDK validation. Desktop storage defaults to `<package>.storage/<drive>` or `<executable>.storage/<drive>`. Whether using a default or selected folder, the filesystem confines each drive to its own root and rejects links and unsupported special files.
 
 Expected I/O failures reject with a source `FsError` that exposes `name`, `code`, `message`, and `toString()`. Use the code rather than matching a platform's text:
 

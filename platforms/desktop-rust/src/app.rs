@@ -24,6 +24,9 @@ use std::{
 
 #[path = "peripherals.rs"]
 mod peripherals;
+#[path = "ui.rs"]
+mod ui;
+use ui::{action, tab};
 
 struct SerialRow {
     config: SerialConfig,
@@ -35,6 +38,7 @@ struct SerialRow {
     status: String,
     pending: Vec<u8>,
     bridge: Option<SerialBridge>,
+    mirror: serial::TcpMirror,
     closed: bool,
 }
 
@@ -44,8 +48,39 @@ impl SerialRow {
             bridge.close();
         }
     }
+    fn primary_tcp(&self) -> bool {
+        self.committed_endpoint.starts_with("tcp:")
+    }
+
+    fn set_mirror(&mut self, enabled: bool) {
+        if !enabled || self.primary_tcp() {
+            self.mirror.disable();
+            return;
+        }
+        self.mirror.enable(&self.config);
+        // Windows auto can have startup data waiting for the first endpoint.
+        // Transfer it exactly once when the mirror is the only transport.
+        if self.bridge.is_none() && self.mirror.bridge().is_some() && !self.pending.is_empty() {
+            self.mirror.send(&self.pending);
+            self.pending.clear();
+        }
+    }
+
+    fn suspend(&mut self) {
+        self.close();
+        self.mirror.suspend();
+        self.pending.clear();
+        self.status = "Closed".into();
+    }
+
     fn connect(&mut self) {
         self.close();
+        if self.primary_tcp() {
+            // An explicit tcp:PORT replaces the mirror, never opens a second socket.
+            self.mirror.disable();
+        } else if self.mirror.requested() {
+            self.set_mirror(true);
+        }
         self.closed = false;
         self.endpoint.clone_from(&self.committed_endpoint);
         match SerialBridge::open(self.config.clone(), &self.committed_endpoint) {
@@ -57,6 +92,12 @@ impl SerialRow {
         }
     }
     fn send(&mut self, data: &[u8]) {
+        if self.mirror.bridge().is_some() {
+            self.mirror.send(data);
+            if self.bridge.is_none() {
+                return;
+            }
+        }
         if self.closed {
             return;
         }
@@ -69,6 +110,11 @@ impl SerialRow {
         }
         self.pending.extend_from_slice(data);
         self.flush();
+        if self.bridge.is_none() && self.mirror.bridge().is_some() {
+            // The native enqueue failed after the mirror accepted this write.
+            // A later reconnect must not send a second copy to the mirror.
+            self.pending.clear();
+        }
     }
     fn flush(&mut self) {
         let Some(bridge) = &self.bridge else {
@@ -89,6 +135,29 @@ impl SerialRow {
             }
         }
     }
+}
+
+// Keep the one-chunk-per-frame budget, sharing it fairly across both
+// transports of all three UARTs. RX is never forwarded directly to a peer.
+fn next_serial_input(rows: &BTreeMap<u8, SerialRow>, cursor: &mut u8) -> Option<(u8, Vec<u8>)> {
+    for offset in 0..6 {
+        let source = (*cursor + offset) % 6;
+        let port = source % 3;
+        let Some(row) = rows.get(&port) else { continue };
+        let bridge = if source < 3 {
+            row.bridge.as_ref()
+        } else {
+            row.mirror.bridge()
+        };
+        if let Some(bridge) = bridge {
+            let bytes = bridge.take_input();
+            if !bytes.is_empty() {
+                *cursor = (source + 1) % 6;
+                return Some((port, bytes));
+            }
+        }
+    }
+    None
 }
 
 fn commit_serial_selection(rows: &mut BTreeMap<u8, SerialRow>, port: u8) -> Result<(), String> {
@@ -145,6 +214,7 @@ impl Simulator {
             options.audio.clone(),
             natives,
             options.unchecked_types,
+            !options.smoke && std::env::var_os("UVM_SIMULATOR_SCREENSHOT").is_none(),
         )?;
         let application = session.application.clone();
         let settings_path = settings::path_for(&options.package);
@@ -216,6 +286,7 @@ impl Simulator {
                     status: "Not connected".into(),
                     pending: Vec::new(),
                     bridge: None,
+                    mirror: serial::TcpMirror::default(),
                     closed: false,
                 },
             );
@@ -273,8 +344,7 @@ impl Simulator {
 
     fn stop_serial(&mut self) {
         for row in self.serial.values_mut() {
-            row.close();
-            row.pending.clear();
+            row.suspend();
         }
     }
 
@@ -483,6 +553,9 @@ impl Simulator {
     }
 
     fn tick_serial(&mut self) {
+        if self.serial.is_empty() {
+            return;
+        }
         if !self.healthy() {
             self.stop_serial();
             return;
@@ -493,19 +566,10 @@ impl Simulator {
         if self.session.is_busy() {
             return;
         }
-        // One bounded chunk per UI frame, rotating across UARTs.
-        for offset in 0..3 {
-            let port = (self.serial_cursor + offset) % 3;
-            if let Some(bridge) = self.serial.get(&port).and_then(|row| row.bridge.as_ref()) {
-                let bytes = bridge.take_input();
-                if !bytes.is_empty() {
-                    self.serial_cursor = (port + 1) % 3;
-                    if let Err(error) = self.session.serial(port as usize, bytes) {
-                        self.session.append_log("error", &error);
-                        self.message = error;
-                    }
-                    break;
-                }
+        if let Some((port, bytes)) = next_serial_input(&self.serial, &mut self.serial_cursor) {
+            if let Err(error) = self.session.serial(port as usize, bytes) {
+                self.session.append_log("error", &error);
+                self.message = error;
             }
         }
     }
@@ -841,7 +905,86 @@ struct SerialWidget {
     connect: gtk::Button,
     close: gtk::Button,
     status: gtk::Label,
+    mirror: gtk::CheckButton,
+    address: gtk::Label,
+    tcp_status: gtk::Label,
 }
+
+struct SerialView {
+    enabled: bool,
+    explicit_tcp: bool,
+    checked: bool,
+    address: String,
+    tcp_status: String,
+    primary_status: String,
+}
+
+impl SerialRow {
+    fn view(&self, enabled: bool) -> SerialView {
+        let explicit_tcp = self.primary_tcp();
+        let tcp = if explicit_tcp {
+            self.bridge.as_ref()
+        } else {
+            self.mirror.bridge()
+        };
+        let mut tcp_status = self.mirror.error().unwrap_or_default().to_owned();
+        let mut address = String::new();
+        if let Some(bridge) = tcp {
+            address = bridge.simulator_endpoint().to_owned();
+            let status = bridge.snapshot();
+            tcp_status = format!(
+                "PuTTY · Raw   ·   {}\nRX {} B   ·   TX {} B",
+                status.error.as_deref().unwrap_or(&status.status),
+                status.received,
+                status.sent
+            );
+            if self.mirror.dropped() != 0 {
+                tcp_status.push_str(&format!("   ·   Dropped {} B", self.mirror.dropped()));
+            }
+        }
+        let mut primary_status = match &self.bridge {
+            Some(_) if explicit_tcp => "TCP is the primary connection.".into(),
+            Some(bridge) => {
+                let status = bridge.snapshot();
+                format!(
+                    "{} → {}\n{}\nRX {} B   ·   TX {} B",
+                    bridge.simulator_endpoint(),
+                    bridge.monitor_endpoint().unwrap_or("Unspecified peer"),
+                    status.error.as_deref().unwrap_or(&status.status),
+                    status.received,
+                    status.sent
+                )
+            }
+            None if cfg!(windows)
+                && self.committed_endpoint == "auto"
+                && enabled
+                && !self.closed =>
+            {
+                "Choose a COM pair or use TCP alone.".into()
+            }
+            None => self.status.clone(),
+        };
+        if !self.pending.is_empty() {
+            primary_status.push_str(&format!(
+                "\n{} bytes waiting for a connection",
+                self.pending.len()
+            ));
+        }
+        SerialView {
+            enabled,
+            explicit_tcp,
+            checked: if explicit_tcp {
+                tcp.is_some()
+            } else {
+                self.mirror.requested()
+            },
+            address,
+            tcp_status,
+            primary_status,
+        }
+    }
+}
+
 struct Widgets {
     area: gtk::DrawingArea,
     draws: Rc<Cell<usize>>,
@@ -857,7 +1000,7 @@ struct Widgets {
     hardware: gtk::ComboBoxText,
     preset: gtk::ComboBoxText,
     zoom: gtk::ComboBoxText,
-    runtime: gtk::Label,
+    runtime: ui::RuntimePanel,
     pins: Vec<PinWidget>,
     peripherals: peripherals::Panel,
     serial: Vec<SerialWidget>,
@@ -941,22 +1084,7 @@ fn install_style() {
         settings.set_gtk_application_prefer_dark_theme(true);
     }
     let provider = gtk::CssProvider::new();
-    provider.load_from_data(r#"
-        window.uvm-host { background: #111820; color: #e4eef5; }
-        .uvm-host .logo { font-weight: 800; font-size: 27px; }
-        .uvm-host .accent { color: #64d6b1; font-size: 12px; font-weight: 700; }
-        .uvm-host .muted { color: #95aabc; font-size: 12px; }
-        .uvm-host .error { color: #ff9292; }
-        .uvm-host .message { color: #f3c774; }
-        .uvm-host .monospace { font-family: monospace; font-size: 12px; }
-        .uvm-host button { border-radius: 5px; }
-        .uvm-host button.pin-high { background: #64d6b1; color: #10231e; font-size: 21px; font-weight: 700; }
-        .uvm-host button.pin-low { background: #3d5061; color: #e4eef5; font-size: 21px; font-weight: 700; }
-        .uvm-host button.pin-off { background: #303840; color: #9aa4ad; font-size: 21px; }
-        .uvm-host textview text { background: #0c1219; color: #d3e2ec; }
-        .uvm-host drawingarea { background: #0b1017; }
-        .uvm-host notebook { background: #17212c; }
-    "#);
+    provider.load_from_data(include_str!("simulator.css"));
     if let Some(display) = gtk::gdk::Display::default() {
         gtk::style_context_add_provider_for_display(
             &display,
@@ -999,38 +1127,57 @@ fn build_widgets(window: &gtk::ApplicationWindow, model: &Model) -> Rc<Widgets> 
                 .collect::<Vec<_>>(),
         )
     };
-    let root = padded_box();
-    root.set_spacing(8);
     window.add_css_class("uvm-host");
+    let root = gtk::Box::new(gtk::Orientation::Vertical, 0);
     window.set_child(Some(&root));
-    let title = gtk::Box::new(gtk::Orientation::Horizontal, 16);
-    let logo = label("SilicTS");
-    logo.add_css_class("logo");
-    title.append(&logo);
-    let tagline = label("GTK4 DESKTOP SIMULATOR");
-    tagline.add_css_class("accent");
-    tagline.set_hexpand(true);
-    title.append(&tagline);
-    let reset = gtk::Button::with_label("Reset application");
-    button_action(&reset, model, |state| state.submit("reset"));
-    title.append(&reset);
-    let stop = gtk::Button::with_label("Stop application");
-    button_action(&stop, model, |state| state.submit("dispose"));
-    title.append(&stop);
-    root.append(&title);
-    root.append(&note(&filename));
-    let status = label("");
-    status.set_wrap(true);
-    root.append(&status);
-    let preview_row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
-    preview_row.set_visible(has_display);
-    preview_row.append(&label("Hardware"));
+    let toolbar = gtk::Box::new(gtk::Orientation::Horizontal, 10);
+    toolbar.add_css_class("topbar");
+    let header = gtk::HeaderBar::new();
+    header.add_css_class("simulator-header");
+    header.set_title_widget(Some(&gtk::Box::new(gtk::Orientation::Horizontal, 0)));
+    header.pack_start(&toolbar);
+    window.set_titlebar(Some(&header));
+    toolbar.append(&ui::brand(window));
+    let title = label("SilicTS Simulator");
+    title.add_css_class("board");
+    toolbar.append(&title);
+    toolbar.append(&ui::divider());
+
+    // A hardware target compiled into the package isn't editable. Show the
+    // actual board, and reserve the selector for packages with no target.
+    let target = application["target"].as_str().unwrap_or("Desktop");
+    let board = label(target);
+    board.add_css_class("key");
+    board.set_ellipsize(gtk::pango::EllipsizeMode::End);
+    board.set_max_width_chars(22);
+    board.set_tooltip_text(Some(&format!("{target}  ·  {filename}")));
+    board.set_visible(application.is_object() || !has_display);
+    toolbar.append(&board);
     let hardware = gtk::ComboBoxText::new();
     hardware.append(Some("desktop"), "Desktop");
-    hardware.append(Some("esp32s3"), "ESP32-S3 preview");
+    hardware.append(Some("esp32s3"), "ESP32-S3");
     hardware.set_active_id(initial_hardware.as_deref());
-    hardware.set_sensitive(!application.is_object());
-    preview_row.append(&hardware);
+    hardware.set_visible(!application.is_object() && has_display);
+    toolbar.append(&hardware);
+    let preview_row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    preview_row.set_visible(has_display);
+    preview_row.append(&ui::divider());
+    toolbar.append(&preview_row);
+    let display_button = gtk::MenuButton::new();
+    display_button.set_tooltip_text(Some("Display size and saved preview settings"));
+    let display_info = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    display_info.append(&gtk::Image::from_icon_name("video-display-symbolic"));
+    let preview_info = label("");
+    display_info.append(&preview_info);
+    display_button.set_child(Some(&display_info));
+    display_button.set_always_show_arrow(true);
+    let menu = gtk::Popover::new();
+    let dimensions = padded_box();
+    dimensions.append(&ui::section("Display size"));
+    let fields = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    menu.set_child(Some(&dimensions));
+    display_button.set_popover(Some(&menu));
+    preview_row.append(&display_button);
     let hardware_model = model.clone();
     hardware.connect_changed(move |combo| {
         if let Some(preview) = &mut hardware_model.borrow_mut().preview {
@@ -1039,7 +1186,6 @@ fn build_widgets(window: &gtk::ApplicationWindow, model: &Model) -> Rc<Widgets> 
             }
         }
     });
-    preview_row.append(&label("Display"));
     let preset = gtk::ComboBoxText::new();
     preset.append(Some("custom"), "Custom size");
     for (width, height) in [
@@ -1056,7 +1202,7 @@ fn build_widgets(window: &gtk::ApplicationWindow, model: &Model) -> Rc<Widgets> 
         );
     }
     preset.set_active_id(Some("custom"));
-    preview_row.append(&preset);
+    dimensions.append(&preset);
     let preset_model = model.clone();
     preset.connect_changed(move |combo| {
         if let Some(id) = combo.active_id() {
@@ -1081,9 +1227,11 @@ fn build_widgets(window: &gtk::ApplicationWindow, model: &Model) -> Rc<Widgets> 
     width.connect_changed(move |entry| wm.borrow_mut().width = entry.text().into());
     let hm = model.clone();
     height.connect_changed(move |entry| hm.borrow_mut().height = entry.text().into());
-    preview_row.append(&width);
-    preview_row.append(&label("x"));
-    preview_row.append(&height);
+    width.set_tooltip_text(Some("Width in pixels"));
+    height.set_tooltip_text(Some("Height in pixels"));
+    fields.append(&width);
+    fields.append(&label("×"));
+    fields.append(&height);
     let apply = gtk::Button::with_label("Apply");
     button_action(&apply, model, |state| {
         match options::parse_display(&format!("{}x{}", state.width, state.height)) {
@@ -1094,31 +1242,38 @@ fn build_widgets(window: &gtk::ApplicationWindow, model: &Model) -> Rc<Widgets> 
             Err(error) => state.message = error,
         }
     });
-    preview_row.append(&apply);
-    let rotate = gtk::Button::with_label("Rotate");
+    apply.add_css_class("primary");
+    fields.append(&apply);
+    dimensions.append(&fields);
+    let rotate = action(
+        "Rotate",
+        "object-rotate-right-symbolic",
+        "Swap width and height",
+    );
     button_action(&rotate, model, |state| {
         if let Some(p) = state.preview.clone() {
             state.update_preview(p.height, p.width);
         }
     });
     preview_row.append(&rotate);
-    root.append(&preview_row);
+    dimensions.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
     let saved_row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
     saved_row.set_visible(has_display);
     let save = gtk::Button::with_label("Save preview");
+    save.set_tooltip_text(Some("Remember these dimensions for this application"));
     save.set_sensitive(!smoke);
     button_action(&save, model, |state| {
         if let Some(preview) = &state.preview {
-            state.message = settings::save(
-                &state.settings_path,
-                preview,
-                &state.session.application,
-            )
-            .map_or_else(|e| e, |_| "Preview saved".into());
+            state.message =
+                settings::save(&state.settings_path, preview, &state.session.application)
+                    .map_or_else(|e| e, |_| "Preview saved".into());
         }
     });
     saved_row.append(&save);
     let package = gtk::Button::with_label("Package preview");
+    package.set_tooltip_text(Some(
+        "Restore the size compiled into the package for this session",
+    ));
     button_action(&package, model, |state| {
         match settings::resolve(&state.session.application, None, None, None) {
             Ok(preview) => {
@@ -1132,14 +1287,11 @@ fn build_widgets(window: &gtk::ApplicationWindow, model: &Model) -> Rc<Widgets> 
         }
     });
     saved_row.append(&package);
-    saved_row.append(&label("Zoom"));
+    dimensions.append(&saved_row);
+    preview_row.append(&ui::divider());
+    preview_row.append(&label("Zoom"));
     let zoom = gtk::ComboBoxText::new();
-    for (id, title) in [
-        ("1", "1× · native pixels"),
-        ("2", "2×"),
-        ("4", "4×"),
-        ("fit", "Fit"),
-    ] {
+    for (id, title) in [("1", "1×"), ("2", "2×"), ("4", "4×"), ("fit", "Fit")] {
         zoom.append(Some(id), title);
     }
     zoom.set_active_id(Some("1"));
@@ -1154,16 +1306,24 @@ fn build_widgets(window: &gtk::ApplicationWindow, model: &Model) -> Rc<Widgets> 
             state.renderer.zoom = Zoom::from_id(&id);
         }
     });
-    saved_row.append(&zoom);
-    let preview_info = note("");
-    preview_info.set_hexpand(true);
-    saved_row.append(&preview_info);
-    root.append(&saved_row);
-    if !has_display {
-        root.append(&note(
-            "Display-free application - GPIO, serial and console remain interactive",
-        ));
-    }
+    preview_row.append(&zoom);
+    let status = label("");
+    status.set_valign(gtk::Align::Center);
+    status.add_css_class("status");
+    let inspect = gtk::ToggleButton::new();
+    inspect.set_icon_name("sidebar-show-right-symbolic");
+    inspect.set_valign(gtk::Align::Center);
+    inspect.set_tooltip_text(Some("Show or hide the hardware inspector"));
+    inspect.set_active(true);
+    inspect.set_visible(has_display);
+    header.pack_end(&inspect);
+    header.pack_end(&status);
+    let reset = action("Reset", "view-refresh-symbolic", "Reset application");
+    reset.add_css_class("reset");
+    button_action(&reset, model, |state| state.submit("reset"));
+    let stop = action("Stop", "media-playback-stop-symbolic", "Stop application");
+    stop.add_css_class("stop");
+    button_action(&stop, model, |state| state.submit("dispose"));
     let message = label("");
     message.add_css_class("message");
     message.set_wrap(true);
@@ -1174,6 +1334,7 @@ fn build_widgets(window: &gtk::ApplicationWindow, model: &Model) -> Rc<Widgets> 
         .vexpand(true)
         .focusable(true)
         .build();
+    area.add_css_class("device-stage");
     area.set_tooltip_text(Some(
         "Press an application button or drag a slider. Use Tab, Enter, or Space for buttons.",
     ));
@@ -1308,16 +1469,8 @@ fn build_widgets(window: &gtk::ApplicationWindow, model: &Model) -> Rc<Widgets> 
     notebook.set_hexpand(!has_display);
     notebook.set_vexpand(true);
     notebook.set_size_request(290, 200);
-    let runtime_box = padded_box();
-    let runtime = label("");
-    runtime.set_wrap(true);
-    runtime.set_valign(gtk::Align::Start);
-    runtime.add_css_class("monospace");
-    runtime_box.append(&runtime);
-    notebook.append_page(
-        &scroll(&runtime_box),
-        Some(&gtk::Label::new(Some("Runtime"))),
-    );
+    let runtime = ui::RuntimePanel::new(has_display);
+    notebook.append_page(&runtime.page, Some(&tab("Runtime", "computer-symbolic")));
     let gpio_box = padded_box();
     let mut pins = Vec::new();
     for declaration in application["gpios"].as_array().into_iter().flatten() {
@@ -1369,28 +1522,33 @@ fn build_widgets(window: &gtk::ApplicationWindow, model: &Model) -> Rc<Widgets> 
     if pins.is_empty() {
         gpio_box.append(&note("No GPIO resources declared."));
     }
-    notebook.append_page(&scroll(&gpio_box), Some(&gtk::Label::new(Some("GPIO"))));
+    let gpio_page =
+        notebook.append_page(&scroll(&gpio_box), Some(&tab("GPIO", "view-grid-symbolic")));
     let peripherals = peripherals::Panel::new(&application, model);
-    notebook.append_page(
+    let peripheral_page = notebook.append_page(
         &scroll(&peripherals.content),
-        Some(&gtk::Label::new(Some("Peripherals"))),
+        Some(&tab("Peripherals", "preferences-system-symbolic")),
     );
     let wiring = padded_box();
     let wiring_text = label(&wiring_summary(&application));
     wiring_text.set_wrap(true);
+    wiring_text.set_wrap_mode(gtk::pango::WrapMode::WordChar);
+    wiring_text.set_selectable(true);
     wiring_text.add_css_class("monospace");
     wiring.append(&wiring_text);
-    notebook.append_page(&scroll(&wiring), Some(&gtk::Label::new(Some("Wiring"))));
+    notebook.append_page(
+        &scroll(&wiring),
+        Some(&tab("Wiring", "applications-engineering-symbolic")),
+    );
     let serial_box = padded_box();
-    serial_box.append(&note("Native COM pairs on Windows; automatic PTYs on Linux. Open the monitor device in your serial monitor."));
+    let has_serial = !serial_configs.is_empty();
     let discover = gtk::Button::with_label("Refresh virtual COM pairs");
-    discover.set_visible(cfg!(windows));
+    discover.set_visible(cfg!(windows) && has_serial);
     button_action(&discover, model, Simulator::start_discovery);
-    serial_box.append(&discover);
     let mut serial_widgets = Vec::new();
     for (port, config, pins, endpoint) in serial_configs {
-        serial_box.append(&label(&format!(
-            "UART{port} - {} baud - {}{}{}",
+        let heading = label(&format!(
+            "UART{port}   ·   {} baud   ·   {}{}{}",
             config.baud_rate,
             config.data_bits,
             config
@@ -1400,8 +1558,44 @@ fn build_widgets(window: &gtk::ApplicationWindow, model: &Model) -> Rc<Widgets> 
                 .unwrap_or('n')
                 .to_ascii_uppercase(),
             config.stop_bits
+        ));
+        heading.add_css_class("section-title");
+        serial_box.append(&heading);
+        serial_box.append(&note(&format!(
+            "TX GPIO {}   ·   RX GPIO {}",
+            pins.0, pins.1
         )));
-        serial_box.append(&note(&format!("TX GPIO {} - RX GPIO {}", pins.0, pins.1)));
+        let mirror = gtk::CheckButton::with_label("Mirror UART over TCP");
+        mirror.set_tooltip_text(Some(
+            "Bidirectional raw bytes on this computer only. A COM pair is optional.",
+        ));
+        let serial_model = model.clone();
+        mirror.connect_toggled(move |button| {
+            let mut state = serial_model.borrow_mut();
+            if state.healthy() {
+                if let Some(row) = state.serial.get_mut(&port) {
+                    if !row.primary_tcp() && button.is_active() != row.mirror.requested() {
+                        row.set_mirror(button.is_active());
+                    }
+                }
+            }
+        });
+        serial_box.append(&mirror);
+        let address = label("");
+        address.set_selectable(true);
+        address.add_css_class("accent");
+        address.add_css_class("monospace");
+        address.set_tooltip_text(Some(
+            "In PuTTY select Raw, enter 127.0.0.1 and the displayed port.",
+        ));
+        serial_box.append(&address);
+        let tcp_status = note("");
+        serial_box.append(&tcp_status);
+        serial_box.append(&note(if cfg!(windows) {
+            "Serial endpoint · auto or COM11:COM12"
+        } else {
+            "Serial endpoint · auto or pty"
+        }));
         let entry = gtk::Entry::builder()
             .text(&endpoint)
             .max_length(32)
@@ -1419,7 +1613,11 @@ fn build_widgets(window: &gtk::ApplicationWindow, model: &Model) -> Rc<Widgets> 
         serial_box.append(&pairs);
         let actions = gtk::Box::new(gtk::Orientation::Horizontal, 8);
         let connect = gtk::Button::with_label("Connect");
+        connect.add_css_class("primary");
         let close = gtk::Button::with_label("Close");
+        close.set_tooltip_text(Some(
+            "Close the primary endpoint. Uncheck the TCP mirror to stop it separately.",
+        ));
         let endpoint_entry = entry.clone();
         button_action(&connect, model, move |state| {
             if !state.healthy() {
@@ -1448,9 +1646,8 @@ fn build_widgets(window: &gtk::ApplicationWindow, model: &Model) -> Rc<Widgets> 
         actions.append(&connect);
         actions.append(&close);
         serial_box.append(&actions);
-        let status = label("");
-        status.set_wrap(true);
-        status.add_css_class("monospace");
+        let status = note("");
+        status.set_selectable(true);
         serial_box.append(&status);
         serial_box.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
         serial_widgets.push(SerialWidget {
@@ -1460,19 +1657,48 @@ fn build_widgets(window: &gtk::ApplicationWindow, model: &Model) -> Rc<Widgets> 
             connect,
             close,
             status,
+            mirror,
+            address,
+            tcp_status,
         });
     }
     if serial_widgets.is_empty() {
         serial_box.append(&note("No UART resources declared."));
     }
-    serial_box.append(&note("Setup guide: docs/serial-guide.md"));
-    notebook.append_page(&scroll(&serial_box), Some(&gtk::Label::new(Some("Serial"))));
-    if !serial_widgets.is_empty() {
-        notebook.set_current_page(Some(3));
+    serial_box.append(&discover);
+    let serial_page = notebook.append_page(
+        &scroll(&serial_box),
+        Some(&tab("Serial", "network-wired-symbolic")),
+    );
+    let storage = crate::storage::panel(window, &model.borrow().session);
+    let storage_page = notebook.append_page(
+        &scroll(&storage),
+        Some(&tab("Storage", "drive-harddisk-symbolic")),
+    );
+    if has_display {
+        for index in 0..notebook.n_pages() {
+            if let Some(child) = notebook.nth_page(Some(index)) {
+                notebook.page(&child).set_tab_expand(true);
+            }
+        }
+    }
+    let uses = |key: &str| {
+        application[key]
+            .as_array()
+            .is_some_and(|items| !items.is_empty())
+    };
+    if has_serial {
+        notebook.set_current_page(Some(serial_page));
+    } else if uses("peripherals") {
+        notebook.set_current_page(Some(peripheral_page));
+    } else if !has_display && !pins.is_empty() {
+        notebook.set_current_page(Some(gpio_page));
+    } else if !has_display && uses("drives") {
+        notebook.set_current_page(Some(storage_page));
     }
     let middle = gtk::Paned::new(gtk::Orientation::Horizontal);
     middle.set_vexpand(true);
-    middle.set_position(810);
+    middle.set_position(744);
     middle.set_resize_end_child(false);
     middle.set_shrink_start_child(false);
     middle.set_shrink_end_child(false);
@@ -1489,28 +1715,42 @@ fn build_widgets(window: &gtk::ApplicationWindow, model: &Model) -> Rc<Widgets> 
         viewport.set_size_request(280, 200);
         middle.set_start_child(Some(&viewport));
         middle.set_end_child(Some(&notebook));
+        inspect.connect_toggled(move |toggle| notebook.set_visible(toggle.is_active()));
     } else {
         middle.set_start_child(Some(&notebook));
     }
-    let console_box = gtk::Box::new(gtk::Orientation::Vertical, 6);
+    let console_box = gtk::Box::new(gtk::Orientation::Vertical, 0);
     console_box.set_size_request(-1, 90);
-    let console_bar = gtk::Box::new(gtk::Orientation::Horizontal, 10);
-    console_bar.append(&label("Console"));
-    let clear = gtk::Button::with_label("Clear");
+    let console_bar = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    console_bar.add_css_class("console-bar");
+    console_bar.append(&gtk::Image::from_icon_name("utilities-terminal-symbolic"));
+    console_bar.append(&ui::section("Console"));
+    let clear = action("Clear", "edit-clear-all-symbolic", "Clear console");
     button_action(&clear, model, |state| state.session.clear_logs());
+    let copy = action("Copy", "edit-copy-symbolic", "Copy console output");
+    console_bar.append(&copy);
     console_bar.append(&clear);
-    console_bar.append(&note("console.log / console.error"));
+    console_bar.append(&ui::divider());
+    console_bar.append(&reset);
+    console_bar.append(&stop);
     console_box.append(&console_bar);
     let console = gtk::TextView::builder()
         .editable(false)
         .cursor_visible(false)
         .monospace(true)
         .wrap_mode(gtk::WrapMode::WordChar)
-        .left_margin(8)
+        .left_margin(16)
         .right_margin(8)
         .top_margin(8)
         .bottom_margin(8)
         .build();
+    let log_buffer = console.buffer();
+    copy.connect_clicked(move |button| {
+        let (start, end) = log_buffer.bounds();
+        button
+            .clipboard()
+            .set_text(&log_buffer.text(&start, &end, false));
+    });
     let error_tag = gtk::TextTag::builder()
         .name("error")
         .foreground("#ff9292")
@@ -1519,7 +1759,7 @@ fn build_widgets(window: &gtk::ApplicationWindow, model: &Model) -> Rc<Widgets> 
     console_box.append(&scroll(&console));
     let vertical = gtk::Paned::new(gtk::Orientation::Vertical);
     vertical.set_vexpand(true);
-    vertical.set_position(430);
+    vertical.set_position(560);
     vertical.set_resize_end_child(false);
     vertical.set_shrink_start_child(false);
     vertical.set_shrink_end_child(false);
@@ -1912,7 +2152,6 @@ impl Widgets {
             hardware,
             dimensions,
             preview_info,
-            runtime,
             pins,
             serial,
             pairs,
@@ -1920,57 +2159,20 @@ impl Widgets {
             logs,
         ) = {
             let state = model.borrow();
-            let healthy = state.healthy() && !state.session.is_busy();
-            let status = if let Some(error) = &state.host_error {
-                format!("Renderer error: {error} - reset to retry")
-            } else if state.session.is_faulted() {
-                "Application panicked - reset to restart".into()
+            let healthy = state.healthy();
+            let status = if state.host_error.is_some() || state.session.is_faulted() {
+                "Error"
             } else if state.session.is_disposed() {
-                "Application disposed - reset to restore resources".into()
-            } else if state.session.is_busy() {
-                "Application executing - Stop and Reset remain available".into()
+                "Stopped"
+            } else if !state.initialized {
+                "Starting"
             } else {
-                "Compiled bytecode running in the Rust VM".into()
+                "Running"
             };
-            let info = state.preview.as_ref().map_or_else(String::new, |p| {
-                format!(
-                    "{} × {} px · {:.0}% · {}",
-                    p.width,
-                    p.height,
-                    state.renderer.pixel_scale() * 100.0,
-                    p.source
-                )
-            });
-            let mut runtime = format!(
-                "Widgets: {}\nImage cache: {} / {} bytes\nResident: {} / {} packaged images\n\nVisible images load on demand. The cache counts image pixels; total process memory is higher.\n",
-                state.session.snapshot.widgets.len(),
-                state.renderer.resident_bytes(),
-                state.renderer.cache_budget(),
-                state.renderer.texture_count(),
-                state.renderer.asset_count()
-            );
-            if let Some(preview) = &state.preview {
-                runtime.push_str(&format!(
-                    "\nDisplay: {} × {} pixels\nRGB565 estimate: {:.1} KiB/frame\n",
-                    preview.width,
-                    preview.height,
-                    f64::from(preview.width) * f64::from(preview.height) * 2.0 / 1024.0
-                ));
-            }
-            let snapshot = &state.session.snapshot;
-            runtime.push_str(&format!(
-                "\nmetrics\ninstructions: {}\nbindings evaluated: {}\nsubscriptions: {}\n",
-                snapshot.instructions, snapshot.bindings_evaluated, snapshot.subscriptions
-            ));
-            if !snapshot.states.is_empty() {
-                runtime.push_str("\nstates\n");
-                for (name, value) in &snapshot.states {
-                    runtime.push_str(&format!("{name} = {value}\n"));
-                }
-            }
-            if let Some(failure) = &snapshot.failure {
-                runtime.push_str(&format!("\nfailure\n{failure}\n"));
-            }
+            let info = state
+                .preview
+                .as_ref()
+                .map_or_else(String::new, |p| format!("{} × {}", p.width, p.height));
             let pins = self
                 .pins
                 .iter()
@@ -1984,7 +2186,11 @@ impl Widgets {
                     (value, input, mode)
                 })
                 .collect::<Vec<_>>();
-            let serial=self.serial.iter().map(|widget|state.serial.get(&widget.port).map(|row|{let mut text=if let Some(bridge)=&row.bridge {let status=bridge.snapshot();format!("{}\nSimulator device: {}\nMonitor device: {}\n{}\nReceived {} bytes / Sent {} bytes",if bridge.kind()=="tcp"{"TCP (explicit network transport)"}else{"Native serial device"},bridge.simulator_endpoint(),bridge.monitor_endpoint().unwrap_or("Unknown peer; specify COM11:COM12"),status.error.as_deref().unwrap_or(&status.status),status.received,status.sent)}else{row.status.clone()};if !row.pending.is_empty(){text.push_str(&format!("\n{} startup/output bytes waiting",row.pending.len()));}text}).unwrap_or_default()).collect::<Vec<_>>();
+            let serial = self
+                .serial
+                .iter()
+                .map(|widget| state.serial[&widget.port].view(state.healthy()))
+                .collect::<Vec<_>>();
             (
                 healthy,
                 status,
@@ -1994,7 +2200,6 @@ impl Widgets {
                 state.preview.as_ref().map(|p| p.hardware.clone()),
                 state.preview.as_ref().map(|p| (p.width, p.height)),
                 info,
-                runtime,
                 pins,
                 serial,
                 state
@@ -2003,18 +2208,35 @@ impl Widgets {
                     .map(|p| format!("{}:{}", p.simulator, p.monitor))
                     .collect::<Vec<_>>(),
                 state.discovery.is_some(),
-                state.session.logs.iter().cloned().collect::<Vec<_>>(),
+                // Don't allocate and copy the entire console at the UI tick rate.
+                (!self
+                    .console_cache
+                    .borrow()
+                    .iter()
+                    .eq(state.session.logs.iter()))
+                .then(|| state.session.logs.iter().cloned().collect::<Vec<_>>()),
             )
         };
-        self.status.set_text(&status);
-        if healthy {
-            self.status.remove_css_class("error");
-        } else {
-            self.status.add_css_class("error");
+        if self.status.text() != status {
+            self.status.set_text(status);
+            self.status.set_css_classes(&[
+                "status",
+                match status {
+                    "Running" => "running",
+                    "Error" => "error",
+                    _ => "idle",
+                },
+            ]);
+            self.status.set_tooltip_text(Some(match status {
+                "Error" => "See the console for details. Reset to restart.",
+                "Stopped" => "Reset to restart the application",
+                _ => "Application status",
+            }));
+            self.stop.set_sensitive(status != "Stopped");
         }
-        self.message.set_text(&message);
+        ui::update(&self.message, &message);
         self.message.set_visible(!message.is_empty());
-        self.preview_info.set_text(&preview_info);
+        ui::update(&self.preview_info, &preview_info);
         if self.width.text().as_str() != width {
             self.width.set_text(&width);
         }
@@ -2034,38 +2256,56 @@ impl Widgets {
             // This only updates the menu, preserving draft edits and source.
             self.preset.set_active_id(Some("custom"));
         }
-        self.runtime.set_text(&runtime);
-        let peripheral_snapshot = model.borrow().session.snapshot.clone();
-        self.peripherals.refresh(&peripheral_snapshot, healthy);
+        self.runtime.refresh(&model.borrow());
+        self.peripherals.refresh(&model.borrow());
         for (widget, (value, input, mode)) in self.pins.iter().zip(pins) {
             widget.input.set(input);
-            widget.button.set_sensitive(healthy && input);
             widget
-                .mode
-                .set_text(&format!("GPIO {} - {mode}", widget.pin));
-            widget.hint.set_text(if input {
-                "Click the pin to toggle"
-            } else {
-                "Application controlled"
-            });
-            for class in ["pin-high", "pin-low", "pin-off"] {
-                widget.button.remove_css_class(class);
-            }
+                .button
+                .set_sensitive(healthy && input && !model.borrow().session.is_busy());
+            ui::update(&widget.mode, &format!("GPIO {} - {mode}", widget.pin));
+            ui::update(
+                &widget.hint,
+                if input {
+                    "Click the pin to toggle"
+                } else {
+                    "Application controlled"
+                },
+            );
             let (class, text, description) = match value {
                 Some(true) => ("pin-high", "1", "High"),
                 Some(false) => ("pin-low", "0", "Low"),
                 None => ("pin-off", "?", "Unavailable"),
             };
-            widget.button.add_css_class(class);
-            widget.button.set_label(text);
-            widget.state.set_text(description);
+            if !widget.button.has_css_class(class) {
+                for old in ["pin-high", "pin-low", "pin-off"] {
+                    widget.button.remove_css_class(old);
+                }
+                widget.button.add_css_class(class);
+                widget.button.set_label(text);
+                ui::update(&widget.state, description);
+            }
         }
         let pairs_changed = *self.pair_cache.borrow() != pairs;
-        for (widget, status) in self.serial.iter().zip(serial) {
-            widget.entry.set_sensitive(healthy);
-            widget.connect.set_sensitive(healthy);
-            widget.close.set_sensitive(healthy);
-            widget.status.set_text(&status);
+        for (widget, view) in self.serial.iter().zip(serial) {
+            widget.entry.set_sensitive(view.enabled);
+            widget.connect.set_sensitive(view.enabled);
+            widget.close.set_sensitive(view.enabled);
+            widget
+                .mirror
+                .set_sensitive(view.enabled && !view.explicit_tcp);
+            widget.mirror.set_active(view.checked);
+            // Do not drop an in-progress selection while byte counters change.
+            for (label, text) in [
+                (&widget.address, &view.address),
+                (&widget.tcp_status, &view.tcp_status),
+                (&widget.status, &view.primary_status),
+            ] {
+                if label.text().as_str() != text.as_str() {
+                    label.set_text(text);
+                }
+                label.set_visible(!text.is_empty());
+            }
             if pairs_changed {
                 widget.pairs.remove_all();
                 for pair in &pairs {
@@ -2073,13 +2313,13 @@ impl Widgets {
                 }
                 widget.pairs.set_visible(!pairs.is_empty());
             }
-            widget.pairs.set_sensitive(healthy);
+            widget.pairs.set_sensitive(view.enabled);
         }
         if pairs_changed {
             *self.pair_cache.borrow_mut() = pairs;
         }
         self.discover.set_sensitive(!discovering);
-        if *self.console_cache.borrow() != logs {
+        if let Some(logs) = logs {
             let buffer = self.console.buffer();
             buffer.set_text("");
             for entry in &logs {
@@ -2095,7 +2335,9 @@ impl Widgets {
             self.console.scroll_to_iter(&mut end, 0.0, false, 0.0, 1.0);
             *self.console_cache.borrow_mut() = logs;
         }
-        self.area.queue_draw();
+        if canvas_size.is_some() {
+            self.area.queue_draw();
+        }
     }
 }
 
@@ -2112,7 +2354,7 @@ fn capture_window(
     if !window.is_mapped()
         || window.width() <= 0
         || window.height() <= 0
-        || (display && widgets.draws.get() == 0)
+        || (display && widgets.draws.get() < 2)
     {
         return Ok(None);
     }
@@ -2234,6 +2476,7 @@ pub fn run(options: Options) -> Result<(), String> {
         let execution_smoke = execution_smoke.clone();
         let execution_phase = Cell::new(0);
         let hold = application.hold();
+        let mut prefer_adc = true;
         let source = glib::timeout_add_local(Duration::from_millis(16), move || {
             let _keep_alive = &hold;
             if tick_closing.get() {
@@ -2252,7 +2495,17 @@ pub fn run(options: Options) -> Result<(), String> {
                 state.poll_session();
                 state.flush_pointer();
                 state.poll_discovery();
-                state.tick_serial();
+                // Share idle worker slots between a UART stream and slider drags.
+                if !state.session.is_busy() {
+                    prefer_adc = !prefer_adc;
+                }
+                if prefer_adc {
+                    widgets.peripherals.flush_adc(&mut state);
+                    state.tick_serial();
+                } else {
+                    state.tick_serial();
+                    widgets.peripherals.flush_adc(&mut state);
+                }
                 if smoke && execution_smoke.is_none() {
                     // Hidden GTK windows do not emit draw signals. Exercise the
                     // same renderer with a bounded offscreen viewport instead.
@@ -2363,8 +2616,94 @@ pub fn run(options: Options) -> Result<(), String> {
 }
 
 #[cfg(test)]
+#[path = "../../../tests/fixtures/compile-package.rs"]
+mod fixture;
+
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "Requires a GTK display and a free local TCP port"]
+    fn gtk_uart_checkbox_round_trip() {
+        use std::io::{Read, Write};
+        use std::net::TcpStream;
+
+        gtk::init().unwrap();
+        let package = std::env::temp_dir().join(format!("silicts-uart-{}.uvm", std::process::id()));
+        let bytes = fixture::compile(
+            r#"
+            import { uart } from '@silicts/hardware';
+            const port = uart.open({port: 'UART1', pins: {tx: 17, rx: 18}, baudRate: 115200});
+            port.onData(data => { port.write(data); });
+        "#,
+        );
+        std::fs::write(&package, bytes).unwrap();
+        let opts = Options::parse([
+            package.to_string_lossy().into_owned(),
+            "--smoke-test".into(),
+        ])
+        .unwrap();
+        let model = Rc::new(RefCell::new(Simulator::new(opts, &[]).unwrap()));
+        let window = gtk::ApplicationWindow::builder().build();
+        let controls = build_widgets(&window, &model);
+        let uart = &controls.serial[0];
+        let wait_until = |done: &mut dyn FnMut() -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                {
+                    let mut state = model.borrow_mut();
+                    state.poll_session();
+                    state.tick_serial();
+                }
+                controls.refresh(&model);
+                if done() {
+                    break;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "UART timed out, status {:?}",
+                    uart.status.text()
+                );
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        wait_until(&mut || model.borrow().healthy());
+        assert!(!uart.mirror.is_active());
+        uart.mirror.set_active(true);
+        controls.refresh(&model);
+        let address = uart.address.text();
+        assert!(address.starts_with("127.0.0.1:"));
+        let mut client = TcpStream::connect(address.as_str()).unwrap();
+        client.set_nonblocking(true).unwrap();
+        let data = b"SilicTS\r\n\0\xff";
+        client.write_all(data).unwrap();
+        let mut result = Vec::new();
+        wait_until(&mut || {
+            let mut chunk = [0; 64];
+            match client.read(&mut chunk) {
+                Ok(0) => panic!("UART disconnected"),
+                Ok(count) => result.extend_from_slice(&chunk[..count]),
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => (),
+                Err(error) => panic!("{error}"),
+            }
+            result.len() >= data.len()
+        });
+        assert_eq!(result, data);
+        controls.stop.emit_clicked();
+        wait_until(&mut || model.borrow().session.is_disposed());
+        assert!(TcpStream::connect(address.as_str()).is_err());
+        controls.reset.emit_clicked();
+        wait_until(&mut || model.borrow().healthy() && !uart.address.text().is_empty());
+        let address = uart.address.text();
+        assert!(uart.mirror.is_active());
+        assert!(TcpStream::connect(address.as_str()).is_ok());
+        uart.mirror.set_active(false);
+        assert!(TcpStream::connect(address.as_str()).is_err());
+        model.borrow_mut().shutdown();
+        window.close();
+        std::fs::remove_file(package).unwrap();
+    }
 
     fn row(port: u8, committed: &str) -> SerialRow {
         SerialRow {
@@ -2381,8 +2720,108 @@ mod tests {
             status: "test".into(),
             pending: vec![0, 255],
             bridge: None,
+            mirror: serial::TcpMirror::default(),
             closed: false,
         }
+    }
+
+    fn peer(bridge: &SerialBridge) -> std::net::TcpStream {
+        let peer = std::net::TcpStream::connect(bridge.simulator_endpoint()).unwrap();
+        peer.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        peer.set_write_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        peer
+    }
+
+    #[test]
+    fn serial_mirror_works_alone_and_never_duplicates_a_primary_tcp_listener() {
+        use std::io::Read;
+        let mut row = row(1, "auto");
+        row.set_mirror(true);
+        let view = row.view(true);
+        assert!(view.checked && !view.explicit_tcp);
+        assert!(view.address.starts_with("127.0.0.1:"));
+        let mut client = peer(row.mirror.bridge().unwrap());
+        let mut received = [0; 4];
+        row.send(&[1, 2]);
+        client.read_exact(&mut received).unwrap();
+        assert_eq!(received, [0, 255, 1, 2]);
+        assert!(row.pending.is_empty());
+
+        row.suspend();
+        assert!(row.mirror.requested());
+        assert!(row.mirror.bridge().is_none());
+        assert!(std::net::TcpStream::connect(view.address).is_err());
+        row.connect();
+        assert!(row.mirror.bridge().is_some());
+        row.committed_endpoint = "tcp:0".into();
+        row.connect();
+        row.set_mirror(true);
+        assert!(row.mirror.bridge().is_none());
+        let view = row.view(true);
+        assert!(view.checked && view.explicit_tcp);
+        assert_eq!(
+            view.address,
+            row.bridge.as_ref().unwrap().simulator_endpoint()
+        );
+    }
+
+    #[test]
+    fn serial_mirror_receives_once_if_the_primary_queue_is_full() {
+        let mut row = row(1, "auto");
+        row.pending.clear();
+        let primary = SerialBridge::open(row.config.clone(), "tcp:0").unwrap();
+        primary.enqueue(&vec![1; MAX_TX_BYTES]).unwrap();
+        row.bridge = Some(primary);
+        row.set_mirror(true);
+        row.send(&[2, 3]);
+        assert!(row.bridge.is_none());
+        assert!(row.mirror.bridge().is_some());
+        assert!(row.pending.is_empty());
+    }
+
+    #[test]
+    fn serial_mirror_and_primary_fan_out_tx_and_share_rx_fairly() {
+        use std::io::{Read, Write};
+        let mut row = row(1, "auto");
+        row.pending.clear();
+        // Stand in for a COM pair with a second local byte stream, without
+        // opening any real device on the machine running these tests.
+        row.bridge = Some(SerialBridge::open(row.config.clone(), "tcp:0").unwrap());
+        row.set_mirror(true);
+        let mut primary = peer(row.bridge.as_ref().unwrap());
+        let mut mirror = peer(row.mirror.bridge().unwrap());
+        row.send(&[0, 255, 13, 10]);
+        for client in [&mut primary, &mut mirror] {
+            let mut received = [0; 4];
+            client.read_exact(&mut received).unwrap();
+            assert_eq!(received, [0, 255, 13, 10]);
+        }
+        primary
+            .write_all(&[1; 2 * serial::MAX_INPUT_CHUNK])
+            .unwrap();
+        mirror.write_all(&[2]).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while row.bridge.as_ref().unwrap().snapshot().received != 2 * serial::MAX_INPUT_CHUNK as u64
+            || row.mirror.bridge().unwrap().snapshot().received != 1
+        {
+            assert!(Instant::now() < deadline, "UART RX timed out");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let mut rows = BTreeMap::from([(1, row)]);
+        let mut cursor = 0;
+        let chunk = (1, vec![1; serial::MAX_INPUT_CHUNK]);
+        assert_eq!(next_serial_input(&rows, &mut cursor).unwrap(), chunk);
+        assert_eq!(next_serial_input(&rows, &mut cursor).unwrap(), (1, vec![2]));
+        assert_eq!(next_serial_input(&rows, &mut cursor).unwrap(), chunk);
+        assert!(next_serial_input(&rows, &mut cursor).is_none());
+
+        let row = rows.get_mut(&1).unwrap();
+        row.set_mirror(false);
+        row.send(&[42]);
+        let mut byte = [0];
+        primary.read_exact(&mut byte).unwrap();
+        assert_eq!(byte, [42]);
     }
 
     #[test]

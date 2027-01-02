@@ -15,7 +15,7 @@ use uvm_runtime::{ExecutionControl, Runtime};
 /// Work for the execution owner. The window sends typed actions, as firmware
 /// delivers typed hardware events; text commands remain for tests and tools.
 pub(super) enum Action {
-    Reset,
+    Reset(crate::storage::Folders),
     Dispose,
     /// A renderer control event.
     Control(InputEvent),
@@ -30,7 +30,7 @@ pub(super) enum Action {
 impl Action {
     fn label(&self) -> String {
         match self {
-            Self::Reset => "reset".into(),
+            Self::Reset(_) => "reset".into(),
             Self::Dispose => "dispose".into(),
             Self::Control(_) => "input".into(),
             Self::Serial { .. } => "serial".into(),
@@ -70,6 +70,7 @@ pub(super) struct Worker {
     generation: u64,
     busy: bool,
     disconnected: bool,
+    pub(super) storage: crate::storage::Settings,
 }
 
 impl Worker {
@@ -80,7 +81,9 @@ impl Worker {
         audio: crate::audio::Settings,
         natives: &'static [Binding],
         unchecked_types: bool,
+        storage: crate::storage::Settings,
     ) -> Result<Self, String> {
+        let folders = storage.folders();
         let control = ExecutionControl::default();
         let mailbox = Arc::new((
             Mutex::new(Mailbox {
@@ -108,6 +111,7 @@ impl Worker {
                     audio,
                     natives,
                     unchecked_types,
+                    folders,
                 )
             })
             .map_err(|error| format!("Cannot start application worker: {error}"))?;
@@ -118,6 +122,7 @@ impl Worker {
             generation: 0,
             busy: true,
             disconnected: false,
+            storage,
         })
     }
 
@@ -162,7 +167,7 @@ impl Worker {
     /// console command for tests and tools.
     pub fn command(&mut self, command: &str) -> Result<(), String> {
         self.send(match command {
-            "reset" => Action::Reset,
+            "reset" => Action::Reset(self.storage.folders()),
             "dispose" => Action::Dispose,
             _ => Action::Command(command.into()),
         })
@@ -170,7 +175,7 @@ impl Worker {
 
     /// Deliver one typed action on the execution owner.
     pub fn send(&mut self, action: Action) -> Result<(), String> {
-        let interrupt = matches!(action, Action::Reset | Action::Dispose);
+        let interrupt = matches!(action, Action::Reset(_) | Action::Dispose);
         if self.busy && !interrupt {
             return Err("Application is busy; wait for completion or use Stop/Reset".into());
         }
@@ -185,7 +190,7 @@ impl Worker {
             // installed only after the worker has unwound the old execution.
             mailbox.control.cancel();
         }
-        if matches!(action, Action::Reset) {
+        if matches!(action, Action::Reset(_)) {
             mailbox.control = ExecutionControl::default();
         }
         self.generation = self.generation.wrapping_add(1);
@@ -305,12 +310,14 @@ fn run(
     audio: crate::audio::Settings,
     natives: &'static [Binding],
     unchecked_types: bool,
+    folders: crate::storage::Folders,
 ) {
     // The same host-loaded descriptors as the UI thread's metadata package.
     let mounted = load_package(&path, natives).and_then(|mut package| {
         if package.description_json() != description {
             return Err("Package metadata changed while opening; reopen the simulator".into());
         }
+        package.set_drive_folders(folders);
         if unchecked_types {
             package.disable_register_checks_for_profiling();
         }
@@ -428,11 +435,11 @@ fn run(
         if let Some(request) = request {
             generation = request.generation;
             let command = request.action.label();
-            if matches!(request.action, Action::Reset) {
+            if matches!(request.action, Action::Reset(_)) {
                 runtime.set_execution_control(request.control);
             }
             let result = if runtime.is_faulted()
-                && !matches!(request.action, Action::Reset | Action::Dispose)
+                && !matches!(request.action, Action::Reset(_) | Action::Dispose)
             {
                 // A watchdog may expire between the UI's last poll and this
                 // command. Deliver its diagnostic with the current generation
@@ -441,7 +448,8 @@ fn run(
             } else {
                 use uvm_runtime::host_view::{CommandResult, HostInput};
                 let result = match request.action {
-                    Action::Reset => {
+                    Action::Reset(folders) => {
+                        runtime.set_drive_folders(folders);
                         runtime.host_reset();
                         Ok(())
                     }
@@ -537,6 +545,7 @@ mod tests {
             generation: 7,
             busy: true,
             disconnected: false,
+            storage: Default::default(),
         };
         worker
             .acknowledge_canvas(7, &[(2, 4), (2, 9), (3, 5)])

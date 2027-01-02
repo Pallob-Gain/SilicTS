@@ -398,6 +398,87 @@ impl Drop for SerialBridge {
     }
 }
 
+/// Independent, opt-in local listener. A slow or absent mirror client must
+/// never block an application write or tear down its native COM/PTY endpoint.
+#[derive(Default)]
+pub(crate) struct TcpMirror {
+    requested: bool,
+    preferred_port: Option<u16>,
+    bridge: Option<SerialBridge>,
+    error: Option<String>,
+    dropped: u64,
+}
+
+impl TcpMirror {
+    pub fn requested(&self) -> bool {
+        self.requested
+    }
+
+    pub fn bridge(&self) -> Option<&SerialBridge> {
+        self.bridge.as_ref()
+    }
+
+    pub fn error(&self) -> Option<&str> {
+        self.error.as_deref()
+    }
+
+    pub fn dropped(&self) -> u64 {
+        self.dropped
+    }
+
+    /// Stop/reset must release the listener, client, worker and queued bytes.
+    /// Retain only the user's preference for the next application startup.
+    pub fn suspend(&mut self) {
+        self.bridge = None;
+        self.dropped = 0;
+        self.error = None;
+    }
+
+    pub fn disable(&mut self) {
+        self.suspend();
+        self.requested = false;
+        self.preferred_port = None;
+    }
+
+    pub fn enable(&mut self, config: &SerialConfig) {
+        if self.bridge.is_some() {
+            return;
+        }
+        self.suspend();
+        // A reset can leave an old connection in TIME_WAIT. Ask the OS for
+        // another free loopback port if the previous number isn't available.
+        let previous = self
+            .preferred_port
+            .and_then(|port| SerialBridge::open(config.clone(), &format!("tcp:{port}")).ok());
+        match previous.map_or_else(|| SerialBridge::open(config.clone(), "tcp:0"), Ok) {
+            Ok(bridge) => {
+                self.preferred_port = bridge
+                    .simulator_endpoint()
+                    .parse::<std::net::SocketAddr>()
+                    .ok()
+                    .map(|address| address.port());
+                self.bridge = Some(bridge);
+                self.requested = true;
+            }
+            Err(error) => {
+                self.requested = false;
+                self.error = Some(error);
+            }
+        }
+    }
+
+    pub fn send(&mut self, bytes: &[u8]) {
+        let Some(bridge) = &self.bridge else {
+            return;
+        };
+        if bridge.enqueue(bytes).is_err() {
+            // Keep listening after overflow. Report the exact number of lost
+            // mirror bytes without disturbing the primary transport.
+            self.dropped = self.dropped.saturating_add(bytes.len() as u64);
+        }
+    }
+}
+
 fn transient(error: &io::Error) -> bool {
     matches!(
         error.kind(),

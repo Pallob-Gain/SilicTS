@@ -1,9 +1,56 @@
-// uVM peripheral inspector and simulated input controls. Project license not selected.
-use super::{Model, button_action, label, note, padded_box};
+// SilicTS peripheral inspector and simulated input controls. MIT.
+use super::{Model, Simulator, button_action, label, note, padded_box};
 use gtk::prelude::*;
 use serde_json::Value;
+use std::{cell::RefCell, collections::VecDeque, rc::Rc};
 use uvm_runtime::host_view::SimulatedInput;
-use uvm_runtime::protocol::Snapshot;
+
+// A shared adjustment synchronizes both widgets. Only the latest sample per
+// pin matters, and continuously dragging one pin must not starve another.
+#[derive(Default)]
+struct AdcQueue {
+    pending: VecDeque<(usize, usize)>,
+}
+
+impl AdcQueue {
+    fn set(&mut self, pin: usize, raw: usize) {
+        if let Some((_, previous)) = self.pending.iter_mut().find(|(p, _)| *p == pin) {
+            *previous = raw;
+        } else {
+            self.pending.push_back((pin, raw));
+        }
+    }
+}
+
+struct AdcInput {
+    pin: usize,
+    scale: gtk::Scale,
+    field: gtk::SpinButton,
+}
+
+impl AdcInput {
+    fn new(pin: usize, group: &gtk::Box, queue: Rc<RefCell<AdcQueue>>) -> Self {
+        let adjustment = gtk::Adjustment::new(0.0, 0.0, 4095.0, 1.0, 128.0, 0.0);
+        let scale = gtk::Scale::new(gtk::Orientation::Horizontal, Some(&adjustment));
+        scale.set_hexpand(true);
+        scale.set_draw_value(false);
+        scale.set_round_digits(0);
+        scale.set_tooltip_text(Some("Drag to change the raw 12-bit sample"));
+        let field = gtk::SpinButton::new(Some(&adjustment), 1.0, 0);
+        field.set_numeric(true);
+        field.set_snap_to_ticks(true);
+        field.set_width_chars(4);
+        field.set_tooltip_text(Some("Enter a value from 0 to 4095 and press Enter"));
+        adjustment.connect_value_changed(move |adj| {
+            queue.borrow_mut().set(pin, adj.value().round() as usize);
+        });
+        let actions = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        actions.append(&scale);
+        actions.append(&field);
+        group.append(&actions);
+        Self { pin, scale, field }
+    }
+}
 
 struct Row {
     pin: u64,
@@ -16,7 +63,9 @@ struct Row {
 pub(super) struct Panel {
     pub content: gtk::Box,
     rows: Vec<Row>,
-    adc: Option<(gtk::SpinButton, gtk::Button)>,
+    adc: Vec<AdcInput>,
+    adc_queue: Rc<RefCell<AdcQueue>>,
+    adc_scene: std::cell::Cell<Option<u64>>,
     counter: Option<(gtk::SpinButton, gtk::Button)>,
     connect: Option<gtk::Button>,
     encoder: Option<(gtk::SpinButton, gtk::Button)>,
@@ -30,7 +79,9 @@ impl Panel {
         let mut panel = Self {
             content,
             rows: Vec::new(),
-            adc: None,
+            adc: Vec::new(),
+            adc_queue: Rc::default(),
+            adc_scene: std::cell::Cell::new(None),
             counter: None,
             connect: None,
             encoder: None,
@@ -67,24 +118,17 @@ impl Panel {
             let mut controls = Vec::new();
             let mut duty = None;
             match kind.as_str() {
-                "adc" | "pcnt" | "encoder" => {
-                    let adc = kind == "adc";
+                "adc" => {
+                    panel
+                        .adc
+                        .push(AdcInput::new(pin as usize, &group, panel.adc_queue.clone()));
+                }
+                "pcnt" | "encoder" => {
                     let encoder = kind == "encoder";
-                    let input = gtk::SpinButton::with_range(
-                        if encoder {
-                            -10000.0
-                        } else if adc {
-                            0.0
-                        } else {
-                            1.0
-                        },
-                        if adc { 4095.0 } else { 10000.0 },
-                        1.0,
-                    );
-                    input.set_value(if adc { 0.0 } else { 8.0 });
-                    let apply = gtk::Button::with_label(if adc {
-                        "Apply ADC input"
-                    } else if encoder {
+                    let min = if encoder { -10000.0 } else { 1.0 };
+                    let input = gtk::SpinButton::with_range(min, 10000.0, 1.0);
+                    input.set_value(8.0);
+                    let apply = gtk::Button::with_label(if encoder {
                         "Inject signed x4 edges"
                     } else {
                         "Inject rising pulses"
@@ -94,14 +138,13 @@ impl Panel {
                         if state.healthy() {
                             let pin = pin as usize;
                             let value = field.value_as_int();
-                            // The spin buttons bound ADC/PCNT values to 0 and up.
-                            let amount = usize::try_from(value).unwrap_or(0);
-                            state.submit_simulated(if adc {
-                                SimulatedInput::Adc { pin, raw: amount }
-                            } else if encoder {
+                            state.submit_simulated(if encoder {
                                 SimulatedInput::Encoder { pin, edges: value }
                             } else {
-                                SimulatedInput::Pcnt { pin, count: amount }
+                                SimulatedInput::Pcnt {
+                                    pin,
+                                    count: value as usize,
+                                }
                             });
                         }
                     });
@@ -109,17 +152,12 @@ impl Panel {
                     actions.append(&input);
                     actions.append(&apply);
                     group.append(&actions);
-                    group.append(&note(if adc {
-                        "Raw 12-bit sample (0–4095); read by the application."
-                    } else if encoder {
+                    group.append(&note(if encoder {
                         "Four edges per cycle. Positive means A leads B; negative reverses direction."
                     } else {
                         "Adds edges to the simulated counter. The application can clear it."
                     }));
-                    if adc && panel.adc.is_none() {
-                        panel.adc = Some((input.clone(), apply.clone()));
-                    }
-                    if !adc && !encoder && panel.counter.is_none() {
+                    if !encoder && panel.counter.is_none() {
                         panel.counter = Some((input.clone(), apply.clone()));
                     }
                     if encoder && panel.encoder.is_none() {
@@ -217,7 +255,45 @@ impl Panel {
         panel
     }
 
-    pub fn refresh(&self, snapshot: &Snapshot, healthy: bool) {
+    // Drain at most one ADC change per frame on the existing GTK tick. Never
+    // deliver an input from a previous run to a newly mounted application.
+    pub fn flush_adc(&self, state: &mut Simulator) {
+        if self.adc.is_empty() {
+            return;
+        }
+        let scene = state.healthy().then_some(state.session.scene);
+        if self.adc_scene.replace(scene) != scene {
+            for control in &self.adc {
+                let raw = state
+                    .session
+                    .snapshot
+                    .peripherals
+                    .iter()
+                    .find(|p| usize::from(p.pin) == control.pin)
+                    .map_or(0, |p| p.raw);
+                control.field.set_value(f64::from(raw));
+                // Discard any uncommitted text even when the raw value is unchanged.
+                control.field.set_text(&raw.to_string());
+            }
+            self.adc_queue.borrow_mut().pending.clear();
+        }
+        if scene.is_none() || state.session.is_busy() {
+            return;
+        }
+        if let Some((pin, raw)) = self.adc_queue.borrow_mut().pending.pop_front() {
+            state.submit_simulated(SimulatedInput::Adc { pin, raw });
+        }
+    }
+
+    pub fn refresh(&self, state: &Simulator) {
+        let snapshot = &state.session.snapshot;
+        let healthy = state.healthy();
+        let ready = healthy && !state.session.is_busy();
+        // Temporary worker activity must not break an in-progress GTK drag.
+        for control in &self.adc {
+            control.scale.set_sensitive(healthy);
+            control.field.set_sensitive(healthy);
+        }
         for row in &self.rows {
             let value = snapshot
                 .peripherals
@@ -276,9 +352,9 @@ impl Panel {
             } else {
                 "Waiting for application".to_owned()
             };
-            row.status.set_text(&text);
+            super::ui::update(&row.status, &text);
             for control in &row.controls {
-                control.set_sensitive(healthy);
+                control.set_sensitive(ready);
             }
             if let Some(progress) = &row.duty {
                 let fraction = if healthy {
@@ -295,9 +371,17 @@ impl Panel {
     pub fn smoke_action(&self, phase: usize) -> Result<(), String> {
         match phase {
             1 => {
-                let (input, apply) = self.adc.as_ref().ok_or("Missing ADC control")?;
-                input.set_value(2048.0);
-                apply.emit_clicked();
+                let adc = self.adc.first().ok_or("Missing ADC control")?;
+                adc.scale.set_value(1024.0);
+                adc.scale.set_value(4095.0);
+                if adc.field.value_as_int() != 4095 {
+                    return Err("ADC slider did not update the numeric field".into());
+                }
+                adc.field.set_text("2048");
+                adc.field.update();
+                if adc.scale.value() != 2048.0 || self.adc_queue.borrow().pending.len() != 1 {
+                    return Err("ADC field did not coalesce and synchronize the slider".into());
+                }
             }
             2 => {
                 let (input, apply) = self
@@ -334,5 +418,23 @@ impl Panel {
             _ => {}
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::AdcQueue;
+
+    #[test]
+    fn adc_drag_replaces_pending_samples_without_reordering_pins() {
+        let mut inputs = AdcQueue::default();
+        inputs.set(2, 123);
+        inputs.set(1, 0);
+        for raw in 0..=4095 {
+            inputs.set(2, raw);
+        }
+        assert_eq!(inputs.pending.pop_front(), Some((2, 4095)));
+        assert_eq!(inputs.pending.pop_front(), Some((1, 0)));
+        assert!(inputs.pending.is_empty());
     }
 }

@@ -12,9 +12,9 @@ node tools/silicts.mjs run out/exceptions.uvm
 The [exceptions entry](../examples/exceptions/src/main.tsx) uses a virtual display:
 
 1. Click **Catch an error**. Its handler throws and catches an Error, updates the state text, and writes a red `console.error` message. Its `finally` block logs `Caught-error cleanup complete`, and the application remains usable.
-2. Click **Throw uncaught error**. The application panics. Console shows a red panic diagnostic, and the status says **Application panicked · Reset application to restart**.
+2. Click **Throw uncaught error**. The application panics. Console shows a red panic diagnostic, and the status changes to **Error**.
    Before the panic diagnostic, its `finally` block logs `Uncaught-error cleanup complete`.
-3. Select **Reset application**. Resources and initial state are recreated and startup runs again.
+3. Select **Reset**. Resources and initial state are recreated and startup runs again.
 
 On panic, application widgets and active hardware resources are released, GPIO levels become unavailable, and serial endpoints close. Console remains readable and its Clear control remains available. Reset clears console history and shows the new startup logs or failure. An unconditional startup throw will panic again after every reset until the source is changed and the package rebuilt.
 

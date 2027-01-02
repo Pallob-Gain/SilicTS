@@ -11,7 +11,7 @@ python platforms/lvgl/setup.py
 npm run sim:smart-hub
 ```
 
-On Windows PowerShell, use `npm.cmd run sim:smart-hub`. This builds only the application package and opens the Rust window labeled **GTK4 DESKTOP SIMULATOR**. It does not build or upload firmware. Alternatively:
+On Windows PowerShell, use `npm.cmd run sim:smart-hub`. This builds only the application package and opens the **SilicTS Simulator** window. It does not build or upload firmware. Alternatively:
 
 ```sh
 npm run build:smart-hub:package
@@ -34,7 +34,7 @@ Choose a different board with `--target`, or override `width` and `height` in [d
 | Smart Meter | Switch **Today** / **This week** to change the chart fixture and associated production, consumption, cost, and self-powered percentage |
 | Climate | Adjust temperature in 0.5° steps between 18° and 28°; switch between eco and comfort modes |
 
-**Overview** returns to the dashboard without resetting any state. **Reset application** in the simulator restores the complete initial state, including 62% battery charge, 22.5° target temperature, and the default home controls. Console reports meaningful control actions.
+**Overview** returns to the dashboard without resetting any state. **Reset** in the simulator restores the complete initial state, including 62% battery charge, 22.5° target temperature, and the default home controls. Console reports meaningful control actions.
 
 All readings are simulated. The displayed clock/date and weather are fixed design fixtures, charts are bundled fixture images, and the music control does not play audio. Charging advances only when explicitly requested, not with elapsed wall-clock time. The energy/range calculations illustrate UI behavior rather than a physical battery model. No door, charger, thermostat, electrical meter, or other real device is controlled.
 

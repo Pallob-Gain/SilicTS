@@ -356,22 +356,22 @@ impl Renderer {
         let result = (|| {
             // Bezel and outline live outside the LVGL framebuffer, so every
             // application pixel remains visible and touch bounds stay exact.
-            context.set_source_rgb(0.19, 0.25, 0.31);
-            context.rectangle(
-                x - 7.0,
-                y - 7.0,
-                layout.panel.width() + 14.0,
-                layout.panel.height() + 14.0,
-            );
-            context.fill()?;
+            // Round the outer frame only. The panel and its hit area keep
+            // square corners and the exact, pixel-aligned dimensions above.
+            let right = x + layout.panel.width();
+            let bottom = y + layout.panel.height();
+            let quarter = std::f64::consts::FRAC_PI_2;
+            context.new_sub_path();
+            context.arc(right, y, 7.5, -quarter, 0.0);
+            context.arc(right, bottom, 7.5, 0.0, quarter);
+            context.arc(x, bottom, 7.5, quarter, 2.0 * quarter);
+            context.arc(x, y, 7.5, 2.0 * quarter, 3.0 * quarter);
+            context.close_path();
             context.set_source_rgb(0.025, 0.035, 0.05);
-            context.rectangle(
-                x - 6.0,
-                y - 6.0,
-                layout.panel.width() + 12.0,
-                layout.panel.height() + 12.0,
-            );
-            context.fill()?;
+            context.fill_preserve()?;
+            context.set_line_width(1.0);
+            context.set_source_rgb(0.26, 0.32, 0.38);
+            context.stroke()?;
             context.translate(x, y);
             context.scale(scale, scale);
             context.rectangle(0.0, 0.0, f64::from(width), f64::from(height));

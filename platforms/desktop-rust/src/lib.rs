@@ -6,4 +6,5 @@ pub mod renderer;
 pub mod serial;
 pub mod session;
 pub mod settings;
+mod storage;
 pub mod viewport;

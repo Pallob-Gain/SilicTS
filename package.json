@@ -91,6 +91,7 @@
 
 		"build:filesystem:package": "npm run silicts:build -- examples/filesystem/src/main.ts --target ES3C28P -o out/filesystem.uvm",
 		"build:filesystem": "npm run build:filesystem:package && npm run silicts:firmware -- out/filesystem.uvm -o out/filesystem-device --console usb",
+		"sim:filesystem:gui": "npm run build:filesystem:package && npm run silicts:run -- out/filesystem.uvm --gui",
 		"sim:filesystem": "npm run silicts:build -- examples/filesystem/src/main.ts --target desktop -o out/filesystem-desktop.uvm && npm run silicts:run -- out/filesystem-desktop.uvm --headless",
 		"upload:filesystem": "npm run upload:binary -- --directory out/filesystem-device --port COM46",
 		"test:filesystem": "cargo build -p uvm-runtime && cargo test -p uvm-runtime filesystem && node --test --test-concurrency=2 tests/filesystem*.test.mjs",
@@ -160,6 +161,7 @@
 		"sim:music": "npm run build:music:package && npm run silicts:run -- out/music.uvm --gui",
 		"upload:music": "npm run upload:binary -- --directory out/music-device --port COM46",
 
+		"sim:serial": "npm run build:serial && npm run silicts:run -- out/serial.uvm --gui",
 		"build:serial": "npm run silicts:build -- examples/serial/src/main.ts --target uvm-esp32s3-reference -o out/serial.uvm",
 
 		"build:smart-hub:package": "npm run silicts:build -- examples/smart-hub/src/main.ts --target ES3C28P --assets external -o out/smart-hub.uvm",
