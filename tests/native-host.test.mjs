@@ -4,7 +4,8 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { spawnSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
+import { linkedCheckoutClang, LLVM_VERSION } from '../tools/clang.mjs';
 import { compileSource } from '../compiler/index.mjs';
 import { compilerLibraries, libraryPlatformNeeds, nativeLibraries, overrideSdkLibraries, PLATFORM_NEEDS, projectLibraryIds, sdkLibraries } from '../compiler/libraries.mjs';
 import { findClang } from '../tools/aot.mjs';
@@ -52,6 +53,24 @@ function projectFixture(project, { id = 'sample', exportId = `native.${id}.add.0
 	writeJson(path.join(project, 'uvm.lock.json'), { format: 'uvm-libraries-v1', libraries: [{ id, manifest: `.uvm/libraries/${id}/binding.json`, provider: 'local' }] });
 	return directory;
 }
+
+test('only a linked source worktree inherits its main checkout’s versioned Clang path', t => {
+	const dir = temporary();
+	t.after(() => remove(dir));
+	const main = path.join(dir, 'main checkout'), linked = path.join(dir, 'linked tree');
+	fs.mkdirSync(main);
+	const git = (...args) => execFileSync('git', args, { cwd: main, encoding: 'utf8', windowsHide: true }).trim();
+	git('init', '-q');
+	const tree = git('write-tree');
+	const commit = git('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'commit-tree', tree, '-m', 'fixture');
+	git('worktree', 'add', '--quiet', '--detach', linked, commit);
+	const binary = process.platform === 'win32' ? 'clang.exe' : 'clang';
+	assert.equal(linkedCheckoutClang(main), undefined);
+	assert.equal(linkedCheckoutClang(linked), path.join(fs.realpathSync(main), '.cache', 'llvm', LLVM_VERSION, 'bin', binary));
+	const project = path.join(linked, 'nested app');
+	fs.mkdirSync(project);
+	assert.equal(linkedCheckoutClang(project), undefined);
+});
 
 test('host registries follow the uvm-host-natives-v1 contract', () => {
 	const libraries = [

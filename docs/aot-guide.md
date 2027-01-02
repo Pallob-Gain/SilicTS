@@ -14,7 +14,7 @@ TypeScript / TSX → .uvm → verified intermediate representation → LLVM IR
 
 Use the repository's existing Node.js and Rust requirements, the native linker for your Rust host, and LLVM/Clang 20. The initial Windows toolchain is LLVM 20.1.8 with the `x86_64-pc-windows-msvc` Rust host. A host AOT build does not need GTK because it uses the command-line runtime.
 
-Select Clang with `--clang PATH`, `UVM_CLANG`, or `UVM_LLVM_DIR` pointing to the toolchain root. The build also checks the repository cache at `.cache/llvm/20.1.8/bin/clang.exe` on Windows and the system path. Tools are invoked with argument arrays; paths containing spaces are supported. A toolchain mismatch should fail before executable publication.
+Select Clang with `--clang PATH`, `UVM_CLANG`, or `UVM_LLVM_DIR` pointing to the toolchain root. On Windows, builds and the desktop simulator check `.cache/llvm/20.1.8/bin/clang.exe` in the current checkout. A linked Git worktree also checks its main checkout’s cache before searching the system path. Paths containing spaces are supported. A toolchain mismatch should fail before executable publication.
 
 The workspace's portable Windows compiler was extracted from the official LLVM release without running its installer or changing the machine PATH:
 

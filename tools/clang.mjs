@@ -1,6 +1,7 @@
 // SilicTS Clang discovery shared by binding, simulation and AOT. Project license not selected.
 import { spawnSync } from 'node:child_process';
-import { basename, join, resolve } from 'node:path';
+import { realpathSync, statSync } from 'node:fs';
+import { basename, dirname, join, resolve } from 'node:path';
 
 const root = resolve(import.meta.dirname, '..');
 export const LLVM_MAJOR = 20;
@@ -23,16 +24,33 @@ export function inspectClang(path) {
 	return { path, version, major: Number(match[1]), target: runTool(path, ['-dumpmachine'], { timeout: 10000 }).trim() };
 }
 
+// Only a linked source checkout may inherit a compiler from its main checkout.
+// Never walk up from the user's project or guess a sibling by name.
+export function linkedCheckoutClang(checkout) {
+	try {
+		if (!statSync(join(checkout, '.git'), { throwIfNoEntry: false })?.isFile()) return;
+		const [top, common, local] = runTool('git', [
+			'--no-optional-locks', 'rev-parse', '--path-format=absolute', '--show-toplevel', '--git-common-dir', '--absolute-git-dir',
+		], { cwd: checkout, timeout: 5000 }).trimEnd().split(/\r?\n/);
+		if (realpathSync(top) !== realpathSync(checkout) || basename(common) !== '.git'
+			|| dirname(realpathSync(local)) !== join(realpathSync(common), 'worktrees')) return;
+		return join(dirname(common), '.cache', 'llvm', LLVM_VERSION, 'bin', `clang${executableSuffix}`);
+	} catch { return undefined; } // Git is optional for standalone installations.
+}
+
+function* clangCandidates() {
+	if (process.env.UVM_LLVM_DIR) yield join(process.env.UVM_LLVM_DIR, 'bin', `clang${executableSuffix}`);
+	yield join(root, '.cache', 'llvm', LLVM_VERSION, 'bin', `clang${executableSuffix}`);
+	yield linkedCheckoutClang(root);
+	yield process.env.SILICTS_PATH_CLANG || 'clang';
+	if (process.platform === 'win32') yield 'C:/Program Files/LLVM/bin/clang.exe';
+}
+
 export function findClang(explicit) {
 	const requested = explicit ?? process.env.UVM_CLANG;
 	if (requested) { inspectClang(requested); return requested; }
-	const candidates = [
-		process.env.UVM_LLVM_DIR && join(process.env.UVM_LLVM_DIR, 'bin', `clang${executableSuffix}`),
-		join(root, '.cache', 'llvm', LLVM_VERSION, 'bin', `clang${executableSuffix}`),
-		process.env.SILICTS_PATH_CLANG || 'clang',
-		...(process.platform === 'win32' ? ['C:/Program Files/LLVM/bin/clang.exe'] : []),
-	].filter(Boolean);
-	for (const candidate of candidates) {
+	for (const candidate of clangCandidates()) {
+		if (!candidate) continue;
 		try { if (inspectClang(candidate).major === LLVM_MAJOR) return candidate; } catch {}
 	}
 	throw new Error(`LLVM ${LLVM_MAJOR} is required for native compilation (tested with ${LLVM_VERSION}). Install LLVM or set UVM_CLANG to clang's executable path. See docs/aot-guide.md.`);

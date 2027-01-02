@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 // SilicTS tooling for uVM packages. Project license not yet selected; see README.md.
+import { statSync } from "node:fs";
 import { stat, open } from "node:fs/promises";
 import { publishArtifact } from "./managed-artifacts.mjs";
 import { spawn, spawnSync } from "node:child_process";
@@ -309,8 +310,34 @@ function runtimeExecutable(options) {
 	return join(target, "debug", process.platform === "win32" ? "uvm-runtime.exe" : "uvm-runtime");
 }
 
-function simulatorExecutable(options) {
-	if (options.simulator || process.env.UVM_SIMULATOR) return options.simulator ?? resolve(process.env.UVM_SIMULATOR);
+// A source build depends on GTK from PATH. Prefer its companion DLLs (e.g.
+// zlib1.dll) over incompatible copies from other Windows toolchains.
+function simulatorEnvironment() {
+	if (process.platform !== "win32") return process.env;
+	const key = Object.keys(process.env).find(name => name.toUpperCase() === "PATH");
+	if (!key) return process.env;
+	const folders = process.env[key].split(";");
+	const index = folders.findIndex(folder => {
+		if (!/^[a-z]:[\\/]/i.test(folder)) return false;
+		try { return statSync(join(folder, "gtk-4-1.dll"), { throwIfNoEntry: false })?.isFile(); }
+		catch { return false; }
+	});
+	if (index <= 0) return process.env;
+	folders.unshift(...folders.splice(index, 1));
+	return { ...process.env, [key]: folders.join(";") };
+}
+
+function runSimulator(options, args) {
+	const custom = options.simulator || process.env.UVM_SIMULATOR;
+	const executable = custom ? resolve(custom) : simulatorExecutable();
+	checkedProcess(executable, args, {
+		stdio: "inherit",
+		...(!custom ? { env: simulatorEnvironment() } : {}),
+		...(options.smoke ? { timeout: 30000 } : {}),
+	});
+}
+
+function simulatorExecutable() {
 	const env = rendererEnvironment();
 	checkedProcess("cargo", ["build", "--quiet", "-p", "uvm-simulator"], { env, stdio: ["ignore", "inherit", "inherit"] });
 	const target = process.env.CARGO_TARGET_DIR ? resolve(root, process.env.CARGO_TARGET_DIR) : join(root, "target");
@@ -376,7 +403,7 @@ async function main() {
 		return;
 	}
 	if (options.listAudioDevices) {
-		checkedProcess(simulatorExecutable(options), ['--list-audio-devices'], { stdio: 'inherit' });
+		runSimulator(options, ['--list-audio-devices']);
 		return;
 	}
 	const packageInfo = await stat(options.input); // Check without allocating an unbounded file buffer.
@@ -431,7 +458,7 @@ async function main() {
 	if (options.audioOutput !== undefined) args.push('--audio-output', options.audioOutput);
 	if (options.smoke) args.push("--smoke-test");
 	args.push(...nativeArgs);
-	checkedProcess(simulatorExecutable(options), args, { stdio: "inherit", ...(options.smoke ? { timeout: 30000 } : {}) });
+	runSimulator(options, args);
 }
 
 main().catch(error => {
