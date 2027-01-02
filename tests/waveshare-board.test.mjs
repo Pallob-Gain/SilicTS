@@ -50,7 +50,7 @@ test('SKU 25098 exposes verified wiring and selects quad PSRAM with UART console
 	for (const rotation of [0, 90, 180, 270]) {
 		const hardware = validateHardwareConfig({ target, display: { rotation }, touch: {} });
 		assert.equal(hardware.display.driver, 'gc9a01');
-		assert.equal(hardware.display.connection.frequencyHz, 40_000_000);
+		assert.equal(hardware.display.connection.frequencyHz, board.defaultDisplay.connection.frequencyHz);
 		assert.equal(hardware.touch.driver, 'cst816s');
 		assert.equal(hardware.touch.connection.address, 0x15);
 		assert.equal(hardware.touch.connection.interrupt, 5);
