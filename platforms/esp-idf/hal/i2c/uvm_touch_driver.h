@@ -1,4 +1,4 @@
-/* SilicTS native I2C touch ABI v1. Project license not yet selected. */
+/* SilicTS native I2C touch ABI v1. MIT licensed. */
 #pragma once
 #include <stdint.h>
 #include "esp_err.h"
@@ -12,13 +12,15 @@ esp_err_t uvm_touch_open(uint32_t port, uint32_t sda, uint32_t scl, uint32_t hz,
     int32_t rotation, uint32_t calibration_flags);
 void uvm_touch_close(void);
 #ifdef UVM_PROFILE
-/* Owner-task counters for actual I2C samples, not calls skipped by the poll gate.
- * Events count observations returned by this driver, not LVGL clicks. */
+/* Worker acquisitions exclude owner dequeue calls. max_gap_us excludes
+ * intentional interrupt-idle waits. Errors include queue overflow. */
 typedef struct {
     uint64_t samples, down, move, up, errors, max_gap_us, max_read_us;
 } uvm_touch_profile_t;
 void uvm_touch_profile_read(uvm_touch_profile_t *out);
 void uvm_touch_profile_reset(void);
+/* Owner-only task lifetime high-water mark in bytes, or zero when closed. */
+uint32_t uvm_touch_worker_stack_free(void);
 #endif
 /* Owner-task poll: 1=down, 2=move, 3=up at last position, 0=no event,
  * -1=controller read failure. Only the first contact is tracked; no gestures. */

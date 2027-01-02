@@ -1,6 +1,6 @@
 # GC9A01A native driver notices
 
-SilicTS native transport adapter. Project-wide license not selected.
+The SilicTS SPI driver uses the panel interface supplied by the selected platform.
 
 The register initialization values are adapted from Waveshare team's LCD_1IN28.c
 V1.0, dated 2020-12-16, published as LCD_1in28.cpp in
@@ -8,10 +8,10 @@ V1.0, dated 2020-12-16, published as LCD_1in28.cpp in
 Copyright 2026 Waveshare; the upstream Apache License 2.0 is included in LICENSE.
 
 Changes: packed initialization table, checked rectangles and color format,
-configurable native orientation, propagated I/O errors, selected ESP-IDF panel
+configurable native orientation, propagated I/O errors, platform-selected panel
 factory, and direct borrowed RGB565 DMA transfers. Vendor drawing loops, font
-rendering, and framebuffers are not included. This does not establish a license
-for the rest of SilicTS.
+rendering, and framebuffers are not included. The project MIT license does not replace the upstream license
+for the register table.
 
 Driver ID: `gc9a01`, controller: GC9A01A, native size: 240 x 240.
 Physical color/orientation calibration and display timing still require hardware

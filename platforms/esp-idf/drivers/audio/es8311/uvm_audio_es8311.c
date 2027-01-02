@@ -11,7 +11,8 @@
 #include "esp_attr.h"
 #endif
 #include "es8311_codec.h"
-#include "uvm_audio_driver.h"
+#include "uvm_audio_es8311.h"
+#include "es8311.h"
 #include "uvm_i2c.h"
 
 /* A missing selection retains the full driver. The board config always
@@ -87,7 +88,7 @@ static esp_err_t audio_level(uvm_audio_device *d,uint32_t percent,uint32_t gain)
      * Volume maps 1..100% to -49.5..0 dB and the output gain adds 0..24 dB. The
      * DAC register reaches +32 dB, which covers that sum after the pinned
      * driver's PA/DAC voltage correction (+3.6 dB here). */
-    int error=d->codec->set_vol(d->codec,percent ? ((float)percent-100.0f)*0.5f+(float)gain : -96.0f);
+    int error=d->codec->set_vol(d->codec,es8311_volume_db(percent,gain));
     if(error==ESP_OK)error=d->codec->mute(d->codec,percent==0);
     if(d->control_error!=ESP_OK)error=d->control_error;
 #if !UVM_AUDIO_OMIT_GAIN

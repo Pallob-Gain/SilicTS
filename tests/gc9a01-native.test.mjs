@@ -1,4 +1,4 @@
-// SilicTS GC9A01A native panel regressions. Project license not selected.
+// SilicTS GC9A01A native panel regressions. MIT licensed.
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdirSync, mkdtempSync, readFileSync, writeFileSync, rmSync } from 'node:fs';
@@ -8,7 +8,8 @@ import { findClang } from '../tools/aot.mjs';
 import { nativeDriver, selectedDriverHeader } from '../hardware/drivers.mjs';
 
 const root = resolve(import.meta.dirname, '..');
-const driverDirectory = join(root, 'platforms/esp-idf/drivers/display/gc9a01');
+const halDirectory = join(root, 'platforms/esp-idf/hal');
+const portableDirectory = join(root, 'hardware/drivers/display/gc9a01');
 let clang, missing;
 try { clang = findClang(); } catch (error) { missing = error.message; }
 const options = { skip: missing && process.env.UVM_REQUIRE_LLVM !== '1' ? missing : false, timeout: 30000 };
@@ -20,10 +21,13 @@ test('GC9A01 package selects only its direct native RGB565 factory', () => {
 	assert.equal(selected.native.reverseAxes, false);
 	assert.equal(selected.driver.maxFrequencyHz, 80000000);
 	assert.deepEqual(selected.driver.geometry, { nativeWidth: 240, nativeHeight: 240, exact: true, rotations: [0, 90, 180, 270], sizes: [] });
-	assert.deepEqual(selected.native.sources.map(file => resolve(selected.driver.baseDirectory, file)), [join(driverDirectory, 'uvm_panel_gc9a01.c')]);
+	assert.deepEqual(selected.native.sources.map(file => resolve(selected.driver.baseDirectory, file)), [join(portableDirectory, 'gc9a01.c')]);
 	assert.deepEqual(selected.native.requires, ['esp_lcd']);
+	assert.ok(selected.driver.fileHashes.some(([name]) => resolve(selected.driver.baseDirectory, name) === join(portableDirectory, 'gc9a01.h')));
 	assert.match(selectedDriverHeader(selected, {}), /#define UVM_SELECTED_PANEL_FACTORY uvm_new_panel_gc9a01/);
-	assert.ok(selected.driver.fileHashes.some(([name]) => resolve(selected.driver.baseDirectory, name) === join(driverDirectory, 'LICENSE')));
+	assert.ok(selected.driver.fileHashes.some(([name]) => resolve(selected.driver.baseDirectory, name) === join(halDirectory, 'spi/silicts_panel.h')));
+	for (const file of ['LICENSE', 'NOTICE.md'])
+		assert.ok(selected.driver.fileHashes.some(([name]) => resolve(selected.driver.baseDirectory, name) === join(portableDirectory, file)));
 });
 
 const stubs = String.raw`
@@ -199,11 +203,20 @@ test('GC9A01 native setup, rotation, DMA rectangle submission and failure cleanu
 	mkdirSync(join(root, 'out'), { recursive: true });
 	const temp = mkdtempSync(join(root, 'out/gc9a01-native-'));
 	try {
-		const implementation = readFileSync(join(driverDirectory, 'uvm_panel_gc9a01.c'), 'utf8').replace(/^#include[^\r\n]*/gm, '');
+		// Keep the real platform include path and declarations. The stubs supply the IDF symbols.
+		for (const header of ['esp_lcd_panel_io.h', 'esp_lcd_panel_vendor.h', 'esp_lcd_panel_interface.h',
+			'driver/gpio.h', 'freertos/FreeRTOS.h', 'freertos/task.h']) {
+			mkdirSync(dirname(join(temp, header)), { recursive: true });
+			writeFileSync(join(temp, header), '');
+		}
+		const implementation = '#define UVM_SELECTED_PANEL_FACTORY uvm_new_panel_gc9a01\n' +
+			'#include "spi/uvm_panel_driver.h"\n#include "gc9a01.c"\n';
 		const orientation = readFileSync(join(root, 'platforms/esp-idf/main/uvm_display_orientation.h'), 'utf8').replace(/^#(?:include|pragma)[^\r\n]*/gm, '');
 		const input = join(temp, 'test.c'), executable = join(temp, process.platform === 'win32' ? 'test.exe' : 'test');
 		writeFileSync(input, stubs + orientation + implementation + checks);
-		const built = spawnSync(clang, ['-std=c11', input, '-o', executable], { encoding: 'utf8', timeout: 20000, windowsHide: true });
+		const { driver } = nativeDriver('display', 'gc9a01');
+		const built = spawnSync(clang, ['-std=c11', '-I', temp, ...driver.halDefines.map(flag => '-D' + flag),
+			...driver.halDirectories.flatMap(name => ['-I', name]), '-I', portableDirectory, input, '-o', executable], { encoding: 'utf8', timeout: 20000, windowsHide: true });
 		assert.equal(built.status, 0, built.stdout + built.stderr);
 		const run = spawnSync(executable, [], { encoding: 'utf8', timeout: 5000, windowsHide: true });
 		assert.equal(run.status, 0, run.stdout + run.stderr);

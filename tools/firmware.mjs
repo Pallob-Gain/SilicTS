@@ -15,7 +15,7 @@ import { nativeRegistryForProject, prepareNativeBuild } from './libraries.mjs';
 import { directCallbackArgs, directCallbackEntries } from './firmware-native-callbacks.mjs';
 import { projectLibraryIds } from '../compiler/libraries.mjs';
 import { ensureLvgl } from './setup-lvgl.mjs';
-import { defaultFirmwareCore, firmwareCore, firmwareCores } from '../hardware/cores.mjs';
+import { defaultFirmwareCore, firmwareCore, firmwareCores, nativePlatform } from '../hardware/cores.mjs';
 import { ensureEspTools } from './setup-esp.mjs';
 import { prepareFirmwareDirectory, selectFirmwareBuild, readFirmwarePackage, validateFirmwareHardware } from './firmware-validation.mjs';
 import { firmwareFlashLayout, selectFirmwareFlashLayout } from './firmware-layout.mjs';
@@ -273,12 +273,17 @@ async function generateProject(directory,tools,native,rustLibrary,object,feature
 		if(guiWidgets?.canvas2d)sources.push(...await files(join(lvgl,'src/libs/thorvg'),'.cpp'));
 	}
 	if(h264Dependency)sources.push(...h264Dependency.sources);
-	const includes=[main,join(platform,'main'),...(gui?[join(root,'platforms/lvgl/native'),lvgl]:[]),...native.includeDirectories,...(audioCodec?.includeDirectories??[]),...(decoderDependency?.includeDirectories??[]),...(videoDependency?.includeDirectories??[]),...(h264Dependency?.includeDirectories??[]),...selectedDrivers.flatMap(({driver,native})=>native.includeDirectories.map(file=>resolve(driver.baseDirectory,file)))];
+	const includes=[main,...selectedDrivers.flatMap(({driver})=>driver.halDirectories),join(platform,'main'),...(nativePlatform(core).hal??[]).map(bus=>join(platform,'hal',bus)),...(gui?[join(root,'platforms/lvgl/native'),lvgl]:[]),...native.includeDirectories,...(audioCodec?.includeDirectories??[]),...(decoderDependency?.includeDirectories??[]),...(videoDependency?.includeDirectories??[]),...(h264Dependency?.includeDirectories??[]),...selectedDrivers.flatMap(({driver,native})=>native.includeDirectories.map(file=>resolve(driver.baseDirectory,file)))];
 	if(usbDfu)includes.push(join(platform,'main/usb-dfu'));
 	// Pinned IDF 5.5.1 header enumeration adapter; the C file guards this version.
 	if(component.defines.includes('UVM_WITH_HTTP_SERVER'))includes.push(join(tools.env.IDF_PATH,'components/esp_http_server/src'),join(tools.env.IDF_PATH,'components/esp_http_server/src/port/esp32'));
 	if(asyncHot)await writeFile(join(main,'uvm_async_hot.lf'),asyncHotFragment(asyncHot,core));
-	await writeFile(join(main,'CMakeLists.txt'),`# uVM generated firmware component.\nidf_component_register(SRCS\n${sources.map(quote).join('\n')}\nINCLUDE_DIRS ${includes.map(quote).join(' ')}\nREQUIRES ${component.requires.join(' ')}${asyncHot?'\nLDFRAGMENTS "uvm_async_hot.lf"':''})\ntarget_compile_definitions(\${COMPONENT_LIB} PRIVATE ${[...component.defines,...native.defines].map(quote).join(' ')})\ntarget_compile_options(\${COMPONENT_LIB} PRIVATE -Wno-error)\nadd_prebuilt_library(uvm_rust ${quote(rustLibrary)} REQUIRES main newlib pthread vfs)\ntarget_link_libraries(\${COMPONENT_LIB} INTERFACE uvm_rust ${object?quote(object):''})\n`);
+	await writeFile(join(main,'CMakeLists.txt'),`# uVM generated firmware component.\nidf_component_register(SRCS\n${sources.map(quote).join('\n')}\nINCLUDE_DIRS ${[...new Set(includes)].map(quote).join(' ')}\nREQUIRES ${component.requires.join(' ')}${asyncHot?'\nLDFRAGMENTS "uvm_async_hot.lf"':''})\ntarget_compile_definitions(\${COMPONENT_LIB} PRIVATE ${[...component.defines,...native.defines].map(quote).join(' ')})\ntarget_compile_options(\${COMPONENT_LIB} PRIVATE -Wno-error)\nadd_prebuilt_library(uvm_rust ${quote(rustLibrary)} REQUIRES main newlib pthread vfs)\ntarget_link_libraries(\${COMPONENT_LIB} INTERFACE uvm_rust ${object?quote(object):''})\n`);
+	// Keep the selected HAL local to each driver, even in a combined GUI build.
+	for(const {driver,native:binding} of selectedDrivers)if(driver.halDefines.length){
+		const files=binding.sources.map(file=>quote(resolve(driver.baseDirectory,file)));
+		await appendFile(join(main,'CMakeLists.txt'),`set_property(SOURCE ${files.join(' ')} APPEND PROPERTY COMPILE_DEFINITIONS ${driver.halDefines.map(quote).join(' ')})\n`);
+	}
 	if(touchProfileSources.length)await appendFile(join(main,'CMakeLists.txt'),`# Touch counters only: preserve selected source fingerprints and omit function instrumentation.\nset_property(SOURCE ${touchProfileSources.map(quote).join(' ')} APPEND PROPERTY COMPILE_DEFINITIONS UVM_PROFILE)\n`);
 	if(decoderDependency)await appendFile(join(main,'CMakeLists.txt'),`# Selected native MP3/AAC only; no registry, simple decoder or whole-archive linkage.\nadd_prebuilt_library(silicts_audio_decoders ${quote(decoderDependency.library)} REQUIRES main)\ntarget_link_libraries(\${COMPONENT_LIB} INTERFACE silicts_audio_decoders)\n`);
 	if(videoDependency)await appendFile(join(main,'CMakeLists.txt'),`# Native JPEG decoder only; section garbage collection omits the encoder.\nadd_prebuilt_library(silicts_video_decoder ${quote(videoDependency.library)} REQUIRES main)\ntarget_link_libraries(\${COMPONENT_LIB} INTERFACE silicts_video_decoder)\n`);

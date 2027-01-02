@@ -395,12 +395,12 @@ test('GUI alone selects the renderer and physical display without networking', (
 	assert.equal(features.gui, true);
 	assert.equal(features.network, false);
 	assert.deepEqual(component.cargoFeatures, ['gui']);
-	assert.ok(component.sources.includes('uvm_panel_ili9341.c'));
+	assert.ok(component.sources.some(file => file.endsWith('ili9341.c')));
 	// The display sender wakes the owner when the panel has caught up.
 	assert.ok(component.sources.includes('uvm_owner.c'));
 	assert.equal(features.displayDriver, 'ili9341');
 	assert.equal(features.touchDriver, null);
-	assert.equal(component.sources.includes('uvm_touch_ft6336.c'), false);
+	assert.equal(component.sources.some(file => file.endsWith('ft6336g.c')), false);
 	assert.ok(component.defines.includes('UVM_DISPLAY_ILI9341'));
 	assert.equal(component.defines.includes('UVM_DISPLAY_ST7789'), false);
 	assert.ok(component.requires.includes('esp_lcd'));
@@ -486,8 +486,8 @@ test('physical drivers follow the selected display and explicit touch independen
 			const component = firmwareComponents(features);
 			assert.equal(features.displayDriver, displayDriver);
 			assert.equal(features.touchDriver, touchDriver);
-			assert.equal(component.sources.includes('uvm_panel_ili9341.c'), displayDriver === 'ili9341');
-			assert.equal(component.sources.includes('uvm_touch_ft6336.c'), touchDriver === 'ft6336g');
+			assert.equal(component.sources.some(file => file.endsWith('ili9341.c')), displayDriver === 'ili9341');
+			assert.equal(component.sources.some(file => file.endsWith('ft6336g.c')), touchDriver === 'ft6336g');
 			assert.equal(component.defines.includes('UVM_DISPLAY_ILI9341'), displayDriver === 'ili9341');
 			assert.equal(component.defines.includes('UVM_DISPLAY_ST7789'), displayDriver === 'st7789');
 			assert.equal(component.defines.includes('UVM_TOUCH_FT6336G'), touchDriver === 'ft6336g');
@@ -688,7 +688,7 @@ test('touch-only diagnostics select only supported driver sources without global
 	}
 	const sources = firmwareTouchProfileSources(selected, { UVM_TOUCH_PROFILE: '1' });
 	assert.equal(sources.length, 1);
-	assert.match(sources[0], /[\\/]uvm_touch_ft6336\.c$/);
+	assert.match(sources[0], /[\\/]ft6336g\.c$/);
 	assert.equal(selected.driver.sha256, originalHash, 'diagnostics must not rewrite the locked driver');
 	assert.equal(firmwareComponents(features).defines.includes('UVM_PROFILE'), false);
 	assert.equal(firmwareComponents(features).cargoFeatures.includes('profiling'), false);

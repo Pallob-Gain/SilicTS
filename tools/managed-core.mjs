@@ -1,5 +1,5 @@
 // SilicTS standalone core management. MIT licensed.
-import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
+import { existsSync, lstatSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { delimiter, isAbsolute, join, relative, sep } from 'node:path';
 import { defaultFirmwareCore, firmwareCores, nativePlatform } from '../hardware/cores.mjs';
 import { resolveDriver } from '../hardware/drivers.mjs';
@@ -21,43 +21,58 @@ export function ensureCoreTools(core, options = {}) {
 	return ensureEspTools({ ...options, core });
 }
 
-// Keep platform bindings in the standalone engine even when its default
-// chip has no implementation. Use the same file hashes as the board policy,
-// including quoted headers and licenses, without consulting project drivers.
+// HAL contracts are shared by SDK operations and by optional drivers.
+// They must also be installed for programs without a display, touch or audio.
+function platformHeaders(root, base, files) {
+	const hal = join(root, base, 'hal');
+	const stat = lstatSync(hal, { throwIfNoEntry: false });
+	if (!stat) return;
+	if (!stat.isDirectory()) throw new Error('Expected a platform HAL directory at ' + hal);
+	for (const entry of readdirSync(hal, { recursive: true, withFileTypes: true })) {
+		if (entry.isDirectory()) continue;
+		if (!entry.isFile()) throw new Error('Unexpected link or special file in ' + hal);
+		if (/\.(?:h|hpp|inc)$/.test(entry.name))
+			files.set(relative(root, join(entry.parentPath, entry.name)).split(sep).join('/'), null);
+	}
+}
+
+// Resolve built-ins from this engine only. Every registered target can select
+// its own implementation, including files outside the device's directory.
+// A chip without the required capabilities contributes no native files.
 export function platformBundleFiles() {
 	const root = join(import.meta.dirname, '..');
 	const files = new Map();
-	const devices = new Set();
+	for (const core of firmwareCores) {
+		const platform = nativePlatform(core);
+		const base = 'platforms/' + platform.id;
+		if (!files.has(base + '/platform.json')) platformHeaders(root, base, files);
+		files.set(base + '/platform.json', null);
+		const storage = core.storageOverride ?? platform.storage;
+		if (storage) files.set(base + '/storage/' + storage + '.json', null);
+	}
+
 	const folders = directory => readdirSync(directory, { withFileTypes: true })
 		.filter(item => item.isDirectory()).map(item => item.name);
 	const builtins = join(root, 'hardware/drivers');
 	for (const kind of folders(builtins)) {
 		for (const id of folders(join(builtins, kind))) {
-			if (existsSync(join(builtins, kind, id, 'driver.json'))) devices.add(kind + '.' + id);
-		}
-	}
-	for (const core of firmwareCores) {
-		const platform = nativePlatform(core);
-		const base = 'platforms/' + platform.id;
-		files.set(base + '/platform.json', null);
-		const storage = core.storageOverride ?? platform.storage;
-		if (storage) files.set(base + '/storage/' + storage + '.json', null);
-		const bindings = { ...platform.drivers, ...core.driverOverrides };
-		// Portable implementations need no platform entry. A binding for
-		// a missing device is a packaging error, so check both directions.
-		for (const key of new Set([...devices, ...Object.keys(bindings)])) {
-			if (Object.hasOwn(bindings, key)) {
-				const owner = Object.hasOwn(core.driverOverrides ?? {}, key) ? 'cores/' + core.vendor + '/' + core.id : base;
-				files.set(owner + '/' + bindings[key], null);
-			}
-			const kind = key.slice(0, key.indexOf('.')), id = key.slice(kind.length + 1);
 			const manifest = 'hardware/drivers/' + kind + '/' + id + '/driver.json';
+			const absolute = join(root, manifest);
+			const stat = lstatSync(absolute, { throwIfNoEntry: false });
+			if (!stat) continue;
+			if (!stat.isFile()) throw new Error('Expected a built-in driver manifest at ' + manifest);
 			files.set(manifest, null);
-			const driver = resolveDriver(kind, join(root, manifest), { chip: core.id });
-			for (const [file, hash] of driver.fileHashes) {
-				const name = relative(root, join(driver.baseDirectory, file)).split(sep).join('/');
-				if (files.get(name) && files.get(name) !== hash) throw new Error('Driver changed during staging: ' + name);
-				files.set(name, hash);
+			for (const core of firmwareCores) {
+				const driver = resolveDriver(kind, absolute, { chip: core.id });
+				if (driver.id !== id) throw new Error('Built-in driver identity mismatch: ' + manifest);
+				for (const [file, hash] of driver.fileHashes) {
+					const path = relative(root, join(driver.baseDirectory, file));
+					if (isAbsolute(path) || path === '..' || path.startsWith('..' + sep))
+						throw new Error('Driver file outside the engine: ' + file);
+					const name = path.split(sep).join('/');
+					if (files.get(name) && files.get(name) !== hash) throw new Error('Driver changed during staging: ' + name);
+					files.set(name, hash);
+				}
 			}
 		}
 	}

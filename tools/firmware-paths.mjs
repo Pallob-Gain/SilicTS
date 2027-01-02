@@ -41,8 +41,6 @@ export function firmwarePathPrefixRecord(prefixes) {
 // virtual strings never select a chip or provide a physical backend path.
 const espIdfLocations = [
 	['platforms/esp32s3/main', 'platforms/esp-idf/main'],
-	['hardware/drivers/display', 'platforms/esp-idf/drivers/display'],
-	['hardware/drivers/touch', 'platforms/esp-idf/drivers/touch'],
 ];
 
 // IDF's own project (`.`) and IDF (`/IDF`) maps come later and win.
@@ -106,8 +104,6 @@ export function localPathPrefixes(record, locations) {
 export function mapFirmwarePaths(text, local) {
 	if (!local.length) return text;
 	const names = local.map(({ virtual }) => virtual.replace(/-/g, '\\-')).join('|');
-	// Reverse only native source locations. Other paths under hardware/drivers
-	// (in particular driver.json) continue to refer to device descriptors.
 	if (local.some(item => item.virtual === 'silicts')) for (const [logical, physical] of espIdfLocations)
 		text = text.replace(new RegExp('(^|[\\s(\'"=])silicts/' + logical + '/(?=[^\\s:]+\\.(?:c|cpp|h)\\b)', 'gm'),
 			'$1silicts/' + physical + '/');

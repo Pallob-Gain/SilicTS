@@ -101,8 +101,8 @@ test('production firmware reads no console input; only test and profiling builds
 		[{}, [], []],
 		[{ testMode: true }, [], ['test-mode', 'test-control']],
 		[{ profile: true }, [], ['profiling']],
-		[{}, ['uvm_touch_ft6336.c'], ['touch-profiling']],
-		[{ profile: true, testMode: true }, ['uvm_touch_ft6336.c'], ['profiling', 'test-mode', 'test-control', 'touch-profiling']],
+		[{}, ['ft6336g.c'], ['touch-profiling']],
+		[{ profile: true, testMode: true }, ['ft6336g.c'], ['profiling', 'test-mode', 'test-control', 'touch-profiling']],
 	]) assert.deepEqual(firmwareConsoleFeatures(options, sources), { features, consoleInput: features.length > 0 });
 	assert.match(builder, /firmwareConsoleFeatures\(options,\s*touchProfileSources\)/);
 	assert.match(builder, /if\s*\(\s*consoleInput\s*\)\s*component\.defines\.push\(\s*'UVM_CONSOLE_INPUT'\s*\)/);

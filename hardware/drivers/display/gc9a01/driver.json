@@ -23,5 +23,6 @@
 	"requires": [
 		"spi",
 		"gpio"
-	]
+	],
+	"reverseAxes": false
 }

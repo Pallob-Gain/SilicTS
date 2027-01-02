@@ -1,8 +1,8 @@
-/* SilicTS CST816S single-pointer input. Project license not yet selected.
- * The ISR only notifies a bounded native acquisition task. The runtime owner
- * dequeues coordinates; neither ISR nor worker calls LVGL or application code.
- */
-#include "uvm_touch_cst816s.h"
+/* SilicTS ESP-IDF I2C touch worker. MIT licensed.
+ * Exactly one controller binds the protocol before including this worker.
+ * Only the runtime owner calls LVGL and application code. */
+#pragma once
+#include "uvm_touch_driver.h"
 #include "uvm_i2c.h"
 #include "uvm_platform.h"
 #include "uvm_owner.h"
@@ -93,7 +93,7 @@ static void enqueue_locked(int32_t phase, uint32_t x, uint32_t y) {
 }
 
 static void acquire_sample(void) {
-    uint8_t address = 0x02, data[5];
+    uint8_t address = TOUCH_REPORT_REGISTER, data[TOUCH_REPORT_BYTES];
 #ifdef UVM_PROFILE
     int64_t read_started = esp_timer_get_time();
     bool was_pressed = pressed;
@@ -118,8 +118,8 @@ static void acquire_sample(void) {
         uvm_owner_notify();
         return;
     }
-    uint8_t count = data[0], event = data[1] >> 6;
-    if (count == 0 || event == 1) {
+    uint8_t count = touch_report_count(data), event = touch_report_event(data);
+    if (count == 0 || event == TOUCH_LIFT) {
         if (pressed) {
             pressed = false;
 #ifdef UVM_PROFILE
@@ -127,12 +127,12 @@ static void acquire_sample(void) {
 #endif
             enqueue_locked(3, last_x, last_y);
         }
-    } else if (count == 1 && event != 3) {
-        uint32_t px = ((data[1] & 0x0F) << 8) | data[2];
-        uint32_t py = ((data[3] & 0x0F) << 8) | data[4];
+    } else if (count <= TOUCH_MAX_CONTACTS && event != TOUCH_RESERVED) {
+        uint32_t px = touch_report_x(data);
+        uint32_t py = touch_report_y(data);
         uint32_t x, y;
         /* Sensor mounting is independent of the LCD address-order correction. */
-        if (uvm_touch_orientation_point(display_rotation, touch_calibration, 240, 240, px, py, &x, &y)
+        if (uvm_touch_orientation_point(display_rotation, touch_calibration, TOUCH_WIDTH, TOUCH_HEIGHT, px, py, &x, &y)
             && (!pressed || x != last_x || y != last_y)) {
 #ifdef UVM_PROFILE
             if (pressed) profile.move++; else profile.down++;
@@ -213,11 +213,12 @@ esp_err_t uvm_touch_open(uint32_t port, uint32_t sda, uint32_t scl, uint32_t hz,
     int32_t rotation, uint32_t calibration_flags) {
     uvm_touch_close();
     if (touch) return ESP_ERR_INVALID_STATE;
-    if ((width != 240 || height != 240) ||
-        port > 1 || hz < 1 || hz > 400000 || address != 0x15 || calibration_flags > 7 || reset < -1 || interrupt < -1 ||
+    if (!((width == TOUCH_WIDTH && height == TOUCH_HEIGHT) || (width == TOUCH_HEIGHT && height == TOUCH_WIDTH)) ||
+        port > 1 || hz < 1 || hz > TOUCH_MAX_HZ || address != TOUCH_ADDRESS || calibration_flags > 7 || reset < -1 || interrupt < -1 ||
         (reset >= 0 && ((uint32_t)reset == sda || (uint32_t)reset == scl || reset == interrupt)) ||
         (interrupt >= 0 && ((uint32_t)interrupt == sda || (uint32_t)interrupt == scl))) return ESP_ERR_INVALID_ARG;
-    if (!uvm_rotation_valid(rotation)) return ESP_ERR_INVALID_ARG;
+    if (!uvm_rotation_valid(rotation) ||
+        ((rotation == 90 || rotation == 270) ? width != TOUCH_HEIGHT || height != TOUCH_WIDTH : width != TOUCH_WIDTH || height != TOUCH_HEIGHT)) return ESP_ERR_INVALID_ARG;
     display_rotation = rotation;
     touch_calibration = calibration_flags;
     esp_err_t error = ESP_OK;
@@ -238,16 +239,11 @@ esp_err_t uvm_touch_open(uint32_t port, uint32_t sda, uint32_t scl, uint32_t hz,
         if (error == ESP_OK) interrupt_pin = interrupt;
     }
     if (error == ESP_OK) error = uvm_i2c_device_open(port, sda, scl, hz, address, &touch);
-    /* CST816S registers: keep the GUI sensor awake, disable gesture-triggered
-     * auto-reset (long drags must not reboot the controller), then enable both
-     * touch and change low-pulse interrupts. No periodic test/gesture IRQs.
-     * See the register declaration linked in this package's README. */
-    const uint8_t setup[][2] = {
-        {0xFE, 0x01}, {0xFB, 0x00}, {0xFC, 0x00},
-        {0xFA, interrupt >= 0 ? 0x60 : 0x00},
-    };
+
+    const uint8_t setup[][2] = TOUCH_SETUP(interrupt >= 0);
     for (unsigned i = 0; error == ESP_OK && i < sizeof(setup) / sizeof(setup[0]); ++i)
         error = i2c_master_transmit(touch, setup[i], sizeof(setup[i]), TOUCH_READ_TIMEOUT_MS);
+
     if (error == ESP_OK) {
         worker_done = xSemaphoreCreateBinary();
         if (!worker_done) error = ESP_ERR_NO_MEM;

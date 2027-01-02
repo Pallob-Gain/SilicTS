@@ -11,29 +11,64 @@ import { findClang } from '../tools/aot.mjs';
 let clang, missing;
 try { clang = findClang(); } catch (error) { missing = error.message; }
 const root = resolve(import.meta.dirname, '..');
-const driverDirectory = join(root, 'platforms/esp-idf/drivers/touch/cst816s');
+const driverDirectory = join(root, 'hardware/drivers/touch/cst816s');
+const protocolIncludes = ['-I', join(root, 'hardware/drivers/touch/cst816s'), '-I', join(root, 'hardware/drivers/touch/ft6336g')];
 const options = { skip: missing && process.env.UVM_REQUIRE_LLVM !== '1' ? missing : false, timeout: 30000 };
 const orientation = readFileSync(join(root, 'platforms/esp-idf/main/uvm_display_orientation.h'), 'utf8')
 	.replace(/^#(?:include|pragma)[^\r\n]*/gm, '');
-function check(name, source, before, after, select = source => source, inspect = null) {
+function check(name, source, inspect = null) {
 	assert.ok(!missing, missing);
 	mkdirSync(join(root, 'out'), { recursive: true });
 	const temp = mkdtempSync(join(root, 'out', name));
 	try {
-		const implementation = select(readFileSync(join(driverDirectory, source), 'utf8')).replace(/^#include[^\r\n]*/gm, '');
-		writeFileSync(join(temp, 'test.c'), before + implementation + after);
+		writeFileSync(join(temp, 'test.c'), source);
 		if (inspect) {
-			const expanded = spawnSync(clang, ['-std=c11', '-E', '-P', join(temp, 'test.c')], { encoding: 'utf8', timeout: 20000 });
+			const expanded = spawnSync(clang, ['-std=c11', ...protocolIncludes, '-E', '-P', join(temp, 'test.c')], { encoding: 'utf8', timeout: 20000 });
 			assert.equal(expanded.status, 0, expanded.stdout + expanded.stderr);
 			inspect(expanded.stdout);
 		}
 		const exe = join(temp, process.platform === 'win32' ? 'test.exe' : 'test');
-		const built = spawnSync(clang, ['-std=c11', join(temp, 'test.c'), '-o', exe, ...(process.platform === 'win32' ? [] : ['-lm'])], { encoding: 'utf8', timeout: 20000 });
+		const built = spawnSync(clang, ['-std=c11', ...protocolIncludes, join(temp, 'test.c'), '-o', exe, ...(process.platform === 'win32' ? [] : ['-lm'])], { encoding: 'utf8', timeout: 20000 });
 		assert.equal(built.status, 0, built.stdout + built.stderr);
 		const run = spawnSync(exe, [], { encoding: 'utf8', timeout: 3000 });
 		assert.equal(run.status, 0, run.stdout + run.stderr);
 	} finally { assert.equal(dirname(resolve(temp)), join(root, 'out')); rmSync(temp, { recursive: true, force: true }); }
 }
+
+test('portable touch protocols decode sensor reports without a platform SDK', options, () => {
+	check('touch-protocol-', String.raw`
+#include "ft6336g.h"
+#include "cst816s.h"
+#include <assert.h>
+
+int main(void) {
+    for (int irq = 0; irq <= 1; ++irq) {
+        const uint8_t ft[][2] = FT6336G_SETUP(irq), cst[][2] = CST816S_SETUP(irq);
+        assert(sizeof(ft) == 2 && ft[0][0] == 0xA4 && ft[0][1] == irq);
+        assert(sizeof(cst) == 8 && cst[0][0] == 0xFE && cst[0][1] == 1);
+        assert(cst[1][0] == 0xFB && cst[1][1] == 0 && cst[2][0] == 0xFC && cst[2][1] == 0);
+        assert(cst[3][0] == 0xFA && cst[3][1] == (irq ? 0x60 : 0));
+    }
+    uint8_t data[5] = {1, 0x8A, 0x42, 0xF3, 0x17};
+    assert(FT6336G_REPORT_BYTES == sizeof(data) && CST816S_REPORT_BYTES == sizeof(data));
+    assert(ft6336g_x(data) == 0xA42 && ft6336g_y(data) == 0x317);
+    assert(cst816s_x(data) == 0xA42 && cst816s_y(data) == 0x317);
+    assert(FT6336G_MAX_CONTACTS == 2 && CST816S_MAX_CONTACTS == 1);
+    assert(FT6336G_LIFT == 1 && CST816S_LIFT == 1);
+    assert(FT6336G_RESERVED == 3 && CST816S_RESERVED == 3);
+    for (unsigned count = 0; count < 256; ++count) {
+        for (unsigned event = 0; event < 4; ++event) {
+            data[0] = count;
+            data[1] = event << 6;
+            assert(ft6336g_count(data) == (count & 15));
+            assert(cst816s_count(data) == count);
+            assert(ft6336g_event(data) == event && cst816s_event(data) == event);
+        }
+    }
+    return 0;
+}
+`);
+});
 
 const common = String.raw`
 #include <stdint.h>
@@ -79,8 +114,12 @@ for (const profile of [false, true]) test(`CST816S interrupts acquire independen
 	const registry = lock + platform.slice(platform.indexOf('static esp_err_t i2c_device_open_locked('), platform.lastIndexOf('#ifdef UVM_WITH_GUI', platform.indexOf('static bool color_done(')));
 	assert.match(registry, /int32_t uvm_i2c_transfer/);
 	assert.match(registry, /void uvm_buses_close/);
-	const header = readFileSync(join(driverDirectory, 'uvm_touch_cst816s.h'), 'utf8').replace(/^#(?:include|pragma)[^\r\n]*/gm, '');
-	check('touch-driver-', 'uvm_touch_cst816s.c', common + orientation + (profile ? '\n#define UVM_PROFILE\n' : '') + header + String.raw`
+	const hal = join(root, 'platforms/esp-idf/hal/i2c');
+	const header = readFileSync(join(hal, 'uvm_touch_driver.h'), 'utf8').replace(/^#(?:include|pragma)[^\r\n]*/gm, '');
+	const worker = readFileSync(join(hal, 'silicts_touch.h'), 'utf8').replace(/^#(?:include|pragma)[^\r\n]*/gm, '');
+	const adapter = readFileSync(join(driverDirectory, 'cst816s.c'), 'utf8')
+		.replace('#include <SilicTS.h>', worker);
+	check('touch-driver-', common + orientation + (profile ? '\n#define UVM_PROFILE\n' : '') + header + String.raw`
 #define I2C_CLK_SRC_DEFAULT 0
 #define I2C_ADDR_BIT_LEN_7 0
 #define SPI2_HOST 2
@@ -202,7 +241,7 @@ static int i2c_master_transmit_receive(void *d,const uint8_t *tx,size_t tn,uint8
     int e=step();clock_us+=read_duration_us;if(!e)memcpy(rx,frame,5);return e;
 }
 static int i2c_master_receive(void *d,uint8_t *rx,size_t n,int timeout) { assert(d&&n&&timeout==1000);return step(); }
-` + registry, String.raw`
+` + registry + adapter + String.raw`
 #define open_touch(w,h) uvm_touch_open(0,6,7,400000,0x15,13,5,w,h,0,0)
 static void sensor(unsigned count,unsigned event,unsigned px,unsigned py) {
     frame[0]=count;frame[1]=(event<<6)|(px>>8);frame[2]=px;frame[3]=py>>8;frame[4]=py;
@@ -362,7 +401,7 @@ int main(void) {
 #endif
     return 0;
 }
-`, source => source, expanded => {
+`, expanded => {
         assert.equal(expanded.includes('uvm_touch_profile_t'), profile, 'touch counter storage must be compiled out by default');
         assert.equal(expanded.includes('uvm_touch_profile_read'), profile, 'touch counter APIs must be compiled out by default');
         assert.equal(expanded.includes('last_read_started'), profile, 'extra timing state must be compiled out by default');

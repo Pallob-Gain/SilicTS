@@ -207,6 +207,8 @@ Standard headers such as `<string>` and `<vector>` make Clang's JSON AST large (
 
 ## Select native code by chip or platform
 
+The compiler supplies the same target macros to FFI bindings and [portable drivers](board-and-driver-guide.md#add-a-native-driver). Only selected driver sources receive their hardware interface through the header. An ordinary FFI library can inspect capabilities without including any platform SDK headers.
+
 Include [SilicTS.h](../native/include/SilicTS.h) in C or C++ library code. A managed app's `silicts bind` uses the chip of the board in `silicts.json` by default and pins the target on installation. Desktop projects use `host`. Outside an app, including global installs, the default is `host`. Use explicit targets for libraries shared across builds.
 
 ```powershell

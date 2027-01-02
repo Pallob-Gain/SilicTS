@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { dirname, join, relative, sep } from 'node:path';
 import test from 'node:test';
 import { pathToFileURL } from 'node:url';
 import { driverPolicy, nativeDriver } from '../hardware/drivers.mjs';
@@ -16,6 +16,7 @@ test('standalone core inventory includes the registry, descriptors, resolvers an
 	const inventory = new Set(coreBundleFiles());
 	assert.ok(inventory.has('hardware/cores.mjs'));
 	for (const core of firmwareCores) {
+		assert.ok(inventory.has('platforms/' + core.platform + '/platform.json'));
 		const base = 'cores/' + core.vendor + '/' + core.id;
 		assert.ok(inventory.has(base + '/core.json'));
 		assert.ok(inventory.has(base + '/peripherals.mjs'));
@@ -23,6 +24,8 @@ test('standalone core inventory includes the registry, descriptors, resolvers an
 		if (core.build.backend === 'teensy') assert.ok(inventory.has(core.platformSources + '/lowering.mjs'));
 		assert.ok(inventory.has(core.build.backend === 'teensy' ? 'tools/setup-teensy.mjs' : core.platformSources + '/Cargo.lock'));
 	}
+	for (const header of ['i2c/uvm_i2c.h', 'spi/uvm_spi_hosts.h', 'adc/uvm_adc_config.h', 'i2s/uvm_audio_driver.h'])
+		assert.ok(inventory.has('platforms/esp-idf/hal/' + header), header);
 	for (const path of inventory) assert.ok(existsSync(join(import.meta.dirname, '..', path)), path);
 });
 
@@ -44,16 +47,27 @@ test('an isolated engine resolves platform drivers and storage with the checkout
 		['display', 'ili9341'], ['touch', 'ft6336g'], ['display', 'st7789']]) {
 		const { driver } = bundled.nativeDriver(kind, id, options);
 		const manifest = join(root, 'hardware/drivers', kind, id, 'driver.json');
-		assert.equal(driver.sha256, nativeDriver(kind, manifest, options).driver.sha256, id);
+		const original = nativeDriver(kind, manifest, options).driver;
+		assert.equal(driver.sha256, original.sha256, id);
+		assert.deepEqual(driver.fileHashes, original.fileHashes, id);
+		for (const [input, hash] of driver.fileHashes) {
+			const path = relative(stage, join(driver.baseDirectory, input)).split(sep).join('/');
+			assert.equal(files.get(path), hash, path);
+		}
 	}
+	for (const chip of ['esp32c3', 'imxrt1062']) {
+		const driver = bundled.resolveDriver('audio', 'es8311', { ...options, chip });
+		assert.equal(bundled.nativeDriverPlatform(driver, chip), undefined);
+	}
+	assert.equal([...files.keys()].some(name => /^(?:platforms|cores)\/.*\/drivers\/.*\.json$/.test(name)), false);
 	for (const id of ['ssd1306', 'virtual']) {
 		const file = join(root, 'hardware/drivers/display', id, 'driver.json');
 		assert.deepEqual(bundled.driverPolicy('display', id, options), driverPolicy('display', file, options));
 	}
-	for (const file of ['LICENSE', 'NOTICE.md', 'uvm_panel_gc9a01.c']) {
-		assert.match(files.get('platforms/esp-idf/drivers/display/gc9a01/' + file), /^[a-f0-9]{64}$/);
+	for (const file of ['LICENSE', 'NOTICE.md', 'gc9a01.c']) {
+		assert.match(files.get('hardware/drivers/display/gc9a01/' + file), /^[a-f0-9]{64}$/);
 	}
-	assert.equal(files.has('platforms/esp-idf/drivers/touch/cst816s/README.md'), false);
+	assert.equal(files.has('hardware/drivers/touch/cst816s/README.md'), false);
 });
 
 test('registered firmware has one managed inventory entry per chip and retains the shared S3 cache', async () => {

@@ -11,6 +11,8 @@ const selectedHeader = id => selectedDriverHeader(nativeDriver('display', id), {
 let clang, missing;
 try { clang = findClang(); } catch (error) { missing = error.message; }
 const root = resolve(import.meta.dirname, '..');
+const touchDirectory = join(root, 'hardware/drivers/touch/ft6336g');
+const protocolIncludes = ['-I', join(root, 'hardware/drivers/touch/ft6336g'), '-I', join(root, 'hardware/drivers/display/ili9341')];
 const options = { skip: missing && process.env.UVM_REQUIRE_LLVM !== '1' ? missing : false, timeout: 30000 };
 const orientation = readFileSync(join(root, 'platforms/esp-idf/main/uvm_display_orientation.h'), 'utf8')
 	.replace(/^#(?:include|pragma)[^\r\n]*/gm, '');
@@ -19,15 +21,15 @@ function check(name, source, before, after, select = source => source, inspect =
 	mkdirSync(join(root, 'out'), { recursive: true });
 	const temp = mkdtempSync(join(root, 'out', name));
 	try {
-		const implementation = select(readFileSync(join(root, 'platforms/esp-idf/main', source), 'utf8')).replace(/^#include[^\r\n]*/gm, '');
+		const implementation = select(readFileSync(resolve(root, 'platforms/esp-idf/main', source), 'utf8')).replace(/^#include(?! "(?:ft6336g|ili9341)\.h")[^\r\n]*/gm, '');
 		writeFileSync(join(temp, 'test.c'), before + implementation + after);
 		if (inspect) {
-			const expanded = spawnSync(clang, ['-std=c11', '-E', '-P', join(temp, 'test.c')], { encoding: 'utf8', timeout: 20000 });
+			const expanded = spawnSync(clang, ['-std=c11', ...protocolIncludes, '-E', '-P', join(temp, 'test.c')], { encoding: 'utf8', timeout: 20000 });
 			assert.equal(expanded.status, 0, expanded.stdout + expanded.stderr);
 			inspect(expanded.stdout);
 		}
 		const exe = join(temp, process.platform === 'win32' ? 'test.exe' : 'test');
-		const built = spawnSync(clang, ['-std=c11', join(temp, 'test.c'), '-o', exe, ...(process.platform === 'win32' ? [] : ['-lm'])], { encoding: 'utf8', timeout: 20000 });
+		const built = spawnSync(clang, ['-std=c11', ...protocolIncludes, join(temp, 'test.c'), '-o', exe, ...(process.platform === 'win32' ? [] : ['-lm'])], { encoding: 'utf8', timeout: 20000 });
 		assert.equal(built.status, 0, built.stdout + built.stderr);
 		const run = spawnSync(exe, [], { encoding: 'utf8', timeout: 3000 });
 		assert.equal(run.status, 0, run.stdout + run.stderr);
@@ -78,8 +80,10 @@ for (const profile of [false, true]) test(`FT6336G interrupts acquire independen
 	const registry = lock + platform.slice(platform.indexOf('static esp_err_t i2c_device_open_locked('), platform.lastIndexOf('#ifdef UVM_WITH_GUI', platform.indexOf('static bool color_done(')));
 	assert.match(registry, /int32_t uvm_i2c_transfer/);
 	assert.match(registry, /void uvm_buses_close/);
-	const header = readFileSync(join(root, 'platforms/esp-idf/main/uvm_touch_ft6336.h'), 'utf8').replace(/^#(?:include|pragma)[^\r\n]*/gm, '');
-	check('touch-driver-', 'uvm_touch_ft6336.c', common + orientation + (profile ? '\n#define UVM_PROFILE\n' : '') + header + String.raw`
+	const hal = join(root, 'platforms/esp-idf/hal/i2c');
+	const header = readFileSync(join(hal, 'uvm_touch_driver.h'), 'utf8').replace(/^#(?:include|pragma)[^\r\n]*/gm, '');
+	const worker = readFileSync(join(hal, 'silicts_touch.h'), 'utf8').replace(/^#(?:include|pragma)[^\r\n]*/gm, '');
+	check('touch-driver-', join(touchDirectory, 'ft6336g.c'), common + orientation + (profile ? '\n#define UVM_PROFILE\n' : '') + header + String.raw`
 #define I2C_CLK_SRC_DEFAULT 0
 #define I2C_ADDR_BIT_LEN_7 0
 #define SPI2_HOST 2
@@ -360,7 +364,7 @@ int main(void) {
 #endif
     return 0;
 }
-`, source => source, expanded => {
+`, source => source.replace('#include <SilicTS.h>', worker), expanded => {
         assert.equal(expanded.includes('uvm_touch_profile_t'), profile, 'touch counter storage must be compiled out by default');
         assert.equal(expanded.includes('uvm_touch_profile_read'), profile, 'touch counter APIs must be compiled out by default');
         assert.equal(expanded.includes('last_read_started'), profile, 'extra timing state must be compiled out by default');
@@ -481,7 +485,9 @@ int main(void) {
 });
 
 test('ILI9341 honors color order, inversion and rotated panel addressing with fail-fast writes', options, () => {
-	check('panel-driver-', 'uvm_panel_ili9341.c', common + orientation + String.raw`
+	const panelHal = readFileSync(join(root, 'platforms/esp-idf/hal/spi/silicts_panel.h'), 'utf8')
+		.replace(/^#(?:include|pragma)[^\r\n]*/gm, '');
+	check('panel-driver-', join(root, 'hardware/drivers/display/ili9341/ili9341.c'), common + orientation + String.raw`
 #define LCD_RGB_ELEMENT_ORDER_RGB 0
 #define LCD_RGB_ELEMENT_ORDER_BGR 1
 typedef void *esp_lcd_panel_io_handle_t;
@@ -493,6 +499,7 @@ struct esp_lcd_panel_t {
     int(*draw_bitmap)(esp_lcd_panel_t*,int,int,int,int,const void*);
     int(*swap_xy)(esp_lcd_panel_t*,bool);int(*disp_on_off)(esp_lcd_panel_t*,bool);
     int(*mirror)(esp_lcd_panel_t*,bool,bool);int(*invert_color)(esp_lcd_panel_t*,bool);
+    int(*set_gap)(esp_lcd_panel_t*,int,int);int(*disp_sleep)(esp_lcd_panel_t*,bool);
 };
 static unsigned colors,last_command,fail_command;
 static uint8_t last_data[16];static size_t last_length;
@@ -504,7 +511,7 @@ static int esp_lcd_panel_io_tx_param(void *io,int command,const void *p,size_t n
 static int esp_lcd_panel_io_tx_color(void *io,int command,const void *p,size_t n) {
     assert(io&&command==0x2C&&p&&n>0);colors++;last_length=n;return ESP_OK;
 }
-`, String.raw`
+` + panelHal, String.raw`
 int main(void) {
     esp_lcd_panel_handle_t p=NULL;
     esp_lcd_panel_dev_config_t cfg={.reset_gpio_num=-1,.bits_per_pixel=16,.rgb_ele_order=LCD_RGB_ELEMENT_ORDER_BGR};

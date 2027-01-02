@@ -11,7 +11,7 @@ For example, an ES3C28P application can open `SPI2`. The ESP32-S3 core maps the 
 | [Core manifest](../cores/espressif/esp32s3/core.json) | Controller names, numeric widths, native ABI, toolchain, driver interfaces and decoder preferences |
 | [Peripheral resolver](../cores/espressif/esp32s3/peripherals.mjs) | ADC channel mapping, timer constraints, explicit channel reservations and automatic allocation |
 | [Device contract](../hardware/drivers/audio/es8311/driver.json) | Bus requirements, limits and interface shared by compatible platforms |
-| [Platform registration](../platforms/esp-idf/platform.json) | Native driver implementations and storage profile shared across chips |
+| [Platform registration](../platforms/esp-idf/platform.json) | Shared HAL interfaces, vendor dependencies and storage profile |
 | [Native platform](../platforms/esp-idf) | The implementation linked into firmware |
 
 ## What runs on the computer
@@ -24,9 +24,9 @@ The firmware builder checks the package target before selecting native tools, so
 
 ## How a device gets its native implementation
 
-For an ES3C28P project the compiler resolves the board to `esp32s3` and the core to `esp-idf`. If the app opens the speaker, the board supplies the ES8311 wiring. The platform supplies the [native factory and codec dependency](../platforms/esp-idf/drivers/audio/es8311.json). An app that never uses audio leaves them out.
+On ES3C28P the compiler selects the ESP32-S3 core and ESP-IDF. The [portable panel driver](../hardware/drivers/display/ili9341/ili9341.c) and [touch driver](../hardware/drivers/touch/ft6336g/ft6336g.c) both include [SilicTS.h](../native/include/SilicTS.h). Each source gets its own hardware interface at compile time. The board supplies wiring, and the platform owns bus transfers, interrupts and DMA. An application that opens the speaker also selects the [ES8311 adapter](../platforms/esp-idf/drivers/audio/es8311/uvm_audio_es8311.c).
 
-A compatible core can reuse this provider by declaring the required controller capabilities and ABI. A core can override one implementation without copying the rest. The same rule applies to [storage profiles](../platforms/esp-idf/storage/fatfs.json) through `storageOverride`. See [adding drivers](board-and-driver-guide.md#add-a-native-driver) and [selecting native library code](native-libraries-guide.md#select-native-code-by-chip-or-platform).
+A platform provides shared headers under `platforms/<platform>/hal/`. A chip may replace one header under `cores/<vendor>/<chip>/hal/`. Only use a device-specific adapter directory when the full implementation must differ. A core can also override [storage profiles](../platforms/esp-idf/storage/fatfs.json) through `storageOverride`. See [adding drivers](board-and-driver-guide.md#add-a-native-driver) and [selecting native library code](native-libraries-guide.md#select-native-code-by-chip-or-platform).
 
 ## Adding support
 

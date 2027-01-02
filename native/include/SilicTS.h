@@ -16,4 +16,10 @@
 #define SILICTS_VENDOR_NAME SILICTS_DETAIL_VENDOR
 #define SILICTS_ARCH_NAME SILICTS_DETAIL_ARCH
 
+// Only a selected driver translation unit receives this definition. Other
+// native libraries can include SilicTS.h without pulling in vendor SDKs.
+#ifdef SILICTS_DETAIL_DRIVER_HEADER
+#include SILICTS_DETAIL_DRIVER_HEADER
+#endif
+
 #endif

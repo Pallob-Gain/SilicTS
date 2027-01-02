@@ -2,6 +2,10 @@
 
 The Espressif [chip cores](../../cores/espressif) share this backend. Each core selects its CPU, compiler target, drivers and supported features. [platform.json](platform.json) maps device contracts to native implementations. The [core guide](../../docs/chip-cores.md) lists current support. The Rust crate and library retain their original names for build compatibility.
 
+## Driver layout
+
+[Platform interfaces](platform.json) connect portable drivers to [SilicTS.h](../../native/include/SilicTS.h). Shared bus and interrupt code lives in `hal/`. Vendor-only integrations live in `drivers/`. Keep device protocols and their manifests in [hardware/drivers](../../hardware/drivers). See [adding a native driver](../../docs/board-and-driver-guide.md#add-a-native-driver).
+
 ## ESP32-S3
 
 This platform links the portable Rust VM, optional LLVM application functions,
@@ -9,7 +13,7 @@ the LVGL renderer when the application declares a display, and real ESP-IDF driv
 GPIO edge events, ADC1 oneshot readings, LEDC PWM, single-output MCPWM, PCNT,
 and finite RMT pulse transmission. The custom
 N8R8 reference profile uses 8 MiB flash and 8 MiB octal PSRAM.
-The [Hosyond ES3C28P profile](../../examples/hosyond-display/README.md) uses
+The [Hosyond ES3C28P profile](../../examples/display/README.md) uses
 16 MiB flash, 8 MiB octal PSRAM, an ILI9341V panel and FT6336G touch input.
 
 PSRAM selection comes from the board's hardware description:
@@ -41,7 +45,7 @@ AOT manifests record the selected level as `optimization`.
 
 See [the firmware guide](../../docs/firmware-guide.md) for setup, wiring,
 artifacts, flash resources, console commands, and native library integration.
-No device is flashed by the build. No project license has been selected.
+Building firmware leaves the device untouched.
 
 GUI and networking are independently selected from the verified package. Headless
 firmware omits the LVGL Rust dependency, native LVGL sources/fonts, panel and touch
@@ -63,7 +67,7 @@ panel addressing and touch positions follow 0/90/180/270-degree rotation.
 The Hosyond profile supplies native portrait mounting correction, RGB order and
 color inversion separately from application rotation. Verify RGB
 swatches and button alignment on hardware using the
-[Hosyond example](../../examples/hosyond-display/README.md). See
+[Hosyond example](../../examples/display/README.md). See
 [display and touch setup](../../docs/display-touch-guide.md) for custom wiring and
 compatibility. SSD1306 declarations remain simulator-only; there is no physical
 SSD1306 firmware driver.

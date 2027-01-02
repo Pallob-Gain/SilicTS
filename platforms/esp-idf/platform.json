@@ -2,12 +2,68 @@
 	"format": "silicts-platform-v1",
 	"id": "esp-idf",
 	"storage": "fatfs",
-	"drivers": {
-		"audio.es8311": "drivers/audio/es8311.json",
-		"display.gc9a01": "drivers/display/gc9a01.json",
-		"display.ili9341": "drivers/display/ili9341.json",
-		"display.st7789": "drivers/display/st7789.json",
-		"touch.cst816s": "drivers/touch/cst816s.json",
-		"touch.ft6336g": "drivers/touch/ft6336g.json"
+	"hal": ["i2c", "spi", "adc", "i2s"],
+	"driverInterfaces": {
+		"spi-rgb565-v1": {
+			"kind": "display",
+			"interface": "esp-lcd-spi-rgb565-v1",
+			"halHeader": "spi/silicts_panel.h",
+			"halHeaders": ["spi/uvm_panel_driver.h"],
+			"factory": "uvm_new_panel_{id}",
+			"headers": [
+				"uvm_panel_{id}.h"
+			],
+			"requires": [
+				"esp_lcd"
+			],
+			"provided": {
+				"st7789": {
+					"factory": "esp_lcd_new_panel_st7789",
+					"headers": [
+						"esp_lcd_panel_vendor.h"
+					]
+				}
+			}
+		},
+		"i2c-touch-report-v1": {
+			"halHeader": "i2c/silicts_touch.h",
+			"kind": "touch",
+			"interface": "i2c-touch-v1",
+			"symbols": [
+				"uvm_touch_open",
+				"uvm_touch_poll",
+				"uvm_touch_close"
+			],
+			"includeDirectories": [
+				"main",
+				"hal/i2c"
+			]
+		},
+		"i2s-codec-v1": {
+			"kind": "audio",
+			"interface": "i2s-codec-v1",
+			"factory": "uvm_audio_{id}_driver",
+			"headers": [
+				"uvm_audio_{id}.h"
+			],
+			"requires": [
+				"esp_driver_i2s",
+				"esp_driver_i2c",
+				"esp_driver_gpio"
+			],
+			"includeDirectories": [
+				"hal/i2s",
+				"hal/i2c"
+			],
+			"vendorComponents": {
+				"es8311": {
+					"name": "espressif/esp_codec_dev",
+					"version": "1.3.6",
+					"sha256": "9e050b97ac875444488b915474bdf79a586e82b73607c6d2050a52a0620a0f0f",
+					"url": "https://components.espressif.com/api/downloads/?object_id=19dc4e14-2c10-4e6b-a349-ca74be9ec86e&object_type=component",
+					"license": "Apache-2.0"
+				}
+			}
+		}
 	}
 }

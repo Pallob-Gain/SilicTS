@@ -40,7 +40,7 @@ test('an external driver installs beside native libraries and binds without addi
 	const component = firmwareComponents(features, { project, policies: [before] });
 	assert.ok(component.sources.includes(path.join(installed.directory, 'panel.c')));
 	assert.ok(component.requires.includes('esp_lcd'));
-	assert.equal(component.sources.some(source => /uvm_panel_ili9341|uvm_touch_ft6336/.test(source)), false);
+	assert.equal(component.sources.some(source => /ili9341|ft6336g/.test(source)), false);
 	const header = selectedDriverHeader(nativeDriver('display', 'custom-panel', { project }), {});
 	assert.match(header, /#define UVM_SELECTED_PANEL_FACTORY custom_panel_factory/);
 	assert.match(header, /#define UVM_BOARD_DISPLAY_PORT -1/);

@@ -152,20 +152,44 @@ The MCU retains bounded decoding, native ABI checks, external asset integrity ch
 
 ## Add a native driver
 
-A board using an existing controller only needs wiring and a driver ID. When adding a controller, separate the device description from its native implementation.
+A board describes its wiring and names the device. For an existing driver you only need a board reference. For a new controller, start with one directory and one manifest.
 
-1. Put the device contract in `hardware/drivers/<kind>/<id>/driver.json`. This describes the bus, geometry or address, clock limit and required peripherals.
-2. Register a native implementation in [the platform manifest](../platforms/esp-idf/platform.json). Use a key such as `audio.es8311` and a path relative to that platform.
-3. Put the factory, sources, include directories, vendor dependencies and native flags in the referenced JSON file. Paths resolve beside that file. `@backend/main` names the platform's shared native directory. A provider can map a device `contract` to a different native `interface`, as the [ILI9341 provider](../platforms/esp-idf/drivers/display/ili9341.json) does.
-4. Enable the corresponding native interface only on cores whose bus support, pin mapping and native integration can use it. All compatible cores share the same implementation.
+```text
+hardware/drivers/display/ili9341/
+    driver.json      device identity, geometry, clock and required buses
+    ili9341.h        controller commands and register initialization
+    ili9341.c        portable driver including <SilicTS.h>
 
-For example, [ES8311](../hardware/drivers/audio/es8311/driver.json) declares I²S audio, I²C control and GPIO. Its [ESP-IDF provider](../platforms/esp-idf/drivers/audio/es8311.json) specifies the codec component, clock requirement and C factory. A second platform can provide the same contract in its own directory. The application and device description stay the same.
+platforms/esp-idf/
+    platform.json                 shared interface rules and SDK dependencies
+    hal/spi/silicts_panel.h       native panel and DMA operations
+    hal/i2c/silicts_touch.h       interrupt-driven I²C input
+    drivers/audio/es8311/         integration with a vendor codec library
+```
 
-If one chip needs different code, add an entry such as `"driverOverrides": { "display.st7789": "drivers/st7789.json" }` to its trusted `core.json`. The path is relative to the core directory. The builder chooses a core override first, then the platform provider, then a package's optional `portable` implementation. An invalid override fails the build. Board files cannot redirect native sources. The verifier checks the frozen provider and source fingerprints against the compiled policy.
+1. Create `hardware/drivers/<kind>/<id>/driver.json`. Use the [ILI9341 manifest](../hardware/drivers/display/ili9341/driver.json) or [FT6336G manifest](../hardware/drivers/touch/ft6336g/driver.json) as a starting point. The compiler checks the controller's requirements against the board and core.
+2. Write `<id>.h` and either `<id>.c` or `<id>.cpp`. Include [SilicTS.h](../native/include/SilicTS.h). The compiler selects the HAL header for that source file. C++ implementations must export the native entry points with C linkage.
+3. Build an example that uses the driver. Check the selected files in `drivers.json` and run a second build without the device to check that it disappears. Test transfers, cancellation and shutdown on the physical board.
+
+### How the same source builds for another chip
+
+The [ILI9341](../hardware/drivers/display/ili9341/ili9341.c) and [GC9A01](../hardware/drivers/display/gc9a01/gc9a01.c) drivers share `spi-rgb565-v1`. Their controller commands are portable. The [ESP-IDF SPI header](../platforms/esp-idf/hal/spi/silicts_panel.h) maps operations such as `silicts_panel_command` and `silicts_panel_pixels` directly to ESP-IDF. The native panel instance and DMA completion rules stay the same.
+
+[FT6336G](../hardware/drivers/touch/ft6336g/ft6336g.c) and [CST816S](../hardware/drivers/touch/cst816s/cst816s.c) use `i2c-touch-report-v1`. Each describes its report layout, setup writes and coordinate decoding before including `SilicTS.h`. One [I²C touch implementation](../platforms/esp-idf/hal/i2c/silicts_touch.h) owns interrupt handling, the acquisition task, event ordering and cleanup.
+
+To add a platform, implement the required operations once in `platforms/<platform>/hal/` and declare the supported interface in [platform.json](../platforms/esp-idf/platform.json). The compiler searches `cores/<vendor>/<chip>/hal/` first for a chip-specific header. A missing required header fails the build. Only enable the interface after the backend supports its buses, native calls and resource lifecycle. Each compiled driver gets the same chip and capability macros as [FFI libraries](native-libraries-guide.md#select-native-code-by-chip-or-platform). Other source files do not get the driver's HAL selection.
+
+### When a device needs a native adapter
+
+Use a complete adapter for vendor-specific code such as [ES8311](../platforms/esp-idf/drivers/audio/es8311/uvm_audio_es8311.c). ESP-IDF supplies its codec component. For ST7789, ESP-IDF already supplies the panel factory. These SDK dependencies are recorded in the platform interface rules.
+
+For built-in devices the builder checks `cores/<vendor>/<chip>/drivers/<kind>/<id>/`, then `platforms/<platform>/drivers/<kind>/<id>/`, then an SDK factory or the portable package. Put only implementation sources and private headers in an adapter directory. It contributes its immediate `.c` and `.cpp` files. A broken override fails the build. A local package cannot select a built-in adapter by copying its ID.
+
+The selected source, headers, target definitions and native interface are fingerprinted for package verification. Rebuild the application package after changing those inputs. The device runs the linked code without searching directories or parsing manifests.
 
 ### Install a self-contained project driver
 
-A third-party package can bundle an implementation of an existing native ABI under `portable`. Put `driver.json`, `panel.c` and `panel.h` in `drivers/my-panel/`. The following example works with cores exposing ESP-IDF's SPI panel ABI.
+When a package implements a specific native ABI directly, it can list its files and factory under `portable` in the same manifest. Put `driver.json`, `panel.c` and `panel.h` in `drivers/my-panel/`. The following example works with cores exposing ESP-IDF's SPI panel ABI.
 
 ```json
 {
@@ -211,13 +235,13 @@ Provide reset, initialization, drawing, orientation, inversion, display enable, 
 
 Local headers included by the generated adapter or quoted by native source are fingerprinted automatically. List other compilation inputs under `files`. Reinstall after editing an installed package, bump its version when distributing changes, and rebuild the application package. A driver identity mismatch must be resolved by rebuilding, not by silently substituting new native code.
 
-A driver whose selected sources are all C (`.c`) needs neither C++ exceptions nor RTTI, so firmware builds without both when nothing else needs them. The builder derives this from the source list, which is part of the driver identity; the built-in panel and touch drivers declare nothing. A driver with any other source (C++ or assembly) keeps both enabled unless its `esp32s3` platform declares `"cxxRuntime": {"exceptions": false, "rtti": false}`, as the ES8311 codec does; an explicit declaration overrides the derived value in either direction. Adding or changing a declaration changes the driver identity, so packages built against the earlier manifest must be rebuilt.
+A C-only driver needs neither C++ exceptions nor RTTI. Other source types keep both enabled by default. A self-contained package can declare `"cxxRuntime": {"exceptions": false, "rtti": false}` inside its native binding when it requires neither feature.
 
 Use C linkage for native entry points implemented in C++. The public touch ABI header already supplies `extern "C"` guards. If an adapter includes an existing C-only helper header without these guards, wrap that include in `extern "C" { ... }` in the C++ source.
 
-The initial native contracts cover SPI RGB565 panels (`esp-lcd-spi-rgb565-v1`) and I2C touch controllers (`i2c-touch-v1`). A touch package implements the initialization/poll/close contract declared in [the public touch ABI header](../platforms/esp-idf/main/uvm_touch_driver.h); samples stay native and application callbacks remain on the runtime owner. The owner does not poll on a fixed period: it sleeps until a timer or a notification. A touch driver must therefore acquire samples in its own task or interrupt and call `uvm_owner_notify()` (from an ISR, `uvm_owner_notify_from_isr()` in `uvm_owner_events.h`) whenever it queues a phase or records a read failure; `uvm_touch_poll` then only dequeues. The built-in FT6336G and CST816S drivers work this way. Preserve transfer completion and resource ownership: never free DMA memory while a transaction is active, and release devices before buses on cleanup.
+The initial native contracts cover SPI RGB565 panels (`esp-lcd-spi-rgb565-v1`) and I2C touch controllers (`i2c-touch-v1`). A touch package implements the initialization/poll/close contract declared in [the public touch ABI header](../platforms/esp-idf/hal/i2c/uvm_touch_driver.h); samples stay native and application callbacks remain on the runtime owner. The owner does not poll on a fixed period: it sleeps until a timer or a notification. A touch driver must therefore acquire samples in its own task or interrupt and call `uvm_owner_notify()` (from an ISR, `uvm_owner_notify_from_isr()` in `uvm_owner_events.h`) whenever it queues a phase or records a read failure; `uvm_touch_poll` then only dequeues. The built-in FT6336G and CST816S drivers work this way. Preserve transfer completion and resource ownership: never free DMA memory while a transaction is active, and release devices before buses on cleanup.
 
-See the [ILI9341 implementation](../platforms/esp-idf/drivers/display/ili9341.json) and [FT6336G implementation](../platforms/esp-idf/drivers/touch/ft6336g.json) for complete provider declarations. Installed project packages must keep their files inside the package. Panel `reverseAxes` describes the controller adapter's address-axis convention. Applications use their compiled calibration. A touch package sets `profiling: true` only if it also implements the profiling functions in the public header. These flags do not add per-pixel managed calls.
+Installed project packages must keep their files inside the package. Panel `reverseAxes` describes the controller adapter's address-axis convention. Applications use their compiled calibration. A touch package sets `profiling: true` only if it also implements the profiling functions in the public header. These flags do not add per-pixel managed calls.
 
 These interfaces allow additional controllers without compiler branches. A different transport or resource category may need a new versioned native interface. A different CPU architecture requires platform/toolchain support; a JSON file cannot supply that implementation. Driver selection alone does not guarantee a third-party driver's correctness or throughput.
 

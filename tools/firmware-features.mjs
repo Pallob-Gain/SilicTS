@@ -965,13 +965,8 @@ export function firmwareComponents(features, { chip = defaultFirmwareCore.id, ps
 		cargoFeatures.push('threading');
 	}
 	if (features.gui || features.audio) {
-		const core = firmwareCore(chip);
-		const platformSources = fileURLToPath(new URL(`../${core.platformSources}/main/`, import.meta.url));
 		for (const { driver, native } of firmwareDriverPackages(features, { project, policies, chip })) {
-			for (const file of native.sources) {
-				const source = path.resolve(driver.baseDirectory, file);
-				sources.push(path.dirname(source) === path.resolve(platformSources) ? path.basename(source) : source);
-			}
+			for (const file of native.sources) sources.push(path.resolve(driver.baseDirectory, file));
 			requires.push(...native.requires);
 			defines.push(...native.defines);
 		}

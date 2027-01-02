@@ -1,6 +1,7 @@
 // SilicTS build-host core and driver selection. MIT licensed.
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { relative, resolve, sep } from 'node:path';
 import { createBoardPolicy, resolveTarget, validateHardwareConfig } from '../hardware/catalog.mjs';
 import { driverSnapshot, driverSymbolCatalog, nativeDriver, nativeDriverPlatform,
 	selectedDriverHeader, validateDriverSnapshots } from '../hardware/drivers.mjs';
@@ -29,8 +30,12 @@ test('ES3C28P keeps the same driver inputs, source order and generated headers',
 	assert.deepEqual(validateDriverSnapshots(snapshots, options.policies, options.chip), snapshots);
 	const components = firmwareComponents(features, options);
 	assert.deepEqual(components, firmwareComponents(features));
-	assert.deepEqual(components.sources.filter(source => /ili9341|ft6336|es8311/.test(source)),
-		['uvm_panel_ili9341.c', 'uvm_touch_ft6336.c', 'uvm_audio_es8311.c']);
+	const drivers = resolve(import.meta.dirname, '..');
+	assert.deepEqual(components.sources.filter(source => /ili9341|ft6336|es8311/.test(source))
+		.map(file => relative(drivers, file).split(sep).join('/')), [
+		'hardware/drivers/display/ili9341/ili9341.c', 'hardware/drivers/touch/ft6336g/ft6336g.c',
+		'platforms/esp-idf/drivers/audio/es8311/uvm_audio_es8311.c',
+	]);
 	assert.equal(selectedDriverHeader(packages[0], board), selectedDriverHeader(nativeDriver('display', 'ili9341'), board));
 	const selection = firmwareAudioSelection(description);
 	const header = firmwareAudioHeader(description.application.audio, packages[2], selection);

@@ -125,7 +125,7 @@ int main(void){
 }
 `);
 		const exe=join(dir,'audio-decode.exe');
-		const build=spawnSync(clang,['-std=c11','-Wall','-Wextra','-Werror','-DUVM_AUDIO_MP3=1','-DUVM_AUDIO_AAC=1','-I',dir,'-I',join(root,'platforms/esp-idf/main'),...['include','include/decoder','include/decoder/impl'].flatMap(p=>['-I',join(codec,p)]),join(dir,'test.c'),'-o',exe],{encoding:'utf8',windowsHide:true,timeout:30000});
+		const build=spawnSync(clang,['-std=c11','-Wall','-Wextra','-Werror','-DUVM_AUDIO_MP3=1','-DUVM_AUDIO_AAC=1','-I',dir,'-I',join(root,'platforms/esp-idf/main'),'-I',join(root,'platforms/esp-idf/hal/i2s'),...['include','include/decoder','include/decoder/impl'].flatMap(p=>['-I',join(codec,p)]),join(dir,'test.c'),'-o',exe],{encoding:'utf8',windowsHide:true,timeout:30000});
 		assert.equal(build.error,undefined);assert.equal(build.status,0,build.stdout+build.stderr);
 		const run=spawnSync(exe,[],{encoding:'utf8',windowsHide:true,timeout:15000});assert.equal(run.error,undefined);assert.equal(run.status,0,run.stdout+run.stderr);
 	}finally{assert.equal(dirname(dir),out);rmSync(dir,{recursive:true,force:true});}
@@ -139,7 +139,7 @@ test('compressed producer backpressure preserves byte order while info, pause an
 		writeFileSync(join(dir,'freertos/FreeRTOS.h'),`#pragma once\n#include <stdint.h>\ntypedef int portMUX_TYPE;\ntypedef void *TaskHandle_t;\n#define portMUX_INITIALIZER_UNLOCKED 0\n#define portENTER_CRITICAL(p) ((void)(p))\n#define portEXIT_CRITICAL(p) ((void)(p))\n#define pdTRUE 1\n#define pdPASS 1\n#define portMAX_DELAY 0xffffffffu\n#define pdMS_TO_TICKS(n) (n)\n`);
 		writeFileSync(join(dir,'freertos/task.h'),`#pragma once\nint xTaskCreate(void (*fn)(void*),const char *,unsigned,void*,unsigned,TaskHandle_t*);\nvoid xTaskNotifyGive(TaskHandle_t);\nvoid vTaskDelay(unsigned);\nvoid taskYIELD(void);\nvoid ulTaskNotifyTake(int,unsigned);\n`);
 		writeFileSync(join(dir,'esp_timer.h'),'#pragma once\n#include <stdint.h>\nint64_t esp_timer_get_time(void);\n');
-		writeFileSync(join(dir,'uvm_audio_config.h'),'#define UVM_AUDIO_SELECTED_DRIVER uvm_audio_es8311_driver\nstatic const uvm_audio_config uvm_audio_board={.data_out=8};\n');
+		writeFileSync(join(dir,'uvm_audio_config.h'),'const uvm_audio_driver *uvm_audio_es8311_driver(void);\n#define UVM_AUDIO_SELECTED_DRIVER uvm_audio_es8311_driver\nstatic const uvm_audio_config uvm_audio_board={.data_out=8};\n');
 		writeFileSync(join(dir,'test.c'),String.raw`
 #include <assert.h>
 #include <stdlib.h>
@@ -187,7 +187,7 @@ int main(void){
 }
 `);
 		const exe=join(dir,process.platform==='win32'?'queue.exe':'queue');
-		const build=spawnSync(clang,['-std=c11','-Wall','-Wextra','-Werror','-DUVM_AUDIO_DECODE=1','-DUVM_AUDIO_MP3=1','-DUVM_AUDIO_AAC=1','-I',dir,'-I',join(root,'platforms/esp-idf/main'),join(dir,'test.c'),'-o',exe],{encoding:'utf8',windowsHide:true,timeout:30000});
+		const build=spawnSync(clang,['-std=c11','-Wall','-Wextra','-Werror','-DUVM_AUDIO_DECODE=1','-DUVM_AUDIO_MP3=1','-DUVM_AUDIO_AAC=1','-I',dir,'-I',join(root,'platforms/esp-idf/main'),'-I',join(root,'platforms/esp-idf/hal/i2s'),join(dir,'test.c'),'-o',exe],{encoding:'utf8',windowsHide:true,timeout:30000});
 		assert.equal(build.error,undefined);assert.equal(build.status,0,build.stdout+build.stderr);
 		const run=spawnSync(exe,[],{encoding:'utf8',windowsHide:true,timeout:5000});assert.equal(run.error,undefined);assert.equal(run.status,0,run.stdout+run.stderr);
 	}finally{assert.equal(dirname(dir),out);rmSync(dir,{recursive:true,force:true});}

@@ -68,7 +68,7 @@ test('firmware build paths become virtual roots in Rust and C strings and are re
 	const platformCmake=firmwareMacroPrefixCmake(prefixes,undefined,{platform:'esp-idf'});
 	assert.ok(platformCmake.includes('/platforms/esp-idf/main=silicts/platforms/esp32s3/main'));
 	assert.equal(mapFirmwarePaths('silicts/platforms/esp32s3/main/uvm_owner.c:9',local),root+'/platforms/esp-idf/main/uvm_owner.c:9');
-	assert.equal(mapFirmwarePaths('silicts/hardware/drivers/touch/cst816s/uvm_touch_cst816s.c:9',local),root+'/platforms/esp-idf/drivers/touch/cst816s/uvm_touch_cst816s.c:9');
+	assert.equal(mapFirmwarePaths('silicts/hardware/drivers/touch/cst816s/cst816s.h:9',local),root+'/hardware/drivers/touch/cst816s/cst816s.h:9');
 	assert.equal(mapFirmwarePaths('silicts/hardware/drivers/touch/cst816s/driver.json',local),root+'/hardware/drivers/touch/cst816s/driver.json');
 	assert.equal(mapFirmwarePaths('panicked at silicts\\runtime\\src\\lib.rs:12:5:',local),`panicked at ${root}\\runtime\\src\\lib.rs:12:5:`);
 	assert.equal(mapFirmwarePaths('(cargo/index.crates.io-1/foo-1.0/src/lib.rs) cargo-home/git/x.rs rust/library/core/src/x.rs @silicts/ui',local),

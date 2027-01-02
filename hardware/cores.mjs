@@ -41,18 +41,20 @@ function freeze(value) {
 
 const platforms = new Map();
 
-function validProviders(map) {
-	return map && typeof map === 'object' && !Array.isArray(map) &&
-		Object.entries(map).every(([key, file]) => /^(display|touch|audio)\.[a-z][a-z0-9.-]{0,95}$/.test(key) &&
-			typeof file === 'string' && /^(?:[a-z0-9-]+\/)*[a-z0-9-]+\.json$/.test(file));
+function validDriverInterfaces(interfaces = {}) {
+	return interfaces && typeof interfaces === 'object' && !Array.isArray(interfaces) &&
+		Object.entries(interfaces).every(([contract, spec]) => identifier.test(contract) && spec &&
+			['display', 'touch', 'audio'].includes(spec.kind) && typeof spec.interface === 'string' && identifier.test(spec.interface) &&
+			(spec.halHeader === undefined || (typeof spec.halHeader === 'string' && /^(?:[a-z][a-z0-9_-]*\/)+[a-z][a-z0-9_]*\.h$/.test(spec.halHeader))));
 }
 
 function registerPlatform(id) {
 	if (platforms.has(id)) return platforms.get(id);
 	const directory = fileURLToPath(new URL('../platforms/' + id + '/', import.meta.url));
 	const spec = JSON.parse(readFileSync(join(directory, 'platform.json'), 'utf8'));
-	if (spec.format !== 'silicts-platform-v1' || spec.id !== id || !validProviders(spec.drivers) ||
+	if (spec.format !== 'silicts-platform-v1' || spec.id !== id || Object.hasOwn(spec, 'drivers') || !validDriverInterfaces(spec.driverInterfaces) ||
 		Object.hasOwn(spec, 'platformSources') ||
+		(spec.hal !== undefined && (!Array.isArray(spec.hal) || !spec.hal.every(bus => typeof bus === 'string' && identifier.test(bus)))) ||
 		(spec.storage !== undefined && !identifier.test(spec.storage)))
 		throw new Error('Invalid SilicTS platform registration: ' + id);
 	const platform = freeze({ ...spec, directory, platformSources: 'platforms/' + id });
@@ -71,7 +73,7 @@ function register(file, resolvers) {
 	const spec = JSON.parse(readFileSync(new URL(file, import.meta.url), 'utf8'));
 	if (spec.format !== 'silicts-core-v1' || spec.id === 'desktop' ||
 		![spec.id, spec.vendor, spec.platform, spec.toolchain].every(id => typeof id === 'string' && identifier.test(id)) ||
-		file !== `../cores/${spec.vendor}/${spec.id}/core.json` || (spec.driverOverrides !== undefined && !validProviders(spec.driverOverrides)) ||
+		file !== `../cores/${spec.vendor}/${spec.id}/core.json` || Object.hasOwn(spec, 'driverOverrides') ||
 		(spec.storageOverride !== undefined && !identifier.test(spec.storageOverride)) ||
 		typeof resolvers.peripherals.resolvePeripherals !== 'function' || !validPorts(spec.ports) ||
 		![32, 64].includes(spec.numeric?.pointerBits) || typeof spec.numeric.softwareDouble !== 'boolean' ||
@@ -118,6 +120,27 @@ export function resolveCore(chipId) {
 	const core = firmwareCores.find(item => item.id === chipId);
 	if (!core) throw new Error('No supported SilicTS core for chip ' + String(chipId));
 	return core;
+}
+
+// Native drivers and FFI bindings must see the same chip and capabilities.
+const macro = name => name.toUpperCase().replaceAll('-', '_');
+export function targetDefines(target, supplied = []) {
+	if (supplied.some(value => /^SILICTS_(?:HOST|POINTER_BITS|(?:PLATFORM|CHIP|VENDOR|ARCH|DETAIL|HAS|TARGET)_\w+)(?:=|$)/.test(value)))
+		throw new Error('SilicTS native target defines are reserved and selected by the compiler');
+	const host = target === 'host';
+	const core = host ? null : firmwareCore(target);
+	const names = { CHIP: target, PLATFORM: core?.platform ?? 'host',
+		VENDOR: core?.vendor ?? 'host', ARCH: core?.architecture ?? process.arch };
+	const flags = [`SILICTS_HOST=${Number(host)}`, `SILICTS_POINTER_BITS=${core?.numeric.pointerBits ?? hostWordBits()}`];
+	for (const [key, id] of Object.entries(names)) {
+		flags.push(`SILICTS_${key}_${macro(id)}=1`, `SILICTS_DETAIL_${key}=${JSON.stringify(id)}`);
+	}
+	// Controller availability describes the core, never board pin assignments.
+	const features = { ...core?.capabilities, audio: core?.features.audio, storage: core?.features.storage,
+		wifi: core?.features.wifi, display: core?.features.displayInterface, touch: core?.features.touchInterface };
+	for (const key of ['gpio', 'spi', 'i2c', 'i2s', 'uart', 'audio', 'storage', 'wifi', 'display', 'touch'])
+		flags.push(`SILICTS_HAS_${macro(key)}=${Number(!!features[key])}`);
+	return flags;
 }
 
 // Map a public SDK name to a controller before the compiler checks availability,

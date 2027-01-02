@@ -7,7 +7,7 @@ import { arduinoSources } from './arduino-sources.mjs';
 export { versionMatches } from './arduino-sources.mjs';
 import { spawnSync } from 'node:child_process';
 import { checkPlatformNeeds, libraryPlatformNeeds, nativeLibraries, nativeTargets, SDK_LIBRARY_PREFIX } from '../compiler/libraries.mjs';
-import { defaultFirmwareCore, firmwareCore, firmwareCores } from '../hardware/cores.mjs';
+import { defaultFirmwareCore, firmwareCore, firmwareCores, targetDefines } from '../hardware/cores.mjs';
 import { declarations, discoverBindings, disposeSymbol, nativeType, wrappers } from './bindgen.mjs';
 import { callbackResult, hostWordBits, nativeWordType } from '../compiler/native-signatures.mjs';
 import { callbackSignature, primitiveKind } from './native-numerics.mjs';
@@ -77,26 +77,6 @@ function bindingTargets(targets,abiVersion) {
 	return [...new Set(targets)];
 }
 const nativeInclude = path.join(root, 'native', 'include');
-const macro = name => name.toUpperCase().replaceAll('-', '_');
-function targetDefines(target, supplied) {
-	if (supplied.some(value => /^SILICTS_(?:HOST|POINTER_BITS|(?:PLATFORM|CHIP|VENDOR|ARCH|DETAIL|HAS|TARGET)_\w+)(?:=|$)/.test(value)))
-		throw new Error('SilicTS native target defines are reserved and selected by the compiler');
-	const host = target === 'host';
-	const core = host ? null : firmwareCore(target);
-	const names = { CHIP: target, PLATFORM: core?.platform ?? 'host',
-		VENDOR: core?.vendor ?? 'host', ARCH: core?.architecture ?? process.arch };
-	const flags = [`SILICTS_HOST=${Number(host)}`, `SILICTS_POINTER_BITS=${core?.numeric.pointerBits ?? hostWordBits()}`];
-	for (const [key, id] of Object.entries(names)) {
-		flags.push(`SILICTS_${key}_${macro(id)}=1`, `SILICTS_DETAIL_${key}=${JSON.stringify(id)}`);
-	}
-	// Controller availability describes the core, never board pin assignments.
-	const features = { ...core?.capabilities, audio: core?.features.audio, storage: core?.features.storage,
-		wifi: core?.features.wifi, display: core?.features.displayInterface, touch: core?.features.touchInterface };
-	for (const key of ['gpio', 'spi', 'i2c', 'i2s', 'uart', 'audio', 'storage', 'wifi', 'display', 'touch'])
-		flags.push(`SILICTS_HAS_${macro(key)}=${Number(!!features[key])}`);
-	return flags;
-}
-
 // A binding has one TypeScript signature and one set of wrappers. Conditional
 // implementations may differ, but every declared target must expose that API.
 function publicSignatures(bindings) {

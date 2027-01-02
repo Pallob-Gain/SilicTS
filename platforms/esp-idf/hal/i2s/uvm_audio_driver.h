@@ -34,4 +34,3 @@ typedef struct {
 } uvm_audio_driver;
 #define UVM_AUDIO_TX_BLOCK_BYTES 2048
 #define UVM_AUDIO_MAX_GAIN_DB 24
-const uvm_audio_driver *uvm_audio_es8311_driver(void);

@@ -43,7 +43,7 @@ test('linked filesystem gets board drives independently of GUI and networking', 
 	assert.ok(components.sources.includes('uvm_filesystem.c'));
 	assert.ok(components.requires.includes('fatfs'));
 	assert.ok(!components.requires.includes('esp_wifi'));
-	assert.ok(!components.sources.includes('uvm_touch_ft6336.c'));
+	assert.ok(!components.sources.some(file => file.endsWith('ft6336g.c')));
 });
 
 test('unused filesystem imports/helpers retain no filesystem bindings and claim no drive pins', () => {

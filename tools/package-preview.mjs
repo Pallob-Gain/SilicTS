@@ -116,6 +116,10 @@ async function stage(stageDir, options) {
 		if (/^managed-[\w-]+\.mjs$/.test(file) && !files.has('engine/tools/' + file)) engine('tools/' + file);
 	}
 	for (const dir of ['compiler', 'sdk', 'hardware', 'cores']) walk(join(root, dir), name => {
+		// Stage drivers only through the trusted resolver below. Directory
+		// discovery must see exactly the implementations this engine ships.
+		if ((dir === 'hardware' && name.startsWith('drivers/')) ||
+			(dir === 'cores' && /^[^/]+\/[^/]+\/drivers\//.test(name))) return;
 		if (/\.(mjs|ts|json|h|c|cpp)$|\/(LICENSE|NOTICE\.md)$/.test(name)) engine(dir + '/' + name, dir);
 	});
 	const platformFiles = platformBundleFiles();

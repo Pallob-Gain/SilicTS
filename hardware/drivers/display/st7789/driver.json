@@ -23,5 +23,6 @@
 	"requires": [
 		"spi",
 		"gpio"
-	]
+	],
+	"selector": 0
 }
